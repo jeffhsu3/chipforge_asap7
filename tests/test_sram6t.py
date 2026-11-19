@@ -446,3 +446,85 @@ def test_the_wordline_core_adds_no_drc_finding_between_two_columns(tmp_path: Pat
     findings = run_drc(gds, tmp_path / "drc", cell_name="tile")
     assert {f.category for f in findings} <= KNOWN_TILE_FINDINGS | {"M4.AUX.1", "M4.AUX.2"}
     assert not [f for f in findings if bottom * 1000 - 1 <= f.bbox[1] <= top * 1000 + 1]
+
+
+# ── Control end and centre band ──────────────────────────────────────────────
+BAND_FLATTEN = (*CORE_FLATTEN, "*_core")
+
+
+def test_the_control_end_packs_every_gate_into_rows_no_wider_than_the_macro():
+    from chipforge_asap7.sram6t.control_end import control_gates, control_items
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+
+    spec = MacroSpec(16, 32)
+    items = control_items(spec, 7000, {"SAE"})
+    assert all(it.width <= 7000 for it in items)
+    gates = [g for it in items if not it.latch for g in it.spec.gates]
+    assert sorted(g.out for g in gates) == sorted(g.out for g in control_gates(spec))
+    latches = [it for it in items if it.latch]
+    assert sum(it.spec.latches for it in latches) == 1 + spec.address_bits + 1 + spec.bits
+    for it in items:
+        _ = None if it.latch else it.spec.net_levels  # every row's nets fit its M2 levels
+
+
+def test_the_centre_band_hands_each_column_line_to_its_edges(cells):
+    """Each spine line reaches both of the band's edges on M5, each DL<i> its
+    own half's, and the macro's inputs its right edge on M4."""
+    from chipforge_asap7.sram6t.centre import SPINE_NETS, build_centre_band
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+
+    spec = MacroSpec(8, 2)
+    band = build_centre_band(spec, load_cells())
+    at = {}
+    for lb in band.cell.labels:
+        at.setdefault(lb.text, []).append((lb.layer, float(lb.origin[0]), float(lb.origin[1])))
+    for net in set(SPINE_NETS.values()):
+        ys = sorted(y for layer, _, y in at[net] if layer == 50)
+        assert ys[0] < band.bottom + 0.01 and ys[-1] > band.top - 0.01, net
+    assert all(y > band.top - 0.01 for _, _, y in at["DL<0>"])
+    assert all(y < band.bottom + 0.01 for _, _, y in at["DL<1>"])
+    _, _, x_right, _ = edge_boundary(band.cell)
+    for net in ("CLK", "CEB", "WEB", "ADDR<0>", "DIN<1>"):
+        assert [(layer, round(x_right - x, 2)) for layer, x, _ in at[net]] == [(40, 0.04)], net
+
+
+@pytest.mark.parametrize(("wordlines", "bits"), [(8, 2), (16, 32)])
+def test_the_centre_band_matches_its_netlist(tmp_path: Path, require_klayout, wordlines, bits):
+    from chipforge_asap7.sram6t.centre import build_centre_band
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+    from chipforge_asap7.verification import run_hierarchical_lvs
+
+    cells = load_cells()
+    band = build_centre_band(MacroSpec(wordlines, bits), cells)
+    gds, cdl = tmp_path / "band.gds", tmp_path / "band.cdl"
+    cells.library.write_gds(str(gds))
+    cdl.write_text(band.netlist)
+    result = run_hierarchical_lvs(gds, cdl, tmp_path / "lvs", cell_name=band.cell.name,
+                                  flatten_circuits=BAND_FLATTEN)  # fmt: skip
+    assert result.matched, result.failing
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(("wordlines", "bits"), [(4, 2), (8, 2), (32, 2), (16, 32)])
+def test_the_centre_band_adds_no_drc_finding_between_two_columns(tmp_path: Path, external_tool, wordlines, bits):
+    from conftest import find_gdscheck_or_none
+
+    from chipforge_asap7.sram6t.centre import build_centre_band
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+    from chipforge_asap7.verification.drc import run_drc
+
+    external_tool(find_gdscheck_or_none() is not None, "gdscheck is not installed")
+    cells = load_cells()
+    band = build_centre_band(MacroSpec(wordlines, bits), cells)
+    _, cy0, _, _ = edge_boundary(band.column)
+    tile = cells.library.new_cell("tile")
+    tile.add(
+        gdstk.Reference(band.cell),
+        gdstk.Reference(band.column, (0, band.top - cy0)),
+        gdstk.Reference(band.column, (0, band.bottom + cy0), x_reflection=True),
+    )
+    gds = tmp_path / "tile.gds"
+    cells.library.write_gds(str(gds))
+    findings = run_drc(gds, tmp_path / "drc", cell_name="tile")
+    assert {f.category for f in findings} <= KNOWN_TILE_FINDINGS | {"M4.AUX.1", "M4.AUX.2"}
+    assert not [f for f in findings if band.bottom * 1000 - 1 <= f.bbox[1] <= band.top * 1000 + 1]

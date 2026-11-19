@@ -15,7 +15,7 @@ bits ``2 .. 2 + log2(wordlines)`` the word slot, and the top bit the side
 The band holds:
 
 * **enable latch** (`RomAddressLatchRowSpec`, one latch on ``CLK``): ``CEB``,
-  held while CLK is high; its complement node is the active-high ``CE``.
+  held while CLK is high, as ``CEBL``.
 * **controller** (`control_row`): the NOR ROM's edge controller, as the 1R1W
   macro's read port uses it (`chipforge_asap7.sram1r1w.periphery.control_row`).
   CLK's rise latches a request; ``PRECHN`` rises (precharge off), then
@@ -25,8 +25,10 @@ The band holds:
   NAND), ``SAE = SAMPLE . !WE``.  A write holds its driver for the whole
   wordline pulse; a read samples once the replica says the bitlines have split.
 * **address latches** (`RomAddressLatchRowSpec` on ``PRECHN``): the address,
-  ``WEB`` and ``DIN``, held through the access.  Each latch's ``Y`` node is
-  its bit's complement.
+  ``WEB`` and ``DIN``, held through the access.
+* **literal row** (`literal_row`): the complements of the latched bits,
+  ``CE``, ``WE`` and ``ALN<k>``, each an inverter on its latch's ``Q``.  The
+  latch row's layout has no pin on its own complement node.
 * **select row** (`select_row`): each side's column selects, the ``B`` lines,
   and past `RANK_BITS` the rank's predecoded groups.
 * **rank** (`rank_row`): one ``PS`` line per slice of each side.
@@ -84,6 +86,7 @@ __all__ = [
     "MacroSpec",
     "control_row",
     "decode_devices",
+    "literal_row",
     "macro_cdl",
     "macro_devices",
     "macro_pins",
@@ -229,6 +232,10 @@ class MacroSpec:
         }
 
     @property
+    def literals(self) -> GateRowSpec:
+        return literal_row(self)
+
+    @property
     def select(self) -> GateRowSpec:
         return select_row(self)
 
@@ -272,6 +279,18 @@ def mode_row(spec: MacroSpec) -> GateRowSpec:
         inputs=("WLEN", "WE", "SAMPLE", "RE"),
         outputs=("wrena", "wrenan", "SAE"),
         name=f"sram6t_mode_{spec.words}x{spec.bits}",
+    )
+
+
+def literal_row(spec: MacroSpec) -> GateRowSpec:
+    """``CE``, ``WE`` and every ``ALN<k>``: an inverter on each latch's ``Q``."""
+    gates = [Gate("CE", "inv", ("CEBL",)), Gate("WE", "inv", ("RE",))]
+    gates += [Gate(f"ALN<{k}>", "inv", (f"AL<{k}>",), 2) for k in range(spec.address_bits)]
+    return GateRowSpec(
+        tuple(gates),
+        inputs=tuple(g.ins[0] for g in gates),
+        outputs=tuple(g.out for g in gates),
+        name=f"sram6t_literals_{spec.words}x{spec.bits}",
     )
 
 
@@ -418,16 +437,17 @@ def macro_devices(spec: MacroSpec) -> list[Transistor]:
     """Every transistor outside the columns."""
     a, b = spec.address_bits, spec.bits
     rows = spec.latch_rows
-    out = _latch_row(rows["enable"], "CLK", {"D<0>": "CEB", "Q<0>": "CEBL", "Y0": "CE"}, "E_")
+    out = _latch_row(rows["enable"], "CLK", {"D<0>": "CEB", "Q<0>": "CEBL"}, "E_")
     out += _gate_row(spec.controller, "C_", {
         "CLK": "CLK", "EB": "CE", "RBL": "RBLR", "PRECHN": "PRECHN", "EVAL": "WLEN", "SAMPLE": "SAMPLE"})  # fmt: skip
     out += _gate_row(spec.mode, "W_")
     access = {f"D<{k}>": f"ADDR<{k}>" for k in range(a)}
-    access |= {f"Q<{k}>": f"AL<{k}>" for k in range(a)} | {f"Y{k}": f"ALN<{k}>" for k in range(a)}
-    access |= {f"D<{a}>": "WEB", f"Q<{a}>": "RE", f"Y{a}": "WE"}
+    access |= {f"Q<{k}>": f"AL<{k}>" for k in range(a)}
+    access |= {f"D<{a}>": "WEB", f"Q<{a}>": "RE"}
     access |= {f"D<{a + 1 + i}>": f"DIN<{i}>" for i in range(b)}
     access |= {f"Q<{a + 1 + i}>": f"DL<{i}>" for i in range(b)}
     out += _latch_row(rows["access"], "PRECHN", access, "A_")
+    out += _gate_row(spec.literals, "N_")
     return out + decode_devices(spec) + _replica(spec)
 
 

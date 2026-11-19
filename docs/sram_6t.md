@@ -130,6 +130,10 @@ macro's periphery (`sram1r1w/periphery.py`) with one port. Pins: `CLK`, `CEB`,
   bitlines for the whole wordline pulse. `SAE = SAMPLE . RE`: a read senses
   once.
 - **Address, `WEB` and `DIN` latches** on `PRECHN`, held through the access.
+- **Literal inverters.** `CE`, `WE` and each `ALN<k>` are inverters on the
+  latches' `Q`. The latch row's layout has no pin on its internal complement
+  node, so the netlist no longer uses it. The macro bench gives the same
+  timing as before (typical 1 ns: 214 ps; slow 1 ns: 300 ps).
 - **Decode.** From the latched address, with the side as its top bit:
   - `YSEL[r]` and `YSEL_R[r]`: bits 0 and 1 and the side. The other side's
     selects stay off.
@@ -257,15 +261,107 @@ The timing does not move with the period: an access is over by about 250 ps
 at typical, inside half of a 0.5 ns cycle. The bench has not yet looked for
 the shortest period, which the input setup (half a period) also limits.
 
+## The centre band
+
+### Control end
+
+`sram6t/control_end.py`, `build_control_end`, lays out everything else the
+band holds: the latches, the controller, the mode gates, the literal
+inverters and the select row.
+
+- **Rows.** All those gates are packed, in order, into `GateRowSpec` rows no
+  wider than the macro. A gate starts a new row when the row would be too
+  wide, or when its nets would not fit the row's seven M2 levels. The access
+  latches are cut into `RomAddressLatchRowSpec` rows the same way. Each latch
+  row ends in the gate rows' 2 CPP well and substrate tap; the NOR ROM's
+  latches take theirs from the lane beside them.
+- **Channels.** The rows stand in pairs facing a channel: the lower row
+  upright, the upper turned over, so both rows' M3 pins face it. Each net in
+  a channel is an M4 trunk on a track, and each pin an M3 stub through a V3.
+  Tracks are given by the left-edge algorithm, under one vertical
+  constraint: where pins of two nets face each other on a column, the lower
+  row's net sits two or more tracks below the upper row's.
+- **M4 rules.** Trunk ends sit half a column past a pin column, on one 54 nm
+  grid. That keeps line ends on neighbouring tracks aligned or at least 54 nm
+  apart, and their overlaps 0 or 54 nm or more (M4.S.4, M4.S.5). It also keeps
+  trunks 44 nm or longer (M4.W.5). The track assignment keeps one track's end
+  off a neighbour's start (M4.S.3).
+- **Risers.** A net in more than one channel, or one the band takes, is an M5
+  riser running the block's full height, so the ends of neighbouring risers
+  line up at its edges (M5.S.3 to M5.S.5). Risers keep off the `PS` lines'
+  tracks and their neighbours. A riser that will carry a via stack also keeps
+  its own neighbours free.
+- **Edge pins.** The macro's inputs, and the replica's `RB` and `RBLR`, are M4
+  trunks run out to the right edge.
+
+Each row cell is its own subcircuit in the reference. The access latches are
+cut into rows of their own, each with its own `CK` inverter, where
+`macro_cdl` has one row; this is the one way the band's netlist differs from
+the simulated one.
+
+### Assembly
+
+`sram6t/centre.py`, `build_centre_band`, stands the control end between the
+two rank rows, in the 1R1W core's frame:
+
+```
+── upper strips ─────────────────────────────────────
+   left rank row (R1)          │ R1's literal stacks
+── gap 1: one M4 track ──────────────────────────────
+   control end
+── gap 2: one M4 track ──────────────────────────────
+   R2's literal stacks │       right rank row (R2)
+── lower strips (mirrored) ──────────────────────────
+```
+
+- **PS lines.** Each leaves its rank row on M3. In the gap on that side it
+  changes to M5 (a V3, an M4 jog onto the nearest M5 track, a V4). It crosses
+  the control end on M5 and comes back to M3 in the far gap.
+- **Literals.** Each rank row's literals leave its spine end on M2. Each runs
+  on to its own riser, then up a V2 and an M3 column to the gap's track, and
+  through a V3 and a V4 onto the riser.
+- **B lines.** Each `B[j]` rises on M5 just inside each strip's inner end, to
+  that strip's rail in each half.
+- **Column lines.** Each spine line (`YSEL`, `YSELN`, `PRECHN`, `SAE`, `wrena`,
+  `wrenan`, both sides') rises on M5 near its spine pin, through the strips'
+  empty space under the spine, to both of the band's edges. Each `DL<i>` goes
+  the same way, to its own half's edge.
+- **M5 ends.** Every internal M5 end is 36 nm above or 60 nm below an M4
+  track: a multiple of 48 nm. Ends on neighbouring tracks are then aligned or
+  48 nm apart.
+- **Height.** The gap above the control end is sized so that the upper
+  strips' top (the upper columns' foot) is a multiple of 48 nm, which keeps
+  both halves' strips on the M4 tracks.
+
+| Word slots a side x bits | Band (um) | Control end height | LVS |
+|---|---|---|---|
+| 4 x 2 | 4.698 x 7.992 | 5.292 | match |
+| 8 x 2 | 5.562 x 8.424 | 5.481 | match (2.6 s) |
+| 16 x 2 | 7.290 x 8.424 | 5.778 | match |
+| 32 x 2 | 10.746 x 8.856 | 5.967 | match |
+| 16 x 32 | 7.290 x 13.176 | 9.018 | match (3.9 s) |
+
+With a column above the band and one, mirrored, below it, DRC finds nothing
+in the band at any of these sizes. Every finding is one of the two columns'
+own tile findings.
+
+The control end takes most of the band's height. It is not yet packed
+tightly: the one-latch enable row and the last gate row's few gates each
+take a whole row.
+
+Not yet in the band:
+- the replica (`RB` out, `RBLR` in, for now at the right edge);
+- supply straps between the rows' rails (the LVS deck joins supplies by
+  name);
+- a rank past 32 word slots a side.
+
 ## Next
 
-- The band's control end, under the spine: the enable and access latches,
-  the controller, the mode gates, the select row and the replica. Their M3
-  through-lines (`YSEL`, `YSELN`, `PRECHN`, `SAE`, `wrena`, `wrenan`) run up
-  and down into both halves' spines. They also feed the rank rows' literals
-  and the four sets of `B` rails. Each bit's `D` and `Q` need their own way
-  out of the column stack.
-- A rank past 32 word slots a side.
+- The column stack: each half's columns, stacked, on the band. `YSEL`,
+  `YSELN` and `PRECHN` already run through each spine on M3. `SAE`, `wrena`,
+  `wrenan`, each bit's `D` and `Q`, and `OE`/`OEB` are local to each spine,
+  so they need M5 lines up the stack with a drop into each column.
+- The replica column, and the supply grid.
 - Then the centered macro: two mirrored half words around one captured-address
   and control band. Then LEF, Liberty and the chipforge backend.
 - The dummy end rows in the LVS reference, and the M4 grid for macro DRC.

@@ -1,0 +1,532 @@
+"""The 6T macro band's control end: its latches and gates in rows, and their wiring.
+
+Everything the macro's centre band holds besides the rank and the strips
+(`chipforge_asap7.sram6t.periphery`): the enable and access latches, the
+controller, the mode gates, the literal inverters and the select row.  The
+gates are packed into `GateRowSpec` rows no wider than the macro, in their
+order (the controller's ring, then the rest), and the access latches cut
+into `RomAddressLatchRowSpec` rows the same way.  A row wires its own gates on
+M1 to M3 (`chipforge_asap7.devices.gate_row`); every net it shares is an M3
+pin at its top edge.
+
+The rows stand in pairs, the lower upright and the upper turned over, so
+both rows' pins face the channel between them::
+
+    ── row 3, turned over ──────────────────────────  (VSS)
+       channel 1: M4 trunks, M3 stubs up and down       (VDD rails face it)
+    ── row 2 ───────────────────────────────────────
+    ── row 1, turned over ──────────────────────────  (VSS, shared)
+       channel 0
+    ── row 0 ───────────────────────────────────────  (VSS)
+
+In a channel each net is a trunk on an M4 track (12 nm past a multiple of
+48 in the block's frame), and each of its pins an M3 stub from the row's
+edge to the trunk, through a V3.  The tracks are given by the left edge
+algorithm under vertical constraints: where a pin of one net faces a pin of
+another across the channel, the lower row's net takes a track at least two
+below the upper row's, so their stubs' ends keep a track between them.
+
+A net in more than one channel, or one the core takes, is an M5 riser on a
+track (12 nm past a multiple of 48), which crosses the rows (they have no M5)
+and lands on the net's trunk in each channel it crosses through a V4.  A
+`Target` names where the core takes a net: an x, and the block's top edge,
+its bottom edge, or both; its riser stands on the free M5 track nearest that
+x and runs on to the edge.  A net driven from outside the macro is an M4
+trunk run on to the block's right edge.
+
+Units: the router works in nm; the cell it draws is in um, in the frame its
+caller gives (x from `x0`, y from 0).
+"""
+
+from __future__ import annotations
+
+import tempfile
+from collections import defaultdict
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from statistics import median
+from typing import Any
+
+from ..devices.gate_row import Gate, GateRowSpec, build_gate_row
+from ..devices.rom_latch import (
+    M3_EDGE,
+    RomAddressLatchRowSpec,
+    build_rom_address_latch_row,
+)
+from ..devices.row_support import RowSupportSpec, build_row_support
+from ..layout.layers import LAYERS
+from ..layout.transform import rect, require_gdstk
+from ..sram1r1w.band import _row_cdl
+from ..sram1r1w.strips import _via_cells
+from .periphery import MacroSpec
+
+__all__ = ["ControlEnd", "Target", "build_control_end", "control_gates", "control_items"]
+
+M3 = LAYERS["M3"]["layer"]
+M4 = LAYERS["M4"]["layer"]
+M5 = LAYERS["M5"]["layer"]
+BOUNDARY = LAYERS["BOUNDARY"]["layer"]
+PIN_TEXTTYPE = 251
+GATE_PITCH = 54
+TRACK = 48
+TRACK_OFFSET = 12
+FIN = 27
+#: A trunk's first track from the row edge below, and its last from the row
+#: edge above: the V3's M3 (17 nm) and the M4 (12 nm) clear the row's M3 pin ends.
+CHANNEL_MARGIN = 30
+#: A trunk's ends: half a column past a pin column (the columns are on the
+#: block's 54 nm grid), and its vias' pads inside.  Ends on one 54 nm grid keep
+#: M4's rules for neighbouring tracks (M4.S.4: tips aligned or 40 nm apart;
+#: M4.S.5: runs of 0 or 44 nm) and its 44 nm length (M4.W.5); `_assign_tracks`
+#: keeps the corners (M4.S.3: no end on one track where a neighbour's begins).
+TRUNK_END = GATE_PITCH // 2
+#: Trunks on one track: a column between one's end and the next one's start.
+TRUNK_GAP = GATE_PITCH
+#: Tracks between two nets whose stubs face each other on one column.
+FACING_TRACKS = 2
+#: A latch row's well and substrate tap past its end, the gate rows' 2 CPP
+#: tap.  The NOR ROM's latches take theirs from the lane beside them.
+LATCH_TAP_CPP = 2
+
+
+@dataclass(frozen=True)
+class Target:
+    """Where the core takes `net`: at `x` (um, the block's frame), on the `edges`."""
+
+    net: str
+    x: float
+    edges: tuple[str, ...] = ("top", "bottom")
+    #: Keep the neighbouring tracks free: the core lands a via stack on the
+    #: riser, whose M4 pad a riser beside it would meet.
+    pad: bool = False
+
+
+@dataclass(frozen=True)
+class Item:
+    """One row cell: `spec`, and the block net on each of its pins."""
+
+    name: str
+    spec: GateRowSpec | RomAddressLatchRowSpec
+    nets: dict[str, str]
+
+    @property
+    def latch(self) -> bool:
+        return isinstance(self.spec, RomAddressLatchRowSpec)
+
+    @property
+    def width(self) -> int:
+        if self.latch:
+            return self.spec.width + LATCH_TAP_CPP * GATE_PITCH
+        return (self.spec.columns + 1) * GATE_PITCH
+
+    @property
+    def height(self) -> int:
+        return self.spec.height
+
+    def pins(self) -> dict[str, tuple[int, int]]:
+        """``{block net: (x, y)}`` of each shared pin's M3, nm, cell frame."""
+        out = {}
+        for pin, (layer, (x, y)) in self.spec.pin_positions.items():
+            if layer != "M3" or pin not in self.nets:
+                continue
+            out[self.nets[pin]] = (round(x), round(y))
+        return out
+
+
+# ── The rows ──────────────────────────────────────────────────────────────────
+def _renamed(row: GateRowSpec, tag: str, rename: dict[str, str]) -> list[Gate]:
+    local = set(row.local_nets) - set(rename)
+
+    def net(n: str) -> str:
+        if n in rename:
+            return rename[n]
+        return f"{tag}{n}" if n in local else n
+
+    return [replace(g, out=net(g.out), ins=tuple(net(i) for i in g.ins)) for g in row.gates]
+
+
+def control_gates(spec: MacroSpec) -> list[Gate]:
+    """Every band gate outside the rank, on the macro's nets: the controller (its
+    own nets ``C_``), the mode gates (``W_``), the literals and the select row (``S_``)."""
+    gates = _renamed(spec.controller, "C_", {"CLK": "CLK", "EB": "CE", "RBL": "RBLR", "PRECHN": "PRECHN",
+                                             "EVAL": "WLEN", "SAMPLE": "SAMPLE"})  # fmt: skip
+    gates += _renamed(spec.mode, "W_", {})
+    gates += _renamed(spec.literals, "N_", {})
+    gates += _renamed(spec.select, "S_", {})
+    return gates
+
+
+def _gate_row(gates: list[Gate], outside: set[str], name: str) -> GateRowSpec:
+    driven = {g.out for g in gates}
+    inputs = list(dict.fromkeys(i for g in gates for i in g.ins if i not in driven))
+    outputs = [g.out for g in gates if g.out in outside]
+    return GateRowSpec(tuple(gates), inputs=tuple(inputs), outputs=tuple(outputs), tap=True, name=name)
+
+
+def _pack(gates: list[Gate], exported: set[str], max_width: int, name: str) -> list[GateRowSpec]:
+    """`gates` in order, in rows of at most `max_width` nm."""
+    rows: list[list[Gate]] = []
+    current: list[Gate] = []
+
+    def outside(row: list[Gate]) -> set[str]:
+        ins = {i for g in gates if g not in row for i in g.ins}
+        return ins | exported
+
+    def fits(row: GateRowSpec) -> bool:
+        if (row.columns + 1) * GATE_PITCH > max_width:
+            return False
+        try:
+            _ = row.net_levels  # every net on one of the row's M2 levels
+        except (KeyError, ValueError):
+            return False
+        return True
+
+    for gate in gates:
+        trial = _gate_row([*current, gate], outside([*current, gate]), "trial")
+        if current and not fits(trial):
+            rows.append(current)
+            current = [gate]
+        else:
+            current.append(gate)
+    rows.append(current)
+    specs = [_gate_row(r, outside(r), f"{name}_g{k}") for k, r in enumerate(rows)]
+    for s in specs:
+        if not fits(s):
+            raise ValueError(f"{s.name}: one gate does not fit a row {max_width} nm wide")
+    return specs
+
+
+def _latch_items(spec: MacroSpec, max_width: int, name: str) -> list[Item]:
+    """The enable latch on ``CLK``, then the access latches on ``PRECHN`` cut to fit."""
+    a, b = spec.address_bits, spec.bits
+    items = [Item(f"{name}_le", RomAddressLatchRowSpec(latches=1), {"PRECHN": "CLK", "D<0>": "CEB", "Q<0>": "CEBL"})]
+    access = [(f"ADDR<{k}>", f"AL<{k}>") for k in range(a)] + [("WEB", "RE")]
+    access += [(f"DIN<{i}>", f"DL<{i}>") for i in range(b)]
+    fit = 1
+    tap = LATCH_TAP_CPP * GATE_PITCH
+    while fit < len(access) and RomAddressLatchRowSpec(latches=fit + 1).width + tap <= max_width:
+        fit += 1
+    for c, start in enumerate(range(0, len(access), fit)):
+        chunk = access[start : start + fit]
+        nets = {"PRECHN": "PRECHN"}
+        for k, (d, q) in enumerate(chunk):
+            nets |= {f"D<{k}>": d, f"Q<{k}>": q}
+        items.append(Item(f"{name}_la{c}", RomAddressLatchRowSpec(latches=len(chunk)), nets))
+    return items
+
+
+def control_items(spec: MacroSpec, max_width: int, exported: set[str]) -> list[Item]:
+    """The control end's row cells, bottom to top: latch rows, then gate rows."""
+    name = f"sram6t_ctl_{spec.words}x{spec.bits}"
+    latches = _latch_items(spec, max_width, name)
+    latch_ins = {n for item in latches for pin, n in item.nets.items() if pin == "PRECHN" or pin.startswith("D<")}
+    rows = _pack(control_gates(spec), exported | latch_ins, max_width, name)
+    gates = []
+    for row in rows:
+        nets = {p: p for p in [*row.inputs, *row.outputs]}
+        gates.append(Item(row.name, row, nets))
+    return latches + gates
+
+
+# ── Routing ───────────────────────────────────────────────────────────────────
+@dataclass
+class _Channel:
+    pins: dict[str, list[tuple[int, str]]] = field(default_factory=lambda: defaultdict(list))  # net -> [(x, "lo"|"hi")]
+    tracks: dict[str, int] = field(default_factory=dict)
+    spans: dict[str, tuple[int, int]] = field(default_factory=dict)
+    y0: int = 0  # the first track's y
+    bottom: int = 0
+    top: int = 0
+
+
+def _end(v: float, direction: int) -> int:
+    """The trunk end grid point (half a column past a column) at or beyond `v`."""
+    k = (v - TRUNK_END) / GATE_PITCH
+    k = int(-(-k // 1)) if direction > 0 else int(k // 1)
+    return k * GATE_PITCH + TRUNK_END
+
+
+def _snap_track(v: float) -> int:
+    return round((v - TRACK_OFFSET) / TRACK) * TRACK + TRACK_OFFSET
+
+
+def _assign_tracks(ch: _Channel, spans: dict[str, tuple[int, int]]) -> None:
+    """Left edge under vertical constraints: a net facing another from below on a
+    column sits `FACING_TRACKS` or more below it."""
+    below: dict[str, set[str]] = defaultdict(set)  # net -> nets that must be lower
+    by_x: dict[int, dict[str, str]] = defaultdict(dict)
+    for net, pins in ch.pins.items():
+        for x, side in pins:
+            by_x[x][side] = net
+    for faces in by_x.values():
+        lo, hi = faces.get("lo"), faces.get("hi")
+        if lo and hi and lo != hi:
+            below[hi].add(lo)
+    left = set(spans)
+    track = 0
+    while left:
+        ready = sorted(
+            (n for n in left if all(m in ch.tracks and ch.tracks[m] <= track - FACING_TRACKS for m in below[n])),
+            key=lambda n: spans[n][0],
+        )
+        end = None
+        under = [spans[m] for m, t in ch.tracks.items() if t == track - 1]
+        for net in ready:
+            lo, hi = spans[net]
+            if any(lo == b or hi == a for a, b in under):
+                continue
+            if end is None or lo - end >= TRUNK_GAP:
+                ch.tracks[net] = track
+                left.discard(net)
+                end = hi
+        track += 1
+        if track > 4 * len(spans) + 8:
+            raise RuntimeError(f"no track order meets the facing pins: {sorted(left)}")
+
+
+@dataclass(frozen=True)
+class ControlEnd:
+    cell: Any
+    items: list[Item]
+    height: float
+    netlist: str
+    pins: tuple[str, ...]
+    #: Each target and the x (um) its riser stands on.
+    risers: list[tuple[Target, float]] = field(default_factory=list)
+
+
+def build_control_end(
+    spec: MacroSpec,
+    library: Any,
+    x0: float,
+    x1: float,
+    targets: list[Target],
+    edge: set[str],
+    blocked: tuple[float, ...] = (),
+    y_track: int = TRACK_OFFSET,
+) -> ControlEnd:
+    """The control end from `x0` to `x1` (um): its rows, channels and risers.
+
+    `targets` are the nets the core takes; `edge` the nets run out to the
+    right edge on M4 (the macro's inputs, and the replica's for now);
+    `blocked` M5 x (um) whose track and its neighbours the risers keep off
+    (lines that cross the block on M5); `y_track` the y (nm, the block's
+    frame) of an M4 track.
+
+    Every riser runs the block's full height, so the ends of risers on
+    neighbouring tracks meet the M5 tip rules (M5.S.3 to M5.S.5) by being
+    aligned at its edges.
+    """
+    gdstk = require_gdstk()
+    inputs = edge
+    width_nm = round((x1 - x0) * 1000)
+    exported = {t.net for t in targets} | edge
+    items = control_items(spec, width_nm - GATE_PITCH, exported)
+    name = f"sram6t_ctl_{spec.words}x{spec.bits}"
+    cells = {it.name: _to_um(it, library) for it in items}
+    channels = [_Channel() for _ in range((len(items) + 1) // 2)]
+    for s, it in enumerate(items):
+        for net, (x, _) in it.pins().items():
+            channels[s // 2].pins[net].append((round(x0 * 1000) + x, "lo" if s % 2 == 0 else "hi"))
+    # Each net's channels; the nets every row cell shares.
+    where: dict[str, list[int]] = defaultdict(list)
+    for c, ch in enumerate(channels):
+        for net in ch.pins:
+            where[net].append(c)
+    driven = set()
+    for it in items:
+        if it.latch:
+            driven |= {n for p, n in it.nets.items() if p.startswith("Q<")}
+        else:
+            driven |= {g.out for g in it.spec.gates}
+    missing = {n for n in where if n not in driven} - inputs
+    if missing:
+        raise RuntimeError(f"nets with no driver and no input pin: {sorted(missing)}")
+    # Risers: (net, x nm, lowest channel or -1 for the bottom edge, highest or len for the top).
+    top_edge = len(channels)
+    risers: list[tuple[str, int, int, int]] = []
+    placed_targets: list[tuple[Target, float]] = []
+    used: dict[int, list[tuple[int, int]]] = defaultdict(list)
+    blocked_nm = [round(b * 1000) for b in blocked]
+
+    def free(x: int, lo: int, hi: int) -> bool:
+        if any(abs(x - b) <= TRACK for b in blocked_nm):
+            return False
+        return all(hi < a or lo > b for a, b in used[x])
+
+    padded: set[int] = set()
+
+    def place(net: str, x_want: float, lo: int, hi: int, pad: bool = False) -> int:
+        x = _snap_track(x_want)
+        for step in range(400):
+            for cand in (x + step * TRACK, x - step * TRACK):
+                near = (cand - TRACK, cand + TRACK)
+                if not free(cand, lo, hi) or any(n in padded for n in near):
+                    continue
+                if pad and not all(free(n, lo, hi) for n in near):
+                    continue
+                used[cand].append((lo, hi))
+                risers.append((net, cand, lo, hi))
+                if pad:
+                    padded.add(cand)
+                return cand
+        raise RuntimeError(f"no M5 track for {net}")
+
+    by_net: dict[str, list[Target]] = defaultdict(list)
+    for t in targets:
+        by_net[t.net].append(t)
+    for net, ts in by_net.items():
+        if net not in where:
+            raise RuntimeError(f"target {net} is on no row")
+        cs = where[net]
+        for t in ts:
+            placed_targets.append((t, place(net, t.x * 1000, -1, top_edge, t.pad) / 1000))
+    for net, cs in where.items():
+        if len(cs) > 1 and net not in by_net:
+            xs = [x for c in cs for x, _ in channels[c].pins[net]]
+            place(net, median(xs), -1, top_edge)
+    # Trunk spans per channel: pins, the risers landing there, and the right edge.
+    right_nm = round(x1 * 1000)
+    edge_channel = {n: where[n][0] for n in inputs if n in where}
+    for c, ch in enumerate(channels):
+        for net, pins in ch.pins.items():
+            xs = [x for x, _ in pins]
+            xs += [x for n, x, lo, hi in risers if n == net and lo <= c <= hi]
+            if edge_channel.get(net) == c:
+                xs.append(right_nm - 2 * TRUNK_END)
+            ch.spans[net] = (_end(min(xs) - 24, -1), _end(max(xs) + 24, 1))
+        _assign_tracks(ch, ch.spans)
+    # Stack the rows and channels, bottom up, on the fin grid.
+    y = 0
+    placed: list[tuple[Item, int, bool]] = []
+    for s, it in enumerate(items):
+        flipped = s % 2 == 1
+        if flipped:
+            ch = channels[s // 2]
+            last = max(ch.tracks.values(), default=0)
+            top = ch.y0 + last * TRACK + CHANNEL_MARGIN
+            y = -(-top // FIN) * FIN
+            ch.top = y
+        placed.append((it, y, flipped))
+        y += it.height
+        if not flipped:
+            ch = channels[s // 2]
+            ch.bottom = y
+            ch.y0 = y + CHANNEL_MARGIN + (y_track - y - CHANNEL_MARGIN) % TRACK
+            while ch.y0 < y + CHANNEL_MARGIN:
+                ch.y0 += TRACK
+            if s == len(items) - 1:  # no row above: the channel closes the block
+                last = max(ch.tracks.values(), default=0)
+                y = -(-(ch.y0 + last * TRACK + CHANNEL_MARGIN) // FIN) * FIN
+                ch.top = y
+    height = y
+
+    def um(v: float) -> float:
+        return v / 1000
+
+    block = library.new_cell(name)
+    via34, via45 = _via_cells(library)
+    x0_nm = round(x0 * 1000)
+    for it, ry, flipped in placed:
+        cell = cells[it.name]
+        if flipped:
+            block.add(gdstk.Reference(cell, (x0, um(ry + it.height)), x_reflection=True))
+        else:
+            block.add(gdstk.Reference(cell, (x0, um(ry))))
+        facing = it.height - M3_EDGE
+        for net, (px, py) in it.pins().items():
+            x = x0_nm + px
+            # A latch's D and PRECHN stop inside the row: their columns are free to its edge.
+            if py < facing - 20:
+                lo, hi = py, facing
+                if flipped:
+                    lo, hi = it.height - hi, it.height - lo
+                rect(block, (um(x - 9), um(ry + lo), um(x + 9), um(ry + hi)), M3)
+    for c, ch in enumerate(channels):
+        for net, track in ch.tracks.items():
+            ty = ch.y0 + track * TRACK
+            lo, hi = ch.spans[net]
+            rect(block, (um(lo), um(ty - 12), um(hi), um(ty + 12)), M4)
+            for x, side in ch.pins[net]:
+                if side == "lo":
+                    rect(block, (um(x - 9), um(ch.bottom - M3_EDGE - 10), um(x + 9), um(ty)), M3)
+                else:
+                    rect(block, (um(x - 9), um(ty), um(x + 9), um(ch.top + M3_EDGE + 10)), M3)
+                block.add(gdstk.Reference(via34, (um(x), um(ty))))
+            if edge_channel.get(net) == c:
+                block.add(gdstk.Label(net, (um(hi - 10), um(ty)), layer=M4, texttype=PIN_TEXTTYPE))
+    for net, x, lo, hi in risers:
+        ys = [channels[c].y0 + channels[c].tracks[net] * TRACK for c in range(max(lo, 0), min(hi, top_edge - 1) + 1)
+              if net in channels[c].tracks]  # fmt: skip
+        for ty in ys:
+            block.add(gdstk.Reference(via45, (um(x), um(ty))))
+        y_lo = 0 if lo < 0 else min(ys) - 23
+        y_hi = height if hi >= top_edge else max(ys) + 23
+        rect(block, (um(x - 12), um(y_lo), um(x + 12), um(y_hi)), M5)
+    for t, x in placed_targets:
+        if "bottom" in t.edges:
+            block.add(gdstk.Label(t.net, (x, um(5)), layer=M5, texttype=PIN_TEXTTYPE))
+        if "top" in t.edges:
+            block.add(gdstk.Label(t.net, (x, um(height - 5)), layer=M5, texttype=PIN_TEXTTYPE))
+    rect(block, (x0, 0, x1, um(height)), BOUNDARY)
+
+    pins = tuple(dict.fromkeys([*sorted(edge_channel), *by_net, "VDD", "VSS"]))
+    lines = []
+    seen = set()
+    for it in items:
+        if it.name in seen:
+            continue
+        seen.add(it.name)
+        if it.latch:
+            lines.append(it.spec.netlist(it.name).replace("\n.END\n", "\n").rstrip())
+        else:
+            lines += _row_cdl(replace(it.spec, name=it.name))
+    lines.append(f".SUBCKT {name} {' '.join(pins)}")
+    for k, it in enumerate(items):
+        nets = " ".join(it.nets.get(p, p) for p in it.spec.pins)
+        lines.append(f"X{k} {nets} {it.name}")
+    lines += [f".ENDS {name}", ".END", ""]
+    return ControlEnd(block, items, um(height), "\n".join(lines), pins, placed_targets)
+
+
+def _to_um(item: Item, library: Any) -> Any:
+    """`item`'s row, drawn in nm by its builder and read back into `library` in um."""
+    import gdspy
+
+    gdstk = require_gdstk()
+    for cell in library.cells:
+        if cell.name == item.name:
+            return cell
+    nm = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
+    previous = gdspy.current_library
+    gdspy.current_library = nm
+    try:
+        if item.latch:
+            core = build_rom_address_latch_row(item.spec, name=f"{item.name}_core", lib=nm)
+            cell = nm.new_cell(item.name)
+            cell.add(gdspy.CellReference(core))
+            # The pins on the row's own cell: LVS flattens the core, and its
+            # latches, all alike, are told apart only by their pins' names.
+            for lb in core.labels:
+                cell.add(gdspy.Label(lb.text, lb.position, layer=lb.layer, texttype=lb.texttype))
+            x = item.spec.width
+            for kind, cpp in (("tap", LATCH_TAP_CPP),):
+                support = build_row_support(RowSupportSpec(stack=item.spec.stack, kind=kind, width_cpp=cpp),
+                                            draw_pin_labels=False)  # fmt: skip
+                for (layer, datatype), shapes in support.get_polygons(by_spec=True).items():
+                    for points in shapes:
+                        cell.add(gdspy.Polygon(points + (x, 0), layer=layer, datatype=datatype))
+                x += cpp * GATE_PITCH
+        else:
+            build_gate_row(item.spec, name=item.name, lib=nm)
+    finally:
+        gdspy.current_library = previous
+    with tempfile.TemporaryDirectory() as scratch:
+        path = Path(scratch) / "row.gds"
+        nm.write_gds(str(path))
+        um = gdstk.read_gds(str(path), unit=1e-6)
+    have = {c.name for c in library.cells}
+    for cell in um.cells:
+        if cell.name not in have:
+            library.add(cell)
+    return next(c for c in library.cells if c.name == item.name)
