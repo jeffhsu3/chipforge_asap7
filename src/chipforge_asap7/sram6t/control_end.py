@@ -60,7 +60,7 @@ from ..sram1r1w.band import _row_cdl
 from ..sram1r1w.strips import _via_cells
 from .periphery import GATE_PITCH_NM, LATCH_TAP_NM, MacroSpec
 
-__all__ = ["ControlEnd", "Target", "build_control_end", "control_gates", "control_items"]
+__all__ = ["ControlEnd", "Item", "Target", "build_control_end", "control_gates", "control_items", "route_control_end"]
 
 M3 = LAYERS["M3"]["layer"]
 M4 = LAYERS["M4"]["layer"]
@@ -250,9 +250,14 @@ def _snap_track(v: float) -> int:
     return round((v - TRACK_OFFSET) / TRACK) * TRACK + TRACK_OFFSET
 
 
-def _assign_tracks(ch: _Channel, spans: dict[str, tuple[int, int]]) -> None:
+def _assign_tracks(
+    ch: _Channel, spans: dict[str, tuple[int, int]], edge: frozenset[str] = frozenset(), edge_pitch: int = 1
+) -> None:
     """Left edge under vertical constraints: a net facing another from below on a
-    column sits `FACING_TRACKS` or more below it."""
+    column sits `FACING_TRACKS` or more below it, and the trunks run out to
+    the right edge (`edge`) sit `edge_pitch` or more tracks apart, so their
+    pins there do too."""
+    edge_tracks: list[int] = []
     below: dict[str, set[str]] = defaultdict(set)  # net -> nets that must be lower
     by_x: dict[int, dict[str, str]] = defaultdict(dict)
     for net, pins in ch.pins.items():
@@ -275,10 +280,14 @@ def _assign_tracks(ch: _Channel, spans: dict[str, tuple[int, int]]) -> None:
             lo, hi = spans[net]
             if any(lo == b or hi == a for a, b in under):
                 continue
+            if net in edge and any(track - t < edge_pitch for t in edge_tracks):
+                continue
             if end is None or lo - end >= TRUNK_GAP:
                 ch.tracks[net] = track
                 left.discard(net)
                 end = hi
+                if net in edge:
+                    edge_tracks.append(track)
         track += 1
         if track > 4 * len(spans) + 8:
             raise RuntimeError(f"no track order meets the facing pins: {sorted(left)}")
@@ -317,12 +326,36 @@ def build_control_end(
     neighbouring tracks meet the M5 tip rules (M5.S.3 to M5.S.5) by being
     aligned at its edges.
     """
-    gdstk = require_gdstk()
-    inputs = edge
     width_nm = round((x1 - x0) * 1000)
     exported = {t.net for t in targets} | edge
     items = control_items(spec, width_nm - GATE_PITCH, exported)
     name = f"sram6t_ctl_{spec.words}x{spec.bits}"
+    return route_control_end(items, name, library, x0, x1, targets, edge, blocked, y_track)
+
+
+def route_control_end(
+    items: list[Item],
+    name: str,
+    library: Any,
+    x0: float,
+    x1: float,
+    targets: list[Target],
+    edge: set[str],
+    blocked: tuple[float, ...] = (),
+    y_track: int = TRACK_OFFSET,
+    partial: bool = False,
+    edge_pitch: int = 1,
+) -> ControlEnd:
+    """`items` stacked bottom up in pairs, with their channels and risers (see
+    `build_control_end`, which gives the 6T macro's items).
+
+    With `partial`, a target on one edge only gets a riser from its net's
+    channels to that edge, not the block's full height, so two such risers
+    (one up, one down) may share a track.  `edge_pitch` is the least number of
+    tracks between two of a channel's trunks run out to the right edge: the
+    macro's input pins."""
+    gdstk = require_gdstk()
+    inputs = edge
     cells = {it.name: _to_um(it, library) for it in items}
     channels = [_Channel() for _ in range((len(items) + 1) // 2)]
     for s, it in enumerate(items):
@@ -350,8 +383,11 @@ def build_control_end(
     used: dict[int, list[tuple[int, int]]] = defaultdict(list)
     blocked_nm = [round(b * 1000) for b in blocked]
 
+    # Risers stay a track inside the block's sides.
+    x_lo, x_hi = round(x0 * 1000) + TRACK // 2, round(x1 * 1000) - TRACK // 2
+
     def free(x: int, lo: int, hi: int) -> bool:
-        if any(abs(x - b) <= TRACK for b in blocked_nm):
+        if not x_lo <= x <= x_hi or any(abs(x - b) <= TRACK for b in blocked_nm):
             return False
         return all(hi < a or lo > b for a, b in used[x])
 
@@ -383,8 +419,13 @@ def build_control_end(
         if net not in where:
             raise RuntimeError(f"target {net} is on no row")
         cs = where[net]
+        lo, hi = -1, top_edge
         for t in ts:
-            placed_targets.append((t, place(net, t.x * 1000, -1, top_edge, t.pad, t.direction) / 1000))
+            if partial and t.edges == ("top",):
+                lo = min(cs)
+            elif partial and t.edges == ("bottom",):
+                hi = max(cs)
+            placed_targets.append((t, place(net, t.x * 1000, lo, hi, t.pad, t.direction) / 1000))
     for net, cs in where.items():
         if len(cs) > 1 and net not in by_net:
             xs = [x for c in cs for x, _ in channels[c].pins[net]]
@@ -399,7 +440,8 @@ def build_control_end(
             if edge_channel.get(net) == c:
                 xs.append(right_nm - 2 * TRUNK_END)
             ch.spans[net] = (_end(min(xs) - 24, -1), _end(max(xs) + 24, 1))
-        _assign_tracks(ch, ch.spans)
+        here = frozenset(n for n, c2 in edge_channel.items() if c2 == c)
+        _assign_tracks(ch, ch.spans, here, edge_pitch)
     # Stack the rows and channels, bottom up, on the fin grid.
     y = 0
     placed: list[tuple[Item, int, bool]] = []

@@ -8,8 +8,9 @@ the write port and port B is the read port. This first milestone is one data
 bit's column: the cell, its array, a write IO and a read IO. It is DRC
 checked, LVS checked and simulated. The second is the macro's periphery:
 decoders, wordline driver strips and a one-clock controller, as a netlist
-simulated with the columns, and the strips as layout. The macro tile, and
-the LEF and Liberty views, come next.
+simulated with the columns, and the strips as layout. The third is the
+macro tile (`sram1r1w/macro.py`) and its views for a flow: LEF, Verilog and
+an estimated Liberty (`sram1r1w/views.py`, `asap7 sram 1r1w`).
 
 ```
 write IO | edge cap | array: N wordlines x 4 mux rows, a tap every gcd(N,16) | read IO
@@ -175,7 +176,7 @@ Per port, the band holds four rows of custom gates (see [Gate rows](#gate-rows))
 | enable latch, on `CLK` | `WEB`; its `Y` node is `WE` | `REB`; its `Y` node is `RE` |
 | controller | `control_row("W", write_delay)` | `control_row("R", read_delay)` |
 | latches, on the port's `PRECHN` | `WADDR`, `DIN` | `RADDR` |
-| select row | column select and `B` lines | the same, plus the replica's `RB` |
+| select row | column select and `B` lines | the same |
 
 The enable latch is open while `CLK` is low. The controller is the NOR ROM's
 edge-triggered controller (`chipforge_asap7.devices.rom_control`), with the
@@ -191,12 +192,24 @@ three phases in order, and lowers them in reverse once its `DONE` falls:
 | `DONE` delay | `write_delay` = 21 inverters: the write pulse | `read_delay` = 7 inverters: how long `sae` stays high |
 
 So a write turns its wordline off before its driver, and its driver off
-before the precharge. A read's sense is timed by a replica:
-- `replica_cells` = 2 cells hold 0 on one bitline that is loaded like a real
-  one;
-- a replica wordline is driven like one half's from `REN`;
-- the replica bitline therefore discharges twice as fast as a real one, so
-  `sae` fires once a real bitline has fallen about `VDD / 4`.
+before the precharge. A read's sense is timed by a replica column
+(`MacroSpec.replica_column`):
+- it is one more column at the foot of the upper half, on that half's real
+  `WWL`/`RWL`;
+- every cell in its row 0 is a replica cell: `QB` is tied to VDD, so the
+  cell reads 0 onto `RBL[0]`, which is the macro's `RBLR`;
+- whatever word a read selects, one replica cell sits on its wordline, so
+  `RBLR` falls through the same decode and wordline as the word's own cell
+  and `sae` fires once a real bitline has fallen about as far, near
+  `VDD / 2`;
+- the column's `D` is on VSS, so a write leaves its row 0 at 0, and its `Q`
+  goes nowhere.
+
+An earlier netlist drove two replica cells from a separate wordline (`RB`)
+and fired at about `VDD / 4`. One cell per read is slower, by 61 ps from
+`CLK` to `DOUT` at typical (272 ps against 211 ps; the bench section has
+every corner), but it tracks the real wordline, and the macro has no
+separate replica driver.
 
 The read IO's output latch takes the word at `sae` and holds it until the
 next read.
@@ -350,9 +363,18 @@ M2 levels, so the rank's layout takes up to three address bits: 32
 wordlines, 128 words.
 
 Each row's outer rail meets its pair's bottom rail, which is the slice's top
-rail. That is VDD for slices up to `inv9n9p` (32x16) and VSS for the bigger
-ones. With VDD outside, the write row stands upright and the read row is
-turned over; with VSS it is the other way round.
+rail. The slice's rails run VSS, VDD, VSS up its NAND, then alternate up the
+driver's rows. `MacroSpec.slice` always gives the driver an even number of
+rows (`periphery.even_driver_rows` splits the tallest row in two), so the
+top rail is always VSS:
+- the band's edges, the pairs' outer rails, abut the stacks' column IO
+  blocks, whose rail there is VSS;
+- with one driver row (up to `inv9n9p`), the edge was VDD, and every seam
+  between band and stack shorted VDD to VSS on M1. 64x2 and 128x16 had this
+  short; 128x28 did not.
+
+The write row stands upright and the read row is turned over. The band code
+still handles a VDD edge, where it is the other way round.
 
 The band's height and where it sits come from the pair's height P, so that
 the lower pair, the upper one mirrored about the band, keeps its M4 on the
@@ -363,10 +385,14 @@ same tracks (12 nm past a multiple of 48 nm):
 - `band_foot(P)` puts the band's foot on the fin grid and at P + 24 modulo
   48 nm.
 
-| slice | pair | bands | band | foot |
-|---|---|---|---|---|
-| `nand4n2p_inv2n2p`, `nand4n2p_inv4n4p` | 1512 / 1728 nm | 270 nm | 1080 nm | 0 / 216 nm |
-| `nand4n2p_inv9n9p` and up | 2268 nm and up | 324 nm | 1296 nm | 324 nm |
+| slice | sizes | pair | bands | band | foot |
+|---|---|---|---|---|---|
+| `nand4n2p_inv2n2p_2n2p` | up to 8 bits | 1944 nm | 270 nm | 1080 nm | 0 nm |
+| `nand4n2p_inv4n4p_3n3p` | 12 bits | 2268 nm | 324 nm | 1296 nm | 324 nm |
+| `nand4n2p_inv5n5p_4n4p` | 16 bits | 2484 nm | 324 nm | 1296 nm | 108 nm |
+| `nand6n3p_inv6n6p_5n5p` | 20 bits | 3024 nm | 270 nm | 1080 nm | 216 nm |
+| `nand6n3p_inv7n7p_6n6p` | 24 bits | 3240 nm | 270 nm | 1080 nm | 0 nm |
+| `nand8n4p_inv8n8p_7n7p` | 28 bits | 3780 nm | 324 nm | 1296 nm | 108 nm |
 
 The pair drops an M1 stub onto its bottom rail every 108 nm. A rank gate
 whose supply contact on that rail lands under a stub fails V0.M1.AUX.3. Each
@@ -420,6 +446,16 @@ in the band's middle, and without the tap they fail ACTIVE.LUP.1.
   | fast (FF, 0.77 V, −40 C) | 1 ns | 155–159 ps | 52–53 ps | 150–153 ps, 54–55 ps |
   | slow (SS, 0.63 V, 125 C) | 1 ns | 294–299 ps | 96–97 ps | 283–287 ps, 94–96 ps |
 
+  With the replica column (one replica cell on the read's own wordline, in
+  place of two on a separate one; see the macro tile), every check still
+  passes, and reads are 50–90 ps slower:
+
+  | corner | period | CLK to `DOUT` | write margin |
+  |---|---|---|---|
+  | typical | 0.5 ns | 252–272 ps | 66–67 ps |
+  | fast | 1 ns | 185–201 ps | 51–52 ps |
+  | slow | 1 ns | 364–390 ps | 91–93 ps |
+
   The write margin is how long the written cell has flipped before its
   wordline falls. Reads are 5–12 ps slower than milestone 2's: the select
   is now NAND2 → INV → INV, and the `PS` rank has one finger. At typical,
@@ -444,16 +480,231 @@ in the band's middle, and without the tap they fail ACTIVE.LUP.1.
   `chgtol=1e-16 trtol=3`: with ngspice's defaults, the typical corner's
   timestep collapses where a write and a read switch at once.
 
+## The macro tile
+
+`build_macro(spec, cells)` (`sram1r1w/macro.py`) stacks each half's
+columns on the centre band (`centre.build_centre_band`): the upper half's
+stand on it, and the lower half's hang from it, turned over.
+
+```
+── upper stack: bits [0, h), column 0 on the band ──     DOUT<i> -> right edge (M4)
+── centre band: strip pairs, rank rows, control end ──   inputs  -> right edge (M4)
+── lower stack, turned over ──                           DOUT<i> -> right edge (M4)
+   VSS, VDD M5 straps at each side, the macro's full height
+```
+
+### The centre band's control end
+
+The control end (`sram1r1w/control_end.py`) stands left of the strips and
+right of the left supply straps. It holds the latches, both controllers, the
+literal row and both select rows, as `periphery.macro_devices` does. It is
+routed by the 6T control end's router (`sram6t.control_end.route_control_end`).
+Its rows run bottom to top:
+
+1. the lower half's `DIN` latches;
+2. the enable latches (on `CLK`);
+3. the address latches;
+4. the gate rows;
+5. the upper half's `DIN` latches.
+
+Two latch rows on different clocks never stand back to back: their
+`PRECHN` M3 would meet, so a gate row goes between them.
+
+Each column line leaves the band on M5 over its IO block: the write port's
+on the left and the read port's on the right. Each `DL<i>` leaves only
+towards its own half (the router's `partial` risers). An upper and a lower
+`DL` therefore share a track.
+
+The write IO's M5 has 25 tracks between the left supply straps and the
+strips:
+- 11 carry the write port's column lines;
+- each of the other 14 carries one `DL` per half.
+
+So a macro holds at most `MAX_BITS = 28` bits. A wider word is refused,
+and takes several macros side by side.
+
+### The column stacks
+
+`build_stack` (`sram1r1w/stack.py`) stands a half's columns one on another.
+Every column is drawn the same way up. Each IO control is an M5 line up the
+stack from where the band hands it over. In each column it drops into the
+pin's M3 stub: an M4 jog from the line to a V3.
+
+- **`D`**: each `DL<i>` drops into its own column's `D` pin.
+- **`Q`**: leaves on M4 straight to the right edge, as pin `DOUT<i>`.
+- **`oe` and `oeb`**: tied to the right VDD and VSS straps, so the output
+  latch is always transparent while it reads.
+
+The jogs are packed on the M4 tracks by the 6T's packer
+(`sram6t.jogs.pack_on_tracks`). They stay clear of the IO blocks' own M4.
+
+A column is 2376 nm tall, 49.5 tracks, so stacked columns alternate between
+two M4 phases. `ColumnSpec.m4_track` draws each IO block's M4 on the
+macro's tracks (`IoColumnSpec.m4_grid`).
+
+Each stack closes its far end itself:
+- a tap's gates end 12 nm past their neighbours on the open edge
+  (`GATE.S.3`), so the gates on either side of each are drawn on to its
+  end;
+- the boundary takes 48 nm past each stack for the IO cells' overhang.
+
+### Supplies
+
+Four M5 straps run the macro's full height, VSS outside VDD at each side
+(`sram6t.supply.straps`), as pins `VDD` and `VSS`.
+
+- **Band**: its M1 rails run on to M3 straps under the M5 ones
+  (`sram6t.supply.tie_band`). These M3 straps stop 60 nm inside the band,
+  because the columns' own M3 supply straps stand beside the left ones'
+  tracks from the band's edges. The rails on the band's edges are the
+  columns', and the columns tie them.
+- **Columns**: each column ties its IO blocks' M3 supply straps to the M5
+  straps with short M4 ties. The left `VSS` strap is the exception. At
+  5–23 nm it is too near the macro's edge for a V3's M4 pad, and the
+  column's rails join it to the right one.
+
+### Pins and views
+
+| pin | layer | where |
+|---|---|---|
+| `CLK`, `WEB`, `WADDR<k>`, `DIN<i>`, `REB`, `RADDR<k>` | M4 | the band's right edge, two tracks apart |
+| `DOUT<i>` | M4 | the right edge, by its column |
+| `VDD`, `VSS` | M5 | two straps each, full height |
+
+`write_views(spec, out)`, or `asap7 sram 1r1w --wordlines 32 --bits 16
+--output-dir out`, writes the macro's views:
+- `<name>.gds` and `.cdl`;
+- `.lef`: the pins under their labels; M1–M3 blocked over the footprint
+  and M4–M5 as drawn, so M6 and up route over the macro;
+- `.v`: a behavioural model; a read of the word written in the same cycle
+  returns X;
+- `_{tt,ff,ss}.lib`.
+
+The flow's names use square brackets (`DIN[3]`). The layout and CDL keep
+the compiler's angle brackets.
+
+The Liberty is **estimated**. It comes from the pre-layout bench above at
+128x2, with a margin of 1.25:
+- `CLK` to `DOUT` is the bench's slowest read;
+- `min_period` is the period each corner passed at;
+- the address and `DIN` latches close when their port's precharge ends,
+  86 ps after `CLK` rises at typical. Their hold is that, and their setup
+  short;
+- `WEB` and `REB` are latched on `CLK` itself;
+- the pin capacitances are guesses.
+
+OpenSTA reads it and times a design around the macro.
+
+### Verification of the tile
+
+- **DRC** at 128x4, 64x20 and 128x28 (`tests/test_sram1r1w.py`), and by
+  hand at 64x2 and 128x16: the only findings are the IO cells' `M1.S.2` and
+  `M2.S.2`.
+- **LVS** of the whole macro against its netlist,
+  `test_the_macro_matches_its_netlist`, at 64x2 (the smallest size the rank
+  lays out), in about 12 s:
+  - The columns are compared by their pins (`blank_circuits`), and
+    everything else matches: band, control end, ranks, both stacks and the
+    macro.
+  - The replica column is then compared on its own.
+  - A 16-wordline data column does not finish in KLayout: 15 min and more,
+    its cells all alike, as at 32 wordlines above. The generator's columns
+    are checked at 4 wordlines.
+  - The test's GDS copy differs from the drawn one in deviceless poly only.
+    It has a GCUT over each gate piece at a column's top and bottom edges
+    that touches no ACTIVE or LIG, and none of the stacks' own gate shapes.
+    Stacked columns continue each other's dummy gates (and their `RWL`
+    gates, which are the same net in both). A hierarchical extraction would
+    make those dummies column pins that no netlist has.
+  - The stack ties each column's `oe` and `oeb`, and the replica's `D`, on
+    M4 jogs that reach their supply only on the macro's M5 straps. Each jog
+    carries a `VDD` or `VSS` label, as the columns' rails do, so the stack
+    matches its netlist on its own.
+- This LVS found the band–stack VDD–VSS short (see the band's rails). Until
+  then every whole-macro run had been stopped after an hour: a flattened
+  compare that does not match backtracks for a long time.
+- The LEF has each pin once, with every signal pin at the right edge. The
+  Liberty times every pin. The model reads, writes and returns X on a
+  same-word read in Icarus.
+
+## The chipforge backend
+
+chipforge core's 1R1W contract (`chipforge.memory.two_port`, branch
+`feat/sram-1r1w-contract`) is one write port and one read port on one clock:
+- `we`, `wr_adr`, `dat_w` write at the rising edge;
+- `re`, `rd_adr` read at the same edge, and `dat_r` shows the word after
+  it (`read_latency = 1`) and holds it until the next read;
+- a read of the word written at the same edge is undefined.
+
+Importing `chipforge_asap7` with that chipforge registers the `"asap7"`
+provider (`chipforge_backend/sram1r1w.py`), so
+`get_two_port_provider("asap7").create_1r1w_sram(depth, bits)` returns a grid
+of these macros (`plan`):
+- each macro holds 64 or 128 words (16 or 32 wordlines);
+- a word wider than 28 bits is cut into slices as even as can be, side by
+  side on the same addresses (60 bits are three 20-bit macros);
+- deeper memories are banks of 128-word macros: the high address bits pick the
+  bank whose `WEB` or `REB` goes low, and `dat_r` takes the bank of the last
+  read through a register that changes only on a read;
+- a one-bit memory uses a two-bit macro.
+
+Elaboration only names the macros (`macro_names`). `macro_views(name)` draws
+one and writes its views under `rom_macros_dir() / "asap7_sram1r1w"` the first
+time.
+
+The provider also owns its macro names for core's flow (`owns_macro`,
+`macro_collateral`), so core needs no asap7 names. In
+`chipforge.utils.silicon_flow` and `benchmark_synthesis`, a 1R1W macro:
+- is found in the netlist's bill of materials;
+- is drawn when `build_missing_macros` is set;
+- is a blackbox in synthesis, with the views' LEF, typical Liberty and GDS;
+- sizes the die from its LEF, with room for the macro placer's 5 µm halo;
+- gets a pdngen macro grid that joins its M5 supply straps to the core's M6
+  stripes.
+
+Core's `scripts/synthesis/macros/synthesize_1r1w_sram.py --backend asap7
+--depth 128 --bits 16` places and routes one memory between registers. At
+128x16 it runs the whole flow:
+- every macro pin is reached, none by a single access point;
+- detailed routing ends with no DRC errors;
+- hold fails on every input by up to 120 ps.
+
+The flow needs Yosys 0.55 (`/usr/local/bin`); `~/.local/bin`'s 0.69 dropped
+`abc -fast`.
+
+Each signal pin in the LEF is the last 24 nm of its M4 bar at the right
+edge, and M4 is blocked over the whole macro, as fakeram7 does. Pins as long
+as their bars let the router end wires inside the macro, within M4's
+end-of-line keepout of the macro's other M4 (72 errors at 128x16). The
+band's input bars now run on to the edge to meet their pins.
+
+The inputs' pins are also two M4 tracks (96 nm) apart
+(`control_end.INPUT_PIN_PITCH`, the 6T router's `edge_pitch`). On adjacent
+tracks, their V4s and M5 up from the edge crowded one another: 23 errors at
+128x16, all `V4` cut spacing and M5 end-of-line. The band grows 0.9 µm at
+128x16 and 1.3 µm at 128x28.
+
+One thing stands between this and a timing-clean flow:
+- **Hold.** The address and `DIN` latches stay open until the port's
+  precharge ends (86 ps after `CLK` rises at typical, 107 ps with the
+  Liberty's margin). This keeps the access independent of the clock's duty
+  cycle, but each input needs about 100 ps of hold buffering from a flop on
+  the same clock. That was 80 endpoints at 128x16, past the repair's buffer
+  limit. `tests/test_sram1r1w_backend.py` checks the grid in three ways:
+- core's `check_two_port` runs it, with migen models of the macros;
+- Icarus runs the hard grid, its `Instance`s on the macros' own Verilog
+  models, against a reference memory;
+- the views are written once.
+
 ## Next
 
-- Lay out the rest of the macro tile:
-  - the band's control end, under the IO blocks: the latches, controllers
-    and select rows (split to fit seven M2 levels), their M3 through-lines
-    into both halves' IO, and the risers that join each half's `B` rails;
-  - a rank for more than three address bits (more M2 levels, or M4 lines);
-  - each half's columns, stacked and mirrored; the tile's dummy end rows
-    close the columns' `GATE.S.3` findings;
-  - then the macro's DRC and LVS, LEF and Liberty.
-- Bank very wide words: at 1024 wordlines by 148 bits a slice's NAND needs
-  40 fins.
+- A rank for other than two or three upper address bits (16 or 32
+  wordlines), for more words per macro.
+- Characterise the Liberty: bench the drawn macro, extracted (as the 6T's
+  `sram6t/extraction.py`), for its setup, hold, pin loads and `CLK` to
+  `DOUT`.
+- Cut the inputs' hold (latch them nearer `CLK`) or plan for its buffering.
+- Re-bench with the two-row drivers: the bench's table predates
+  `even_driver_rows` (at 128x2, two `2n2p` rows in place of one).
+- A chipforge consumer of `create_1r1w_sram`.
 - Redraw the IO cells on taller rows for gdscheck v0.2.1's `M1.S.2`/`M2.S.2`.

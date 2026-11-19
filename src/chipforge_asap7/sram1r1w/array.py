@@ -11,6 +11,10 @@ A tap takes two slots after every `tap_pitch` cells and hands every bitline
 and rail straight through, so it can sit mid-row; it bounds the distance
 from any cell to a well and substrate tie.
 
+A *replica row* is a row whose every cell has its ``QB`` node tied to VDD
+(`REPLICA_TIE`): ``Q`` holds 0, so a cell reads 0 onto ``BLB`` whenever its
+``WLB`` is up.  The macro's replica bitline is one (`replica_row`).
+
 Coordinates are um (the cells' unit).
 """
 
@@ -36,6 +40,9 @@ from .cells import (
 __all__ = [
     "BITLINES",
     "MUX_ROWS",
+    "REPLICA_CELL",
+    "REPLICA_CELL_NETLIST",
+    "REPLICA_TIE",
     "TAP_SLOTS",
     "WORDLINES",
     "array_name",
@@ -51,6 +58,25 @@ MUX_ROWS = 4
 TAP_SLOTS = 2
 WORDLINES = ("WLA", "WLB")
 BITLINES = ("BLA", "BLAN", "BLB", "BLBN")
+V0, M1 = 18, 19
+#: The tie, in every bitcell master's own frame (all three draw it alike):
+#: a V0 on ``QB``'s LISD (x 42-66, y 24-118 nm) and M1 up into the VDD bar
+#: (y 120-150 nm), as the 6T replica cell's (`sram6t.replica`).
+REPLICA_TIE = ((V0, (0.045, 0.100, 0.063, 0.118)), (M1, (0.045, 0.100, 0.063, 0.1495)))
+REPLICA_CELL = "sram_cell_8t_rep"
+REPLICA_CELL_NETLIST = f"""\
+* The 8T cell with QB on VDD: it reads 0 onto BLB (and BLA).
+.SUBCKT {REPLICA_CELL} WLA WLB BLA BLAN BLB BLBN VDD VSS
+M0 Q   VDD VSS VSS nmos_sram L=2e-08 W=5.4e-08 nfin=2
+M1 VDD Q   VSS VSS nmos_sram L=2e-08 W=5.4e-08 nfin=2
+M2 Q   VDD VDD VDD pmos_sram L=2e-08 W=2.7e-08 nfin=1
+M3 VDD Q   VDD VDD pmos_sram L=2e-08 W=2.7e-08 nfin=1
+M4 Q   WLA BLA  VSS nmos_sram L=2e-08 W=5.4e-08 nfin=2
+M5 VDD WLA BLAN VSS nmos_sram L=2e-08 W=5.4e-08 nfin=2
+M6 Q   WLB BLB  VSS nmos_sram L=2e-08 W=5.4e-08 nfin=2
+M7 VDD WLB BLBN VSS nmos_sram L=2e-08 W=5.4e-08 nfin=2
+.ENDS {REPLICA_CELL}
+"""
 
 
 def default_tap_pitch(wordlines: int) -> int:
@@ -95,19 +121,21 @@ def _supply_label(cell: Any, prefix: str) -> Any:
     return labels[0]  # the first, as OpenFinRAM's arrays take it
 
 
-def row_name(wordlines: int, tap_pitch: int) -> str:
-    return f"sramcol_x{wordlines}{f'_tap{tap_pitch}' if tap_pitch else ''}_sram_8t"
+def row_name(wordlines: int, tap_pitch: int, replica: bool = False) -> str:
+    return f"sramcol_x{wordlines}{f'_tap{tap_pitch}' if tap_pitch else ''}_sram_8t{'_rep' if replica else ''}"
 
 
-def array_name(wordlines: int, tap_pitch: int) -> str:
-    return f"array_x{wordlines}x{MUX_ROWS}{f'_tap{tap_pitch}' if tap_pitch else ''}_sram_8t"
+def array_name(wordlines: int, tap_pitch: int, replica_row: int | None = None) -> str:
+    rep = "" if replica_row is None else f"_rep{replica_row}"
+    return f"array_x{wordlines}x{MUX_ROWS}{f'_tap{tap_pitch}' if tap_pitch else ''}_sram_8t{rep}"
 
 
-def build_row(library: Any, cells: CellLibrary, wordlines: int, tap_pitch: int) -> Any:
+def build_row(library: Any, cells: CellLibrary, wordlines: int, tap_pitch: int, replica: bool = False) -> Any:
     """One bitline set through `wordlines` cells, labelled ``WLA[i]``/``WLB[i]``
-    at each cell and its bitlines and supplies at the last one."""
+    at each cell and its bitlines and supplies at the last one; with
+    `replica`, every cell tied as a replica cell (`REPLICA_TIE`)."""
     gdstk = require_gdstk()
-    name = row_name(wordlines, tap_pitch)
+    name = row_name(wordlines, tap_pitch, replica)
     if name in {c.name for c in library.cells}:
         return next(c for c in library.cells if c.name == name)
     bitcell = cells.cells[BITCELL]
@@ -140,6 +168,9 @@ def build_row(library: Any, cells: CellLibrary, wordlines: int, tap_pitch: int) 
             )
         )
         origins.append((origin, mirror))
+        for layer, (a, b, c, d) in REPLICA_TIE if replica else ():
+            (pa, pb), (pc, pd) = (_point(p, origin, mirror_x=mirror) for p in ((a, b), (c, d)))
+            row.add(gdstk.rectangle((min(pa, pc), min(pb, pd)), (max(pa, pc), max(pb, pd)), layer=layer))
         for pin in WORDLINES:
             label = direct_label(bitcell, pin)
             point = _point(tuple(label.origin), origin, mirror_x=mirror)
@@ -168,19 +199,22 @@ def build_row(library: Any, cells: CellLibrary, wordlines: int, tap_pitch: int) 
 
 
 def build_array(
-    library: Any, cells: CellLibrary, wordlines: int, tap_pitch: int | None = None
-) -> Any:
+    library: Any, cells: CellLibrary, wordlines: int, tap_pitch: int | None = None,
+    replica_row: int | None = None,
+) -> Any:  # fmt: skip
     """`MUX_ROWS` rows, every other mirrored in y: one data bit's array.
 
     Labels ``WLA[i]``/``WLB[i]`` (from the first row; the wordlines run through
-    every row), each row's bitlines ``BLA[r]``... and its supplies.
+    every row), each row's bitlines ``BLA[r]``... and its supplies.  Row
+    `replica_row`, if given, is a replica row.
     """
     gdstk = require_gdstk()
     tap_pitch = default_tap_pitch(wordlines) if tap_pitch is None else tap_pitch
-    name = array_name(wordlines, tap_pitch)
+    name = array_name(wordlines, tap_pitch, replica_row)
     if name in {c.name for c in library.cells}:
         return next(c for c in library.cells if c.name == name)
     row = build_row(library, cells, wordlines, tap_pitch)
+    replica = None if replica_row is None else build_row(library, cells, wordlines, tap_pitch, replica=True)
     x0, y0, x1, y1 = edge_boundary(row)
     width, height = x1 - x0, y1 - y0
     array = library.new_cell(name)
@@ -188,7 +222,7 @@ def build_array(
     for r in range(MUX_ROWS):
         mirror = r % 2 == 1
         origin = (-x0, (r + 1) * height + y0 if mirror else r * height - y0)
-        array.add(gdstk.Reference(row, origin=origin, x_reflection=mirror))
+        array.add(gdstk.Reference(replica if r == replica_row else row, origin=origin, x_reflection=mirror))
         placed.append((origin, mirror))
     for pin in WORDLINES:
         for index in range(wordlines):

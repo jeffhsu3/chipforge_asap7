@@ -39,7 +39,7 @@ from ..devices.spice import _osdi_command_path, translate_asap7_model
 from .array import MUX_ROWS
 from .cells import load_cell_library
 from .column_bench import bitline_ff
-from .periphery import MacroSpec, macro_cdl, macro_pins
+from .periphery import REPLICA_ROW, MacroSpec, macro_cdl, macro_pins
 
 __all__ = ["Cycle", "MacroResult", "DEFAULT_CYCLES", "run_macro_bench"]
 
@@ -86,6 +86,11 @@ def _node(name: str) -> str:
 
 def initial_bit(address: int, bit: int) -> int:
     return ((address >> 2) + (address & 3) + bit) % 2
+
+
+#: RBLR's M5 from the replica column down into the band's read controller,
+#: estimated: about half the band.
+REPLICA_ROUTE_UM = 8.0
 
 
 def _cell(address: int, bit: int) -> str:
@@ -184,7 +189,8 @@ def render_deck(
         )
         + f" {spec.name}",
         *(f"CDOUT{b} dout_{b} 0 2f" for b in range(spec.bits)),
-        f"CRBLR xm.rblr 0 {wire:.3f}f",
+        # RBLR is the replica column's RBL[0], and its M5 down into the band.
+        f"CRBLR xm.rblr 0 {wire + REPLICA_ROUTE_UM * spec.model.wire_cap_fF_per_um:.3f}f",
     ]
     for pin, steps in _stimulus(spec, cycles, period).items():
         lines.append(f"V_{_node(pin)} {_node(pin)} 0 {_pwl(steps, vdd, slew)}")
@@ -192,8 +198,13 @@ def render_deck(
         for prefix in ("wbl", "wbln", "rbl", "rbln"):
             for k in range(MUX_ROWS):
                 lines.append(f"C{prefix}{b}_{k} xm.xbit{b}.{prefix}_{k} 0 {wire:.3f}f")
+    for prefix in ("wbl", "wbln", "rbl", "rbln"):
+        for k in range(MUX_ROWS):
+            if (prefix, k) != ("rbl", REPLICA_ROW):
+                lines.append(f"C{prefix}r_{k} xm.xreplica.{prefix}_{k} 0 {wire:.3f}f")
     for half, bits in spec.halves.items():
-        wordline_ff = len(bits) * 2.376 * spec.model.wire_cap_fF_per_um
+        columns = len(bits) + (half == "U")  # the replica column stands in the upper half
+        wordline_ff = columns * 2.376 * spec.model.wire_cap_fF_per_um
         for i in range(spec.wordlines):
             for wl in ("wwl", "rwl"):
                 net = f"{wl}{half.lower()}_{i}"
@@ -204,6 +215,9 @@ def render_deck(
         for b in range(spec.bits):
             v = initial_bit(address, b)
             lines.append(f".ic v({_cell(address, b)}.qb)={(1 - v) * vdd:g}")
+    for address in range(spec.words):  # the replica's other rows hold 1
+        if address & 3 != REPLICA_ROW:
+            lines.append(f".ic v(xm.xreplica.xcell_{address & 3}_{address >> 2}.qb)=0")
     for net, level in idle_state(spec).items():
         lines.append(f".ic v({net})={level * vdd:g}")
     watch = [*(f"dout_{b}" for b in range(spec.bits)), "clk"]

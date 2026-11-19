@@ -36,6 +36,17 @@ def rom_interface_available() -> bool:
         return False
 
 
+def two_port_available() -> bool:
+    """Whether chipforge has the 1R1W contract (``chipforge.memory.two_port``)
+    the ``"asap7"`` 1R1W provider registers in."""
+    if not available():
+        return False
+    try:
+        return find_spec("chipforge.memory.two_port") is not None
+    except ImportError:
+        return False
+
+
 def require(feature: str) -> None:
     """Raise a ModuleNotFoundError that names the extra if a module is missing."""
     for name in MODULES:

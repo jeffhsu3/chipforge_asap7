@@ -152,7 +152,7 @@ END = 40
 
 
 def tie_band(cell: Any, library: Any, xs: dict[str, dict[str, int]], box: tuple[int, int, int, int],
-             skip: tuple[int, int] = (0, 0)) -> list[str]:
+             skip: tuple[int, int] = (0, 0), end: int = END) -> list[str]:
     """Tie the band's M1 rails to M3 straps under the M5 straps, and those to the M5.
 
     Each rail (a horizontal M1 run, its net from the M1 label on it) is run on
@@ -161,7 +161,9 @@ def tie_band(cell: Any, library: Any, xs: dict[str, dict[str, int]], box: tuple[
     straps run the band's height; V3s and V4s join them to the M5 straps
     above wherever M4 is clear.  `box` is the band's (x0, y0, x1, y1), nm.
     Rails with y in `skip` (the replica column,
-    tied as a column) are left alone.  Returns the rails (``"net@y"``) that
+    tied as a column) are left alone.  The M3 straps reach `end` past the
+    band's edges (negative: they stop inside it, and rails beyond them are
+    left to the columns they are shared with).  Returns the rails (``"net@y"``) that
     reached no strap.
     """  # fmt: skip
     gdstk = require_gdstk()
@@ -197,6 +199,8 @@ def tie_band(cell: Any, library: Any, xs: dict[str, dict[str, int]], box: tuple[
                 (n for a, b in segs if (n := net_of(y0, y1, a, b))), None)  # fmt: skip
             if net is None:
                 continue
+            if not bottom - end + 9 <= (y0 + y1) // 2 <= top + end - 9:  # past the straps: the columns tie it
+                continue
             others = [b for b in on[M1] if not (b[1] == y0 and b[3] == y1 and x0 <= b[0] and b[2] <= x1)]
             if k == 0 and x0 > x_left and not _near(others, (x_left, y0, x0, y1), M1_SPACE):
                 rect(cell, (x_left / 1000, y0 / 1000, x0 / 1000, y1 / 1000), M1)
@@ -221,7 +225,7 @@ def tie_band(cell: Any, library: Any, xs: dict[str, dict[str, int]], box: tuple[
 
     # The M3 straps, and their drops to the M5 straps.
     for x in strap_m3:
-        strap = (x - 9, bottom - END, x + 9, top + END)
+        strap = (x - 9, bottom - end, x + 9, top + end)
         if _near(on[M3], strap, M3_SPACE):
             raise RuntimeError(f"the supply strap at x = {x} nm meets the band's M3")
         rect(cell, tuple(v / 1000 for v in strap), M3)

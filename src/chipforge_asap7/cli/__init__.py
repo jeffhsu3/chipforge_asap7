@@ -7,6 +7,7 @@ Laid out like chipforge_gt2n's ``gt2n`` command, by group and then generator:
     asap7 rom brom --words-json words.json --word-bits 8 --output-dir out
     asap7 rom nor --array.words 64 --array.bits 8
     asap7 sram macro-bench --wordlines 32 --word-bits 2
+    asap7 sram 1r1w --wordlines 32 --bits 16 --output-dir out
     asap7 verify lvs --gds a.gds --schematic a.spice --cell TOP --out lvs
 
 Each generator keeps its own options (``asap7 rom brom -h``); the command only
@@ -46,11 +47,12 @@ GROUPS: dict[str, tuple[str, dict[str, tuple[str, str]] | str]] = {
         },
     ),
     "sram": (
-        "SRAM benches: the 8T 1R1W macro and the 6T read",
+        "SRAM macros and benches: the 8T 1R1W macro and the 6T read",
         {
             "6t-read": ("chipforge_asap7.devices.sram6t_read_spice", "6T SRAM read transient bench"),
             "column-bench": ("chipforge_asap7.sram1r1w.column_bench", "1R1W column transient bench"),
             "macro-bench": ("chipforge_asap7.sram1r1w.macro_bench", "1R1W macro transient bench"),
+            "1r1w": ("chipforge_asap7.sram1r1w.views", "8T 1R1W macro: GDS, CDL, LEF, Verilog, Liberty"),
         },
     ),
     "rom": (

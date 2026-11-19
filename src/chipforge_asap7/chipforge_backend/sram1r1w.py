@@ -1,0 +1,243 @@
+"""The ASAP7 8T 1R1W SRAM (`chipforge_asap7.sram1r1w`) behind chipforge's
+1R1W contract (``chipforge.memory.two_port``), as the ``"asap7"`` provider.
+
+One macro holds 64 or 128 words (16 or 32 wordlines) of at most `MAX_BITS`
+bits.  A memory is a grid of them:
+
+- its word is cut into ``ceil(bits / MAX_BITS)`` slices as even as can be,
+  side by side on the same addresses;
+- its depth into banks of `plan`'s macro depth, each bank enabled by the
+  high address bits: a write's ``WEB`` and a read's ``REB`` go low in the
+  bank addressed, and ``dat_r`` takes the bank of the last read (held in a
+  register that changes only on a read, as each macro's ``DOUT`` does).
+
+Each macro acts at ``CLK`` rising, so the grid keeps the contract's one-cycle
+read and its undefined read of a word written at the same edge.  A one-bit
+memory uses a two-bit macro (the narrowest) and ignores the other bit.
+
+Elaboration only names the macros (``macro_names``); the provider owns those
+names for chipforge's flow (``owns_macro``, ``macro_collateral``).  `macro_views` draws a
+macro and writes its GDS, CDL, LEF, Verilog model and Liberty (estimated:
+`chipforge_asap7.sram1r1w.views`) under
+``rom_macros_dir() / "asap7_sram1r1w" / <name>``, once.  With
+``behavioral=True`` each macro is a migen model of the macro's Verilog, so
+the grid simulates (`chipforge.memory.two_port.check_two_port`).
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from math import ceil
+from pathlib import Path
+
+from chipforge.memory.two_port import (
+    READ_DURING_WRITE,
+    READ_LATENCY,
+    TwoPortCollateral,
+    address_bits,
+    register_two_port_provider,
+)
+from migen import Case, ClockSignal, If, Instance, Memory, Module, Signal
+
+from ..sram1r1w.macro import MAX_BITS
+from .paths import rom_macros_dir
+
+__all__ = [
+    "ASAP7_1R1W_BACKEND",
+    "MACRO_WORDS",
+    "Asap7TwoPortSram",
+    "Plan",
+    "macro_views",
+    "parse_macro_name",
+    "plan",
+    "register_asap7_1r1w_backend",
+]
+
+ASAP7_1R1W_BACKEND = "asap7"
+#: The depths a macro is built at: 4 words per wordline, 16 or 32 wordlines.
+MACRO_WORDS = (64, 128)
+#: The narrowest macro: one bit per half word.
+MIN_BITS = 2
+
+
+@dataclass(frozen=True)
+class Plan:
+    """A memory's macro grid: `banks` deep, one macro per slice in each."""
+
+    words: int  # per macro
+    slices: tuple[int, ...]  # bits per macro, low bits first
+    banks: int
+
+    @property
+    def depth(self) -> int:
+        return self.words * self.banks
+
+    def macro_name(self, bits: int) -> str:
+        return f"sram1r1w_{self.words}x{bits}"
+
+    @property
+    def macro_names(self) -> list[str]:
+        """Each distinct macro, in slice order."""
+        return list(dict.fromkeys(self.macro_name(b) for b in self.slices))
+
+
+def plan(depth: int, bits: int) -> Plan:
+    """The grid of macros holding `depth` words of `bits` bits."""
+    if depth < 1 or bits < 1:
+        raise ValueError(f"a 1R1W memory needs words and bits, got {depth}x{bits}")
+    words = next((w for w in MACRO_WORDS if depth <= w), MACRO_WORDS[-1])
+    n = ceil(bits / MAX_BITS)
+    base, extra = divmod(bits, n)
+    slices = tuple(max(MIN_BITS, base + (k < extra)) for k in range(n))
+    return Plan(words, slices, ceil(depth / words))
+
+
+class _MacroModel(Module):
+    """The macro's Verilog model in migen (``sram1r1w.views.macro_verilog``),
+    with a same-word read returning the word as it was rather than X."""
+
+    def __init__(self, words: int, bits: int):
+        a = address_bits(words)
+        self.WEB, self.REB = Signal(reset=1), Signal(reset=1)
+        self.WADDR, self.RADDR = Signal(a), Signal(a)
+        self.DIN, self.DOUT = Signal(bits), Signal(bits)
+        self.specials.mem = mem = Memory(bits, words)
+        wp = mem.get_port(write_capable=True, read_capable=False)
+        rp = mem.get_port(async_read=True)
+        self.specials += [wp, rp]
+        self.comb += [
+            wp.adr.eq(self.WADDR),
+            wp.dat_w.eq(self.DIN),
+            wp.we.eq(~self.WEB),
+            rp.adr.eq(self.RADDR),
+        ]
+        self.sync += If(~self.REB, self.DOUT.eq(rp.dat_r))
+
+
+class Asap7TwoPortSram(Module):
+    """A 1R1W memory of 1R1W macros (`plan`), on the contract's signals."""
+
+    read_latency = READ_LATENCY
+    read_during_write = READ_DURING_WRITE
+
+    def __init__(self, depth: int, total_bits: int, behavioral: bool = False):
+        grid = plan(depth, total_bits)
+        self.plan = grid
+        self.depth = grid.depth
+        self.width = total_bits
+        self.behavioral = behavioral
+        self.macro_names = [] if behavioral else grid.macro_names
+        self.macro_name = grid.macro_names[0]
+        a = address_bits(self.depth)
+        self.we = Signal(name="we")
+        self.wr_adr = Signal(a, name="wr_adr")
+        self.dat_w = Signal(total_bits, name="dat_w")
+        self.re = Signal(name="re")
+        self.rd_adr = Signal(a, name="rd_adr")
+        self.dat_r = Signal(total_bits, name="dat_r")
+
+        local = address_bits(grid.words)
+        wide = sum(grid.slices)
+        din = Signal(wide, name="din")
+        self.comb += din.eq(self.dat_w)  # zero-extended to the slices' bits
+        bank_w = self.wr_adr[local:] if grid.banks > 1 else 0
+        bank_r = self.rd_adr[local:] if grid.banks > 1 else 0
+        last = Signal(max=max(grid.banks, 2), name="rd_bank")
+        if grid.banks > 1:
+            self.sync += If(self.re, last.eq(bank_r))
+        outs: list[Signal] = []
+        for b in range(grid.banks):
+            web, reb, dout = (
+                Signal(name=f"web{b}"),
+                Signal(name=f"reb{b}"),
+                Signal(wide, name=f"dout{b}"),
+            )
+            self.comb += [
+                web.eq(~(self.we & (bank_w == b))),
+                reb.eq(~(self.re & (bank_r == b))),
+            ]
+            lo = 0
+            for k, bits in enumerate(grid.slices):
+                hi = lo + bits
+                pins = {"WEB": web, "WADDR": self.wr_adr[:local], "DIN": din[lo:hi],
+                            "REB": reb, "RADDR": self.rd_adr[:local], "DOUT": dout[lo:hi]}  # fmt: skip
+                if behavioral:
+                    model = _MacroModel(grid.words, bits)
+                    setattr(self.submodules, f"m{b}_{k}", model)
+                    for pin, net in pins.items():
+                        self.comb += (
+                            net.eq(model.DOUT)
+                            if pin == "DOUT"
+                            else getattr(model, pin).eq(net)
+                        )
+                else:
+                    self.specials += Instance(
+                        grid.macro_name(bits), name=f"m{b}_{k}", i_CLK=ClockSignal(),
+                        **{("o_" if pin == "DOUT" else "i_") + pin: net for pin, net in pins.items()},
+                    )  # fmt: skip
+                lo = hi
+            outs.append(dout)
+        self.comb += Case(last, {b: self.dat_r.eq(out) for b, out in enumerate(outs)})
+
+
+class Asap7TwoPortSramProvider:
+    def create_1r1w_sram(
+        self, depth: int, total_bits: int, behavioral: bool = False
+    ) -> Asap7TwoPortSram:
+        return Asap7TwoPortSram(depth, total_bits, behavioral)
+
+    def owns_macro(self, name: str) -> bool:
+        return parse_macro_name(name) is not None
+
+    def macro_collateral(self, name: str, build: bool = False) -> TwoPortCollateral:
+        paths = macro_views(name, build=build)
+        return TwoPortCollateral(
+            lef=paths["lef"],
+            lib=paths["tt"],
+            verilog=paths["v"],
+            gds=paths["gds"],
+            libs={c: paths[c] for c in ("tt", "ff", "ss")},
+        )
+
+
+def parse_macro_name(name: str) -> tuple[int, int] | None:
+    """(words, bits) of a macro this compiler builds, or None."""
+    m = re.fullmatch(r"sram1r1w_(\d+)x(\d+)", name)
+    if m is None:
+        return None
+    words, bits = int(m[1]), int(m[2])
+    return (
+        (words, bits) if words in MACRO_WORDS and MIN_BITS <= bits <= MAX_BITS else None
+    )
+
+
+def macro_views(
+    name: str, root: Path | None = None, build: bool = True
+) -> dict[str, Path]:
+    """The views of macro `name` (``sram1r1w_<words>x<bits>``) under `root`
+    (default ``rom_macros_dir() / "asap7_sram1r1w"``): ``gds``, ``cdl``,
+    ``lef``, ``v`` and each corner's Liberty (``tt``, ``ff``, ``ss``).  With
+    `build`, they are drawn and written if any is missing; without, the
+    paths may not exist."""
+    from ..sram1r1w.periphery import MacroSpec
+    from ..sram1r1w.views import CORNERS, write_views
+
+    shape = parse_macro_name(name)
+    if shape is None:
+        raise ValueError(
+            f"{name}: not a macro this compiler builds: sram1r1w_<words>x<bits>, "
+            f"{' or '.join(map(str, MACRO_WORDS))} words of {MIN_BITS} to {MAX_BITS} bits"
+        )
+    words, bits = shape
+    out = (root or rom_macros_dir() / "asap7_sram1r1w") / name
+    paths = {k: out / f"{name}.{k}" for k in ("gds", "cdl", "lef", "v")}
+    paths |= {c: out / f"{name}_{c}.lib" for c in CORNERS}
+    if build and not all(p.is_file() for p in paths.values()):
+        paths = write_views(MacroSpec(words // 4, bits), out)
+    return paths
+
+
+def register_asap7_1r1w_backend() -> None:
+    """Register the ``"asap7"`` 1R1W provider."""
+    register_two_port_provider(ASAP7_1R1W_BACKEND, Asap7TwoPortSramProvider())

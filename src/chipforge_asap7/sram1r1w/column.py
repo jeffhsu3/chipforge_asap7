@@ -59,7 +59,7 @@ from ..layout.transform import (
     topbot_name,
 )
 from ..verification.sram import io_block_specs
-from .array import MUX_ROWS, build_array
+from .array import MUX_ROWS, REPLICA_CELL, REPLICA_CELL_NETLIST, build_array
 from .cells import FILLER, CellLibrary
 
 __all__ = [
@@ -109,10 +109,19 @@ class ColumnSpec:
     Args:
         wordlines: word slots across the array (a word is a slot and a mux row).
         tap_pitch: a tap after every this many cells; None: gcd(wordlines, 16).
+        m4_track: where the macro's M4 tracks are (a track centre's y, nm,
+            in the column's frame): each IO block then draws its M4 lines on
+            them (`IoColumnSpec.m4_grid`).  A column is 2376 nm, 49.5
+            tracks, so stacked columns alternate between two phases.  None:
+            the lines where the cells put them.
+        replica_row: the mux row drawn as a replica row (`array.build_array`),
+            whose ``RBL`` is the macro's replica bitline.  None: none.
     """
 
     wordlines: int = 32
     tap_pitch: int | None = None
+    m4_track: int | None = None
+    replica_row: int | None = None
 
     def __post_init__(self) -> None:
         if self.wordlines < 1:
@@ -125,16 +134,26 @@ class ColumnSpec:
     @property
     def name(self) -> str:
         tap = "" if self.tap_pitch is None else f"_tap{self.tap_pitch}"
-        return f"col1r1w_x{self.wordlines}x{MUX_ROWS}{tap}_sram_8t"
+        rep = "" if self.replica_row is None else f"_rep{self.replica_row}"
+        return f"col1r1w_x{self.wordlines}x{MUX_ROWS}{tap}_sram_8t{rep}{self.track_suffix}"
+
+    @property
+    def track_suffix(self) -> str:
+        return "" if self.m4_track is None else f"_t{self.m4_track % 48}"
 
 
-def io_specs(cells: CellLibrary) -> dict[str, IoColumnSpec]:
-    """The write block (port A, M2 bitlines) and the read block (port B, M4)."""
+def io_specs(cells: CellLibrary, m4_track: int | None = None) -> dict[str, IoColumnSpec]:
+    """The write block (port A, M2 bitlines) and the read block (port B, M4),
+    with their M4 on the tracks at `m4_track` (`ColumnSpec.m4_track`)."""
     base = io_block_specs(cells.bitcell, MUX_ROWS)
-    return {
+    specs = {
         "write": replace(base["A"], role="write"),
         "read": replace(base["B"], role="read"),
     }
+    if m4_track is None:
+        return specs
+    # A block stands `grid_offset` up the column (`_port_io`), unmirrored in y.
+    return {role: replace(s, m4_grid=(0, (m4_track - s.mux.grid_offset) % 48)) for role, s in specs.items()}
 
 
 def _pin_name(role: str, block_pin: str) -> str:
@@ -166,6 +185,7 @@ def column_pins(spec: ColumnSpec) -> list[str]:
         "oe",
         "oeb",
         "Q",
+        *(() if spec.replica_row is None else (f"RBL[{spec.replica_row}]",)),
         "VDD",
         "VSS",
     ]
@@ -232,7 +252,7 @@ def _build_blocks(specs: dict[str, IoColumnSpec]) -> dict[str, Any]:
     return {role: cells[name] for role, name in names.items()}
 
 
-def _port_io(library: Any, role: str, block: Any, spec: IoColumnSpec) -> Any:
+def _port_io(library: Any, role: str, block: Any, spec: IoColumnSpec, suffix: str = "") -> Any:
     """One port's IO: its block, its bitline entries facing the array.
 
     The write block stands left of the array, mirrored in x; the read block
@@ -243,7 +263,11 @@ def _port_io(library: Any, role: str, block: Any, spec: IoColumnSpec) -> Any:
     width, height = spec.width / 1000, spec.height / 1000
     offset = spec.mux.grid_offset / 1000
     mirrored = role == "write"
-    cell = library.new_cell(f"io1r1w_{role}_sram_8t")
+    name = f"io1r1w_{role}_sram_8t{suffix}"
+    for existing in library.cells:
+        if existing.name == name:
+            return existing
+    cell = library.new_cell(name)
     if mirrored:
         # A reflection in y then a half turn is a mirror in x.
         cell.add(
@@ -299,19 +323,23 @@ def _cap_array(library: Any, cells: CellLibrary) -> Any:
 
 
 def build_column(cells: CellLibrary, spec: ColumnSpec | None = None) -> Any:
-    """Assemble one bit's column into `cells.library`; returns the gdstk cell."""
+    """Assemble one bit's column into `cells.library`; returns the gdstk cell
+    (the one already there, if the library holds this spec's column)."""
     gdstk = require_gdstk()
     spec = spec or ColumnSpec()
     library = cells.library
-    array = build_array(library, cells, spec.wordlines, spec.tap_pitch)
-    specs = io_specs(cells)
+    for existing in library.cells:
+        if existing.name == spec.name:
+            return existing
+    array = build_array(library, cells, spec.wordlines, spec.tap_pitch, spec.replica_row)
+    specs = io_specs(cells, spec.m4_track)
     blocks = _build_blocks(specs)
     for block in blocks.values():
         for dep in (block, *block.dependencies(True)):
             if dep.name not in {c.name for c in library.cells}:
                 library.add(dep)
     io = {
-        role: _port_io(library, role, blocks[role], specs[role])
+        role: _port_io(library, role, blocks[role], specs[role], spec.track_suffix)
         for role in ("write", "read")
     }
     cap = _cap_array(library, cells)
@@ -385,8 +413,8 @@ def build_column(cells: CellLibrary, spec: ColumnSpec | None = None) -> Any:
         (io["read"], read_x, (rx0, ry0)),
     ):
         for label in io_cell.labels:
-            if re.fullmatch(r"[WR]BLN?\[\d+\]", label.text):
-                continue  # internal: block to array
+            if re.fullmatch(r"[WR]BLN?\[\d+\]", label.text) and label.text != f"RBL[{spec.replica_row}]":
+                continue  # internal: block to array, but for the replica's bitline
             if (
                 label.text in ("VDD", "VSS")
                 and label.layer == M1
@@ -424,7 +452,7 @@ def column_netlist(cells: CellLibrary, spec: ColumnSpec | None = None) -> str:
     """The column's CDL: the bitcell, both blocks, and the column of their instances."""
     spec = spec or ColumnSpec()
     specs = io_specs(cells)
-    lines = [BITCELL_NETLIST]
+    lines = [BITCELL_NETLIST] + ([REPLICA_CELL_NETLIST] if spec.replica_row is not None else [])
     blocks = {}
     for role, io_spec in specs.items():
         name = f"io1r1w_{role}_block"
@@ -435,7 +463,7 @@ def column_netlist(cells: CellLibrary, spec: ColumnSpec | None = None) -> str:
         for i in range(spec.wordlines):
             lines.append(
                 f"Xcell_{k}_{i} WWL[{i}] RWL[{i}] WBL[{k}] WBLN[{k}] RBL[{k}] RBLN[{k}] "
-                "VDD VSS sram_cell_8t"
+                f"VDD VSS {REPLICA_CELL if k == spec.replica_row else 'sram_cell_8t'}"
             )
     for role, (name, pins) in blocks.items():
         lines.append(f"X{role} {' '.join(_pin_name(role, p) for p in pins)} {name}")
