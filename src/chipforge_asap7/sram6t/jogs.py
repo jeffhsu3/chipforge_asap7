@@ -24,7 +24,7 @@ from itertools import product
 
 from .control_end import _end
 
-__all__ = ["Jog", "Shape", "pack_jogs", "span"]
+__all__ = ["TRACK", "TRACK_OFFSET", "Jog", "Shape", "on_tracks", "pack_jogs", "pack_on_tracks", "span"]
 
 HALF = 12  # an M4 line's half width
 SPACE, END_SPACE, CORNER, WITHIN, STAGGER, RUN = 24, 40, 40, 72, 40, 44
@@ -52,6 +52,72 @@ class Jog:
     @property
     def shape(self) -> Shape:
         return Shape(self.lo, self.y - HALF, self.hi, self.y + HALF)
+
+
+#: The M4 tracks: line centres 12 nm past a multiple of 48 in the macro's
+#: frame (M4.AUX.2), so their edges are on its 24 nm grid (M4.AUX.1).
+TRACK, TRACK_OFFSET = 48, 12
+
+
+def on_tracks(foot: int, lo: int, hi: int, offset: int = TRACK_OFFSET) -> list[int]:
+    """The heights in ``[lo, hi]`` above a column's `foot` on the M4 tracks,
+    where a frame's tracks are `offset` past a multiple of 48."""
+    first = lo + (offset - foot - lo) % TRACK
+    return list(range(first, hi + 1, TRACK))
+
+
+def pack_on_tracks(
+    wanted: list[tuple[str, tuple[int, int], int, tuple[int, int]]],
+    obstacles: Sequence[Shape] = (),
+    offset: int = TRACK_OFFSET,
+    *,
+    reach: int = 3,
+) -> dict[str, Jog]:
+    """Jogs that compete for one window: ``(key, (lo, hi), foot, window)``,
+    with as many on the M4 tracks as fit.
+
+    Each jog may take any height in its window, its tracks first, then every
+    6 nm between them (M4.AUX); at each height it takes the shortest
+    lengthening (up to `reach` grid steps either end) clear of the obstacles
+    and the jogs placed before it.  A depth-first search keeps the first
+    placement with the most jogs on tracks.
+    """
+    options = []
+    for key, (lo, hi), foot, (w0, w1) in wanted:
+        on = [foot + c for c in on_tracks(foot, w0, w1, offset)]
+        off = [foot + c for c in range(w0, w1 + 1, 6) if foot + c not in on]
+        options.append((key, lo, hi, [(y, True) for y in on] + [(y, False) for y in off]))
+    best: list[tuple[int, dict[str, Jog]]] = []
+
+    def fit(lo: int, hi: int, y: int, shapes: list[Shape]) -> Jog | None:
+        for a, b in sorted(product(range(reach + 1), repeat=2), key=sum):
+            jog = Jog(lo - a * STEP, hi + b * STEP, y)
+            if not any(conflict(jog.shape, s) for s in shapes):
+                return jog
+        return None
+
+    def search(k: int, placed: dict[str, Jog], score: int) -> None:
+        if best and score + len(options) - k <= best[0][0]:
+            return  # cannot beat the best
+        if k == len(options):
+            best[:] = [(score, dict(placed))]
+            return
+        key, lo, hi, ys = options[k]
+        shapes = [*obstacles, *(j.shape for j in placed.values())]
+        for y, on in ys:
+            jog = fit(lo, hi, y, shapes)
+            if jog is None:
+                continue
+            placed[key] = jog
+            search(k + 1, placed, score + on)
+            del placed[key]
+            if best and best[0][0] == len(options):
+                return
+
+    search(0, {}, 0)
+    if not best:
+        raise RuntimeError(f"no M4 room for the jogs of {[w[0] for w in wanted]}")
+    return best[0][1]
 
 
 def span(*xs: float) -> tuple[int, int]:

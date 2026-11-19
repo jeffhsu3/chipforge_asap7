@@ -19,6 +19,7 @@ a column's foot.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -82,12 +83,30 @@ class Tie:
         return Shape(lo // GRID_X * GRID_X, self.y - 12, -(-hi // GRID_X) * GRID_X, self.y + 12)
 
 
-def column_ties(io_x: int, xs: dict[str, dict[str, int]], foot: int) -> list[Tie]:
-    """The two ties of the column whose foot is at `foot`, its spine at `io_x`."""
-    return [
-        Tie(net, tuple(io_x + o for o in LINES[net]), (xs["left"][net], xs["right"][net]), foot + TIE_Y[net])
-        for net in ("VSS", "VDD")
-    ]
+def column_ties(
+    io_x: int, xs: dict[str, dict[str, int]], foot: int, track: int | None = None, obstacles: Sequence[Shape] = ()
+) -> list[Tie]:
+    """The two ties of the column whose foot is at `foot`, its spine at `io_x`.
+
+    Given `track` (a height above the foot, mod 48, of an M4 track), each tie
+    takes the track nearest its `TIE_Y` that keeps the M4 rules with
+    `obstacles` (the spine's M4, in the same frame).
+    """
+    ties = []
+    for net in ("VSS", "VDD"):
+        lines, ends = tuple(io_x + o for o in LINES[net]), (xs["left"][net], xs["right"][net])
+        if track is None:
+            ties.append(Tie(net, lines, ends, foot + TIE_Y[net]))
+            continue
+        near = TIE_Y[net] + (track - TIE_Y[net]) % TRACK
+        for c in sorted((near - 2 * TRACK, near - TRACK, near, near + TRACK), key=lambda c: abs(c - TIE_Y[net])):
+            tie = Tie(net, lines, ends, foot + c)
+            if not any(conflict(tie.shape, s) for s in obstacles):
+                ties.append(tie)
+                break
+        else:
+            raise RuntimeError(f"no M4 track for the column's {net} tie near {TIE_Y[net]} nm")
+    return ties
 
 
 def draw_ties(cell: Any, library: Any, ties: list[Tie]) -> None:

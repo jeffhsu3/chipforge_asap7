@@ -784,8 +784,9 @@ def test_the_metal_joins_each_supply_into_one_net_at_the_m5_straps(wordlines, bi
 @pytest.mark.slow
 @pytest.mark.parametrize(("wordlines", "bits"), [(4, 2), (32, 2), (16, 32)])
 def test_the_macro_adds_no_drc_finding_to_its_columns(tmp_path: Path, external_tool, wordlines, bits):
-    """The categories are the columns' own tile findings; M4.AUX also counts
-    the stack's jogs, off the M4 grid as the spine's own M4 is."""
+    """The categories are the columns' own tile findings, less M4.AUX: every
+    spine draws its M4 on the macro's tracks, in its column's phase, and every
+    jog and tie takes a track."""
     from conftest import find_gdscheck_or_none
 
     from chipforge_asap7.sram6t.macro import build_macro
@@ -798,4 +799,4 @@ def test_the_macro_adds_no_drc_finding_to_its_columns(tmp_path: Path, external_t
     gds = tmp_path / "macro.gds"
     cells.library.write_gds(str(gds))
     findings = run_drc(gds, tmp_path / "drc", cell_name=macro.cell.name)
-    assert {f.category for f in findings} <= KNOWN_TILE_FINDINGS
+    assert {f.category for f in findings} <= KNOWN_TILE_FINDINGS - {"M4.AUX.1", "M4.AUX.2"}

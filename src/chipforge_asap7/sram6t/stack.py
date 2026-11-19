@@ -32,8 +32,10 @@ What runs where:
 
 The drops sit where the spine leaves M4 free: ``WRENAN``, ``WRENA`` and
 ``D`` reach only below the spine's first M4 row; ``SAE``, ``Q``, ``OE`` and
-``OEB`` above its last.  `jogs.pack_jogs` puts each on a track there clear
-of the spine's M4 and of each other.  M5 line ends in a column are on a
+``OEB`` above its last.  `jogs.pack_on_tracks` puts each window's jogs on
+the macro's M4 tracks there, clear of the spine's M4 and of each other.
+Each column draws its spine's M4 on those tracks too (`ColumnSpec.m4_track`):
+1080 nm is 22.5 tracks, so even and odd columns are two spine variants.  M5 line ends in a column are on a
 48 nm lattice from the column's foot, so ends on neighbouring tracks are
 aligned or 48 nm apart.
 
@@ -52,7 +54,7 @@ from ..sram1r1w.strips import _via_cells
 from .array import END_ROW_HEIGHT, END_ROW_MARGIN, half_geometry
 from .cells import CellLibrary
 from .column import ColumnSpec, build_column, column_netlist, column_pins, io_spec
-from .jogs import Shape, pack_jogs, span
+from .jogs import TRACK_OFFSET, Shape, pack_on_tracks, span
 from .periphery import MacroSpec, wordline_net
 from .supply import column_ties, draw_ties
 
@@ -74,13 +76,15 @@ THROUGH_PINS = {
 }  # fmt: skip
 #: The spine pins each column drops a shared M5 line into, and the macro's nets.
 LOCAL_NETS = {"SAE": "SAE", "WRENA": "wrena", "WRENAN": "wrenan"}
-#: Column-frame track candidates (nm) for each drop's jog: where the pin's M3
-#: takes a V3 and the spine's M4 leaves room.
-LOW = list(range(145, 236, 6))
-HIGH = list(range(809, 1078, 6))
+#: Column-frame windows (nm) for each drop's jog: where the pin's M3 takes a
+#: V3 (its pad 17 nm inside the M3's ends) and the spine's M4 leaves room
+#: in either of its M4 phases (`ColumnSpec.m4_track`): below its first M4
+#: line pair 144-240 nm (it keeps 168-216 clear in both), above its last
+#: from 809 nm.  Each jog takes an M4 track in its window where it can; the
+#: packer checks every candidate against the spine's M4 itself.
 WINDOWS = {
     "Q": (997, 1077), "OE": (926, 1077), "OEB": (926, 1077), "SAE": (809, 995),
-    "WRENAN": (145, 200), "WRENA": (169, 235), "D": (145, 235),
+    "WRENAN": (144, 200), "WRENA": (169, 240), "D": (144, 240),
 }  # fmt: skip
 
 
@@ -102,8 +106,13 @@ def stack_pins(spec: MacroSpec, half: str) -> list[str]:
             *(f"DOUT<{i}>" for i in bits), "VDD", "VSS"]  # fmt: skip
 
 
-def _column_specs(spec: MacroSpec, n: int) -> list[ColumnSpec]:
-    return [ColumnSpec(spec.wordlines, bottom=j == 0, top=j == n - 1) for j in range(n)]
+def _column_specs(spec: MacroSpec, n: int, tracks: int | None = None) -> list[ColumnSpec]:
+    """Each column of a stack of `n`; given the stack frame's M4 tracks
+    (`tracks` nm past a multiple of 48), each on its own (`ColumnSpec.m4_track`)."""
+    def track(j: int) -> int | None:
+        return None if tracks is None else (tracks - END - j * COLUMN) % LATTICE
+
+    return [ColumnSpec(spec.wordlines, bottom=j == 0, top=j == n - 1, m4_track=track(j)) for j in range(n)]
 
 
 def _spine_m4(column: Any) -> list[Shape]:
@@ -132,13 +141,15 @@ def _cdl_blocks(text: str) -> dict[str, str]:
 
 def build_stack(
     cells: CellLibrary, spec: MacroSpec, half: str, entries: dict[str, float],
-    supply: dict[str, dict[str, int]] | None = None,
+    supply: dict[str, dict[str, int]] | None = None, tracks: int = TRACK_OFFSET,
 ) -> Stack:
     """`half`'s stack, drawn upward from y = 0 (the band's edge).
 
     `entries` gives the x (um) of each M5 line the band hands over: ``SAE``,
     ``wrena``, ``wrenan`` and this half's ``DL<i>``; `supply` the macro's
-    supply straps (`supply.straps`), to which each column is tied.
+    supply straps (`supply.straps`), to which each column is tied.  The
+    macro's M4 tracks are `tracks` nm past a multiple of 48 in the stack's
+    frame; each jog takes one.
     """  # fmt: skip
     gdstk = require_gdstk()
     library = cells.library
@@ -154,7 +165,7 @@ def build_stack(
     def pin_x(pin: str) -> int:
         return io_x + round(pins[pin][1][0])
 
-    specs = _column_specs(spec, n)
+    specs = _column_specs(spec, n, tracks)
     columns = [build_column(cells, s) for s in specs]
     _, _, width, _ = edge_boundary(columns[0])
     ys = [END + j * COLUMN for j in range(n)]  # each column's foot, nm
@@ -168,29 +179,36 @@ def build_stack(
         return v / 1000
 
     # ── Drops ────────────────────────────────────────────────────────────────
-    spine_m4 = _spine_m4(build_column(cells, ColumnSpec(spec.wordlines, bottom=False, top=False)))
-    obstacles = [Shape(s.x0, s.y0 + y, s.x1, s.y1 + y) for y in ys for s in spine_m4]
-    supply_ties = [t for y in ys for t in column_ties(io_x, supply, y)] if supply else []
+    obstacles, supply_ties = [], []
+    for s, y in zip(specs, ys, strict=True):
+        spine = [Shape(m.x0, m.y0 + y, m.x1, m.y1 + y) for m in
+                 _spine_m4(build_column(cells, ColumnSpec(spec.wordlines, bottom=False, top=False, m4_track=s.m4_track)))]  # fmt: skip
+        obstacles += spine
+        if supply:
+            supply_ties += column_ties(io_x, supply, y, s.m4_track, spine)
     draw_ties(cell, library, supply_ties)
     obstacles += [t.shape for t in supply_ties]
     x5 = {net: round(entries[net] * 1000) for net in LOCAL_NETS.values()}
     track = {i: round(entries[f"DL<{i}>"] * 1000) for i in bits}
     vdd_r, vss_r = pin_x("VDD.R"), pin_x("VSS.R")
-    wanted = []
+    # Each column's jogs, as many on the macro's M4 tracks as fit.  A column
+    # 1080 nm tall puts every other column's foot 24 nm off the track
+    # lattice, which leaves its low window one track for three jogs; the two
+    # that overlap in x cannot share it.
+    placed = {}
     for j, (i, y) in enumerate(zip(bits, ys, strict=True)):
-        jobs = [
-            ("Q", (pin_x("Q"), track[i]), HIGH),
-            ("OEB", (pin_x("OEB"), vss_r), HIGH),
-            ("OE", (pin_x("OE"), vdd_r), HIGH),
-            ("SAE", (pin_x("SAE"), x5["SAE"]), HIGH),
-            ("WRENAN", (pin_x("WRENAN"), x5["wrenan"]), LOW),
-            ("WRENA", (pin_x("WRENA"), x5["wrena"]), LOW),
-            ("D", (pin_x("D"), track[i]), LOW),
-        ]
-        for key, xs, cands in jobs:
-            lo, hi = WINDOWS[key]
-            wanted.append((f"{key}@{j}", span(*xs), [y + c for c in cands if lo <= c <= hi]))
-    placed = pack_jogs(wanted, obstacles)
+        jobs = {
+            "Q": (pin_x("Q"), track[i]),
+            "OEB": (pin_x("OEB"), vss_r),
+            "OE": (pin_x("OE"), vdd_r),
+            "SAE": (pin_x("SAE"), x5["SAE"]),
+            "WRENAN": (pin_x("WRENAN"), x5["wrenan"]),
+            "WRENA": (pin_x("WRENA"), x5["wrena"]),
+            "D": (pin_x("D"), track[i]),
+        }
+        for group in (("Q", "OEB", "OE", "SAE"), ("WRENAN", "WRENA", "D")):
+            wanted = [(f"{key}@{j}", span(*jobs[key]), y, WINDOWS[key]) for key in group]
+            placed |= pack_on_tracks(wanted, [*obstacles, *(jog.shape for jog in placed.values())], tracks)
 
     def lattice(v: int, j: int, up: bool) -> int:
         """`v` moved to the column's 48 nm lattice: up, or down."""

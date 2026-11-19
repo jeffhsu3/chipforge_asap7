@@ -49,7 +49,7 @@ from ..sram1r1w.strips import _via_cells
 from .array import END_ROW_HEIGHT, END_ROW_MARGIN, half_geometry
 from .cells import BITCELL, CellLibrary
 from .column import MUX, ColumnSpec, build_column, column_netlist, column_pins, io_spec
-from .jogs import Shape, pack_jogs, span
+from .jogs import Shape, on_tracks, pack_jogs, span
 from .supply import column_ties, draw_ties
 
 if TYPE_CHECKING:
@@ -122,6 +122,16 @@ def replica_nets(spec: MacroSpec) -> dict[str, str]:
     return nets
 
 
+#: The band stands the replica column's foot on a multiple of 48 nm: its
+#: spine's M4 tracks are 12 nm past a multiple of 48 above it.
+TRACK = 12
+
+
+def _column(spec: MacroSpec, ends: bool = True) -> ColumnSpec:
+    """The replica's column (and, without its end rows, its spine's M4 for obstacles)."""
+    return ColumnSpec(spec.wordlines, bottom=ends, top=ends, m4_track=TRACK)
+
+
 def _name(spec: MacroSpec) -> str:
     """The layout's and the netlist's name: its wiring is the macro's own."""
     return f"col6t_replica_x{spec.wordlines}x{MUX}_r{spec.replica_cells}_{spec.words}x{spec.bits}"
@@ -130,7 +140,7 @@ def _name(spec: MacroSpec) -> str:
 def replica_column_netlist(spec: MacroSpec) -> str:
     """The replica column's CDL: the column's, its replica cells swapped in and
     row 0's left BL brought out as ``RBL``."""
-    column = ColumnSpec(spec.wordlines)
+    column = _column(spec)
     text = column_netlist(column).replace(".END\n", "")
     name = _name(spec)
     out = [REPLICA_CELL_NETLIST]
@@ -188,9 +198,9 @@ def build_replica_column(
     gdstk = require_gdstk()
     library = cells.library
     name = _name(spec)
-    column = build_column(cells, ColumnSpec(spec.wordlines))
+    column = build_column(cells, _column(spec))
     g = half_geometry(cells, spec.wordlines)
-    io = io_spec()
+    io = io_spec(TRACK)
     io_x = round(g["width"] * 1000)
     pins = io.pin_positions
     _, _, width, _ = edge_boundary(column)
@@ -224,22 +234,20 @@ def build_replica_column(
     # ── The spine's local pins, tied on M4 inside the spine ──────────────────
     vss, vdd = pin_x("VSS"), pin_x("VDD")
     vss_r, vdd_r = pin_x("VSS.R"), pin_x("VDD.R")
-    low, high = list(range(145, 236, 6)), list(range(809, 1078, 6))
     windows = {"OE": (926, 1077), "OEB": (926, 1077), "SAE": (809, 995),
                "WRENAN": (145, 200), "WRENA": (169, 235), "D": (145, 235)}  # fmt: skip
-    ties = [("OEB", vss_r, high), ("OE", vdd_r, high), ("SAE", vss, high),
-            ("WRENAN", vdd, low), ("WRENA", vss, low), ("D", vss_r, low)]  # fmt: skip
+    ties = [("OEB", vss_r), ("OE", vdd_r), ("SAE", vss), ("WRENAN", vdd), ("WRENA", vss), ("D", vss_r)]
     obstacles = [Shape(s.x0, s.y0 + END, s.x1, s.y1 + END)
-                 for s in _spine_m4(build_column(cells, ColumnSpec(spec.wordlines, bottom=False, top=False)))]  # fmt: skip
-    supply_ties = column_ties(io_x, supply, END) if supply else []
+                 for s in _spine_m4(build_column(cells, _column(spec, ends=False)))]  # fmt: skip
+    supply_ties = column_ties(io_x, supply, END, TRACK, obstacles) if supply else []
     draw_ties(cell, library, supply_ties)
     obstacles += [t.shape for t in supply_ties]
     wanted = []
-    for pin, line, cands in ties:
-        lo, hi = windows[pin]
-        wanted.append((pin, span(pin_x(pin), line), [END + c for c in cands if lo <= c <= hi]))
+    for pin, line in ties:
+        # The band puts the column's foot on a multiple of 48: its M4 tracks.
+        wanted.append((pin, span(pin_x(pin), line), [END + c for c in on_tracks(0, *windows[pin])]))
     placed = pack_jogs(wanted, obstacles)
-    for pin, line, _ in ties:
+    for pin, line in ties:
         jog = placed[pin]
         rect(cell, (um(jog.lo), um(jog.y - 12), um(jog.hi), um(jog.y + 12)), M4)
         cell.add(gdstk.Reference(via34, (um(pin_x(pin)), um(jog.y))), gdstk.Reference(via34, (um(line), um(jog.y))))

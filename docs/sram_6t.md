@@ -447,15 +447,15 @@ drawing turned over.
   spine's own `VDD` and `VSS` lines beside them.
 
 The drops go where the spine leaves M4 free. `WRENAN`, `WRENA` and `D` reach
-only below its first M4 row, 0.145–0.235 um up the column. `SAE`, `Q`, `OE`
-and `OEB` reach only above its last, 0.81–1.08 um. `jogs.pack_jogs` places
-each jog on a track there, clear of the spine's M4 and of the other jogs.
+only below its first M4 row, 0.144–0.240 um up the column. `SAE`, `Q`, `OE`
+and `OEB` reach only above its last, 0.81–1.08 um. `jogs.pack_on_tracks`
+places each window's jogs on the macro's M4 tracks there, clear of the
+spine's M4 and of each other (see the M4 grid, below).
 
 - **Jog ends.** A jog's ends sit on the control end's 54 nm trunk-end grid.
-  Each candidate is also checked directly against M4.S.1 to M4.S.5. The
-  spine's own M4 is not on that grid.
+  Each candidate is also checked directly against M4.S.1 to M4.S.5.
 - **Fixes.** A jog that breaks a rule is lengthened a grid step at either
-  end, then tried on the next track.
+  end, then tried at the next height.
 - **M5 ends.** M5 line ends in a column sit on a 48 nm lattice from the
   column's foot.
 
@@ -488,9 +488,8 @@ The replica column adds 1.7 to 2.2 um of height to the band: its 1.728 um,
 plus clearances that depend on where the control end's top falls on the
 lattice.
 
-DRC (gdscheck) on the whole macro finds only the categories of the columns'
-own tile findings. M4.AUX also counts the stack's jogs, which are off the
-48 nm M4 grid, as the spine's own M4 is.
+DRC (gdscheck) on the whole macro finds only the columns' own tile findings,
+less M4.AUX: the macro's M4 is all on the M4 grid (below).
 
 The band is the fixed cost: about 10.6 um of height at 2 bits, 15.3 um at 32.
 Each further bit adds 0.54 um of height (one column on each side for every
@@ -524,8 +523,9 @@ one `VSS` in metal, not just by label:
   `VDD` at each edge, on M5 tracks whose on-grid M4 pads stay inside the
   macro. They are its supply pins, as the NOR ROM's M5 straps are.
 - **Column ties.** Each column, in the stacks and the replica, has two M4
-  ties across the macro's full width: `VSS` 0.396 um and `VDD` 0.760 um above
-  its foot, the two heights the spine's M4 leaves clear across its width. Each
+  ties across the macro's full width: `VSS` about 0.396 um and `VDD` about
+  0.760 um above its foot, in the two gaps the spine's M4 leaves clear across
+  its width, each on the M4 track there nearest those heights. Each
   takes a V3 on both of its net's spine M3 lines and a V4 on both of its
   straps. The stack's jogs pack around the ties.
 - **Band.** The control end is 0.108 um narrower on the left, so each edge
@@ -548,10 +548,34 @@ The new M4 is on the M4 grid, so it adds no M4.AUX finding.
 The narrower control end makes the band 0.432 um taller at 32x2 and 128x32,
 and leaves the other sizes unchanged.
 
+## The M4 grid
+
+ASAP7's M4 grid rules apply to y only: every M4 edge on a 24 nm grid
+(M4.AUX.1), and each line's centre on a track, 12 nm past a multiple of
+48 (M4.AUX.2). They check M4 that does not touch the SRAM marker, which
+covers the arrays but not the spines. A probe of single lines confirms it:
+a line centred on a track is clean, any other is flagged.
+
+All of the macro's M4 is on those tracks:
+- **Spines.** A column is 1080 nm tall, 22.5 tracks, so in a stack every
+  other column's foot is 24 nm off the track lattice. Each column takes the
+  phase of its foot (`ColumnSpec.m4_track`). Its spine then draws its M4 lines
+  on the macro's tracks (`SidewaysIoColumnSpec.m4_grid`), so even and odd
+  columns are two spine variants. Their netlists are the same. The replica's
+  foot is on a multiple of 48, so its spine's tracks are 12 nm above it.
+- **Jogs.** Each window's jogs (the stack's drops, the replica's ties) take
+  tracks where they can. A depth-first search over each jog's heights,
+  tracks first, keeps the packing with the most on tracks
+  (`jogs.pack_on_tracks`). Every jog lands on a track at every size so far.
+- **Ties, band.** The column ties take the tracks nearest their heights. The
+  band's trunks, risers' pads and supply drops were already on tracks.
+
+Each half's stack frame has its tracks 12 nm past a multiple of 48: the band's
+top is on a multiple of 48 and its bottom 24 nm past one, and the lower stack
+is turned over (`macro.build_macro` passes each stack its phase).
+
 ## Next
 
 - The macro bench on the macro's extraction.
-- An M4 grid for the macro's DRC: the spine's M4 and the stack's jogs are off
-  it today.
 - A rank past 32 word slots a side.
 - LEF, Liberty and the chipforge backend, and a dashboard row.

@@ -74,11 +74,17 @@ class ColumnSpec:
         wordlines: word slots in each half (even: the rows alternate mirrored).
         bottom, top: close that end with the dummy end row (a lone column
             needs both; a stack only at its ends).
+        m4_track: the height (nm, taken mod 48) above the column's foot of
+            one of the macro's M4 tracks.  The spine then draws its M4 lines
+            on those tracks (`SidewaysIoColumnSpec.m4_grid`, M4.AUX); a stack
+            of columns 1080 nm tall alternates between two.  None keeps the
+            block's own heights.
     """
 
     wordlines: int = 16
     bottom: bool = True
     top: bool = True
+    m4_track: int | None = None
 
     def __post_init__(self) -> None:
         if self.wordlines < 2 or self.wordlines % 2:
@@ -98,7 +104,8 @@ class ColumnSpec:
             (False, True): "_endt",
             (False, False): "_noend",
         }
-        return f"col6t_split_x{self.wordlines}x{MUX}{ends[(self.bottom, self.top)]}"
+        track = "" if self.m4_track is None else f"_t{self.m4_track % 48}"
+        return f"col6t_split_x{self.wordlines}x{MUX}{ends[(self.bottom, self.top)]}{track}"
 
     def location(self, address: int) -> dict[str, Any]:
         """Where logical word `address` lives: its side, word slot and mux row."""
@@ -109,9 +116,11 @@ class ColumnSpec:
         return {"side": "LR"[side], "wordline": slot, "row": row}
 
 
-def io_spec() -> SplitIoColumnSpec:
-    """The spine: the compact 4:1 block, at the 6T cell's own bitline heights (the defaults)."""
-    return SplitIoColumnSpec(compact=True)
+def io_spec(m4_track: int | None = None) -> SplitIoColumnSpec:
+    """The spine: the compact 4:1 block, at the 6T cell's own bitline heights
+    (the defaults); its M4 lines on the tracks `m4_track` nm (mod 48) above
+    its foot, if given.  The block stands at a multiple of 24 nm in x."""
+    return SplitIoColumnSpec(compact=True, m4_grid=None if m4_track is None else (0, m4_track % 48))
 
 
 def column_pins(spec: ColumnSpec) -> list[str]:
@@ -215,7 +224,7 @@ def build_column(cells: CellLibrary, spec: ColumnSpec | None = None) -> Any:
         found := next((c for c in library.cells if c.name == spec.name), None)
     ) is not None:
         return found
-    io = io_spec()
+    io = io_spec(spec.m4_track)
     if abs(io.height / 1000 - MUX * cells.height(BITCELL)) > 1e-6:
         raise RuntimeError(
             f"the spine is {io.height} nm, {MUX} rows {MUX * cells.height(BITCELL)} um"
@@ -334,7 +343,7 @@ def end_row_netlist(wordlines: int) -> str:
 def column_netlist(spec: ColumnSpec | None = None) -> str:
     """The column's CDL: the bitcell, the spine, the end rows asked for, and the column of their instances."""
     spec = spec or ColumnSpec()
-    io = io_spec()
+    io = io_spec(spec.m4_track)
     block = "io6t_spine_block"
     lines = [
         BITCELL_NETLIST,

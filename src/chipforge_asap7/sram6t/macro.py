@@ -62,7 +62,12 @@ def build_macro(spec: MacroSpec, cells: CellLibrary) -> Macro:
     library = cells.library
     band = build_centre_band(spec, cells)
     entries = {t.net: x for t, x in band.control.risers}
-    stacks = {h: build_stack(cells, spec, h, entries, band.straps) for h in "UL" if spec.halves[h]}
+    # The macro's M4 tracks, 12 nm past a multiple of 48, in each stack's
+    # frame: the upper one stands on the band's top, the lower hangs from its
+    # bottom turned over.
+    top, bottom = round(band.top * 1000), round(band.bottom * 1000)
+    tracks = {"U": (12 - top) % 48, "L": (bottom - 12) % 48}
+    stacks = {h: build_stack(cells, spec, h, entries, band.straps, tracks[h]) for h in "UL" if spec.halves[h]}
     name = f"sram6t_{spec.words}x{spec.bits}"
     cell = library.new_cell(name)
     cell.add(gdstk.Reference(band.cell))
