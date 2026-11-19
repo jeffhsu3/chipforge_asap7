@@ -271,6 +271,27 @@ def test_search_rom_shapes_finds_high_density_muxed_one_fin_optimum():
     assert bad_mux.rejected and bad_mux.rejected[0].mux == 3
 
 
+@pytest.mark.parametrize("gap", [54, 2160])
+def test_mux_search_is_independent_of_starting_mux(gap):
+    array = RomArraySpec(64, 4, RomBitcellSpec(fins=1), strap_every=64)
+
+    def search(mux):
+        spec = RomDecoderSpec(
+            array, gap=gap, mux=mux, flow_through=True, edge_pins=True
+        )
+        return search_rom_shapes(
+            spec, muxes=(1, 2, 4), interleaves=(8,), packing_evaluations=1
+        )
+
+    a, b = search(1), search(4)
+    assert a.best.spec == b.best.spec
+    assert [(c.spec, c.metrics) for c in a.candidates] == [
+        (c.spec, c.metrics) for c in b.candidates
+    ]
+    assert {c.spec.mux for c in a.candidates} == {1, 2, 4}
+    assert all(c.spec.gap == gap and c.spec.effective_gap >= gap for c in a.candidates)
+
+
 def test_cli_accepts_mux_fins_strap_and_search_flags(tmp_path):
     out = tmp_path / "mux_f1.gds"
     main(

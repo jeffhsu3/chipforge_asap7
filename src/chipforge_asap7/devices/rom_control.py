@@ -45,7 +45,7 @@ by the rising edge and reset once the sample latches have had the word for
 
     ARMED  = !REQ . (!CLK + ARMED)    armed while CLK is low, disarmed by a read
     REQ    = RESETN . !DONE . (CLK . ARMED + REQ)
-    DONE   = SAMPLE, delayed
+    DONE   = SAMPLE, delayed from the controller or the far row receiver
 
 ``PRECHN``, ``EVAL`` and ``SAMPLE`` are as above, so the read drains in the
 same order once ``DONE`` drops ``REQ``.  The address latches close as
@@ -55,7 +55,7 @@ word until the next read's ``SAMPLE``.  In static CMOS::
     CLKB  = !CLK                       RN   = !RESETN
     ARMED = NOR(REQ, ARMB)             ARMB = NOR(CLKB, ARMED)
     SET   = NOR(CLKB, ARMB)            REQB = NOR(SET, REQ)
-    REQ   = NOR(RN, DONE, REQB)        DONE = SN, through an odd chain
+    REQ   = NOR(RN, DONE, REQB)        DONE = SN or SAMPLE_ACKB, through an odd chain
 
 ``REQ`` clears ``ARMED`` through two gates and then ``SET`` through a third,
 by which time ``REQB`` already holds ``REQ`` up.
@@ -323,15 +323,21 @@ def _mux_gates(fingers: int, mux: int) -> tuple[GateSpec, ...]:
 
 
 def controller_gates(
-    fingers: int, edge: bool = False, done_delay: int = 15, mux: int = 1
+    fingers: int,
+    edge: bool = False,
+    done_delay: int = 15,
+    mux: int = 1,
+    *,
+    sample_feedback: bool = False,
 ) -> tuple[GateSpec, ...]:
     """The controller's gates in row order; the output drivers have `fingers` stripes.
 
     With `edge`, ``REQ`` is latched from CLK's rising edge and reset by
-    ``DONE``, `done_delay` inverters after ``SN``.  With `mux > 1`, appends the
-    1-of-`mux` ``YSEL<0..mux-1>`` decoder from ``AMUX<0..mux_bits-1>``."""
+    ``DONE``, `done_delay` inverters after ``SN`` or the far-row ``SAMPLE_ACKB``.
+    With `mux > 1`, appends the 1-of-`mux` ``YSEL<0..mux-1>`` decoder from ``AMUX<0..mux_bits-1>``."""
     mux_tail = _mux_gates(fingers, mux)
     if edge:
+        start = "SAMPLE_ACKB" if sample_feedback else "SN"
         chain = [f"DL{i}" for i in range(done_delay - 1)] + ["DONE"]
         return (
             GateSpec("RN", "inv", ("RESETN",)),
@@ -344,7 +350,7 @@ def controller_gates(
             *_drain_gates(fingers),
             *(
                 GateSpec(out, "inv", (src,))
-                for src, out in zip(["SN", *chain], chain, strict=False)
+                for src, out in zip([start, *chain], chain, strict=False)
             ),
             *mux_tail,
         )
@@ -414,10 +420,12 @@ class RomControlSpec:
         vt: threshold flavor of every device.
         edge: start each read on CLK's rising edge and end it from the
             replica, as described above, instead of reading while CLK is low.
-        done_delay: with `edge`, the inverters from ``SN`` to ``DONE``: how
-            long the sample latches stay open.  Odd.  At 3 the open pulse,
+        done_delay: odd number of inverters delaying ``DONE`` after the sample
+            clock. In the 1:1 macro at 3 the open pulse,
             about 20 ps, flips no ``Q`` once a macro reaches 256x148; 9 does
             at typical, and 15 at every corner up to 1024x148.
+        sample_feedback: start the DONE delay from the inverted sample clock
+            at the far row, supplied on ``SAMPLE_ACKB``.
         rows: abutting standard-cell rows in the `RowStack` (default 1;
             ``rows=2`` or ``3`` folds the controller vertically to shrink its
             width by ~2-3x while preserving the exact circuit and top-edge
@@ -433,6 +441,7 @@ class RomControlSpec:
     done_delay: int = 15
     rows: int = 1
     mux: int = 1
+    sample_feedback: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "band_height", tuple(self.band_height))
@@ -440,6 +449,8 @@ class RomControlSpec:
             raise TypeError(f"mux must be an integer, got {self.mux!r}")
         if self.mux not in VALID_MUX:
             raise ValueError(f"mux must be one of {VALID_MUX}, got {self.mux}")
+        if self.sample_feedback and not self.edge:
+            raise ValueError("sample feedback requires edge-triggered reads")
         if self.done_delay < 1 or self.done_delay % 2 == 0:
             raise ValueError(
                 f"done_delay must be odd, for DONE to follow SAMPLE: {self.done_delay}"
@@ -466,7 +477,11 @@ class RomControlSpec:
 
     @property
     def input_pins(self) -> tuple[str, ...]:
-        return (*CONTROL_INPUTS, *(f"AMUX<{i}>" for i in range(self.mux_bits)))
+        return (
+            *CONTROL_INPUTS,
+            *(("SAMPLE_ACKB",) if self.sample_feedback else ()),
+            *(f"AMUX<{i}>" for i in range(self.mux_bits)),
+        )
 
     @property
     def top_output_pins(self) -> tuple[str, ...]:
@@ -524,14 +539,20 @@ class RomControlSpec:
         mux_tag = "" if self.mux == 1 else f"_m{self.mux}"
         return (
             f"rom_control{f'_edge{self.done_delay}' if self.edge else ''}{mux_tag}"
-            f"_f{self.fingers}_{self.n_fins}n{self.p_fins}p"
+            f"{'_ack' if self.sample_feedback else ''}_f{self.fingers}_{self.n_fins}n{self.p_fins}p"
             f"_h{self.band_height[0]}x{self.band_height[1]}{vt_tag}{row_tag}"
         )
 
     # ── Columns & Multi-row Placement ─────────────────────────────────────────
     @property
     def gates(self) -> tuple[GateSpec, ...]:
-        return controller_gates(self.fingers, self.edge, self.done_delay, self.mux)
+        return controller_gates(
+            self.fingers,
+            self.edge,
+            self.done_delay,
+            self.mux,
+            sample_feedback=self.sample_feedback,
+        )
 
     @cached_property
     def _plan(

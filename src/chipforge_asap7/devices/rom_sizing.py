@@ -7,7 +7,7 @@ the existing placement. Parallel placement copies count as extra input loads;
 we conservatively give each copy enough drive for the entire output load.
 
 Without supplied parasitics, capacitance is an estimate: bitcell gate fins,
-poly length, and routed M3/M4 centreline lengths. Metal capacitance comes from
+poly length, and routed M3 through M6 lengths. Metal capacitance comes from
 LogicalEffortModel; the poly coefficient is an explicit assumption. Coupling,
 vias and local interconnect require extraction. Supplied wordline load is the
 TOTAL (wire plus devices), while supplied line loads are WIRE ONLY. Neither
@@ -61,7 +61,7 @@ def _input_cap(cell: NandSpec | InverterSpec, model: LogicalEffortModel) -> floa
 
 
 def _wire_lengths(spec: RomDecoderSpec) -> dict[str, float]:
-    """Routed M3/M4 length per predecode/address net, in micrometres.
+    """Routed M3 through M6 length per predecode/address net, in micrometres.
 
     Union co-linear stubs so the two postdecode B pins' shared stub is
     counted once. M4 segment endpoints already include their end-caps.
@@ -70,15 +70,17 @@ def _wire_lengths(spec: RomDecoderSpec) -> dict[str, float]:
     vertical: dict[tuple[str, int], list[tuple[int, int]]] = defaultdict(list)
     for (_, line), (_, x0, x1) in spec.segments.items():
         lengths[line] += x1 - x0
+    for (_, line), drops in spec.m6_drops.items():
+        lengths[line] += sum(x1 - x0 + y1 - y0 for _, _, x0, x1, _, y0, y1 in drops)
     for line, x in spec.joins.items():
-        ys = [spec.rail_y(pair, line) for pair in spec.presence[line]]
+        ys = [spec.pin_v3_y(pair, line, x) for pair in spec.presence[line]]
         vertical[line, x].append((min(ys), max(ys)))
     for word in range(spec.wl_words):
         row = spec.row_of(word)
         for pin, line in zip(("A", "B"), spec.lines(word)):
             x = spec.slot_x(word) + spec.stubs(word % 2)[pin]
             vertical[line, x].append(
-                _stub_span(spec.pin_y(row, pin), spec.rail_y(row // 2, line))
+                _stub_span(spec.pin_y(row, pin), spec.pin_v3_y(row // 2, line, x))
             )
     for placed in spec.predecoder:
         row = 2 * placed.pair + placed.row
@@ -86,7 +88,7 @@ def _wire_lengths(spec: RomDecoderSpec) -> dict[str, float]:
             x = spec.pre_x(placed.column) + spec.pre_tracks[placed.row][pin]
             vertical[line, x].append(
                 _stub_span(
-                    spec.pin_y(row, pin, predecode=True), spec.rail_y(placed.pair, line)
+                    spec.pin_y(row, pin, predecode=True), spec.pin_v3_y(placed.pair, line, x)
                 )
             )
     for (line, _), spans in vertical.items():

@@ -17,7 +17,8 @@ either phase.
 **Without a timing report, the Liberty is an estimate.**  `estimate_timing` walks
 the macro's actual transistors with the logical-effort numbers
 `chipforge_asap7.devices.sizing.LogicalEffortModel` holds, a rough wire
-capacitance, no wire resistance and a flat margin.  It tracks the macro's size
+capacitance and a flat margin. The muxed flow-through estimate includes
+the RC delay of the sample column and its acknowledgement wire.  It tracks the macro's size
 but no simulation has checked it; the arcs exist so that a design can be placed
 and constrained until the read is simulated.  A corner measured by
 `chipforge_asap7.devices.rom_timing` takes its delays and constraints from the
@@ -41,6 +42,7 @@ from .rom_netlist import (
     _latches,
     rom_macro_ports,
 )
+from .rom_wire import OHM_PER_UM, wire_rc
 from .sizing import LogicalEffortModel
 
 if TYPE_CHECKING:
@@ -613,6 +615,19 @@ def estimate_timing(
         setup = line - (edge + through)
         done = spec.done_delay * stage("C_DL0") + request
         min_period = ft_read + done + precharge
+        if spec.sample_feedback:
+            # The far receiver must switch and the acknowledgement must traverse
+            # the return wire in both directions of the handshake. Half the
+            # distributed column load contributes to its Elmore time constant.
+            column = lane.height / 1000
+            outward_rc = OHM_PER_UM["M3"] * column * load("SAMPLE", column) / 2000
+            segments = spec.sample_return_segments
+            length = sum(um for _, um in segments)
+            ohms, ff = wire_rc(segments, model.wire_cap_fF_per_um)
+            return_rc = ohms * ff / 2000
+            receiver = stage(lane.feedback_net, row_um + length)
+            min_period += 2 * (outward_rc + receiver + return_rc) + done
+            clk_q += outward_rc + receiver
         # CLK low arms the latch (CLKB, ARMB, ARMED); CLK high sets it.
         min_low = stage("C_CLKB") + stage("C_ARMB") + stage("C_ARMED")
         min_high = edge

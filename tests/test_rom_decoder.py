@@ -364,7 +364,7 @@ def test_compact_gap_channel_packs_onto_48nm_tracks():
     )
     # 13 channel nets packed onto 48 nm tracks (with sharing) stay well below
     # the old 2 * 48 nm stride (~1836 nm).
-    assert spec.gap <= 1250
+    assert spec.effective_gap <= 1250
     for b in spec.channel_lines:
         for o in spec.channel_lines:
             if o != b and abs(spec.channel_source_x(b) - spec.joins[o]) < GATE_PITCH:
@@ -971,7 +971,8 @@ def test_sample_stands_in_the_sense_lane():
 def test_latch_grows_the_gap():
     plain = _spec(16, 4, 2, enable=True, sense=True)
     latched = _spec(16, 4, 2, enable=True, sense=True, latch=True)
-    assert latched.gap > plain.gap
+    assert latched.gap == plain.gap
+    assert latched.effective_gap > plain.effective_gap
     assert latched.address_line == "AL"
     assert latched.right_x >= latched.latch_ends[1] + GATE_PITCH
     assert set(latched.latch_tracks) == {

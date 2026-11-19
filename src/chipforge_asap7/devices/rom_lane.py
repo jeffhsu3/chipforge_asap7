@@ -916,6 +916,19 @@ class RomLaneSpec:
         """X of ``SAMPLE``'s column, which runs the lane's height."""
         return self.sense_x + self.row_spec(1).sample_x
 
+    @cached_property
+    def feedback_row(self) -> int:
+        """Populated row furthest from the controller above the lane."""
+        return min(p.row for p in self.leaf_plan)
+
+    @property
+    def feedback_net(self) -> str:
+        return f"S_SAMPLEB_R{self.feedback_row}"
+
+    @property
+    def feedback_y(self) -> int:
+        return int(self.to_absolute(self.feedback_row, self.row_spec(1).levels["CKB"]))
+
     def ysel_x(self, way: int) -> int:
         """X of ``YSEL<way>``'s column, which runs the lane's height."""
         return self.sense_x + self.row_spec(1).ysel_x(way)

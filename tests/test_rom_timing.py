@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from chipforge_asap7.devices.rom_bitcell import RomArraySpec
+from chipforge_asap7.devices.rom_bitcell import RomArraySpec, RomBitcellSpec
 from chipforge_asap7.devices.rom_decoder import RomDecoderSpec
 from chipforge_asap7.devices.rom_netlist import rom_macro_devices
 from chipforge_asap7.devices.rom_timing import (
@@ -21,6 +21,8 @@ from chipforge_asap7.devices.rom_timing import (
     ReadPath,
     Stimulus,
     Waveforms,
+    _droop,
+    _ladders,
     circuit_digest,
     load_report,
     read_errors,
@@ -32,7 +34,11 @@ from chipforge_asap7.devices.rom_timing import (
     simulate,
     wire_estimates,
 )
-from chipforge_asap7.devices.rom_views import MEASURED_MARGIN, rom_macro_liberty
+from chipforge_asap7.devices.rom_views import (
+    MEASURED_MARGIN,
+    estimate_timing,
+    rom_macro_liberty,
+)
 from chipforge_asap7.devices.spice import find_default_model_card
 
 
@@ -443,3 +449,90 @@ def test_mux_reduced_read_covers_every_way(mux: int, tmp_path: Path):
         spec, path, stimulus, CORNERS["typical"], osdi, ["Q[0]", "SAMPLE"], tmp_path / f"m{mux}"
     )
     assert read_errors(w, stimulus, expected) == []
+
+
+def test_registered_droop_uses_selected_mux_way_and_first_threshold_crossing(
+    monkeypatch, tmp_path
+):
+    spec = RomDecoderSpec(
+        RomArraySpec(64, 16), control=True, register=True, edge_pins=True, mux=2
+    )
+
+    def simulate_droop(_spec, _path, stimulus, corner, osdi, nets, out, **kwargs):
+        assert stimulus.reads == (63,)
+        assert nets == ("BLL<1>", "BLR<1>")
+        times = stimulus.fall(0) + np.array([0, 1000, 3000, 6000])
+        return Waveforms(
+            times,
+            {nets[0]: np.array([0.7] * 4), nets[1]: np.array([0.7, 0.6, 0.4, 0.39])},
+            0.7,
+        )
+
+    monkeypatch.setattr("chipforge_asap7.devices.rom_timing.simulate", simulate_droop)
+    slope, limit = _droop(
+        spec, ReadPath((), (), 0), CORNERS["typical"], OSDI, tmp_path, 10
+    )
+    assert slope == pytest.approx(10 / 3)
+    assert limit == pytest.approx(1000 + (0.6 - 0.7 * 2 / 3) * 10000)
+
+
+def test_done_waits_for_far_sample_even_when_only_a_near_bit_is_probed():
+    spec = RomDecoderSpec(RomArraySpec(64, 32), mux=4, flow_through=True, edge_pins=True)
+    lane = spec.sense_lane
+    near = max(lane.data_bits, key=lambda bit: lane.leaf_plan[bit].row)
+    assert lane.leaf_plan[near].row > lane.feedback_row
+    path = read_path(spec, [(0, near)], (0,), (near,))
+    rc, devices, _ = _ladders(spec, path)
+    feedback = [element for element in rc if element[0].startswith("RACK")]
+    assert feedback[0][1] == lane.feedback_net
+    assert any(
+        d.gate.startswith("SAMPLE@") and d.drain == lane.feedback_net for d in devices
+    )
+    assert {
+        d.gate for d in devices if d.name.startswith(("MC_MP_DL0_", "MC_MN_DL0_"))
+    } == {feedback[-1][2]}
+
+
+def test_output_driver_and_pin_are_opposite_ends_of_the_ladder():
+    spec = _macro()
+    path = read_path(spec, read_sites(spec), read_words(spec), (0,))
+    deck, (pin,) = render_deck(
+        spec,
+        path,
+        Stimulus(read_words(spec)),
+        CORNERS["typical"],
+        Path("x.osdi"),
+        ["Q[0]"],
+    )
+    driver = next(
+        line.split()[1] for line in deck.splitlines() if line.startswith("NMS_MRPO_B0 ")
+    )
+    assert driver != pin
+    assert f"CQ0 {pin} 0 1f" in deck
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("corner", ["typical", "fast", "slow"])
+def test_4096x148_flow_through_captures_far_bit_at_published_period(tmp_path, corner):
+    osdi = _spice()
+    spec = RomDecoderSpec(
+        RomArraySpec(4096, 148, RomBitcellSpec(fins=1), strap_every=64),
+        mux=4,
+        flow_through=True,
+        edge_pins=True,
+    )
+    period = estimate_timing(spec).at(corner).min_period
+    reads = (0, 4095, 0)
+    path = read_path(spec, read_sites(spec), reads, (0,))
+    stimulus = Stimulus(reads, high=period / 2, low=period / 2, edge=True)
+    wave = simulate(
+        spec, path, stimulus, CORNERS[corner], osdi, ["Q[0]", "SAMPLE@4"], tmp_path
+    )
+    assert read_errors(wave, stimulus, (1, 0, 1)) == []
+    for k in range(len(reads)):
+        assert (
+            wave.crossing(
+                "SAMPLE@4", stimulus.rise(k), stimulus.rise(k + 1), rising=True
+            )
+            is not None
+        )

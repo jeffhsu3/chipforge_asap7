@@ -280,12 +280,67 @@ def test_adjacent_rails_couple_by_their_overlap():
         for (p, line), (y, x0, x1) in spec.segments.items():
             if line != first:
                 continue
-            for dy in (-48, 48):
+            layer = spec.segment_layers[p, line]
+            if spec.segment_layers.get((p, second)) != layer:
+                continue
+            pitch = 64 if layer == "M6" else 48
+            for dy in (-pitch, pitch):
                 other = spec.segments.get((p, second))
                 if other and other[0] == y + dy:
                     overlap += max(0, min(x1, other[2]) - max(x0, other[1]))
         # Each pair is counted once in total, whichever rail it was seen from.
         assert ff == pytest.approx(overlap / 1000 * RAIL_COUPLING_FF_PER_UM, rel=1e-4)
+
+
+def test_mux_decoder_bench_uses_the_wordline_address_and_holds_eval():
+    from chipforge_asap7.devices import RomArraySpec, RomDecoderSpec
+
+    spec = RomDecoderSpec(RomArraySpec(64, 16), mux=4, flow_through=True)
+    net = predecode_network(spec, 0, nmos="n", pmos="p", wire_ff_per_um=0.2)
+    assert net.previous == spec.wl_words - 1
+    assert len(net.sources) == spec.wl_address_bits
+    assert len(net.held) == 1 and net.held[0][0].startswith("EVAL") and net.held[0][1]
+
+
+def test_decoder_resistance_follows_routed_layers_and_shared_drop():
+    from chipforge_asap7.verification.stack import STACK_CONDUCTORS
+
+    spec = decoder_spec(1, 256, RomReadConditions(bits=64))
+    net = predecode_network(spec, 0, nmos="n", pmos="p", wire_ff_per_um=0.2)
+    stack = {c.name: c for c in STACK_CONDUCTORS}
+    resistors = {
+        (a, b): float(r)
+        for _, a, b, r in (line.split() for line in net.lines if line.startswith("RQ"))
+    }
+    layers = set()
+    for (pair, line), layer in spec.segment_layers.items():
+        if line not in net.tree:
+            continue
+        layers.add(layer)
+        tag = f"{line.replace('<', 'v').replace('>', '')}_p{pair}_"
+        rails = [
+            (int(a.split(tag + "x")[1]), int(b.split(tag + "x")[1]), r)
+            for (a, b), r in resistors.items()
+            if a.startswith(tag + "x") and b.startswith(tag + "x")
+        ]
+        y, x0, x1 = spec.segments[pair, line]
+        assert sum(b - a for a, b, _ in rails) == x1 - x0
+        width = 32 if layer == "M6" else 24
+        assert sum(r for _, _, r in rails) == pytest.approx(
+            (x1 - x0) / width * stack[layer].sheet_resistance_ohm, rel=1e-5
+        )
+        for x, y4, _, _, x5, _, _ in spec.m6_drops.get((pair, line), ()):
+            pad = f"{tag}d{x}"
+            assert resistors[pad, f"{pad}_m4x{x}"] == pytest.approx(
+                stack["M3"].via_resistance_ohm
+            )
+            assert resistors[f"{pad}_m4x{x5}", f"{tag}x{x5}"] == pytest.approx(
+                stack["M4"].via_resistance_ohm
+                + stack["M5"].via_resistance_ohm
+                + abs(y - y4) / 24 * stack["M5"].sheet_resistance_ohm,
+                rel=1e-5,
+            )
+    assert layers == {"M4", "M6"}
 
 
 def test_grounded_rails_have_no_couplers_or_aggressors():

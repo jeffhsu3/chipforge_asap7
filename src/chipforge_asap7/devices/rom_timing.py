@@ -35,6 +35,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +43,7 @@ import numpy as np
 from .rom_decoder import RomDecoderSpec
 from .rom_netlist import Transistor, rom_macro_devices
 from .rom_views import LIBERTY_LOADS_FF, estimate_timing
+from .rom_wire import OHM_PER_UM, WIRE_FF_PER_UM, wire_rc
 from .spice import (
     _osdi_command_path,
     compile_bsimcmg107,
@@ -53,6 +55,8 @@ from .spice import (
 __all__ = [
     "CORNERS",
     "LOADS_FF",
+    "OHM_PER_UM",
+    "WIRE_FF_PER_UM",
     "CornerTiming",
     "ReadPath",
     "RomCorner",
@@ -78,16 +82,6 @@ RAILS = {"VDD", "VSS"}
 STOP_TOLERANCE_PS = 0.01
 #: Segments of a wire's ladder.
 LADDER = 4
-#: M2 and M3 are 18 nm wide, M4 and M5 24 nm: ohms per micron from the stack's
-#: sheet resistances (`chipforge_asap7.verification.stack`).
-OHM_PER_UM = {
-    "M2": 3.03147 / 0.018,
-    "M3": 3.03147 / 0.018,
-    "M4": 2.27360 / 0.024,
-    "M5": 2.27360 / 0.024,
-}
-#: As the B-ROM's wire estimates assume (`chipforge_asap7.brom.wire_rc`).
-WIRE_FF_PER_UM = 0.2
 
 
 @dataclass(frozen=True)
@@ -176,12 +170,16 @@ def read_path(
         b * spec.mux + way for b in bits for way in range(spec.mux)
     } | {spec.replica_bit}
     rows = {lane.leaf_plan[leaf].row for leaf in kept_leaves}
+    if spec.sample_feedback:
+        rows.add(lane.feedback_row)
     lines = {f"WL<{wl}>" for wl in kept_wls}
 
     def keep(d: Transistor) -> bool:
         if match := _ARRAY.match(d.name):
             return d.gate in lines and int(match[1]) in kept_phys_bits
-        if d.name.startswith(("MAL_ISO", "MAR_ISO")):
+        # These dummy fingers touch only an ideal rail and otherwise floating
+        # diffusion and poly. They add no load to the read path.
+        if d.name.startswith(("MAL_ISO", "MAR_ISO")) or d.gate.endswith("_EDGE_G"):
             return False
         if match := _DECODER.match(d.name):
             return int(match[1]) in kept_wls
@@ -212,24 +210,16 @@ def read_path(
 
 
 # ── Wires ─────────────────────────────────────────────────────────────────────
-def _wire(segments: Iterable[tuple[str, float]]) -> tuple[float, float]:
-    ohms = ff = 0.0
-    for layer, um in segments:
-        ohms += OHM_PER_UM[layer] * um
-        ff += WIRE_FF_PER_UM * um
-    return ohms, ff
-
-
 def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
     """Ohms and fF of each long net's patterns, by a regular expression on its name.
 
     Each is the run from the net's driver to its far end, along the layer it
     is drawn on:
 
-    - a bitline: M2 across a half, then M4 across half the lane;
+    - a bitline: M2 across a half, then its routed M4 or M6 across half the lane;
     - a wordline: M3 down the array from the decoder;
-    - a decoder line, PA or PB: M4 from the lane across a half;
-    - an address line and EVAL: M4 across half the lane to the predecoders;
+    - a decoder line, PA or PB: across its M4/M6 rails from the lane across a half;
+    - an address line and EVAL: M4/M6 across half the lane to the predecoders;
     - PRECHN and SAMPLE: M3 down the lane;
     - a row's SAMPLEB and SAMPLEL: M2 along it;
     - READY, and the CLK, A and Q pins: an M5 column.
@@ -238,18 +228,38 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
     lane_um = (spec.right_x - spec.half.width) / 1000
     array_um = spec.cells.height / 1000
     macro_um = array_um + spec.height / 1000
+    # Keep the reduced ladders' nominal run lengths. Use the routed layer
+    # of each bitline and the metal mix of each decoder net across row pairs.
+    bitlines = {}
+    for layer in ("M4", "M6"):
+        bits = [str(p.bit) for p in spec.sense_lane.plan if p.layer == layer]
+        if bits:
+            bitlines[rf"BL[LR]<({'|'.join(bits)})>"] = wire_rc(
+                (("M2", half_um), (layer, lane_um / 2))
+            )
+    rails: dict[str, Counter] = {}
+    for key, (_, x0, x1) in spec.segments.items():
+        _, line = key
+        if line == "EVAL" or line.startswith(("PA<", "PB<", "AL<", "ALN<")):
+            rails.setdefault(line, Counter())[spec.segment_layers[key]] += x1 - x0
+    decoder = {}
+    for line, lengths in rails.items():
+        span = lane_um / 2 + (half_um if line.startswith(("PA<", "PB<")) else 0)
+        decoder[re.escape(line)] = wire_rc(
+            (layer, span * length / lengths.total())
+            for layer, length in lengths.items()
+        )
     return {
-        r"BL[LR]<\d+>": _wire((("M2", half_um), ("M4", lane_um / 2))),
-        r"WL<\d+>": _wire((("M3", array_um),)),
-        r"P[AB]<\d+>": _wire((("M4", half_um + lane_um / 2),)),
-        r"ALN?<\d+>|EVAL": _wire((("M4", lane_um / 2),)),
-        r"PRECHN|SAMPLE|YSEL<\d+>": _wire((("M3", array_um),)),
-        r"S_SAMPLE[BL]_R\d+|S_PRECHN[BL]_R\d+|S_YSEL[BL]\d+_R\d+": _wire(
+        **bitlines,
+        **decoder,
+        r"WL<\d+>": wire_rc((("M3", array_um),)),
+        r"PRECHN|SAMPLE|YSEL<\d+>": wire_rc((("M3", array_um),)),
+        r"S_SAMPLE[BL]_R\d+|S_PRECHN[BL]_R\d+|S_YSEL[BL]\d+_R\d+": wire_rc(
             (("M2", lane_um / 2),)
         ),
-        r"READY": _wire((("M5", array_um),)),
-        r"CLK|A\[\d+\]": _wire((("M5", macro_um),)),
-        r"Q\[\d+\]": _wire((("M5", array_um),)),
+        r"READY": wire_rc((("M5", array_um),)),
+        r"CLK|A\[\d+\]": wire_rc((("M5", macro_um),)),
+        r"Q\[\d+\]": wire_rc((("M5", array_um),)),
     }
 
 
@@ -321,8 +331,23 @@ def _ladders(
             lines.append((f"RW{i}_{step}", near, far, f"{ohms / LADDER:.3f}"))
             lines.append((f"CW{i}_{step}", far, "VSS", f"{ff / LADDER:.4f}f"))
 
+    if spec.sample_feedback:
+        lane = spec.sense_lane
+        ohms, ff = wire_rc(spec.sample_return_segments)
+        for step in range(LADDER):
+            near = _node("SAMPLE_ACKB", step) if step else lane.feedback_net
+            far = _node("SAMPLE_ACKB", step + 1)
+            lines.append((f"RACK{step}", near, far, f"{ohms / LADDER:.3f}"))
+            lines.append((f"CACK{step}", far, "VSS", f"{ff / LADDER:.4f}f"))
+
     def moved(d: Transistor) -> Transistor:
         def at(net: str) -> str:
+            if (
+                spec.sample_feedback
+                and d.name.startswith("MC_")
+                and net == lane.feedback_net
+            ):
+                return _node("SAMPLE_ACKB", LADDER)
             if net not in wired:
                 return net
             return _node(net, round(_along(spec, d, net) * LADDER))
@@ -418,6 +443,7 @@ def render_deck(
     *,
     wires: bool = True,
     q_nodeset: float | None = None,
+    klu: bool = False,
 ) -> tuple[str, list[str]]:
     """The deck, and the nodes it writes to ``waveform.dat`` in order.
 
@@ -432,15 +458,24 @@ def render_deck(
     nets |= {net for _, a, b, _ in rc for net in (a, b)}
     names = {net: f"n{i}" for i, net in enumerate(sorted(nets))}
     # An output's load, and what its reader sees, are at the pin: the wire's end.
-    for net in [n for n in names if n.startswith("Q[") and "@" not in n]:
-        names[net] = names.get(_node(net, LADDER), names[net])
+    pins = {
+        net: names.get(_node(net, LADDER), node)
+        for net, node in names.items()
+        if net.startswith("Q[") and "@" not in net
+    }
     names.update(VSS="0", VDD="vdd")
     vdd = corner.vdd
+    options = ".options reltol=1e-3 abstol=1e-12 vntol=1e-6 method=gear rshunt=1e10"
+    if spec.sample_feedback:
+        # Resolve the remote clock's slow transitions at every Newton iteration.
+        options += " itl4=100 bypass=0"
+    if klu:
+        options += " klu"
     lines = [
         f"* NOR ROM read at the {corner.name} corner",
         ".include models.pm",
         f".temp {corner.temperature_c:g}",
-        ".options reltol=1e-3 abstol=1e-12 vntol=1e-6 method=gear rshunt=1e10",
+        options,
         f"Vsupply vdd 0 {vdd:g}",
         *(
             f".nodeset v({names[f'Q[{b}]']})={q_nodeset * vdd:g}"
@@ -458,7 +493,7 @@ def render_deck(
         )
     for b in range(spec.array.bits):
         if f"Q[{b}]" in names and stimulus.load_ff > 0:
-            lines.append(f"CQ{b} {names[f'Q[{b}]']} 0 {stimulus.load_ff:g}f")
+            lines.append(f"CQ{b} {pins[f'Q[{b}]']} 0 {stimulus.load_ff:g}f")
     lines += [f"{name} {names[a]} {names[b]} {value}" for name, a, b, value in rc]
     for d in devices:
         lines.append(
@@ -477,7 +512,7 @@ def render_deck(
             f"NLOAD{i} {terminals[0]} {terminals[1]} {terminals[2]} {rail} "
             f"{load.model} L={load.length}n NFIN={load.fins} NF=1"
         )
-    nodes = [names[w] for w in watch]
+    nodes = [pins.get(w, names[w]) for w in watch]
     vectors = [f"v({node})" for node in nodes]
     lines += [
         ".control",
@@ -526,6 +561,15 @@ class Waveforms:
         return float(t[i] + (threshold - v[i]) * (t[i + 1] - t[i]) / (v[i + 1] - v[i]))
 
 
+@cache
+def _supports_klu(simulator: str) -> bool:
+    """ngspice announces optional KLU support in its version banner."""
+    version = subprocess.run(
+        [simulator, "--version"], check=False, capture_output=True, text=True
+    )
+    return "Compiled with KLU" in version.stdout + version.stderr
+
+
 def simulate(
     spec: RomDecoderSpec,
     path: ReadPath,
@@ -552,9 +596,21 @@ def simulate(
     # The output latches hold either value before the first read, and at the
     # fast corner with keepers the solver can fail to settle on one.  A first
     # guess for Q gets it there; the first read overwrites Q either way.
-    for q_nodeset in (None, *Q_NODESETS):
+    # For a muxed flow-through read, start with the latch low so the first
+    # programmed word must actually switch Q. A nodeset is only a DC guess.
+    guesses = (0.0, 1.0) if spec.sample_feedback else (None, *Q_NODESETS)
+    klu = spec.sample_feedback and _supports_klu(simulator)
+    for q_nodeset in guesses:
         deck, _ = render_deck(
-            spec, path, stimulus, corner, osdi, watch, wires=wires, q_nodeset=q_nodeset
+            spec,
+            path,
+            stimulus,
+            corner,
+            osdi,
+            watch,
+            wires=wires,
+            q_nodeset=q_nodeset,
+            klu=klu,
         )
         (out / "read.sp").write_text(deck)
         waveform.unlink(missing_ok=True)
@@ -567,7 +623,9 @@ def simulate(
             timeout=timeout_s,
         )
         (out / "read.log").write_text(done.stdout + done.stderr)
-        if not OPERATING_POINT_FAILED.search(done.stdout + done.stderr):
+        if not OPERATING_POINT_FAILED.search(done.stdout + done.stderr) and (
+            not spec.sample_feedback or "tran simulation(s) aborted" not in done.stderr
+        ):
             break
     if done.returncode or not waveform.is_file():
         raise RuntimeError(
@@ -589,7 +647,7 @@ Q_NODESETS = (1.0, 0.0)
 
 # ── Characterizing ────────────────────────────────────────────────────────────
 #: A report's format, so that a reader can refuse one it doesn't know.
-REPORT_FORMAT = "chipforge-asap7-rom-timing/1"
+REPORT_FORMAT = "chipforge-asap7-rom-timing/2"
 #: The output loads ``CLK`` to ``Q`` is measured at, in fF.
 LOADS_FF = LIBERTY_LOADS_FF
 #: The load every other measurement runs at, in fF.
@@ -613,7 +671,8 @@ class CornerTiming:
     """One corner's measurements in ps, with no margin added.
 
     ``clk_q_*`` and ``q_*_slew`` hold one value per load in `LOADS_FF`; a slew is
-    20% to 80% of the swing.  ``max_low`` is an extrapolation from `droop`,
+    20% to 80% of the swing.  ``max_low`` is measured when a line crosses the
+    threshold during the run and otherwise extrapolated from `droop`,
     the worst bitline's fall in mV/ns while ``CLK`` is low, and is ``None`` if it
     did not fall.  ``min_period`` is the shortest cycle at 50% duty that reads,
     measured for a flow-through read, whose setup and hold are to ``CLK``
@@ -869,20 +928,26 @@ def _droop(
     A line falling slower than `HELD_MV_PER_NS` is held: no limit, ``None``.
     """
     _, word = read_words(spec)
-    nets = ("BLL<0>", "BLR<0>")
+    _, phys_bit = spec.map_site(word, 0)
+    nets = (f"BLL<{phys_bit}>", f"BLR<{phys_bit}>")
     stimulus = Stimulus((word,), low=DROOP_LOW_PS, high=1500.0)
     w = simulate(spec, path, stimulus, corner, osdi, nets, out, timeout_s=timeout_s)
     start = stimulus.fall(0)
     middle, end = start + DROOP_LOW_PS / 2, start + DROOP_LOW_PS
-    level, rate = w.vdd, 0.0
+    rate = 0.0
+    limits = []
     for net in nets:
         now = w.at(net, end)
         slope = (w.at(net, middle) - now) / (end - middle)  # V/ps
-        level = min(level, now)
         rate = max(rate, slope)
-    if rate * 1e6 < HELD_MV_PER_NS:
-        return max(rate, 0.0) * 1e6, None
-    return rate * 1e6, DROOP_LOW_PS + (level - DROOP_LIMIT * w.vdd) / rate
+        crossing = w.crossing(net, start, end, rising=False, level=DROOP_LIMIT)
+        if w.at(net, start) <= DROOP_LIMIT * w.vdd:
+            limits.append(0.0)
+        elif crossing is not None:
+            limits.append(crossing - start)
+        elif slope * 1e6 >= HELD_MV_PER_NS:
+            limits.append(DROOP_LOW_PS + max(0.0, now - DROOP_LIMIT * w.vdd) / slope)
+    return rate * 1e6, min(limits, default=None)
 
 
 def characterize(

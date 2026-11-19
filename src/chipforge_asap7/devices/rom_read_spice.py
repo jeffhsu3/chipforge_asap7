@@ -178,8 +178,8 @@ class RomReadConditions:
     #: What drives each address pin, with the predecoders: ``"ideal"`` (the
     #: edge itself) or a released buffer from `ADDRESS_BUFFERS`.
     address_driver: str = "BUFx4"
-    #: The predecode rails' capacitance: ``"switching"`` couples each M4
-    #: rail to its neighbouring tracks and simulates the previous address's
+    #: The predecode rails' capacitance: ``"switching"`` couples each M4/M6
+    #: rail to its neighbouring tracks on the same layer and simulates the previous address's
     #: lines as the opposing aggressors; ``"quiet"`` keeps those solved
     #: capacitances with every neighbour quiet; ``"off"`` grounds the
     #: assumed ``wire_ff_per_um`` instead.

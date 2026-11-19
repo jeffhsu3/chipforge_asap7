@@ -400,8 +400,8 @@ class RomDecoderSpec:
             many words wide, which must hold a NAND, a driver and a filler.
         split: address bits in the ``PA`` group, at least log2(`interleave`).
             ``None`` picks the split with the fewest rails per pair.
-        gap: nm between the array's top edge and the decoder's bottom one, a
-            fin-pitch multiple of at least `MIN_GAP`.
+        gap: minimum array-to-decoder spacing, a fin-pitch multiple of at
+            least `MIN_GAP`. `effective_gap` includes the routed latch channel.
         predecode: draw the predecoders, from address pins ``A<i>`` to the
             ``PA`` and ``PB`` rails.  They need at least ``2 * interleave``
             words; without them the rails are pins.
@@ -466,9 +466,9 @@ class RomDecoderSpec:
             the next read's arrives (`chipforge_asap7.devices.rom_control`).
             Turns on control, and with it the whole read path; the register
             and keepers have no part in it.
-        done_delay: with flow_through, the inverters that hold the sample
-            latches open once the replica has read.  Odd; 15 reads at every
-            corner up to 1024x148 (`RomControlSpec`).
+        done_delay: odd number of inverters that hold the sample latches open.
+            With column muxing the delay starts when the farthest populated
+            row receives SAMPLE.
         edge_pins: carry the interface to M5 columns reaching the macro's bottom
             edge, labelled there, as a placed block needs
             (`chipforge_asap7.devices.rom_pins`).  The bus pins become
@@ -608,8 +608,8 @@ class RomDecoderSpec:
                 self.interleave,
                 self.predecoder_placement,
             )
-        if self.latch and self.gap < self._latch_gap:
-            object.__setattr__(self, "gap", self._latch_gap)
+        if self.latch:
+            _ = self.effective_gap  # Validate the channel at construction.
         if self.half.width > WELL_TAP_REACH:  # no shorter row can be too long
             longest = max(
                 b - a
@@ -899,7 +899,7 @@ class RomDecoderSpec:
     @cached_property
     def y0(self) -> int:
         """Bottom edge of the decoder, in array coordinates."""
-        return self.cells.height + self.gap
+        return self.cells.height + self.effective_gap
 
     @cached_property
     def height(self) -> int:
@@ -1696,7 +1696,7 @@ class RomDecoderSpec:
         )
         if lowest - y < M4_PITCH:
             raise ValueError(
-                f"the {self.gap} nm gap leaves no M4 track for the lane's VDD stripe"
+                f"the {self.effective_gap} nm gap leaves no M4 track for the lane's VDD stripe"
             )
         return y
 
@@ -1749,6 +1749,7 @@ class RomDecoderSpec:
         if self.mux > 1:
             under = (
                 *under,
+                *(("SAMPLE_ACKB",) if self.sample_feedback else ()),
                 *(f"YSEL<{w}>" for w in range(self.mux)),
                 *(f"AMUX<{i}>" for i in range(self.mux_bits)),
             )
@@ -1773,11 +1774,10 @@ class RomDecoderSpec:
             cap = SEGMENT_END if net == "SAMPLE" else V4_CAP
             x0 = min(xc - SEGMENT_END, x_far - cap)
             x1 = max(xc + SEGMENT_END, x_far + cap)
-        elif net.startswith("YSEL<"):
+        elif net.startswith("YSEL<") or net == "SAMPLE_ACKB":
             lane = self._lane()
-            way = int(net[5:-1])
             xc = self.control_pin_x(net)
-            x_far = lane.ysel_x(way)
+            x_far = lane.sense_x if net == "SAMPLE_ACKB" else lane.ysel_x(int(net[5:-1]))
             x0 = min(xc, x_far) - SEGMENT_END
             x1 = max(xc, x_far) + SEGMENT_END
         elif net.startswith("AMUX<"):
@@ -1853,6 +1853,10 @@ class RomDecoderSpec:
             under_xs["SAMPLE"] = (self.control_pin_x("SAMPLE"), lane.sample_x)
             under_xs["READY"] = (self.control_pin_x("READY"),)
             max_under_t = t_ready
+            if self.sample_feedback:
+                net = "SAMPLE_ACKB"
+                max_under_t = max(max_under_t, assign(net, 0))
+                under_xs[net] = (self.control_pin_x(net), lane.sense_x)
             if self.mux > 1:
                 for way in range(self.mux):
                     net = f"YSEL<{way}>"
@@ -1953,6 +1957,11 @@ class RomDecoderSpec:
             self.latch_strap_xs["VDD"],
         ]
 
+    @cached_property
+    def effective_gap(self) -> int:
+        """Drawn gap after fitting this geometry's latch row and channel tracks."""
+        return max(self.gap, self._latch_gap) if self.latch else self.gap
+
     @property
     def _latch_gap(self) -> int:
         """The gap the latch row and its channel need, on the fin grid."""
@@ -1965,12 +1974,30 @@ class RomDecoderSpec:
         """X of the latch row's cell: its PRECHN column on the lane's."""
         return self._lane().prechn_x - self.latch_row.prechn_x
 
+    @property
+    def sample_feedback(self) -> bool:
+        return self.flow_through and self.mux > 1
+
+    @cached_property
+    def sample_return_segments(self) -> tuple[tuple[str, float], ...]:
+        """Centre-line lengths in um from the far receiver to the DONE input."""
+        lane = self.sense_lane
+        track = self.channel_track_y["SAMPLE_ACKB"]
+        top = self.latch_y + self.control_row.height - M3_EDGE_LATCH
+        return (
+            ("M2", (lane.sample_x + GATE_PITCH - lane.sense_x) / 1000),
+            ("M3", (track - lane.feedback_y) / 1000),
+            ("M4", abs(self.control_pin_x("SAMPLE_ACKB") - lane.sense_x) / 1000),
+            ("M3", (track - top) / 1000),
+        )
+
     @cached_property
     def control_row(self) -> RomControlSpec:
         rs = self.latch_row
         return RomControlSpec(
             fingers=self.control_fingers,
             edge=self.flow_through,
+            sample_feedback=self.sample_feedback,
             done_delay=self.done_delay,
             n_fins=rs.n_fins,
             p_fins=rs.p_fins,
@@ -2249,7 +2276,7 @@ class RomDecoderSpec:
         identity = (
             self.cell_fins,
             self.rows,
-            self.gap,
+            self.effective_gap,
             self.nand_fingers,
             self.driver_fingers,
             self.predecoder_nand_fingers,
@@ -2271,7 +2298,7 @@ class RomDecoderSpec:
             f"{'_s' if self.sense else ''}{'_q' if self.sample else ''}"
             f"{'r' if self.register else ''}{'k' if self.keeper else ''}"
             f"{f'_c{self.control_fingers}' if self.control else ''}"
-            f"{f'_ft{self.done_delay}' if self.flow_through else ''}"
+            f"{f'_ft{self.done_delay}' if self.flow_through else ''}{'_ack' if self.sample_feedback else ''}"
             f"{'_pins' if self.edge_pins else ''}{tag}"
         )
 
@@ -2598,7 +2625,7 @@ def build_rom_decoder(
 ) -> Any:
     """Draw the decoder in array coordinates and return the gdspy Cell.
 
-    It is drawn where it sits, `spec.gap` above `spec.array`: each wordline's
+    It is drawn where it sits, `spec.effective_gap` above `spec.array`: each wordline's
     M3 lands on `RomArraySpec.wordline_x` and runs down across the gap to the
     array's top edge, where the array's own M3 wordline begins.
     """
@@ -2988,13 +3015,28 @@ def _draw_controller(
             box(cell, "V4", x_far - h5, track - h5, x_far + h5, track + h5)
             box(cell, "M5", x_far - h5, lane.height, x_far + h5, track + V4_CAP)
     if spec.mux > 1:
-        for way in range(spec.mux):
-            net = f"YSEL<{way}>"
+        columns = [
+            (f"YSEL<{way}>", lane.ysel_x(way), lane.height) for way in range(spec.mux)
+        ]
+        if spec.sample_feedback:
+            # Tap the far row's inverted SAMPLE at its receiver. The empty M3
+            # column immediately left of the mux controls returns it to DONE.
+            x, yf = lane.sense_x, lane.feedback_y
+            box(
+                cell,
+                "M2",
+                x - PAD,
+                yf - HALF,
+                lane.sample_x + GATE_PITCH + PAD,
+                yf + HALF,
+            )
+            box(cell, "V2", x - HALF, yf - HALF, x + HALF, yf + HALF)
+            columns.append(("SAMPLE_ACKB", x, yf - PAD))
+        for net, x_far, bottom in columns:
             track = tracks[net]
             xc = spec.control_pin_x(net)
-            x_far = lane.ysel_x(way)
             box(cell, "M3", xc - HALF, top, xc + HALF, track + V3_CAP)
-            box(cell, "M3", x_far - HALF, lane.height, x_far + HALF, track + V3_CAP)
+            box(cell, "M3", x_far - HALF, bottom, x_far + HALF, track + V3_CAP)
             x0, x1 = spec._channel_span(net)
             box(cell, "M4", x0, track - _HALF_M4, x1, track + _HALF_M4)
             for xv in (xc, x_far):

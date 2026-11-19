@@ -305,6 +305,8 @@ def _controller(spec: RomDecoderSpec) -> list[Transistor]:
         f"AMUX<{i}>": f"AL<{spec.wl_address_bits + i}>"
         for i in range(spec.mux_bits)
     }
+    if spec.sample_feedback:
+        rename["SAMPLE_ACKB"] = spec.sense_lane.feedback_net
     nets = {n for d in cs.devices for n in d[1:4]}
     return _rows(
         cs.devices,
