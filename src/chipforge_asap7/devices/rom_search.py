@@ -14,8 +14,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
+from ..layout.grid import FIN_PITCH
 from ..optimization import bounded_search, pareto_front
-from .rom_decoder import RomDecoderSpec
+from .rom_decoder import (
+    _HALF_M4,
+    _HALF_M6,
+    M5_PITCH,
+    SEGMENT_END,
+    SEGMENT_GRID,
+    RomDecoderSpec,
+)
 from .rom_predecoder import Placement, network
 from .rom_sizing import RomDecoderSizing, _wire_lengths, size_rom_decoder
 
@@ -36,20 +44,26 @@ PlacementState = tuple[tuple[str, ...], ...]
 
 @dataclass(frozen=True)
 class RomMetrics:
-    """Array + decoder envelope and estimated M3/M4 predecode wire length.
+    """Full NOR-ROM macro envelope and estimated M3/M4 predecode wire length.
 
-    The envelope includes row-pair routing space and end cells. Sensing,
-    precharge and output circuitry are not part of this ROM generator yet.
+    The envelope covers the array (including its bottom PSELECT frame), center
+    sense lane, address-latch / controller gap, decoder rows, M4/M6 routing
+    overhangs, and minimum M5 pin-column width when ``edge_pins`` is enabled.
     Wire length follows the sizing model, including merged shared stubs.
     """
 
     width_nm: int
     height_nm: int
     wire_length_um: float
+    bits: int = 0
 
     @property
     def area_um2(self) -> float:
         return self.width_nm * self.height_nm / 1e6
+
+    @property
+    def density_mb_per_mm2(self) -> float:
+        return self.bits / self.area_um2 if self.area_um2 > 0 else 0.0
 
     @property
     def cost(self) -> tuple[float, float]:
@@ -57,8 +71,49 @@ class RomMetrics:
 
 
 def rom_metrics(spec: RomDecoderSpec) -> RomMetrics:
-    lo, hi = spec.rows_span
-    return RomMetrics(hi - lo, spec.y0 + spec.height, sum(_wire_lengths(spec).values()))
+    x_lo, x_hi = spec.rows_span
+    x_lo = min(x_lo, 0)
+    x_hi = max(x_hi, spec.half_xs[-1] + spec.half.width)
+    y_lo = -FIN_PITCH
+    y_hi = spec.y0 + spec.height
+
+    layers = spec.segment_layers
+    for key, (y, sx0, sx1) in spec.segments.items():
+        half_w = _HALF_M6 if layers[key] == "M6" else _HALF_M4
+        x_lo = min(x_lo, sx0)
+        x_hi = max(x_hi, sx1)
+        y_hi = max(y_hi, y + half_w)
+
+    if spec.sense:
+        lane = spec.sense_lane
+        y_hi = max(y_hi, lane.height)
+        vdd_xs = [*spec.strap_xs["VDD"], lane.strap_xs["VDD"]]
+        vx0 = min(vdd_xs) - SEGMENT_END
+        vx1 = max(vdd_xs) + SEGMENT_END
+        vx0 -= vx0 % SEGMENT_GRID
+        vx1 += -vx1 % SEGMENT_GRID
+        x_lo = min(x_lo, vx0)
+        x_hi = max(x_hi, vx1)
+
+    if spec.latch:
+        lx0, lx1 = spec.latch_ends
+        x_lo = min(x_lo, lx0)
+        x_hi = max(x_hi, lx1)
+    if spec.control:
+        x_hi = max(x_hi, spec.control_x + spec.control_row.width)
+
+    width_nm = x_hi - x_lo
+    if spec.edge_pins:
+        n_pins = (
+            len(spec.interface_points)
+            + len(spec.vss_strap_points)
+            + len(spec.vdd_strap_xs)
+        )
+        width_nm = max(width_nm, n_pins * M5_PITCH)
+
+    height_nm = y_hi - y_lo
+    bits = spec.array.words * spec.array.bits
+    return RomMetrics(width_nm, height_nm, sum(_wire_lengths(spec).values()), bits)
 
 
 @dataclass(frozen=True)
@@ -72,7 +127,11 @@ class RomCandidate:
         return {
             "cell": self.spec.cell_name,
             "parameters": asdict(self.spec),
-            "envelope": {**asdict(self.metrics), "area_um2": self.metrics.area_um2},
+            "envelope": {
+                **asdict(self.metrics),
+                "area_um2": self.metrics.area_um2,
+                "density_mb_per_mm2": self.metrics.density_mb_per_mm2,
+            },
             "packing_evaluations": self.packing_evaluations,
             "gate_delay_estimate_ps": self.sizing.gate_delay_ps
             if self.sizing
@@ -124,7 +183,7 @@ def optimize_rom_packing(
     if not spec.predecode:
         return RomPackingResult(baseline, baseline, 1)
     gates = network(
-        spec.address_bits,
+        spec.wl_address_bits,
         spec.pa_bits,
         spec.row_bits,
         spec.enable_line,
@@ -197,6 +256,8 @@ class RomRejectedShape:
     split: int | None
     strap_every: int
     reason: str
+    fins: int | None = None
+    mux: int | None = None
 
 
 @dataclass(frozen=True)
@@ -227,9 +288,9 @@ class RomShapeSearch:
     def report(self) -> dict[str, Any]:
         return {
             "format": "chipforge_asap7.rom_shape_search.v1",
-            "objective": "minimize array/decoder envelope area, then predecode wire length",
+            "objective": "minimize full macro envelope area (maximize density), then predecode wire length",
             "limits": [
-                "Precharge, sensing and output circuitry are excluded.",
+                "Envelope models drawn macro bounds without building GDS; edge_pins checks minimum pin-column width.",
                 "Gate-delay estimates exclude distributed wire resistance.",
                 "Candidates require gdscheck and extracted electrical validation.",
             ],
@@ -248,17 +309,19 @@ def search_rom_shapes(
     interleaves: Sequence[int] | None = None,
     splits: Sequence[int] | None = None,
     strap_intervals: Sequence[int] | None = None,
+    fins: Sequence[int] | None = None,
+    muxes: Sequence[int] | None = None,
     packing_evaluations: int = 64,
     seed: int = 0,
     sizing: Mapping[str, Any] | None = None,
 ) -> RomShapeSearch:
-    """Enumerate split/interleave/strap choices at fixed word count and width.
+    """Enumerate split/interleave/strap/fin/mux choices at fixed word count and width.
 
-    Defaults retain the caller's strap interval and try its interleave plus
-    8 and 16. An explicit ``spec.split`` restricts the split unless ``splits``
-    is supplied. Every candidate is packed; a budget of 1 keeps its existing
-    greedy placement. Invalid physical combinations are reported, not clipped.
-    Banking and column muxing are not implemented by the NOR-ROM generator.
+    Defaults retain the caller's strap interval, bitcell fins, and column mux,
+    and try its interleave plus 8 and 16. An explicit ``spec.split`` restricts
+    the split unless ``splits`` is supplied. Every candidate is packed; a
+    budget of 1 keeps its existing greedy placement. Invalid physical
+    combinations are reported, not clipped.
     """
     if (
         isinstance(packing_evaluations, bool)
@@ -278,12 +341,20 @@ def search_rom_shapes(
             else (spec.array.strap_every,)
         )
     )
+    fin_choices = tuple(
+        dict.fromkeys(fins if fins is not None else (spec.cells.bitcell.fins,))
+    )
+    mux_choices = tuple(
+        dict.fromkeys(muxes if muxes is not None else (spec.mux,))
+    )
     if splits is not None:
         splits = tuple(dict.fromkeys(splits))
     for name, values in (
         ("interleaves", interleaves),
         ("strap_intervals", straps),
         ("splits", splits),
+        ("fins", fin_choices),
+        ("muxes", mux_choices),
     ):
         if values is not None and (
             not values
@@ -293,45 +364,77 @@ def search_rom_shapes(
         ):
             raise ValueError(f"{name} must contain positive integers")
     candidates, rejected = [], []
-    for interleave in interleaves:
-        for strap in straps:
-            try:
-                shape = replace(
-                    spec,
-                    interleave=interleave,
-                    split=None,
-                    predecoder_placement=None,
-                    array=replace(spec.array, strap_every=strap),
-                )
-            except ValueError as exc:
-                rejected.append(RomRejectedShape(interleave, None, strap, str(exc)))
-                continue
-            choices = (
-                splits
-                if splits is not None
-                else (
-                    (spec.split,)
-                    if spec.split is not None
-                    else range(shape.row_bits, shape._max_pa_bits + 1)
-                )
-            )
-            for split in choices:
-                try:
-                    trial = replace(shape, split=split)
-                    if (interleave, split, strap) == (
-                        spec.interleave,
-                        spec.pa_bits,
-                        spec.array.strap_every,
-                    ):
-                        trial = replace(
-                            trial, predecoder_placement=spec.predecoder_placement
+    for fin in fin_choices:
+        for mux in mux_choices:
+            for interleave in interleaves:
+                for strap in straps:
+                    try:
+                        bitcell = replace(spec.array.bitcell, fins=fin)
+                        array = replace(
+                            spec.array, bitcell=bitcell, strap_every=strap
                         )
-                    result = optimize_rom_packing(
-                        trial, evaluations=packing_evaluations, seed=seed, sizing=sizing
-                    )
-                    candidates.append(result.selected)
-                except ValueError as exc:
-                    rejected.append(
-                        RomRejectedShape(interleave, split, strap, str(exc))
-                    )
-    return RomShapeSearch(tuple(candidates), tuple(rejected), seed, packing_evaluations)
+                        shape = replace(
+                            spec,
+                            interleave=interleave,
+                            split=None,
+                            predecoder_placement=None,
+                            array=array,
+                            mux=mux,
+                        )
+                    except ValueError as exc:
+                        rejected.append(
+                            RomRejectedShape(
+                                interleave,
+                                None,
+                                strap,
+                                str(exc),
+                                fins=fin,
+                                mux=mux,
+                            )
+                        )
+                        continue
+                    if splits is not None:
+                        choices: Sequence[int] = splits
+                    elif spec.split is not None:
+                        choices = (spec.split,)
+                    else:
+                        all_splits = range(shape.row_bits, shape._max_pa_bits + 1)
+                        base = min(
+                            all_splits, key=lambda a: (shape._pair_rails(a), a)
+                        )
+                        choices = [a for a in all_splits if base - 2 <= a <= base + 1]
+                    for split in choices:
+                        try:
+                            trial = replace(shape, split=split)
+                            if (interleave, split, strap, fin, mux) == (
+                                spec.interleave,
+                                spec.pa_bits,
+                                spec.array.strap_every,
+                                spec.array.bitcell.fins,
+                                spec.mux,
+                            ):
+                                trial = replace(
+                                    trial,
+                                    predecoder_placement=spec.predecoder_placement,
+                                )
+                            result = optimize_rom_packing(
+                                trial,
+                                evaluations=packing_evaluations,
+                                seed=seed,
+                                sizing=sizing,
+                            )
+                            candidates.append(result.selected)
+                        except ValueError as exc:
+                            rejected.append(
+                                RomRejectedShape(
+                                    interleave,
+                                    split,
+                                    strap,
+                                    str(exc),
+                                    fins=fin,
+                                    mux=mux,
+                                )
+                            )
+    return RomShapeSearch(
+        tuple(candidates), tuple(rejected), seed, packing_evaluations
+    )

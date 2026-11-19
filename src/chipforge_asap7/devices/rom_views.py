@@ -26,6 +26,7 @@ measurement instead, plus `MEASURED_MARGIN`; pin capacitances stay estimates.
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, fields
@@ -33,7 +34,13 @@ from typing import TYPE_CHECKING, Any
 
 from ..layout.layers import LAYERS, PIN_LAYERS
 from .rom_decoder import RomDecoderSpec
-from .rom_netlist import rom_macro_devices, rom_macro_ports
+from .rom_netlist import (
+    _controller,
+    _decoder,
+    _lane,
+    _latches,
+    rom_macro_ports,
+)
 from .sizing import LogicalEffortModel
 
 if TYPE_CHECKING:
@@ -79,19 +86,153 @@ def _need(spec: RomDecoderSpec) -> None:
 
 
 # ── LEF ───────────────────────────────────────────────────────────────────────
+_IDENTITY = ((1.0, 0.0), (0.0, 1.0))
+
+
 def _um(nm: float) -> str:
     return f"{nm / 1000:.3f}"
 
 
-def _rects(top: Any, layer: str) -> list[tuple[float, float, float, float]]:
-    spec = (LAYERS[layer]["layer"], LAYERS[layer]["datatype"])
-    rects = set()
-    for points in top.get_polygons(by_spec=spec):
-        if len(points) != 4:
-            raise ValueError(f"non-rectangular {layer} shape in the ROM macro")
+def _ref_matrix(
+    rotation: float | None, magnification: float | None, x_reflection: bool
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    mag = 1.0 if magnification is None else float(magnification)
+    sx, sy = mag, (-mag if x_reflection else mag)
+    if not rotation:
+        return ((sx, 0.0), (0.0, sy))
+    rad = math.radians(float(rotation))
+    c, s = math.cos(rad), math.sin(rad)
+    return ((c * sx, -s * sy), (s * sx, c * sy))
+
+
+def _matmul(
+    a: tuple[tuple[float, float], tuple[float, float]],
+    b: tuple[tuple[float, float], tuple[float, float]],
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    return (
+        (a[0][0] * b[0][0] + a[0][1] * b[1][0], a[0][0] * b[0][1] + a[0][1] * b[1][1]),
+        (a[1][0] * b[0][0] + a[1][1] * b[1][0], a[1][0] * b[0][1] + a[1][1] * b[1][1]),
+    )
+
+
+def _apply_bbox(
+    points: Any,
+    mat: tuple[tuple[float, float], tuple[float, float]],
+    offset: tuple[float, float],
+) -> tuple[float, float, float, float]:
+    tx, ty = offset
+    if mat == _IDENTITY:
         lo, hi = points.min(axis=0), points.max(axis=0)
-        rects.add((float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1])))
-    return sorted(rects)
+        return (
+            float(lo[0]) + tx,
+            float(lo[1]) + ty,
+            float(hi[0]) + tx,
+            float(hi[1]) + ty,
+        )
+    xs = points[:, 0]
+    ys = points[:, 1]
+    nx = mat[0][0] * xs + mat[0][1] * ys + tx
+    ny = mat[1][0] * xs + mat[1][1] * ys + ty
+    return (float(nx.min()), float(ny.min()), float(nx.max()), float(ny.max()))
+
+
+def _rects_by_layer(
+    top: Any, layers: Iterable[str]
+) -> dict[str, list[tuple[float, float, float, float]]]:
+    """Extract rectangular shapes on `layers` in one pass, skipping subtrees
+    that contain none of those layers (such as the bitcell array)."""
+    layer_list = tuple(layers)
+    target = {
+        (LAYERS[layer]["layer"], LAYERS[layer]["datatype"]): layer
+        for layer in layer_list
+    }
+    has_cache: dict[int, bool] = {}
+
+    def has_target(cell: Any) -> bool:
+        cid = id(cell)
+        if cid in has_cache:
+            return has_cache[cid]
+        found = any(
+            (layer, dt) in target
+            for ps in cell.polygons
+            for layer, dt in zip(ps.layers, ps.datatypes)
+        )
+        if not found and cell.paths:
+            found = any(
+                (layer, dt) in target
+                for path in cell.paths
+                for layer, dt in zip(path.layers, path.datatypes)
+            )
+        if not found:
+            found = any(has_target(ref.ref_cell) for ref in cell.references)
+        has_cache[cid] = found
+        return found
+
+    rects: dict[str, set[tuple[float, float, float, float]]] = {
+        layer: set() for layer in layer_list
+    }
+
+    def add_polygons(
+        by_spec: dict[tuple[int, int], list[Any]],
+        mat: tuple[tuple[float, float], tuple[float, float]],
+        offset: tuple[float, float],
+    ) -> None:
+        for spec_key, layer_name in target.items():
+            for points in by_spec.get(spec_key, ()):
+                if len(points) != 4:
+                    raise ValueError(
+                        f"non-rectangular {layer_name} shape in the ROM macro"
+                    )
+                rects[layer_name].add(_apply_bbox(points, mat, offset))
+
+    def add_own_polygons(
+        cell: Any,
+        mat: tuple[tuple[float, float], tuple[float, float]],
+        offset: tuple[float, float],
+    ) -> None:
+        for collection in (cell.polygons, cell.paths):
+            for ps in collection:
+                for points, layer, dt in zip(ps.polygons, ps.layers, ps.datatypes):
+                    layer_name = target.get((int(layer), int(dt)))
+                    if layer_name is None:
+                        continue
+                    if len(points) != 4:
+                        raise ValueError(
+                            f"non-rectangular {layer_name} shape in the ROM macro"
+                        )
+                    rects[layer_name].add(_apply_bbox(points, mat, offset))
+
+    def walk(
+        cell: Any,
+        mat: tuple[tuple[float, float], tuple[float, float]],
+        offset: tuple[float, float],
+    ) -> None:
+        if not has_target(cell):
+            return
+        if cell.polygons or cell.paths:
+            add_own_polygons(cell, mat, offset)
+        for ref in cell.references:
+            if not has_target(ref.ref_cell):
+                continue
+            if hasattr(ref, "columns"):
+                # CellArray fallback: let gdspy expand just this matching array.
+                add_polygons(ref.get_polygons(by_spec=True), mat, offset)
+                continue
+            ox, oy = float(ref.origin[0]), float(ref.origin[1])
+            tx = mat[0][0] * ox + mat[0][1] * oy + offset[0]
+            ty = mat[1][0] * ox + mat[1][1] * oy + offset[1]
+            local = _ref_matrix(
+                ref.rotation, ref.magnification, bool(ref.x_reflection)
+            )
+            child_mat = mat if local == _IDENTITY else _matmul(mat, local)
+            walk(ref.ref_cell, child_mat, (tx, ty))
+
+    walk(top, _IDENTITY, (0.0, 0.0))
+    return {layer: sorted(rects[layer]) for layer in layer_list}
+
+
+def _rects(top: Any, layer: str) -> list[tuple[float, float, float, float]]:
+    return _rects_by_layer(top, (layer,))[layer]
 
 
 def _direction(pin: str) -> tuple[str, str]:
@@ -102,9 +243,12 @@ def _direction(pin: str) -> tuple[str, str]:
     return ("OUTPUT" if pin.startswith("Q[") else "INPUT"), "SIGNAL"
 
 
-def _pin_columns(top: Any) -> dict[str, list[tuple[float, float, float, float]]]:
+def _pin_columns(
+    top: Any, m5: list[tuple[float, float, float, float]] | None = None
+) -> dict[str, list[tuple[float, float, float, float]]]:
     """Each pin's M5 columns: the shape under each of its labels."""
-    m5 = _rects(top, "M5")
+    if m5 is None:
+        m5 = _rects(top, "M5")
     layer, texttype = PIN_LAYERS["M5"]
     columns: dict[str, list] = {}
     for label in top.get_labels(depth=0):
@@ -118,16 +262,13 @@ def _pin_columns(top: Any) -> dict[str, list[tuple[float, float, float, float]]]
     return columns
 
 
-def rom_macro_lef(spec: RomDecoderSpec, top: Any, name: str | None = None) -> str:
-    """LEF 5.8 abstract of `top`, the cell ``build_rom(spec, ...)`` returned.
-
-    Coordinates move so the bounding box's lower-left corner is the LEF origin,
-    and ``FOREIGN``'s point is, per the LEF spec, that origin in the GDS cell's
-    coordinates.  Each pin is the M5 column under its label, one ``PORT`` per
-    column.  M1-M3 are blocked over the whole footprint, M4-M6 only where they
-    are drawn.  `name` overrides the macro's name.
-    """
-    _need(spec)
+def _rom_macro_lef_from_drawn(
+    spec: RomDecoderSpec,
+    top: Any,
+    drawn: dict[str, list[tuple[float, float, float, float]]],
+    columns: dict[str, list[tuple[float, float, float, float]]],
+    name: str | None = None,
+) -> str:
     name = name or top.name
     (x0, y0), (x1, y1) = top.get_bounding_box()
 
@@ -137,8 +278,6 @@ def rom_macro_lef(spec: RomDecoderSpec, top: Any, name: str | None = None) -> st
             f"{_um(r[2] - x0)} {_um(r[3] - y0)} ;"
         )
 
-    drawn = {layer: _rects(top, layer) for layer in EXACT}
-    columns = _pin_columns(top)
     pins, taken = [], set()
     for pin in rom_macro_ports(spec):
         if pin not in columns:
@@ -179,6 +318,32 @@ def rom_macro_lef(spec: RomDecoderSpec, top: Any, name: str | None = None) -> st
             "",
         ]
     )
+
+
+def rename_lef_macro(lef: str, old_name: str, new_name: str) -> str:
+    """Rename a single-macro LEF produced by `rom_macro_lef` without re-extracting."""
+    if old_name == new_name:
+        return lef
+    return (
+        lef.replace(f"\nMACRO {old_name}\n", f"\nMACRO {new_name}\n", 1)
+        .replace(f"\n  FOREIGN {old_name} ", f"\n  FOREIGN {new_name} ", 1)
+        .replace(f"\nEND {old_name}\n", f"\nEND {new_name}\n", 1)
+    )
+
+
+def rom_macro_lef(spec: RomDecoderSpec, top: Any, name: str | None = None) -> str:
+    """LEF 5.8 abstract of `top`, the cell ``build_rom(spec, ...)`` returned.
+
+    Coordinates move so the bounding box's lower-left corner is the LEF origin,
+    and ``FOREIGN``'s point is, per the LEF spec, that origin in the GDS cell's
+    coordinates.  Each pin is the M5 column under its label, one ``PORT`` per
+    column.  M1-M3 are blocked over the whole footprint, M4-M6 only where they
+    are drawn.  `name` overrides the macro's name.
+    """
+    _need(spec)
+    drawn = _rects_by_layer(top, EXACT)
+    columns = _pin_columns(top, drawn["M5"])
+    return _rom_macro_lef_from_drawn(spec, top, drawn, columns, name=name)
 
 
 # ── Verilog ───────────────────────────────────────────────────────────────────
@@ -339,11 +504,30 @@ def estimate_timing(
     c_fin, tau = model.c_fin_fF, model.tau_ps
     gates, diffusion = Counter(), Counter()
     n_side, p_side = Counter(), Counter()
-    for d in rom_macro_devices(spec, ()):
-        gates[d.gate] += d.fins
-        for net in (d.drain, d.source):
-            diffusion[net] += d.fins
-            (n_side if d.model.startswith("n") else p_side)[net] += d.fins
+    # Tally periphery devices directly and add the array's wordline gate load
+    # analytically: no path below queries array bitline/floating drains or VSS,
+    # avoiding constructing O(words * bits) bitcell Transistor objects.
+    names = spec.port_names
+    periphery = _decoder(spec)
+    if spec.sense:
+        periphery += _lane(spec)
+    if spec.latch:
+        periphery += _latches(spec)
+    if spec.control:
+        periphery += _controller(spec)
+    for d in periphery:
+        gate = names.get(d.gate, d.gate) if names else d.gate
+        drain = names.get(d.drain, d.drain) if names else d.drain
+        source = names.get(d.source, d.source) if names else d.source
+        gates[gate] += d.fins
+        side = n_side if d.model.startswith("n") else p_side
+        diffusion[drain] += d.fins
+        diffusion[source] += d.fins
+        side[drain] += d.fins
+        side[source] += d.fins
+    wl_fins = spec.cells.bits * spec.array.bitcell.fins
+    for w in range(spec.wl_words):
+        gates[f"WL<{w}>"] += wl_fins
 
     lane = spec.sense_lane
     across_um = (lane.height + spec.right_x) / 1000
@@ -391,13 +575,16 @@ def estimate_timing(
     bitline_fF = (
         half * fins * DIFFUSION_RATIO * c_fin + row_um * model.wire_cap_fF_per_um
     )
-    discharge = tau * bitline_fF / (2 * fins * c_fin)
+    mux_pass = (
+        tau * bitline_fF / (2 * (lane.n_fins or 4) * c_fin) if spec.mux > 1 else 0.0
+    )
+    discharge = tau * bitline_fF / (2 * fins * c_fin) + mux_pass
     decode = 2 * stage("DW0_N") + stage("WL<0>", spec.cells.height / 1000)
     capture = stage("READY", across_um) + stage("C_SN") + stage("SAMPLE", across_um)
     read = request + evaluate + decode + discharge + capture
     # CLK rises: SAMPLE falls, EVAL falls, PRECHN falls and the bitlines recover
-    # through both precharge devices' 4 fins.
-    recover = tau * bitline_fF / (2 * 4 * c_fin)
+    # through the bitline precharge pFETs.
+    recover = tau * bitline_fF / (2 * (lane.p_fins or 4) * c_fin)
     precharge = (
         request + stage("C_SN") + stage("SAMPLE", across_um) + evaluate + recover
     )
@@ -606,14 +793,17 @@ def rom_macro_views(
     """The macro's views by file name: ``macro.lef``, ``macro.v`` and, with
     ``register`` or ``flow_through``, ``macro_{tt,ff,ss}.lib``, from `timing`
     for a corner it has."""
+    _need(spec)
+    drawn = _rects_by_layer(top, EXACT)
+    pin_cols = _pin_columns(top, drawn["M5"])
     views = {
-        "macro.lef": rom_macro_lef(spec, top),
+        "macro.lef": _rom_macro_lef_from_drawn(spec, top, drawn, pin_cols),
         "macro.v": rom_macro_verilog(spec, programmed, top.name),
     }
     if spec.register or spec.flow_through:
         columns = {
             pin: max(r[3] - r[1] for r in rects) / 1000
-            for pin, rects in _pin_columns(top).items()
+            for pin, rects in pin_cols.items()
         }
         estimate = estimate_timing(spec, columns)
         (x0, y0), (x1, y1) = top.get_bounding_box()

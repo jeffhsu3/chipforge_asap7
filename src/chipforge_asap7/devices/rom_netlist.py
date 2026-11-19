@@ -249,10 +249,10 @@ def _driver(spec: InverterSpec, a: str, y: str, prefix: str) -> list[Transistor]
 
 
 def _decoder(spec: RomDecoderSpec) -> list[Transistor]:
-    """Each word's NAND and driver, then each placed predecoder gate's."""
+    """Each wordline's NAND and driver, then each placed predecoder gate's."""
     out: list[Transistor] = []
     slot = spec.word_slot
-    for w in range(spec.array.words):
+    for w in range(spec.wl_words):
         a, b = spec.lines(w)
         out += _nand(slot.nand, a, b, f"DW{w}_N", f"DW{w}_")
         out += _driver(slot.inverter, f"DW{w}_N", f"WL<{w}>", f"DW{w}_")
@@ -275,7 +275,13 @@ def _lane(spec: RomDecoderSpec) -> list[Transistor]:
     devices = lane.devices()
     nets = {n for d in devices for n in d[1:4]}
     series = {n for n in nets if re.fullmatch(r"X\d+|K[LR]\d+_\d+", n)}
-    local = {n for n in nets if re.fullmatch(r"(LX|LY|LQ|RX|RY)\d+|SAMPLE[BL]_R\d+", n)}
+    local = {
+        n
+        for n in nets
+        if re.fullmatch(
+            r"(LX|LY|LQ|RX|RY|SAL|SAR)\d+|(SAMPLE|PRECHN)[BL]_R\d+|YSEL[BL]\d+_R\d+", n
+        )
+    }
     return _rows(devices, lane.row_spec(1).bands, "S_", {}, local, series)
 
 
@@ -293,18 +299,31 @@ def _latches(spec: RomDecoderSpec) -> list[Transistor]:
 def _controller(spec: RomDecoderSpec) -> list[Transistor]:
     cs = spec.control_row
     ports = {"CLK", "RESETN", "READY", "PRECHN", "EVAL", "SAMPLE", "VDD", "VSS"}
+    if spec.mux > 1:
+        ports |= {f"YSEL<{w}>" for w in range(spec.mux)}
+    rename = {
+        f"AMUX<{i}>": f"AL<{spec.wl_address_bits + i}>"
+        for i in range(spec.mux_bits)
+    }
     nets = {n for d in cs.devices for n in d[1:4]}
-    return _rows(cs.devices, cs.bands, "C_", {}, nets - ports, set(cs.series_nodes))
+    return _rows(
+        cs.devices,
+        cs.bands,
+        "C_",
+        rename,
+        nets - ports - set(rename),
+        set(cs.series_nodes),
+    )
 
 
 # ── The macro ─────────────────────────────────────────────────────────────────
 def rom_macro_halves(spec: RomDecoderSpec, programmed: Iterable[tuple[int, int]]):
     """``(array, sites, bitline, first_word, tag, x)`` for each array cell
-    `build_rom` places, its sites in that cell's own word numbering; with
-    ``control`` the replica bit is programmed in every word."""
-    sites = set(programmed)
+    `build_rom` places, its sites in that cell's own physical word numbering;
+    with ``control`` the replica bit is programmed in every physical wordline."""
+    sites = {spec.map_site(w, b) for w, b in programmed}
     if spec.control:
-        sites |= {(w, spec.replica_bit) for w in range(spec.array.words)}
+        sites |= {(w, spec.replica_bit) for w in range(spec.wl_words)}
     if not spec.lane:
         return [(spec.cells, sites, "BL", 0, "", 0)]
     n = spec.half.words
@@ -352,7 +371,7 @@ def rom_macro_devices(
 def rom_macro_pins(spec: RomDecoderSpec) -> tuple[str, ...]:
     """Every net `build_rom` labels, in a fixed order: the interface and the
     internal nets it names for LVS."""
-    words, bits = range(spec.array.words), range(spec.cells.bits)
+    words, bits = range(spec.wl_words), range(spec.cells.bits)
     pins = [f"WL<{w}>" for w in words]
     if spec.lane:
         pins += [f"BLL<{b}>" for b in bits] + [f"BLR<{b}>" for b in bits]

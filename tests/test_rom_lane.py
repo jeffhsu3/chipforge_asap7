@@ -66,17 +66,48 @@ def test_plan_gives_every_bit_its_own_track_and_lift(words, bits, fins, sample):
 
 
 def test_the_top_rail_keeps_off_the_vss_bar():
-    """A 4-bit half is exactly one 513 nm sample row high: its VDD rail would
-    land on the bar, so the row does not fit."""
-    half = RomArraySpec(8, 4, RomBitcellSpec(fins=2), strap_every=4)
+    """A 6-bit 1-fin half is exactly one 513 nm sample row high: its VDD rail
+    would land on the bar, so the row does not fit."""
+    half = RomArraySpec(8, 6, RomBitcellSpec(fins=1), strap_every=6)
     assert half.height == RomLaneSpec(_half(64, 32), sample=True).row_height
     with pytest.raises(ValueError, match="no room"):
         RomLaneSpec(half, sample=True)
 
 
-def test_a_one_fin_array_is_too_dense_for_the_tracks():
-    with pytest.raises(ValueError, match="denser than the lane's tracks"):
-        RomLaneSpec(_half(64, 40, fins=1)).plan  # noqa: B018
+@pytest.mark.parametrize("sample", [False, True], ids=["leaves", "sampled"])
+def test_one_fin_array_routes_cleanly_with_m4_and_m6(sample, asap7_drc, tmp_path, require_klayout):
+    """A 1-fin array (54 nm pitch) spills bitlines onto M6 and passes DRC + LVS."""
+    half = _half(64, 40, fins=1)
+    lane = RomLaneSpec(half, sample=sample)
+    assert lane.m6_lifts > 0
+    assert any(p.layer == "M6" for p in lane.plan)
+    assert len({p.track for p in lane.plan}) == 40
+    # DRC beside programmed half arrays
+    library = _library()
+    rng = random.Random(101)
+    sites = {(w, b) for w in range(64) for b in range(40) if rng.random() < 0.5}
+    top = library.new_cell(f"lane_f1_s{int(sample)}")
+    for side, (x, lbl, edge) in enumerate(((0, "BLL", "right"), (lane.x_right, "BLR", "left"))):
+        arr = build_rom_array(
+            half,
+            [(w - side * half.words, b) for w, b in sites if (w >= half.words) == side],
+            name=f"half_f1_{int(sample)}_{side}",
+            lib=library,
+            bitline=lbl,
+            bitline_side=edge,  # type: ignore[arg-type]
+            first_word=side * half.words,
+        )
+        top.add(gdspy.CellReference(arr, (x, 0)))
+    top.add(gdspy.CellReference(build_rom_lane(lane, lib=library)))
+    assert asap7_drc(library, top, tag=top.name) == []
+    # LVS on the lane itself
+    l_lib = _library()
+    cell = build_rom_lane(lane, lib=l_lib)
+    gds = tmp_path / f"lane_f1_{int(sample)}.gds"
+    l_lib.write_gds(str(gds))
+    ref = tmp_path / f"lane_f1_{int(sample)}.spice"
+    ref.write_text(lane.lvs_reference())
+    assert run_lvs(gds, ref, tmp_path / f"lvs_f1_{int(sample)}", cell_name=cell.name).matched
 
 
 @pytest.mark.parametrize(
@@ -313,12 +344,40 @@ def test_a_lane_with_q_labels_reserves_nothing():
 
 
 @pytest.mark.parametrize(
-    "bits, every", [(2, 1), (3, 2), (8, 8), (9, 8), (15, 8), (6, 16), (148, 16)]
+    "bits, every", [(2, 1), (3, 2), (6, 16), (8, 16), (9, 16), (15, 16), (148, 16)]
 )
 def test_only_an_array_too_short_for_its_tracks_adds_straps(bits, every):
     spec = _macro(bits)
     assert spec.cells.strap_every == every
     assert spec.array.strap_every == 16
+
+
+@pytest.mark.parametrize("strap_every", [16, 32, 64])
+def test_one_fin_macro_keeps_requested_strap_interval(strap_every):
+    """M4+M6 lane routing lets 1-fin macros keep strap_every=16/32/64 without collapsing to 4."""
+    spec = RomDecoderSpec(
+        array=RomArraySpec(256, 148, RomBitcellSpec(fins=1), strap_every=strap_every),
+        flow_through=True,
+        edge_pins=True,
+    )
+    assert spec.cells.strap_every == strap_every
+    assert spec.sense_lane.m6_lifts > 0
+
+
+@pytest.mark.parametrize(("bits", "fins", "strap"), [(200, 2, 16), (200, 1, 64), (280, 2, 16), (280, 1, 64)])
+def test_wide_flow_through_macros_escape_all_pins(bits, fins, strap):
+    """M6 pin-escape fallback lifts the flow-through pin ceiling past 200-280 bits."""
+    spec = RomDecoderSpec(
+        array=RomArraySpec(256, bits, RomBitcellSpec(fins=fins), strap_every=strap),
+        flow_through=True,
+        edge_pins=True,
+    )
+    library = _library()
+    top = build_rom(spec, [(0, 0), (255, bits - 1)], lib=library)
+    labels = {label.text for label in top.get_labels(depth=0)}
+    assert {f"Q[{b}]" for b in range(bits)} <= labels
+    assert {f"A[{i}]" for i in range(8)} <= labels
+    assert {"CLK", "RESETN", "VDD", "VSS"} <= labels
 
 
 def test_a_tighter_strap_interval_is_kept():
@@ -344,9 +403,84 @@ def test_widths_once_refused_get_their_pins(bits, register):
 
 
 def test_a_pin_shut_out_of_the_first_routing_pass_goes_first(monkeypatch):
-    """One pass is what refused this width; the retry is what builds it."""
+    """One pure-M4 pass refuses a saturated 200-bit latched macro; retrying with M6 builds it."""
     monkeypatch.setattr("chipforge_asap7.devices.rom_pins.MAX_ROUTING_PASSES", 1)
     library = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
     gdspy.current_library = library
     with pytest.raises(ValueError, match="in 1 passes"):
-        build_rom(_macro(174), lib=library)
+        build_rom(_macro(200, register=False), lib=library)
+
+
+@pytest.mark.parametrize(
+    ("words", "logical_bits", "fins", "mux", "sample", "replica"),
+    [
+        (32, 16, 2, 2, False, False),
+        (32, 16, 2, 2, True, True),
+        (32, 16, 2, 2, "register", True),
+        (32, 16, 2, 4, "register", True),
+        (32, 16, 1, 2, "register", True),
+        (32, 16, 1, 4, "register", True),
+    ],
+    ids=[
+        "f2_m2_leaves",
+        "f2_m2_sampled_rep",
+        "f2_m2_reg_rep",
+        "f2_m4_reg_rep",
+        "f1_m2_reg_rep",
+        "f1_m4_reg_rep",
+    ],
+)
+def test_mux_lane_drc_and_lvs(
+    words, logical_bits, fins, mux, sample, replica, asap7_drc, tmp_path, require_klayout
+):
+    """Muxed sense lanes (f1/f2, M=2/4, with replica) pass DRC beside halves and KLayout LVS."""
+    phys_bits = logical_bits * mux + (1 if replica else 0)
+    half = _half(words, phys_bits, fins=fins)
+    lane = RomLaneSpec(
+        half,
+        sample=bool(sample),
+        register=sample == "register",
+        replica=replica,
+        mux=mux,
+    )
+    assert lane.logical_data_bits == logical_bits
+    assert len(lane.plan) == phys_bits
+    assert len(lane.leaf_plan) == logical_bits + (1 if replica else 0)
+    for w in range(mux):
+        assert f"YSEL<{w}>" in lane.pins
+
+    # DRC beside programmed half arrays
+    library = _library()
+    rng = random.Random(words * phys_bits + mux)
+    sites = {
+        (w, b) for w in range(words) for b in range(phys_bits) if rng.random() < 0.5
+    }
+    n = half.words
+    top = library.new_cell(f"lane_mux{mux}_f{fins}")
+    for side, (x, lbl, edge) in enumerate(
+        ((0, "BLL", "right"), (lane.x_right, "BLR", "left"))
+    ):
+        arr = build_rom_array(
+            half,
+            [(w - side * n, b) for w, b in sites if (w >= n) == side],
+            name=f"half_m{mux}_{side}",
+            lib=library,
+            bitline=lbl,
+            bitline_side=edge,  # type: ignore[arg-type]
+            first_word=side * n,
+        )
+        top.add(gdspy.CellReference(arr, (x, 0)))
+    top.add(gdspy.CellReference(build_rom_lane(lane, lib=library)))
+    assert asap7_drc(library, top, tag=top.name) == []
+
+    # LVS on the lane itself
+    l_lib = _library()
+    cell = build_rom_lane(lane, lib=l_lib)
+    gds = tmp_path / "lane.gds"
+    l_lib.write_gds(str(gds))
+    ref = tmp_path / "lane.spice"
+    ref.write_text(lane.lvs_reference())
+    result = run_lvs(gds, ref, tmp_path / "lvs", cell_name=cell.name)
+    assert result.matched
+    fins_total = sum(d[5] for d in lane.devices())
+    assert result.extracted_netlist.read_text().count("M$") == fins_total

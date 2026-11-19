@@ -13,6 +13,7 @@ data bit sites: a V1 anywhere else, the replica row's included, is frozen.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from collections.abc import Iterable
 from dataclasses import asdict
@@ -21,7 +22,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from ..layout.layers import LAYERS
+from ..layout.layers import LAYERS, require_gdspy
 from .cli import write_gds
 from .rom_decoder import RomDecoderSpec, build_rom
 
@@ -114,74 +115,267 @@ def rom_image_name(spec: RomDecoderSpec, programmed: Iterable[tuple[int, int]]) 
     return f"{spec.macro_name}_p{programming_digest(programmed)}"
 
 
+_CDL_TRANSISTORS = re.compile(r"^[*].*?:\s*(\d+)\s+transistors\b")
+
+
+def _site_axes(spec: RomDecoderSpec) -> tuple[frozenset[float], frozenset[float]]:
+    """Macro-coordinate X and Y axes of every data bit's programming V1 centre.
+
+    `half.site(word, bit)` separates cleanly into X(word) and Y(bit), so the
+    Cartesian product of these two sets is identical to `programming_sites(spec)`
+    in O(words + bits) time.
+    """
+    half = spec.half
+    xs = frozenset(
+        round(x + half.site(word, 0)[0], 1)
+        for x in spec.half_xs
+        for word in range(half.words)
+    )
+    ys = frozenset(round(half.site(0, bit)[1], 1) for bit in range(spec.phys_data_bits))
+    return xs, ys
+
+
 def programming_sites(spec: RomDecoderSpec) -> set[tuple[float, float]]:
     """The centre of every data bit's V1 in macro coordinates, programmed or not.
 
     Not the replica row's: those are programmed in every image.
     """
-    half = spec.half
-    return {
-        (round(x + half.site(word, bit)[0], 1), round(half.site(word, bit)[1], 1))
-        for x in spec.half_xs
-        for word in range(half.words)
-        for bit in range(spec.array.bits)
-    }
+    xs, ys = _site_axes(spec)
+    return {(x, y) for x in xs for y in ys}
+
+
+def _is_data_v1(
+    polygon: Any,
+    ox: float,
+    oy: float,
+    site_xs: frozenset[float],
+    site_ys: frozenset[float],
+) -> bool:
+    x, y = (polygon.min(axis=0) + polygon.max(axis=0)) / 2
+    return round(float(x) + ox, 1) in site_xs and round(float(y) + oy, 1) in site_ys
+
+
+def _own_polygons_by_spec(cell: Any) -> dict[tuple[int, int], list[Any]]:
+    """Group `cell`'s own polygons (and any path polygons) by ``(layer, datatype)``."""
+    by_spec: dict[tuple[int, int], list[Any]] = {}
+    for ps in cell.polygons:
+        for poly, layer, dt in zip(ps.polygons, ps.layers, ps.datatypes):
+            by_spec.setdefault((int(layer), int(dt)), []).append(poly)
+    for path in cell.paths:
+        for poly, layer, dt in zip(path.polygons, path.layers, path.datatypes):
+            by_spec.setdefault((int(layer), int(dt)), []).append(poly)
+    return by_spec
 
 
 def frozen_geometry_sha256(spec: RomDecoderSpec, top: Any) -> str:
-    """Hash of `top`'s flattened shapes and labels, leaving out programming.
+    """Hierarchical hash of `top`'s shapes and labels, leaving out programming.
 
-    A V1 centred on a data bit's site is programming, and any other is frozen.
-    Polygons and labels are sorted, since an image's digest must not depend on
-    the order its hierarchy happens to flatten in.
+    A V1 centred on a data bit's site (on `top` or its image-named array half
+    cells) is programming, and any other shape or label anywhere in the
+    hierarchy is frozen.  Cell names are not hashed, and every cell's own
+    polygons, labels and child references are canonically sorted and memoized
+    so two images of one shape hash identically without flattening bitcell
+    arrays.
     """
     via = LAYERS["V1"]["layer"], LAYERS["V1"]["datatype"]
-    sites = programming_sites(spec)
-    digest = sha256()
-    for layer, polygons in sorted(top.get_polygons(by_spec=True).items()):
-        digest.update(repr(layer).encode())
-        # Adding 0.0 turns any -0.0 into 0.0, which differs byte for byte.
-        rounded = [p.round(1) + 0.0 for p in polygons]
-        if layer == via:
-            rounded = [p for p in rounded if _centre(p) not in sites]
-        for blob in sorted(p.tobytes() for p in rounded):
-            digest.update(blob)
-    labels = (
-        (label.text, label.layer, label.texttype, tuple(label.position.round(1) + 0.0))
-        for label in top.get_labels()
-    )
-    digest.update(repr(sorted(labels)).encode())
-    return digest.hexdigest()
+    site_xs, site_ys = _site_axes(spec)
+    half_names = {f"{top.name}_left", f"{top.name}_right"}
+    memo: dict[int, bytes] = {}
+
+    def hash_cell(cell: Any, filter_offset: tuple[float, float] | None) -> bytes:
+        if filter_offset is None:
+            cached = memo.get(id(cell))
+            if cached is not None:
+                return cached
+
+        digest = sha256(b"rom_frozen_hier_v1\0")
+        own_polys = _own_polygons_by_spec(cell)
+        for layer, polygons in sorted(own_polys.items()):
+            # Adding 0.0 turns any -0.0 into 0.0, which differs byte for byte.
+            if filter_offset is not None and layer == via:
+                ox, oy = filter_offset
+                kept = [
+                    p.round(1) + 0.0
+                    for p in polygons
+                    if not _is_data_v1(p, ox, oy, site_xs, site_ys)
+                ]
+                if not kept:
+                    continue
+            else:
+                kept = [p.round(1) + 0.0 for p in polygons]
+            digest.update(b"P")
+            digest.update(repr((layer, len(kept))).encode())
+            for blob in sorted(p.tobytes() for p in kept):
+                digest.update(blob)
+
+        labels = sorted(
+            (
+                label.text,
+                label.layer,
+                label.texttype,
+                (
+                    round(float(label.position[0]), 1) + 0.0,
+                    round(float(label.position[1]), 1) + 0.0,
+                ),
+            )
+            for label in cell.labels
+        )
+        digest.update(b"L")
+        digest.update(repr(labels).encode())
+
+        refs: list[tuple[Any, ...]] = []
+        for ref in cell.references:
+            ox = round(float(ref.origin[0]), 1) + 0.0
+            oy = round(float(ref.origin[1]), 1) + 0.0
+            rot = round(float(ref.rotation or 0.0), 3) + 0.0
+            mag = round(float(1.0 if ref.magnification is None else ref.magnification), 6) + 0.0
+            xref = bool(ref.x_reflection)
+            is_array = hasattr(ref, "columns")
+            arr_info = (
+                (
+                    int(ref.columns),
+                    int(ref.rows),
+                    round(float(ref.spacing[0]), 1) + 0.0,
+                    round(float(ref.spacing[1]), 1) + 0.0,
+                )
+                if is_array
+                else None
+            )
+            child_filter: tuple[float, float] | None = None
+            if (
+                cell is top
+                and not is_array
+                and rot == 0.0
+                and mag == 1.0
+                and not xref
+                and (ref.ref_cell.name in half_names or not spec.lane)
+            ):
+                child_filter = (float(ref.origin[0]), float(ref.origin[1]))
+            child_hash = hash_cell(ref.ref_cell, child_filter)
+            refs.append((child_hash, ox, oy, rot, mag, xref, arr_info))
+        refs.sort()
+        digest.update(b"R")
+        for entry in refs:
+            digest.update(entry[0])
+            digest.update(repr(entry[1:]).encode())
+
+        out_digest = digest.digest()
+        if filter_offset is None:
+            memo[id(cell)] = out_digest
+        return out_digest
+
+    return hash_cell(top, (0.0, 0.0)).hex()
 
 
-def _centre(polygon: Any) -> tuple[float, float]:
-    x, y = (polygon.min(axis=0) + polygon.max(axis=0)) / 2
-    return round(float(x), 1), round(float(y), 1)
+def _strip_data_v1s(
+    cell: Any,
+    ox: float,
+    oy: float,
+    site_xs: frozenset[float],
+    site_ys: frozenset[float],
+) -> None:
+    """Remove programmed data-bit V1 polygons from `cell` in place."""
+    via = LAYERS["V1"]["layer"], LAYERS["V1"]["datatype"]
+    gdspy = require_gdspy()
+    kept = []
+    for ps in cell.polygons:
+        if len(ps.polygons) == 1:
+            if (ps.layers[0], ps.datatypes[0]) == via and _is_data_v1(
+                ps.polygons[0], ox, oy, site_xs, site_ys
+            ):
+                continue
+            kept.append(ps)
+            continue
+        sub = [
+            (poly, layer, dt)
+            for poly, layer, dt in zip(ps.polygons, ps.layers, ps.datatypes)
+            if not (
+                (layer, dt) == via and _is_data_v1(poly, ox, oy, site_xs, site_ys)
+            )
+        ]
+        if len(sub) == len(ps.polygons):
+            kept.append(ps)
+        else:
+            for poly, layer, dt in sub:
+                kept.append(gdspy.Polygon(poly, layer=layer, datatype=dt))
+    cell.polygons = kept
 
 
-def _write_abstract(spec: RomDecoderSpec, top: Any, out: Path) -> dict[str, Any]:
+def _write_abstract_gds_from_lib(
+    spec: RomDecoderSpec, top: Any, lib: Any, name: str, path: Path
+) -> None:
+    """Derive the unprogrammed abstract GDS directly from the built image `lib`.
+
+    Strips only data-site V1 polygons from the array half cells and renames the
+    image-named cells to `name` while preserving `lib.cells` order, avoiding a
+    full second `build_rom` pass.
+    """
+    site_xs, site_ys = _site_axes(spec)
+    old_name = top.name
+    rename: dict[str, str] = {old_name: name}
+    if spec.lane:
+        for side, ox in zip(("left", "right"), spec.half_xs):
+            old_half = f"{old_name}_{side}"
+            half_cell = lib.cells[old_half]
+            _strip_data_v1s(half_cell, float(ox), 0.0, site_xs, site_ys)
+            rename[old_half] = f"{name}_{side}"
+    else:
+        for ref in top.references:
+            if not hasattr(ref, "columns"):
+                _strip_data_v1s(
+                    ref.ref_cell,
+                    float(ref.origin[0]),
+                    float(ref.origin[1]),
+                    site_xs,
+                    site_ys,
+                )
+    for old, new in rename.items():
+        lib.cells[old].name = new
+    lib.cells = {rename.get(key, key): cell for key, cell in lib.cells.items()}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lib.write_gds(str(path), timestamp=_TIMESTAMP)
+
+
+def _write_abstract(
+    spec: RomDecoderSpec,
+    top: Any,
+    out: Path,
+    *,
+    lib: Any = None,
+    macro_lef: str | None = None,
+    write_files: bool = True,
+) -> dict[str, Any]:
     """Write the stable-named LEF and GDS, and return the manifest's record.
 
     The fingerprints come from the image `top`, so that two images whose
     geometry parted ways disagree.  The GDS is the macro with no bits set: it
     depends on nothing but the shape, and a unit's image must replace it.
     """
-    from .rom_views import rom_macro_lef
+    from .rom_views import rename_lef_macro, rom_macro_lef
 
     name = spec.macro_name
-    lef = rom_macro_lef(spec, top, name=name)
-    (out / "abstract.lef").write_text(lef)
-    write_gds(
-        lambda lib: build_rom(spec, (), name=name, lib=lib),
-        out / "abstract.gds",
-        timestamp=_TIMESTAMP,
+    frozen = frozen_geometry_sha256(spec, top)
+    lef = (
+        rename_lef_macro(macro_lef, top.name, name)
+        if macro_lef is not None
+        else rom_macro_lef(spec, top, name=name)
     )
+    if write_files:
+        (out / "abstract.lef").write_text(lef)
+        if lib is not None:
+            _write_abstract_gds_from_lib(spec, top, lib, name, out / "abstract.gds")
+        else:
+            write_gds(
+                lambda gds_lib: build_rom(spec, (), name=name, lib=gds_lib),
+                out / "abstract.gds",
+                timestamp=_TIMESTAMP,
+            )
     return {
         "cell": name,
         "lef": "abstract.lef",
         "gds": "abstract.gds",
         "lef_sha256": sha256(lef.encode()).hexdigest(),
-        "frozen_geometry_sha256": frozen_geometry_sha256(spec, top),
+        "frozen_geometry_sha256": frozen,
         "programming_layers": {
             layer: [LAYERS[layer]["layer"], LAYERS[layer]["datatype"]]
             for layer in PROGRAMMING_LAYERS
@@ -268,6 +462,7 @@ def write_rom_package(
     drc: bool = False,
     lvs: bool = False,
     timing: Path | None = None,
+    write_abstract: bool = True,
 ) -> bool:
     """Write the macro's package to `out`; True if a check it ran failed.
 
@@ -276,7 +471,10 @@ def write_rom_package(
     ``manifest.json``.  The manifest
     is written before each check runs and after it, so a check that dies leaves
     ``not_run`` behind rather than an older run's result.  `timing` is a report
-    from `chipforge_asap7.devices.rom_timing`, of this shape.
+    from `chipforge_asap7.devices.rom_timing`, of this shape.  Set
+    ``write_abstract=False`` when batch-programming additional images against an
+    already-written abstract (the manifest still records the abstract metadata
+    and fingerprints).
     """
     from .rom_netlist import rom_macro_cdl, rom_macro_devices, rom_macro_ports
     from .rom_timing import load_report
@@ -290,19 +488,32 @@ def write_rom_package(
     manifest.unlink(missing_ok=True)
 
     name = rom_image_name(spec, sites)
+    built_lib: dict[str, Any] = {}
+
+    def _build_image(lib: Any) -> Any:
+        built_lib["lib"] = lib
+        return build_rom(spec, sites, name=name, lib=lib)
+
     top, gds = write_gds(
-        lambda lib: build_rom(spec, sites, name=name, lib=lib),
+        _build_image,
         out / "macro.gds",
         timestamp=_TIMESTAMP,
     )
-    (out / "macro.cdl").write_text(rom_macro_cdl(spec, sites, name=name))
+    cdl = rom_macro_cdl(spec, sites, name=name)
+    (out / "macro.cdl").write_text(cdl)
+    header_match = _CDL_TRANSISTORS.match(cdl.partition("\n")[0])
+    transistors = (
+        int(header_match.group(1))
+        if header_match is not None
+        else len(rom_macro_devices(spec, sites))
+    )
     views = rom_macro_views(spec, sites, top, measured)
     for filename, text in views.items():
         (out / filename).write_text(text)
     (x0, y0), (x1, y1) = top.get_bounding_box()
     record: dict[str, Any] = {
         "cell": name,
-        "transistors": len(rom_macro_devices(spec, sites)),
+        "transistors": transistors,
         "gds": gds.name,
         "cdl": "macro.cdl",
         "lef": "macro.lef",
@@ -324,6 +535,14 @@ def write_rom_package(
         _FLOW_THROUGH_INTERFACE
         if spec.flow_through
         else _INTERFACE.format(output=output)
+    )
+    abstract = _write_abstract(
+        spec,
+        top,
+        out,
+        lib=built_lib.get("lib"),
+        macro_lef=views.get("macro.lef"),
+        write_files=write_abstract,
     )
     report = {
         "spec": asdict(spec),
@@ -357,7 +576,7 @@ def write_rom_package(
             },
         },
         "artifacts": {"macro": record},
-        "abstract": _write_abstract(spec, top, out),
+        "abstract": abstract,
     }
 
     def save() -> None:

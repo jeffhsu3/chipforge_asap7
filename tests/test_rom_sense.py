@@ -36,6 +36,12 @@ SPECS = [
     RomSenseRowSpec(leaves=3, sample=True, register=True),
     RomSenseRowSpec(leaves=3, sample=True, keeper=True),
     RomSenseRowSpec(leaves=3, sample=True, register=True, keeper=True),
+    RomSenseRowSpec(leaves=2, mux=2),
+    RomSenseRowSpec(leaves=2, mux=4),
+    RomSenseRowSpec(leaves=2, sample=True, mux=2),
+    RomSenseRowSpec(leaves=2, sample=True, mux=4),
+    RomSenseRowSpec(leaves=2, sample=True, register=True, mux=2),
+    RomSenseRowSpec(leaves=2, sample=True, register=True, mux=4),
 ]
 
 
@@ -78,17 +84,19 @@ def test_terminated_row_is_clean(spec, asap7_drc):
 
 @pytest.mark.parametrize(
     "sample",
-    [False, True, "register", "keeper"],
-    ids=["leaves", "sampled", "registered", "kept"],
+    [False, True, "register", "keeper", "mux2", "mux4"],
+    ids=["leaves", "sampled", "registered", "kept", "mux2", "mux4"],
 )
 def test_mirrored_rows_stack_cleanly(asap7_drc, sample):
     """Rows flipped about their shared rail, as the lane stacks them."""
     library = _library()
+    mux = 2 if sample == "mux2" else 4 if sample == "mux4" else 1
     spec = RomSenseRowSpec(
-        leaves=3,
+        leaves=2 if mux > 1 else 3,
         sample=bool(sample),
-        register=sample in ("register", "keeper"),
+        register=sample in ("register", "keeper", "mux2", "mux4"),
         keeper=sample == "keeper",
+        mux=mux,
     )
     row = build_rom_sense_row(spec, lib=library)
     top = library.new_cell("rom_sense_stacked")
@@ -212,3 +220,29 @@ def test_a_keeper_widens_each_slice_and_the_lead(register):
     # The left keeper's supply is the column before its slice.
     for k in range(3):
         assert kept.leaf_x(k, -KEEPER_STACK) == kept.slice_x(k, -1)
+
+
+def test_mux_validation():
+    with pytest.raises(ValueError, match="mux must be one of"):
+        RomSenseRowSpec(mux=3)
+    with pytest.raises(TypeError, match="mux must be an integer"):
+        RomSenseRowSpec(mux=True)
+    with pytest.raises(ValueError, match="keeper is not supported"):
+        RomSenseRowSpec(sample=True, keeper=True, mux=2)
+
+
+def test_swapped_mux_ysel_fails(tmp_path: Path, require_klayout):
+    """A reference with YSEL<0> and YSEL<1> swapped on one pass FET must fail LVS."""
+    spec = RomSenseRowSpec(leaves=2, sample=True, mux=2)
+    library = _library()
+    build_rom_sense_row(spec, lib=library)
+    gds = tmp_path / "row.gds"
+    library.write_gds(str(gds))
+    reference = tmp_path / "reference.spice"
+    text = spec.lvs_reference()
+    wrong = text.replace("MNML00_f0 SAL0 YSELL0", "MNML00_f0 SAL0 YSELL1")
+    assert wrong != text
+    reference.write_text(wrong)
+    assert not run_lvs(
+        gds, reference, tmp_path / "lvs", cell_name=spec.cell_name, tie_bodies=True
+    ).matched

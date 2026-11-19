@@ -166,22 +166,27 @@ def read_path(
 ) -> ReadPath:
     """Reduce the macro to reads of `words`, watching data `bits`.
 
-    The replica's leaf and the bits' rows always stay.
+    The replica's leaf, every mux way of each watched data bit (so unselected
+    discharging bitlines stay live), and the bits' rows always stay.
     """
     lane = spec.sense_lane
-    kept_bits = {*bits, spec.replica_bit}
-    rows = {lane.plan[b].row for b in kept_bits}
-    lines = {f"WL<{w}>" for w in words}
+    kept_wls = {w & (spec.wl_words - 1) for w in words}
+    kept_leaves = {*bits, lane.replica_leaf}
+    kept_phys_bits = {
+        b * spec.mux + way for b in bits for way in range(spec.mux)
+    } | {spec.replica_bit}
+    rows = {lane.leaf_plan[leaf].row for leaf in kept_leaves}
+    lines = {f"WL<{wl}>" for wl in kept_wls}
 
     def keep(d: Transistor) -> bool:
         if match := _ARRAY.match(d.name):
-            return d.gate in lines and int(match[1]) in kept_bits
+            return d.gate in lines and int(match[1]) in kept_phys_bits
         if d.name.startswith(("MAL_ISO", "MAR_ISO")):
             return False
         if match := _DECODER.match(d.name):
-            return int(match[1]) in words
+            return int(match[1]) in kept_wls
         if match := _LEAF.match(d.name):
-            return int(match[1]) in kept_bits
+            return int(match[1]) in kept_leaves
         if match := _ROW.match(d.name):
             return int(match[1]) in rows
         return True
@@ -238,8 +243,10 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
         r"WL<\d+>": _wire((("M3", array_um),)),
         r"P[AB]<\d+>": _wire((("M4", half_um + lane_um / 2),)),
         r"ALN?<\d+>|EVAL": _wire((("M4", lane_um / 2),)),
-        r"PRECHN|SAMPLE": _wire((("M3", array_um),)),
-        r"S_SAMPLE[BL]_R\d+": _wire((("M2", lane_um / 2),)),
+        r"PRECHN|SAMPLE|YSEL<\d+>": _wire((("M3", array_um),)),
+        r"S_SAMPLE[BL]_R\d+|S_PRECHN[BL]_R\d+|S_YSEL[BL]\d+_R\d+": _wire(
+            (("M2", lane_um / 2),)
+        ),
         r"READY": _wire((("M5", array_um),)),
         r"CLK|A\[\d+\]": _wire((("M5", macro_um),)),
         r"Q\[\d+\]": _wire((("M5", array_um),)),
@@ -266,9 +273,11 @@ def _along(spec: RomDecoderSpec, d: Transistor, net: str) -> float:
             return 0.0
         side = word - half if word >= half else half - 1 - word
         return (side + 1) / half
-    if net in ("PRECHN", "SAMPLE"):
+    if net in ("PRECHN", "SAMPLE") or net.startswith("YSEL<"):
         return _lane_row(spec, d)
-    if net.startswith(("S_SAMPLEB", "S_SAMPLEL")):
+    if net.startswith(
+        ("S_SAMPLEB", "S_SAMPLEL", "S_PRECHNB", "S_PRECHNL", "S_YSELB", "S_YSELL")
+    ):
         return 1.0 if _LEAF.match(d.name) else 0.0
     if net == "CLK" or net.startswith(("A[", "READY")):
         return 1.0
@@ -281,7 +290,7 @@ def _lane_row(spec: RomDecoderSpec, d: Transistor) -> float:
     """Leaves and clock inverters by their row, down from the controller."""
     lane = spec.sense_lane
     if match := _LEAF.match(d.name):
-        row = lane.plan[int(match[1])].row
+        row = lane.leaf_plan[int(match[1])].row
     elif match := _ROW.match(d.name):
         row = int(match[1])
     else:

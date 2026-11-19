@@ -56,7 +56,7 @@ def test_depth_changes_predecoder_fanout_independently_of_wordline_drive():
     for name in ("driver", "post_nand"):
         assert shallow.stages[name].drive == deep.stages[name].drive
     assert deep.stages["pre_driver"].drive > shallow.stages["pre_driver"].drive
-    assert deep.fanout["PB<0>"] == 32
+    assert deep.fanout["PB<0>"] == 16
     assert shallow.fanout["PB<0>"] == 8
 
 

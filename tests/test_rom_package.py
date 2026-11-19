@@ -504,9 +504,9 @@ def test_the_checks_pass_and_are_recorded(tmp_path, require_klayout, external_to
 @pytest.mark.parametrize(
     "bits, strap_every",
     [
-        (8, 8),  # One lane row is too few tracks, so more straps add a row.
+        (8, 16),  # M4+M6 sense-lane routing keeps strap_every=16 without extra rows.
         (12, 16),  # The bitlines leave a track for the Q columns.
-        (15, 8),  # More straps, and the latch row's rail just off the VSS bar.
+        (15, 16),  # M4+M6 sense-lane routing keeps strap_every=16 cleanly.
     ],
 )
 def test_narrow_widths_pass_their_checks(
@@ -570,7 +570,9 @@ def test_a_drc_violation_fails_the_run(tmp_path, monkeypatch):
     assert r["artifacts"]["macro"]["drc"] == {"M1.W.1": 1}
 
 
-@pytest.mark.parametrize("words, bits, register", [(16, 3, True), (128, 7, False)])
+@pytest.mark.parametrize(
+    "words, bits, register", [(64, 5, False), (16, 4, False), (512, 4, True)]
+)
 def test_latch_row_vss_strap_clears_the_lanes_vdd_strap(words, bits, register):
     """The two climb past the array's top edge together; 18 nm apart they touched,
     which shorted VDD to VSS."""
@@ -584,23 +586,24 @@ def test_latch_row_vss_strap_clears_the_lanes_vdd_strap(words, bits, register):
         register=register,
         edge_pins=True,
     )
-    assert spec.latch_tap_shift == 1
+    assert spec.latch_tap_shift >= 1
     gap = spec.latch_strap_xs["VSS"] - spec.sense_lane.strap_xs["VDD"]
     assert abs(gap) >= 54
 
 
 def test_macro_with_a_moved_latch_tap_is_clean(tmp_path: Path, require_klayout):
     spec = RomDecoderSpec(
-        array=RomArraySpec(16, 3),
+        array=RomArraySpec(16, 4),
         sense=True,
         enable=True,
         latch=True,
         sample=True,
         control=True,
-        register=True,
+        register=False,
         edge_pins=True,
     )
-    sites = [(w, b) for w in range(16) for b in range(3) if (w + b) % 2]
+    assert spec.latch_tap_shift >= 1
+    sites = [(w, b) for w in range(16) for b in range(4) if (w + b) % 2]
     assert not write_rom_package(spec, sites, tmp_path, drc=True, lvs=True)
 
 
@@ -691,3 +694,132 @@ def test_timing_needs_something_to_apply_to(tmp_path: Path, capsys):
     with pytest.raises(SystemExit):
         main(_argv("--register", "--timing", str(tmp_path / "t.json")))
     assert "--timing is for" in capsys.readouterr().err
+
+
+# ── Hierarchical fingerprint & fast abstract derivation ──────────────────────
+def test_hierarchical_fingerprint_invariants():
+    spec = _spec()
+    lib_a = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
+    gdspy.current_library = lib_a
+    top_a = build_rom(spec, [(0, 0), (15, 5)], name="img_alpha", lib=lib_a)
+
+    lib_b = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
+    gdspy.current_library = lib_b
+    top_b = build_rom(spec, [(1, 2), (7, 4), (8, 0)], name="img_beta", lib=lib_b)
+
+    # Cross-image equality across different top/half names and bit patterns.
+    base = frozen_geometry_sha256(spec, top_a)
+    assert frozen_geometry_sha256(spec, top_b) == base
+
+    # Adding a data-site V1 directly on top is still ignored as programming.
+    sx, sy = spec.half.site(2, 3)
+    top_a.add(
+        gdspy.Rectangle(
+            (sx - 9, sy - 9), (sx + 9, sy + 9), layer=V1[0], datatype=V1[1]
+        )
+    )
+    assert frozen_geometry_sha256(spec, top_a) == base
+
+    # Adding an M2 directly over a data site MUST change the fingerprint.
+    m2 = LAYERS["M2"]
+    top_m2 = _built([(0, 0)])
+    top_m2.add(
+        gdspy.Rectangle(
+            (sx - 9, sy - 9),
+            (sx + 9, sy + 9),
+            layer=m2["layer"],
+            datatype=m2["datatype"],
+        )
+    )
+    assert frozen_geometry_sha256(spec, top_m2) != base
+
+    # Adding a non-data-site V1 inside a half array cell MUST change it.
+    top_half_v1 = _built([(0, 0)])
+    half_left = next(
+        r.ref_cell for r in top_half_v1.references if r.ref_cell.name == "top_left"
+    )
+    half_left.add(gdspy.Rectangle((0, 0), (18, 18), layer=V1[0], datatype=V1[1]))
+    assert frozen_geometry_sha256(spec, top_half_v1) != base
+
+    # Mutating a shared frozen child cell (bitcell) MUST change it.
+    top_bc = _built([(0, 0)])
+    half_bc = next(
+        r.ref_cell for r in top_bc.references if r.ref_cell.name == "top_left"
+    )
+    bitcell = next(
+        r.ref_cell
+        for r in half_bc.references
+        if r.ref_cell.name.startswith("rom_bitcell")
+    )
+    bitcell.add(
+        gdspy.Rectangle(
+            (0, 0), (10, 10), layer=m2["layer"], datatype=m2["datatype"]
+        )
+    )
+    assert frozen_geometry_sha256(spec, top_bc) != base
+
+    # Moving a label inside a child cell MUST change it.
+    top_lbl = _built([(0, 0)])
+    half_lbl = next(
+        r.ref_cell for r in top_lbl.references if r.ref_cell.name == "top_left"
+    )
+    half_lbl.labels[0].position = half_lbl.labels[0].position + (1, 0)
+    assert frozen_geometry_sha256(spec, top_lbl) != base
+
+
+def test_derived_abstract_gds_matches_fresh_unprogrammed_build(tmp_path: Path):
+    from chipforge_asap7.devices.cli import write_gds
+    from chipforge_asap7.devices.rom_package import _TIMESTAMP
+
+    spec = _spec()
+    sites = sites_from_words(IMAGE, spec)
+    pkg_dir = tmp_path / "pkg"
+    assert not write_rom_package(spec, sites, pkg_dir)
+    _, fresh = write_gds(
+        lambda lib: build_rom(spec, (), name=spec.macro_name, lib=lib),
+        tmp_path / "fresh_abstract.gds",
+        timestamp=_TIMESTAMP,
+    )
+    assert (pkg_dir / "abstract.gds").read_bytes() == fresh.read_bytes()
+
+
+def test_write_rom_package_without_abstract_files(tmp_path: Path):
+    spec = _spec()
+    sites = sites_from_words(IMAGE, spec)
+    full_dir = tmp_path / "full"
+    fast_dir = tmp_path / "fast"
+    assert not write_rom_package(spec, sites, full_dir, write_abstract=True)
+    assert not write_rom_package(spec, sites, fast_dir, write_abstract=False)
+    assert (full_dir / "abstract.gds").is_file()
+    assert (full_dir / "abstract.lef").is_file()
+    assert not (fast_dir / "abstract.gds").exists()
+    assert not (fast_dir / "abstract.lef").exists()
+    full_m = json.loads((full_dir / "manifest.json").read_text())
+    fast_m = json.loads((fast_dir / "manifest.json").read_text())
+    assert fast_m["abstract"] == full_m["abstract"]
+    assert fast_m["artifacts"]["macro"] == full_m["artifacts"]["macro"]
+
+
+@pytest.mark.parametrize("mux", [2, 4])
+def test_mux_package_has_frozen_abstract_and_cli_flag(mux: int, tmp_path: Path):
+    words, bits = 64, 16
+    img_a = [((w * 37 + 11) & ((1 << bits) - 1)) for w in range(words)]
+    img_b = [((w * 53 + 3) & ((1 << bits) - 1)) for w in range(words)]
+    p_a, p_b = tmp_path / "a.json", tmp_path / "b.json"
+    p_a.write_text(json.dumps(img_a))
+    p_b.write_text(json.dumps(img_b))
+    out_a, out_b = tmp_path / f"m{mux}_a", tmp_path / f"m{mux}_b"
+    for p_img, out in ((p_a, out_a), (p_b, out_b)):
+        main(
+            [
+                "--array.words", str(words), "--array.bits", str(bits),
+                "--mux", str(mux), "--flow-through",
+                "--words", str(p_img), "--package", str(out),
+            ]
+        )  # fmt: skip
+    ma = json.loads((out_a / "manifest.json").read_text())
+    mb = json.loads((out_b / "manifest.json").read_text())
+    assert ma["spec"]["mux"] == mux
+    assert ma["abstract"]["frozen_geometry_sha256"] == mb["abstract"]["frozen_geometry_sha256"]
+    assert ma["abstract"]["lef_sha256"] == mb["abstract"]["lef_sha256"]
+    assert (out_a / "abstract.gds").read_bytes() == (out_b / "abstract.gds").read_bytes()

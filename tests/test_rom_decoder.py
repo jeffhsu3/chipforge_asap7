@@ -44,12 +44,33 @@ def _spec(words=16, bits=4, fins=2, **kwargs):
 
 @pytest.mark.parametrize(
     ("words", "predecode", "pa_bits", "rails"),
-    [(8, False, 3, 3), (16, True, 3, 4), (64, True, 4, 8), (256, True, 5, 16)],
+    [(8, False, 3, 3), (16, True, 3, 4), (64, True, 3, 10), (256, True, 4, 20)],
 )
-def test_split_takes_the_fewest_rails(words, predecode, pa_bits, rails):
+def test_split_picks_minimum_routed_area(words, predecode, pa_bits, rails):
     spec = _spec(words, predecode=predecode, lane=words >= 16)
     assert (spec.pa_bits, spec.pair_rails) == (pa_bits, rails)
     assert all(len(spec.rails(p)) == rails for p in range(spec.pairs))
+    if predecode:
+        lo, hi = spec.rows_span
+        best_area = (hi - lo) * (spec.y0 + spec.height)
+        for delta in (-1, 1):
+            a = spec.pa_bits + delta
+            if spec.row_bits <= a < spec.address_bits:
+                alt = replace(spec, split=a)
+                alo, ahi = alt.rows_span
+                assert best_area <= (ahi - alo) * (alt.y0 + alt.height)
+
+
+def test_1024_word_default_split_beats_six_bit_pa():
+    arr = RomArraySpec(1024, 148)
+    spec = RomDecoderSpec(arr, flow_through=True, edge_pins=True)
+    alt = RomDecoderSpec(arr, split=6, flow_through=True, edge_pins=True)
+    assert spec.pa_bits == 5
+    lo, hi = spec.rows_span
+    alo, ahi = alt.rows_span
+    assert (hi - lo) * (spec.y0 + spec.height) < (ahi - alo) * (alt.y0 + alt.height)
+    assert spec.pair_height <= 1200  # down from 2403 nm M4-only
+    assert any(layer == "M6" for layer in spec.segment_layers.values())
 
 
 def test_every_word_has_one_pa_and_one_pb_line():
@@ -82,17 +103,24 @@ def test_stubs_keep_off_every_wordline_track():
     assert odd["B"] == even["B"] and abs(odd["A"] - even["A"]) >= 36
 
 
-def test_rails_sit_on_the_m4_lattice_inside_their_pair():
+def test_rails_sit_on_the_m4_or_m6_lattice_inside_their_pair():
     spec = _spec(256)
     for pair in range(spec.pairs):
-        ys = [spec.rail_y(pair, line) for line in spec.rails(pair)]
-        assert len(set(ys)) == len(ys)
-        assert all((y - 12) % 48 == 0 for y in ys)
         lo = spec.y0 + pair * spec.pair_height
-        assert (
-            lo + RAIL_MARGIN <= min(ys)
-            and max(ys) <= lo + spec.pair_height - RAIL_MARGIN
-        )
+        hi = lo + spec.pair_height
+        ys = []
+        for line in spec.rails(pair):
+            y = spec.rail_y(pair, line)
+            ys.append(y)
+            layer = spec.segment_layers[pair, line]
+            if layer == "M4":
+                assert (y - 12) % 48 == 0
+                assert lo + RAIL_MARGIN <= y <= hi - RAIL_MARGIN
+            else:
+                assert layer == "M6" and (y - 16) % 64 == 0
+                assert lo + 16 <= y <= hi - 16
+        # Left-half and right-half PB rails share horizontal tracks.
+        assert len(set(ys)) < len(ys)
 
 
 @pytest.mark.parametrize(("words", "interleave"), [(16, 8), (256, 8), (32, 16)])
@@ -168,15 +196,23 @@ def test_the_lane_splits_the_words_between_two_halves(words, interleave):
     (_, left_hi), (right_lo, _) = spec.side_span(0), spec.side_span(1)
     assert left_hi < spec.pre_x(0) and spec.pre_x(spec.pre_columns) < right_lo
     assert spec.half.width < spec.pre_x(0)
-    # A PB line only the left half uses joins on the lane's left side.
+    # Left-only PB lines join left of the predecoders, right-only PB lines join
+    # right of them, and internal nets split across both sides of the lane.
     left_pb = {spec.lines(w)[1] for w in range(n)} - {
         spec.lines(w)[1] for w in range(n, words)
+    }
+    right_pb = {spec.lines(w)[1] for w in range(n, words)} - {
+        spec.lines(w)[1] for w in range(n)
     }
     for line, x in spec.joins.items():
         if line in left_pb:
             assert left_hi < x < spec.pre_x(0), line
-        else:
+        elif line in right_pb:
             assert spec.pre_x(spec.pre_columns) < x < right_lo, line
+        else:
+            assert (left_hi < x < spec.pre_x(0)) or (
+                spec.pre_x(spec.pre_columns) < x < right_lo
+            ), line
     # Every row's cells tile its span without overlaps.
     for row in range(interleave):
         cells = [
@@ -190,18 +226,28 @@ def test_the_lane_splits_the_words_between_two_halves(words, interleave):
         assert all(a[1] == b[0] for a, b in pairwise(cells)), row
 
 
-def test_m4_segments_keep_their_tracks_apart():
+def test_m4_and_m6_segments_keep_their_tracks_apart():
     """Same track: 48 nm between ends.  Next track: tips never corner to corner."""
     spec = _spec(256)
     for pair in range(spec.pairs):
-        segs = [v for (p, _), v in spec.segments.items() if p == pair]
-        for i, (y, x0, x1) in enumerate(segs):
-            assert x0 % 48 == 0 and x1 % 48 == 0
-            for y2, a, b in segs[i + 1 :]:
-                if y2 == y:
-                    assert x1 + 48 <= a or b + 48 <= x0
-                elif abs(y2 - y) == 48:
-                    assert x0 != b and x1 != a
+        for layer, pitch in (("M4", 48), ("M6", 64)):
+            segs = [
+                v
+                for (p, line), v in spec.segments.items()
+                if p == pair and spec.segment_layers[p, line] == layer
+            ]
+            if layer == "M4":
+                # Include M4 drop pads for M6 segments so pad/segment clearance is checked.
+                for (p, _), drops in spec.m6_drops.items():
+                    if p == pair:
+                        segs.extend((y4, pad_x0, pad_x1) for _, y4, pad_x0, pad_x1, *_ in drops)
+            for i, (y, x0, x1) in enumerate(segs):
+                assert x0 % 48 == 0 and x1 % 48 == 0
+                for y2, a, b in segs[i + 1 :]:
+                    if y2 == y:
+                        assert x1 + 48 <= a or b + 48 <= x0
+                    elif abs(y2 - y) == pitch:
+                        assert x0 != b and x1 != a
 
 
 @pytest.mark.parametrize(
@@ -278,14 +324,51 @@ def test_only_a_row_too_long_for_its_end_taps_gets_a_tap_in_the_lane():
 @pytest.mark.parametrize(
     "spec",
     [
-        {"array": RomArraySpec(1024, 8), "lane": False},
-        {"array": RomArraySpec(2048, 16)},
+        {"array": RomArraySpec(1024, 8), "lane": False, "driver_fingers": 4},
+        {"array": RomArraySpec(2048, 16), "driver_fingers": 4},
     ],
-    ids=["no_lane_for_a_tap", "too_long_for_one_tap"],
+    ids=["no_lane_or_slot_room", "too_long_without_slot_room"],
 )
 def test_a_row_no_tap_can_reach_is_refused(spec):
     with pytest.raises(ValueError, match=r"N-well taps.*ACTIVE\.LUP\.1"):
         RomDecoderSpec(**spec)
+
+
+def test_periodic_slot_taps_cover_2048_words_without_widening():
+    spec = RomDecoderSpec(array=RomArraySpec(2048, 16))
+    assert spec.slot_tap_words
+    for row in range(spec.interleave):
+        taps = spec.row_well_taps(row)
+        assert max(b - a for a, b in pairwise(taps)) <= 2 * WELL_TAP_REACH
+    # Also works without a lane when slots have filler room.
+    no_lane = RomDecoderSpec(array=RomArraySpec(1024, 8), lane=False)
+    assert no_lane.slot_tap_words
+    for row in range(no_lane.interleave):
+        taps = no_lane.row_well_taps(row)
+        assert max(b - a for a, b in pairwise(taps)) <= 2 * WELL_TAP_REACH
+
+
+def test_2048_words_are_drc_clean(asap7_drc):
+    spec = RomDecoderSpec(array=RomArraySpec(2048, 16))
+    library = _library()
+    top = build_rom(spec, [(0, 0), (2047, 15)], lib=library)
+    assert set(asap7_drc(library, top, tag=top.name)) == set()
+
+
+def test_compact_gap_channel_packs_onto_48nm_tracks():
+    spec = RomDecoderSpec(RomArraySpec(1024, 148), flow_through=True, edge_pins=True)
+    tracks = spec.latch_tracks
+    assert all((y - 12) % 48 == 0 for y in tracks.values())
+    assert tracks["SAMPLE"] < tracks["READY"] < min(
+        tracks[line] for line in spec.channel_lines
+    )
+    # 13 channel nets packed onto 48 nm tracks (with sharing) stay well below
+    # the old 2 * 48 nm stride (~1836 nm).
+    assert spec.gap <= 1250
+    for b in spec.channel_lines:
+        for o in spec.channel_lines:
+            if o != b and abs(spec.channel_source_x(b) - spec.joins[o]) < GATE_PITCH:
+                assert tracks[o] - tracks[b] >= 2 * 48
 
 
 @pytest.mark.parametrize(
@@ -1010,3 +1093,65 @@ def test_cli_can_size_from_a_supplied_wordline_load(tmp_path, capsys):
     )
     assert out.stat().st_size > 0
     assert "WL 8.000 fF (supplied total)" in capsys.readouterr().out
+
+
+def test_mux_spec_validation_and_site_mapping():
+    with pytest.raises(ValueError, match="mux must be one of"):
+        RomDecoderSpec(array=RomArraySpec(64, 16), mux=3)
+    with pytest.raises(TypeError, match="mux must be an integer"):
+        RomDecoderSpec(array=RomArraySpec(64, 16), mux=True)
+    with pytest.raises(ValueError, match="keeper is not supported"):
+        RomDecoderSpec(array=RomArraySpec(64, 16), mux=2, keeper=True)
+    with pytest.raises(ValueError, match="wordline count"):
+        RomDecoderSpec(array=RomArraySpec(16, 16), mux=4)
+
+    spec = RomDecoderSpec(array=RomArraySpec(64, 16), flow_through=True, mux=4)
+    assert spec.wl_words == 16
+    assert spec.wl_address_bits == 4
+    assert spec.address_bits == 6
+    assert spec.mux_bits == 2
+    assert spec.phys_data_bits == 64
+    assert spec.replica_bit == 64
+    assert spec.map_site(0, 0) == (0, 0)
+    assert spec.map_site(16, 0) == (0, 1)
+    assert spec.map_site(47, 5) == (15, 22)
+    assert spec.map_site(63, 15) == (15, 63)
+
+
+@pytest.mark.parametrize("mux", [2, 4])
+def test_mux_extracted_rom_reads_every_word_correctly(mux, tmp_path):
+    """Switch-level simulation of the KLayout-extracted GDS reads all 64 words
+    across every mux way."""
+    words, bits = 64, 16
+    spec = RomDecoderSpec(
+        array=RomArraySpec(words, bits),
+        flow_through=True,
+        mux=mux,
+    )
+    sites = {
+        (w, b) for w in range(words) for b in range(bits) if (w * 5 + b * 3) % 7 < 3
+    }
+    devices, net = _extract(tmp_path, spec, sites)
+    supplies = {net["VDD"]: 1, net["VSS"]: 0}
+
+    def word(address):
+        return [int((address, b) in sites) for b in range(bits)]
+
+    def pins(address, clk, resetn=1):
+        return {
+            **supplies,
+            **{net[f"A<{i}>"]: (address >> i) & 1 for i in range(spec.address_bits)},
+            net["CLK"]: clk,
+            net["RESETN"]: resetn,
+        }
+
+    def q(value):
+        return [value[net[f"Q<{b}>"]] for b in range(bits)]
+
+    value = _settle(devices, net, pins(0, 0, resetn=0), {})
+    value = _settle(devices, net, pins(0, 0, resetn=1), value)
+    for address in range(words):
+        value = _settle(devices, net, pins(address, 1), value)
+        assert q(value) == word(address), (mux, address)
+        value = _settle(devices, net, pins(address ^ 7, 0), value)
+        assert q(value) == word(address), (mux, address)

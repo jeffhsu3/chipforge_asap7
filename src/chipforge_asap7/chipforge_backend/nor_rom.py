@@ -33,6 +33,7 @@ import functools
 import json
 import re
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from chipforge.memory.rom_interface import (
     ROMCollateral,
@@ -43,19 +44,49 @@ from chipforge.memory.rom_interface import (
 from .brom import CORNERS, bank_dir
 from .paths import rom_macros_dir
 
+if TYPE_CHECKING:
+    from ..devices.rom_decoder import RomDecoderSpec
+
 ASAP7_NOR_ROM_BACKEND = "asap7_nor_rom"
 ASAP7_NOR_ROM_ROOT = rom_macros_dir() / "asap7_nor_rom"
-#: The depths the compiler builds a clocked macro at.
+#: Supported in-macro bitline column mux ratios.
+NOR_ROM_WAYS = (1, 2, 4)
+#: Default bitcell fin count and array strap interval (kept untagged in macro names).
+NOR_ROM_DEFAULT_FINS = 2
+NOR_ROM_DEFAULT_STRAP_EVERY = 16
+#: The depths the compiler builds a clocked macro at (up to 4096 words at mux=4).
 NOR_ROM_MIN_WORDS = 16
-NOR_ROM_MAX_WORDS = 1024
-#: Widest macro a word is split into. The compiler builds every clocked width
-#: from 2 to 200 bits at those depths.
-NOR_ROM_MAX_SLICE_BITS = 200
+NOR_ROM_MAX_WORDS = 4096
+#: Widest macro a word is split into (M5/M6 pin escape supports up to 280 bits).
+NOR_ROM_MAX_SLICE_BITS = 280
 
 
-def nor_rom_depth(depth: int) -> int:
+def _validate_nor_rom_options(
+    column_mux: int, fins: int, strap_every: int
+) -> None:
+    if isinstance(column_mux, bool) or column_mux not in NOR_ROM_WAYS:
+        raise ValueError(
+            f"NOR ROM column mux must be one of {NOR_ROM_WAYS}, got {column_mux!r}"
+        )
+    if isinstance(fins, bool) or not isinstance(fins, int) or fins < 1:
+        raise ValueError(f"NOR ROM bitcell fins must be a positive integer, got {fins!r}")
+    if (
+        isinstance(strap_every, bool)
+        or not isinstance(strap_every, int)
+        or strap_every < 1
+    ):
+        raise ValueError(
+            f"NOR ROM strap_every must be a positive integer, got {strap_every!r}"
+        )
+
+
+def nor_rom_depth(depth: int, column_mux: int = 1) -> int:
     """Words in the NOR ROM bank holding ``depth`` words: the next power of two."""
-    words = max(int(depth), NOR_ROM_MIN_WORDS)
+    _validate_nor_rom_options(
+        column_mux, NOR_ROM_DEFAULT_FINS, NOR_ROM_DEFAULT_STRAP_EVERY
+    )
+    min_words = NOR_ROM_MIN_WORDS * column_mux
+    words = max(int(depth), min_words)
     if words > NOR_ROM_MAX_WORDS:
         raise ValueError(
             f"{depth} words do not fit one NOR ROM macro of at most "
@@ -65,13 +96,67 @@ def nor_rom_depth(depth: int) -> int:
 
 
 def nor_rom_lunit_name(
-    depth: int, input_size: int, weight_width: int = 4, lanes: int = 1
+    depth: int,
+    input_size: int,
+    weight_width: int = 4,
+    lanes: int = 1,
+    column_mux: int = 1,
+    fins: int = NOR_ROM_DEFAULT_FINS,
+    strap_every: int = NOR_ROM_DEFAULT_STRAP_EVERY,
 ) -> str:
-    """The name of the L-Unit macro hardened on a NOR ROM bank."""
+    """The name of the L-Unit macro hardened on a NOR ROM bank.
+
+    Default ``column_mux=1, fins=2, strap_every=16`` keeps the legacy untagged
+    name; non-default high-density options (e.g. ``column_mux=2|4, fins=1,
+    strap_every=64``) append deterministic suffixes before any ``_x{lanes}``.
+    """
+    _validate_nor_rom_options(column_mux, fins, strap_every)
     name = f"LUnitNORROM_asap7_Macro_d{depth}_in{input_size}"
     if weight_width != 4:
         name += f"_w{weight_width}"
+    if column_mux > 1:
+        name += f"_mux{column_mux}"
+    if fins != NOR_ROM_DEFAULT_FINS:
+        name += f"_f{fins}"
+    if strap_every != NOR_ROM_DEFAULT_STRAP_EVERY:
+        name += f"_s{strap_every}"
     return name + (f"_x{lanes}" if lanes > 1 else "")
+
+
+def nor_rom_spec(
+    words: int,
+    bits: int,
+    *,
+    column_mux: int = 1,
+    fins: int = NOR_ROM_DEFAULT_FINS,
+    strap_every: int = NOR_ROM_DEFAULT_STRAP_EVERY,
+    interleave: int = 8,
+) -> RomDecoderSpec:
+    """Build the flow-through, edge-pinned `RomDecoderSpec` for one bank slice."""
+    _validate_nor_rom_options(column_mux, fins, strap_every)
+    if words > NOR_ROM_MAX_WORDS:
+        raise ValueError(
+            f"{words} words exceed NOR_ROM_MAX_WORDS ({NOR_ROM_MAX_WORDS})"
+        )
+    if bits > NOR_ROM_MAX_SLICE_BITS:
+        raise ValueError(
+            f"{bits} bits exceed NOR_ROM_MAX_SLICE_BITS ({NOR_ROM_MAX_SLICE_BITS})"
+        )
+    from ..devices.rom_bitcell import RomArraySpec, RomBitcellSpec
+    from ..devices.rom_decoder import RomDecoderSpec
+
+    return RomDecoderSpec(
+        RomArraySpec(
+            words=words,
+            bits=bits,
+            strap_every=strap_every,
+            bitcell=RomBitcellSpec(fins=fins),
+        ),
+        interleave=interleave,
+        flow_through=True,
+        edge_pins=True,
+        mux=column_mux,
+    )
 
 
 def nor_rom_collateral(

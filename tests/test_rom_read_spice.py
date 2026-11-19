@@ -173,12 +173,15 @@ def test_the_sized_driver_grows_with_the_wordline_load():
         assert (
             sized(2, 64, predecode=predecode)[2] > sized(1, 64, predecode=predecode)[2]
         )
-    # Without predecoders a minimal decoder sizes the driver, widening the
-    # interleave when it must; with them, the whole 512-word decoder sizes
-    # its predecoders too, and for 2 fins x 256 bits they never converge.
-    assert sized(2, 256, predecode=False)[2] > sized(1, 256, predecode=False)[2]
-    with pytest.raises(ValueError, match="diverges"):
-        sized(2, 256)
+    # Both without and with predecoders, the compacted M4+M6 decoder sizes
+    # 2 fins x 256 bits cleanly; an oversized bitline width still fails cleanly.
+    for predecode in (False, True):
+        assert (
+            sized(2, 256, predecode=predecode)[2]
+            > sized(1, 256, predecode=predecode)[2]
+        )
+    with pytest.raises(ValueError, match="no interleave fits|diverges"):
+        sized(2, 1024)
     assert decoder_driver(1, 64, RomReadConditions(driver="ideal")) is None
     explicit = RomReadConditions(driver=(2, 2, 4, 4))
     assert decoder_driver(1, 64, explicit) == (2, 2, 4, 4)

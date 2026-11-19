@@ -143,8 +143,17 @@ LANDING_CLEAR = 51
 #: D, Q and DP sit two tracks apart: D and Q split the latch's l2 column, Q
 #: and DP its l4.
 SAMPLE_LEVELS = ("D", "PRECHN", "Q", "CK", "DP", "CKB", "Y", "X")
+#: Supported bitline column-mux ratios.
+VALID_MUX = (1, 2, 4)
 #: The defaults of each kind of row: ``(n_fins, p_fins, band_height)``.
 ROW_DEFAULTS = {False: (2, 2, (162, 189)), True: (4, 4, (243, 270))}
+#: Defaults when ``mux > 1``, keyed by ``(sample, mux)``.
+MUX_ROW_DEFAULTS: dict[tuple[bool, int], tuple[int, int, tuple[int, int]]] = {
+    (False, 2): (3, 3, (189, 243)),
+    (False, 4): (4, 4, (243, 270)),
+    (True, 2): (6, 6, (243, 324)),
+    (True, 4): (8, 8, (297, 324)),
+}
 #: How far a full-height M3 column stops short of the row edge.  Mirrored
 #: rows stack column on column, so two ends face each other at twice this,
 #: past the 31 nm two short edges need.
@@ -188,9 +197,21 @@ class RomSenseRowSpec:
     sample: bool = False
     register: bool = False
     keeper: bool = False
+    mux: int = 1
 
     def __post_init__(self) -> None:
-        n_fins, p_fins, band_height = ROW_DEFAULTS[bool(self.sample)]
+        if isinstance(self.mux, bool) or not isinstance(self.mux, int):
+            raise TypeError(f"mux must be an integer, got {self.mux!r}")
+        if self.mux not in VALID_MUX:
+            raise ValueError(f"mux must be one of {VALID_MUX}, got {self.mux}")
+        if self.mux > 1 and self.keeper:
+            raise ValueError("keeper is not supported with bitline mux > 1")
+        if self.mux > 1:
+            n_fins, p_fins, band_height = MUX_ROW_DEFAULTS[
+                (bool(self.sample), self.mux)
+            ]
+        else:
+            n_fins, p_fins, band_height = ROW_DEFAULTS[bool(self.sample)]
         for field, default in (
             ("n_fins", n_fins),
             ("p_fins", p_fins),
@@ -228,14 +249,23 @@ class RomSenseRowSpec:
             raise ValueError("the via rows have to lie on either side of the seam")
         if self.sample:
             lv = self.levels
+            n_levels = len(SAMPLE_LEVELS) + (self.mux if self.mux > 1 else 0)
             # The top track's gate bars clear the p pads; the tracks that
             # cross the leaf pass a track under its BLR tie.
             if lv["X"] > y_p - LANDING_CLEAR or lv["CKB"] > blr - 36:
+                count = "eight" if n_levels == 8 else str(n_levels)
                 raise ValueError(
                     f"bands of {self.band_height} nm leave {y_p - y_n} nm between "
-                    "the via rows; the sample slice's eight M2 levels need "
-                    f"{2 * LANDING_CLEAR + 7 * 36}, and six of them have to "
+                    f"the via rows; the sample slice's {count} M2 levels need "
+                    f"{2 * LANDING_CLEAR + (n_levels - 1) * 36}, and {n_levels - 2} of them have to "
                     "pass under the BLR tie"
+                )
+        elif self.mux > 1:
+            lv = self.levels
+            if lv["PRECHN"] > blr - 36:
+                raise ValueError(
+                    f"bands of {self.band_height} nm leave insufficient room for "
+                    f"the {self.mux}:1 mux M2 levels under the BLR tie"
                 )
 
     # ── Rows ──────────────────────────────────────────────────────────────────
@@ -261,9 +291,10 @@ class RomSenseRowSpec:
     @property
     def cell_name(self) -> str:
         vt_tag = "" if self.vt == "rvt" else f"_{self.vt}"
+        mux_tag = "" if self.mux == 1 else f"_m{self.mux}"
         return (
             f"rom_sense{'_q' if self.sample else ''}{'r' if self.register else ''}"
-            f"{'k' if self.keeper else ''}_x{self.leaves}"
+            f"{'k' if self.keeper else ''}{mux_tag}_x{self.leaves}"
             f"_{self.n_fins}n{self.p_fins}p"
             f"_h{self.band_height[0]}x{self.band_height[1]}{vt_tag}"
         )
@@ -275,28 +306,50 @@ class RomSenseRowSpec:
         return KEEPER_STACK if self.keeper else 0
 
     @property
+    def mux_block_columns(self) -> int:
+        """Columns in one side's precharge+NMOS mux block (0 when mux == 1)."""
+        return 0 if self.mux == 1 else 2 * self.mux + 1
+
+    @property
+    def mux_side_columns(self) -> int:
+        """Columns per side including its gap to the central NAND2 leaf."""
+        return 0 if self.mux == 1 else self.mux_block_columns + 1
+
+    @property
     def lead(self) -> int:
         """Columns before the first slice.
 
+        With ``mux > 1``, ``YSEL<0..mux-1>`` occupy columns ``0..mux-1`` to the
+        left of ``PRECHN`` so they climb straight up left of the address latches,
+        and each row buffers ``PRECHN`` and ``YSEL<0..mux-1>`` through local
+        two-inverter buffers (4 columns each, mirroring ``SAMPLE``) so tall
+        arrays keep low RC delay on the shared M3 columns.
         A keeper's supply is the column before its slice, so the lead keeps a
         gap after its inverters' island for the first one.
         """
+        if self.mux > 1:
+            base = SAMPLE_LEAD_COLUMNS if self.sample else 1
+            return base + self.mux + 4 * (1 + self.mux)
         if not self.sample:
             return 1
         return SAMPLE_LEAD_COLUMNS + (1 if self.keeper else 0)
 
     @property
     def leaf_columns(self) -> int:
-        """Columns of a slice's leaf part: the leaf, its keepers and a gap.
+        """Columns of a slice's leaf part: the leaf, its mux/keepers and a gap.
 
         The left keeper's supply is the previous slice's last column, where
         no latch has p diffusion, so it adds one column less than the right.
         """
+        if self.mux > 1:
+            return LEAF_COLUMNS + 2 * self.mux_side_columns
         return LEAF_COLUMNS + (2 * self.stack_depth - 1 if self.keeper else 0)
 
     @property
     def leaf_offset(self) -> int:
         """Columns from a slice's start to its leaf's c0."""
+        if self.mux > 1:
+            return self.mux_side_columns
         return self.stack_depth - 1 if self.keeper else 0
 
     @property
@@ -306,12 +359,12 @@ class RomSenseRowSpec:
             return self.leaf_columns + 2 * SAMPLE_LATCH_COLUMNS
         if self.sample:
             return self.leaf_columns + SAMPLE_LATCH_COLUMNS
-        return LEAF_COLUMNS
+        return self.leaf_columns
 
     @property
     def columns(self) -> int:
         """The lead, then the slices, with no gap after the last."""
-        last = self.pitch if self.sample else LEAF_COLUMNS - 1
+        last = self.pitch if self.sample else self.leaf_columns - 1
         return self.lead + self.pitch * (self.leaves - 1) + last
 
     @property
@@ -332,6 +385,29 @@ class RomSenseRowSpec:
         A keeper's columns are -1 to ``-stack_depth`` and 5 to ``4 + stack_depth``.
         """
         return self.slice_x(leaf, self.leaf_offset + column)
+
+    def mux_x(self, leaf: int, side: int, column: int) -> int:
+        """X of column `column` (0 to ``2*mux``) of `leaf`'s left (0) or right (1) mux."""
+        if self.mux == 1:
+            raise ValueError("this row has no bitline mux (mux=1)")
+        base = 0 if side == 0 else self.mux_side_columns + LEAF_COLUMNS
+        return self.slice_x(leaf, base + column)
+
+    def bl_x(self, leaf: int, side: int, way: int = 0) -> int:
+        """X of `leaf`'s bitline M3 column for `side` (0=BLL, 1=BLR) and `way`."""
+        if not 0 <= way < self.mux:
+            raise IndexError(f"mux way {way} outside 0..{self.mux - 1}")
+        if self.mux == 1:
+            return self.leaf_x(leaf, 0 if side == 0 else 4)
+        return self.mux_x(leaf, side, 2 * way + 1)
+
+    def ysel_x(self, way: int) -> int:
+        """X of ``YSEL<way>``'s full-height M3 column in the lead."""
+        if self.mux == 1:
+            raise ValueError("this row has no YSEL columns (mux=1)")
+        if not 0 <= way < self.mux:
+            raise IndexError(f"mux way {way} outside 0..{self.mux - 1}")
+        return self.column_x[way]
 
     def latch_x(self, leaf: int, column: int) -> int:
         """X of column `column` (0 to 6) of `leaf`'s sample latch."""
@@ -362,15 +438,19 @@ class RomSenseRowSpec:
         return left, right
 
     @property
+    def _prechn_col(self) -> int:
+        return 0 if self.mux == 1 else self.mux
+
+    @property
     def prechn_x(self) -> int:
-        return self.column_x[0]
+        return self.column_x[self._prechn_col]
 
     @property
     def sample_x(self) -> int:
         """X of ``SAMPLE``'s full-height M3 column."""
         if not self.sample:
             raise ValueError("this row has no sample latches (sample=False)")
-        return self.column_x[1]
+        return self.column_x[self._prechn_col + 1]
 
     def q_x(self, leaf: int) -> int:
         """X of `leaf`'s ``Q`` M3 column: the l2 of its last latch."""
@@ -381,8 +461,8 @@ class RomSenseRowSpec:
     @property
     def levels(self) -> dict[str, int]:
         """Y of each M2 track: the two via rows, the gate ties and, with
-        ``sample``, the latch's tracks (``CK`` is ``SAMPLE``, ``CKB`` is
-        ``SAMPLEB``)."""
+        ``sample`` or ``mux > 1``, the slice's horizontal tracks (``CK`` is
+        ``SAMPLE``, ``CKB`` is ``SAMPLEB``)."""
         y_n, y_p = via_y(self.bands["n"]), via_y(self.bands["p"])
         seam = self.stack.seam_y(0)
         levels = {
@@ -393,8 +473,18 @@ class RomSenseRowSpec:
             "PRECHN": seam + _PRECHN_TIE,
         }
         if self.sample:
+            names: tuple[str, ...] = (
+                *(f"YSEL{w}" for w in range(self.mux) if self.mux > 1),
+                *SAMPLE_LEVELS,
+            )
             first = y_n + LANDING_CLEAR
-            levels.update({k: first + 36 * i for i, k in enumerate(SAMPLE_LEVELS)})
+            levels.update({k: first + 36 * i for i, k in enumerate(names)})
+            if self.mux > 1:
+                levels["SA"] = levels["Q"]
+        elif self.mux > 1:
+            names = (*(f"YSEL{w}" for w in range(self.mux)), "SA", "PRECHN")
+            first = y_n + LANDING_CLEAR
+            levels.update({k: first + 36 * i for i, k in enumerate(names)})
         return levels
 
     @property
@@ -413,14 +503,22 @@ class RomSenseRowSpec:
         mid = self.height / 2
         pins: dict[str, tuple[str, tuple[float, float]]] = {}
         for k in range(self.leaves):
-            pins[f"BLL<{k}>"] = ("M3", (self.leaf_x(k, 0), mid))
-            pins[f"BLR<{k}>"] = ("M3", (self.leaf_x(k, 4), mid))
+            if self.mux == 1:
+                pins[f"BLL<{k}>"] = ("M3", (self.leaf_x(k, 0), mid))
+                pins[f"BLR<{k}>"] = ("M3", (self.leaf_x(k, 4), mid))
+            else:
+                for way in range(self.mux):
+                    pins[f"BLL<{k}_{way}>"] = ("M3", (self.bl_x(k, 0, way), mid))
+                    pins[f"BLR<{k}_{way}>"] = ("M3", (self.bl_x(k, 1, way), mid))
             pins[f"D<{k}>"] = ("M3", (self.leaf_x(k, 2), self.levels["n"]))
             if self.sample:
                 pins[f"Q<{k}>"] = ("M3", (self.q_x(k), self.levels["Q"]))
         pins["PRECHN"] = ("M3", (self.prechn_x, mid))
         if self.sample:
             pins["SAMPLE"] = ("M3", (self.sample_x, mid))
+        if self.mux > 1:
+            for way in range(self.mux):
+                pins[f"YSEL<{way}>"] = ("M3", (self.ysel_x(way), mid))
         pins["VDD"] = ("M1", (self.width / 2, self.rails[1][0]))
         pins["VSS"] = ("M1", (self.width / 2, self.rails[0][0]))
         return pins
@@ -432,31 +530,60 @@ class RomSenseRowSpec:
     # ── Netlist ───────────────────────────────────────────────────────────────
     @property
     def lead_devices(self) -> tuple[tuple[str, str, str, str, str, int], ...]:
-        """The row's own transistors: with ``sample``, its two clock inverters."""
-        if not self.sample:
-            return ()
-        return (
-            ("MPS", "SAMPLEB", "SAMPLE", "VDD", "p", self.p_fins),
-            ("MNS", "SAMPLEB", "SAMPLE", "VSS", "n", self.n_fins),
-            ("MPC", "SAMPLEL", "SAMPLEB", "VDD", "p", self.p_fins),
-            ("MNC", "SAMPLEL", "SAMPLEB", "VSS", "n", self.n_fins),
-        )
+        """The row's own transistors: clock inverters and (when mux > 1)
+        per-row ``PRECHN`` and ``YSEL<0..mux-1>`` two-inverter buffers."""
+        devs: list[tuple[str, str, str, str, str, int]] = []
+        if self.sample:
+            devs += [
+                ("MPS", "SAMPLEB", "SAMPLE", "VDD", "p", self.p_fins),
+                ("MNS", "SAMPLEB", "SAMPLE", "VSS", "n", self.n_fins),
+                ("MPC", "SAMPLEL", "SAMPLEB", "VDD", "p", self.p_fins),
+                ("MNC", "SAMPLEL", "SAMPLEB", "VSS", "n", self.n_fins),
+            ]
+        if self.mux > 1:
+            devs += [
+                ("MPPB", "PRECHNB", "PRECHN", "VDD", "p", self.p_fins),
+                ("MNPB", "PRECHNB", "PRECHN", "VSS", "n", self.n_fins),
+                ("MPPL", "PRECHNL", "PRECHNB", "VDD", "p", self.p_fins),
+                ("MNPL", "PRECHNL", "PRECHNB", "VSS", "n", self.n_fins),
+            ]
+            for way in range(self.mux):
+                devs += [
+                    (f"MPYB{way}", f"YSELB{way}", f"YSEL<{way}>", "VDD", "p", self.p_fins),
+                    (f"MNYB{way}", f"YSELB{way}", f"YSEL<{way}>", "VSS", "n", self.n_fins),
+                    (f"MPYL{way}", f"YSELL{way}", f"YSELB{way}", "VDD", "p", self.p_fins),
+                    (f"MNYL{way}", f"YSELL{way}", f"YSELB{way}", "VSS", "n", self.n_fins),
+                ]
+        return tuple(devs)
 
     def leaf_devices(self, k: int) -> tuple[tuple[str, str, str, str, str, int], ...]:
-        """Leaf `k`'s transistors and its latches': nets ``BLL<k>``,
+        """Leaf `k`'s transistors and its latches': nets ``BLL<k>`` (or
+        ``BLL<k_way>`` and ``SAL<k>``/``SAR<k>`` with ``mux > 1``),
         ``BLR<k>``, ``D<k>``, ``Q<k>``, the NAND2's series node ``X<k>``, the
         sample latch's nodes ``LX<k>``/``LY<k>`` and, with ``register``, its
         output ``LQ<k>`` and the register latch's ``RX<k>``/``RY<k>``."""
         n, p = self.n_fins, self.p_fins
-        bll, blr, d, x = f"BLL<{k}>", f"BLR<{k}>", f"D<{k}>", f"X{k}"
+        bll, blr = (
+            (f"SAL{k}", f"SAR{k}")
+            if self.mux > 1
+            else (f"BLL<{k}>", f"BLR<{k}>")
+        )
+        prechn = "PRECHNL" if self.mux > 1 else "PRECHN"
+        d, x = f"D<{k}>", f"X{k}"
         devices = [
-            (f"MPL{k}", bll, "PRECHN", "VDD", "p", p),
-            (f"MPR{k}", blr, "PRECHN", "VDD", "p", p),
+            (f"MPL{k}", bll, prechn, "VDD", "p", p),
+            (f"MPR{k}", blr, prechn, "VDD", "p", p),
             (f"MPA{k}", d, bll, "VDD", "p", p),
             (f"MPB{k}", d, blr, "VDD", "p", p),
             (f"MNA{k}", x, bll, "VSS", "n", n),
             (f"MNB{k}", d, blr, x, "n", n),
         ]
+        if self.mux > 1:
+            for side_tag, sa_net in (("L", bll), ("R", blr)):
+                for way in range(self.mux):
+                    bl_net = f"BL{side_tag}<{k}_{way}>"
+                    devices.append((f"MPM{side_tag}{way}{k}", bl_net, prechn, "VDD", "p", p))
+                    devices.append((f"MNM{side_tag}{way}{k}", sa_net, f"YSELL{way}", bl_net, "n", n))
         if self.sample:
             q = f"LQ{k}" if self.register else f"Q<{k}>"
             devices += _latch(
@@ -605,6 +732,7 @@ def build_rom_sense_row(
     prechn_gates: list[int] = []
     ck_gates: list[int] = []
     ckb_gates: list[int] = []
+    ysel_gates: list[list[int]] = [[] for _ in range(spec.mux)] if spec.mux > 1 else []
     if spec.sample:
         ck_gates, ckb_gates = _draw_sample_lead(cell, spec)
     for k in range(spec.leaves):
@@ -620,21 +748,29 @@ def build_rom_sense_row(
         supply_contact(cell, p, c[3])
         supply_contact(cell, n, c[1])
 
-        # BLL: c0's drain and the stripe at g1 on c0's column.  The tie runs
-        # on up into the landing: 20 nm apart, its side would face the
-        # landing's end (M2.S.2).
+        # BLL (or SAL when mux > 1): c0's drain and the stripe at g1 on c0's
+        # column.  The tie runs on up into the landing: 20 nm apart, its side
+        # would face the landing's end (M2.S.2).
         sd_contact(cell, p, c[0])
         landing(cell, p, c[0])
         gate_contact(cell, seam, [g[1]], g[1], lv["BLL"] + CAP)
         m2_track(cell, lv["BLL"], c[0] - PAD, g[1] + PAD, vias=[g[1]])
         box(cell, "M2", c[0] - HALF, lv["BLL"], c[0] + HALF, lv["p"])
-        m3_column(cell, c[0], M3_EDGE, top)
-        # BLR: c4's drain and the stripe at g2 on c4's column.
+        if spec.mux == 1:
+            m3_column(cell, c[0], M3_EDGE, top)
+        else:
+            m3_column(cell, c[0], lv["SA"] - CAP, lv["p"] + PAD, vias=[lv["SA"]])
+        # BLR (or SAR when mux > 1): c4's drain and the stripe at g2 on c4's column.
         sd_contact(cell, p, c[4])
         landing(cell, p, c[4])
         gate_contact(cell, seam, [g[2]], g[2], lv["BLR"] + CAP)
         m2_track(cell, lv["BLR"], g[2] - PAD, c[4] + PAD, vias=[g[2]])
-        m3_column(cell, c[4], M3_EDGE, top, vias=[lv["BLR"]])
+        if spec.mux == 1:
+            m3_column(cell, c[4], M3_EDGE, top, vias=[lv["BLR"]])
+        else:
+            m3_column(
+                cell, c[4], lv["SA"] - CAP, lv["p"] + PAD, vias=[lv["SA"], lv["BLR"]]
+            )
         # D: the p drain at c2 down its own M3 column to the n via row, and
         # along it to the n drain at c3.  (A p via row track to c3 would end
         # 28 nm from c4's landing, tip to side: M2.S.5.)
@@ -645,9 +781,12 @@ def build_rom_sense_row(
         # With a sample latch D and DP take D on to the latch's two drains.
         d_vias = [lv["n"], lv["D"], lv["DP"]] if spec.sample else [lv["n"]]
         m3_column(cell, c[2], lv["n"] - CAP, lv["p"] + CAP, vias=d_vias)
-        # PRECHN's two stripes reach down to the shared track.
+        # PRECHN's two stripes reach the shared track.
         for x in (g[0], g[3]):
-            gate_contact(cell, seam, [x], x, lv["PRECHN"] - CAP)
+            gate_contact(cell, seam, [x], x, _reach(lv["PRECHN"], seam))
+        if spec.mux > 1:
+            _draw_mux_block(cell, spec, k, 0, prechn_gates, ysel_gates)
+            _draw_mux_block(cell, spec, k, 1, prechn_gates, ysel_gates)
         if spec.sample:
             _draw_sample_latch(cell, spec, k, ck_gates, ckb_gates)
         if spec.keeper:
@@ -660,15 +799,52 @@ def build_rom_sense_row(
             _draw_register_latch(cell, spec, k, ck_gates, ckb_gates)
 
     x_pre = spec.prechn_x
-    m2_track(
-        cell, lv["PRECHN"], x_pre - PAD, max(prechn_gates) + PAD, vias=prechn_gates
-    )
+    pre = spec._prechn_col
     m3_column(cell, x_pre, 0, height, vias=[lv["PRECHN"]])
+    if spec.mux == 1:
+        m2_track(
+            cell, lv["PRECHN"], x_pre - PAD, max(prechn_gates) + PAD, vias=prechn_gates
+        )
+    else:
+        bar_y = lv["D"] if spec.sample else lv["SA"]
+        b_pre = pre + (SAMPLE_LEAD_COLUMNS if spec.sample else 1)
+        pre_out_x = _draw_row_buffer(cell, spec, b_pre, x_pre, lv["PRECHN"], bar_y)
+        m2_track(
+            cell,
+            lv["PRECHN"],
+            pre_out_x - PAD,
+            max(prechn_gates) + PAD,
+            vias=prechn_gates,
+        )
+        for way in range(spec.mux):
+            x_ys = spec.ysel_x(way)
+            y_ys = lv[f"YSEL{way}"]
+            m3_column(cell, x_ys, 0, height, vias=[y_ys])
+            ys_out_x = _draw_row_buffer(
+                cell, spec, b_pre + 4 + 4 * way, x_ys, y_ys, bar_y
+            )
+            m2_track(
+                cell,
+                y_ys,
+                ys_out_x - PAD,
+                max(ysel_gates[way]) + PAD,
+                vias=ysel_gates[way],
+            )
     if spec.sample:
-        m2_track(cell, lv["CK"], spec.column_x[4] - PAD, max(ck_gates) + PAD,
-                 vias=ck_gates)  # fmt: skip
-        m2_track(cell, lv["CKB"], spec.column_x[2] - PAD, max(ckb_gates) + PAD,
-                 vias=ckb_gates)  # fmt: skip
+        m2_track(
+            cell,
+            lv["CK"],
+            spec.column_x[pre + 4] - PAD,
+            max(ck_gates) + PAD,
+            vias=ck_gates,
+        )
+        m2_track(
+            cell,
+            lv["CKB"],
+            spec.column_x[pre + 2] - PAD,
+            max(ckb_gates) + PAD,
+            vias=ckb_gates,
+        )
 
     if draw_pin_labels:
         for pin, (metal, origin) in spec.pin_positions.items():
@@ -700,38 +876,149 @@ def _draw_keepers(cell: Any, spec: RomSenseRowSpec, k: int) -> None:
         gate_contact(cell, seam, gates[-1:], gates[-1], _reach(lv["CKB"], seam))
 
 
+def _draw_mux_block(
+    cell: Any,
+    spec: RomSenseRowSpec,
+    k: int,
+    side: int,
+    prechn_gates: list[int],
+    ysel_gates: list[list[int]],
+) -> None:
+    """One side's ``mux``-way precharge + NMOS pass-mux block for leaf ``k``.
+
+    ``side=0`` sits left of the central NAND2 leaf (``BLL<k_0..M-1>`` -> ``SAL``
+    at ``c0``); ``side=1`` sits right of it (``BLR<k_0..M-1>`` -> ``SAR`` at
+    ``c4``).  Every p and n island gap is 1 column (92 nm == ACTIVE.S.2A) with
+    zero seam gate cuts.
+    """
+    n, p = spec.bands["n"], spec.bands["p"]
+    lv = spec.levels
+    seam = spec.stack.seam_y(0)
+    top = spec.height - M3_EDGE
+    m = [spec.mux_x(k, side, i) for i in range(spec.mux_block_columns)]
+    pre_reach = _reach(lv["PRECHN"], seam)
+
+    if spec.mux == 2:
+        island(cell, p, m[0:2])
+        supply_contact(cell, p, m[0])
+        island(cell, p, m[3:5])
+        supply_contact(cell, p, m[4])
+        for gx in (m[0] + GATE_PITCH // 2, m[3] + GATE_PITCH // 2):
+            gate_contact(cell, seam, [gx], gx, pre_reach)
+            prechn_gates.append(gx)
+    else:  # spec.mux == 4
+        island(cell, p, m[0:2])
+        supply_contact(cell, p, m[0])
+        island(cell, p, m[3:6])
+        supply_contact(cell, p, m[4])
+        island(cell, p, m[7:9])
+        supply_contact(cell, p, m[8])
+        g0 = m[0] + GATE_PITCH // 2
+        g3 = m[3] + GATE_PITCH // 2
+        g4 = m[4] + GATE_PITCH // 2
+        g7 = m[7] + GATE_PITCH // 2
+        gate_contact(cell, seam, [g0], g0, pre_reach)
+        gate_contact(cell, seam, [g3, g4], g3, pre_reach)
+        gate_contact(cell, seam, [g7], g7, pre_reach)
+        prechn_gates.extend([g0, g3, g7])
+
+    sa_cols: list[int] = []
+    for pair in range(0, spec.mux, 2):
+        base = 2 * pair
+        island(cell, n, m[base + 1 : base + 4])
+        for bx in (m[base + 1], m[base + 3]):
+            _pad(cell, p, bx)
+            _pad(cell, n, bx)
+            m3_column(cell, bx, M3_EDGE, top)
+        sa_x = m[base + 2]
+        _pad(cell, n, sa_x)
+        m3_column(cell, sa_x, lv["n"] - PAD, lv["SA"] + CAP, vias=[lv["SA"]])
+        sa_cols.append(sa_x)
+        for offset, way in ((1, pair), (2, pair + 1)):
+            gy = m[base + offset] + GATE_PITCH // 2
+            gate_contact(cell, seam, [gy], gy, _reach(lv[f"YSEL{way}"], seam))
+            ysel_gates[way].append(gy)
+
+    c_target = spec.leaf_x(k, 0 if side == 0 else 4)
+    m2_track(
+        cell,
+        lv["SA"],
+        min(*sa_cols, c_target) - PAD,
+        max(*sa_cols, c_target) + PAD,
+    )
+
+
 def _pad(cell: Any, band: RowBand, x: int) -> None:
     """A drain's M1 pad and a standing via stack to M3."""
     y = sd_contact(cell, band, x)
     stack_to_m3(cell, x, y)
 
 
-def _draw_sample_lead(cell: Any, spec: RomSenseRowSpec) -> tuple[list[int], list[int]]:
-    """``SAMPLE``'s column and the row's two inverters; returns the gates of each track.
+def _draw_row_buffer(
+    cell: Any,
+    spec: RomSenseRowSpec,
+    col0: int,
+    in_x: int,
+    in_y: int,
+    bar_y: int,
+) -> int:
+    """Two-inverter per-row buffer on columns ``col0..col0+2``; returns output M3 X.
 
-    ``SAMPLE`` is column 1's full-height M3, which stacked rows share, and its
-    own short piece of the ``SAMPLE`` level takes it to the first inverter.
-    That inverter's output is column 2, on the ``SAMPLEB`` track; the second's
-    gate is on that track and its output is column 4, where the row's copy of
-    ``SAMPLE`` starts.  Both share the supply at column 3.
+    Input arrives from ``in_x`` on M2 level ``in_y`` into inverter 1 (``g_in``),
+    the intermediate inverted net hops on M2 level ``bar_y`` to inverter 2
+    (``g_out``), and the buffered local output leaves ``cx[col0 + 2]`` on
+    ``in_y`` (47 nm right of ``g_in + PAD``).
     """
     n, p = spec.bands["n"], spec.bands["p"]
     lv = spec.levels
     seam = spec.stack.seam_y(0)
     cx = spec.column_x
-    island(cell, p, cx[2:5])
-    island(cell, n, cx[2:5])
-    supply_contact(cell, p, cx[3])
-    supply_contact(cell, n, cx[3])
-    for x in (cx[2], cx[4]):
+    island(cell, p, cx[col0 : col0 + 3])
+    island(cell, n, cx[col0 : col0 + 3])
+    supply_contact(cell, p, cx[col0 + 1])
+    supply_contact(cell, n, cx[col0 + 1])
+    for x in (cx[col0], cx[col0 + 2]):
         _pad(cell, p, x)
         _pad(cell, n, x)
-    g_in = cx[2] + GATE_PITCH // 2
-    g_out = cx[3] + GATE_PITCH // 2
+    g_in = cx[col0] + GATE_PITCH // 2
+    g_out = cx[col0 + 1] + GATE_PITCH // 2
+    gate_contact(cell, seam, [g_in], g_in, _reach(in_y, seam))
+    gate_contact(cell, seam, [g_out], g_out, _reach(bar_y, seam))
+    m3_column(cell, cx[col0], lv["n"] - PAD, lv["p"] + PAD, vias=[bar_y])
+    m3_column(cell, cx[col0 + 2], lv["n"] - PAD, lv["p"] + PAD, vias=[in_y])
+    m2_track(cell, in_y, in_x - PAD, g_in + PAD, vias=[g_in])
+    m2_track(cell, bar_y, cx[col0] - PAD, g_out + PAD, vias=[g_out])
+    return cx[col0 + 2]
+
+
+def _draw_sample_lead(cell: Any, spec: RomSenseRowSpec) -> tuple[list[int], list[int]]:
+    """``SAMPLE``'s column and the row's two inverters; returns the gates of each track.
+
+    ``SAMPLE`` is the full-height M3 column immediately right of ``PRECHN``,
+    which stacked rows share, and its own short piece of the ``SAMPLE`` level
+    takes it to the first inverter.  That inverter's output is column
+    ``pre + 2``, on the ``SAMPLEB`` track; the second's gate is on that track
+    and its output is column ``pre + 4``, where the row's copy of ``SAMPLE``
+    starts.  Both share the supply at column ``pre + 3``.
+    """
+    n, p = spec.bands["n"], spec.bands["p"]
+    lv = spec.levels
+    seam = spec.stack.seam_y(0)
+    pre = spec._prechn_col
+    cx = spec.column_x
+    island(cell, p, cx[pre + 2 : pre + 5])
+    island(cell, n, cx[pre + 2 : pre + 5])
+    supply_contact(cell, p, cx[pre + 3])
+    supply_contact(cell, n, cx[pre + 3])
+    for x in (cx[pre + 2], cx[pre + 4]):
+        _pad(cell, p, x)
+        _pad(cell, n, x)
+    g_in = cx[pre + 2] + GATE_PITCH // 2
+    g_out = cx[pre + 3] + GATE_PITCH // 2
     gate_contact(cell, seam, [g_in], g_in, _reach(lv["CK"], seam))
     gate_contact(cell, seam, [g_out], g_out, _reach(lv["CKB"], seam))
-    m3_column(cell, cx[2], lv["n"] - PAD, lv["p"] + PAD, vias=[lv["CKB"]])
-    m3_column(cell, cx[4], lv["n"] - PAD, lv["p"] + PAD, vias=[lv["CK"]])
+    m3_column(cell, cx[pre + 2], lv["n"] - PAD, lv["p"] + PAD, vias=[lv["CKB"]])
+    m3_column(cell, cx[pre + 4], lv["n"] - PAD, lv["p"] + PAD, vias=[lv["CK"]])
     m3_column(cell, spec.sample_x, 0, spec.height, vias=[lv["CK"]])
     m2_track(cell, lv["CK"], spec.sample_x - PAD, g_in + PAD, vias=[g_in])
     return [], [g_out]

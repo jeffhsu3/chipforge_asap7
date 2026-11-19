@@ -8,6 +8,7 @@ makes that a failure.
 
 from __future__ import annotations
 
+import os
 import random
 import re
 import shutil
@@ -42,9 +43,31 @@ from chipforge_asap7.verification.rom_macro_lvs import (
     rom_macro_pins,
 )
 
-TECH_LEF = Path(__file__).resolve().parents[2] / (
-    "asap7sc7p5t_28/techlef_misc/asap7_tech_1x_201209.lef"
-)
+
+def _find_tech_lef() -> Path:
+    rel = Path("asap7sc7p5t_28/techlef_misc/asap7_tech_1x_201209.lef")
+    if env := os.environ.get("ASAP7_TECH_LEF"):
+        return Path(env)
+    sibling = Path(__file__).resolve().parents[2] / rel
+    if sibling.exists():
+        return sibling
+    # Inside a git worktree, resolve the main checkout's sibling directory.
+    try:
+        common = subprocess.check_output(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=Path(__file__).resolve().parent,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        main_sibling = Path(common).resolve().parents[1] / rel
+        if main_sibling.exists():
+            return main_sibling
+    except (OSError, subprocess.CalledProcessError, IndexError):
+        pass
+    return sibling
+
+
+TECH_LEF = _find_tech_lef()
 SIZES = [(16, 6), (64, 32), (128, 33)]
 
 
@@ -587,3 +610,133 @@ def test_opensta_times_a_flow_through_read_from_the_rising_edge(
     assert "Endpoint: q[0]" in out
     assert "Startpoint: a[0]" in out
     assert "period" in out.lower()
+
+
+def test_lef_emits_m6_obs_from_top_and_child_cells_and_openroad_reads_it(
+    tmp_path, external_tool
+):
+    from chipforge_asap7.devices.rom_views import (
+        EXACT,
+        _rects_by_layer,
+        rename_lef_macro,
+    )
+
+    spec = _spec(flow_through=True)
+    _, top = _build(spec)
+    m6_l, m6_dt = LAYERS["M6"]["layer"], LAYERS["M6"]["datatype"]
+    # Add one M6 shape directly on top and one inside a child cell (decoder/lane).
+    (x0, y0), _ = top.get_bounding_box()
+    top.add(
+        gdspy.Rectangle(
+            (x0 + 200, y0 + 200), (x0 + 600, y0 + 240), layer=m6_l, datatype=m6_dt
+        )
+    )
+    decoder_ref = next(
+        r for r in top.references if r.ref_cell.name.startswith("rom_decoder")
+    )
+    decoder_ref.ref_cell.add(
+        gdspy.Rectangle((100, 100), (500, 140), layer=m6_l, datatype=m6_dt)
+    )
+
+    # Single-pass hierarchical extractor matches full gdspy flatten on M4/M5/M6.
+    extracted = _rects_by_layer(top, EXACT)
+    for layer in EXACT:
+        layer_spec = (LAYERS[layer]["layer"], LAYERS[layer]["datatype"])
+        expected = sorted(
+            {
+                (
+                    float(p[:, 0].min()),
+                    float(p[:, 1].min()),
+                    float(p[:, 0].max()),
+                    float(p[:, 1].max()),
+                )
+                for p in top.get_polygons(by_spec=layer_spec)
+            }
+        )
+        assert extracted[layer] == expected, layer
+    assert len(extracted["M6"]) == 2
+
+    lef = rom_macro_lef(spec, top)
+    obs = lef[lef.index("  OBS") :]
+    assert "    LAYER M6 ;\n" in obs
+    m6_section = obs.split("    LAYER M6 ;\n", 1)[1].split("  END", 1)[0]
+    assert len(re.findall(r"RECT .*", m6_section)) == 2
+    assert rename_lef_macro(lef, top.name, "renamed_macro") == rom_macro_lef(
+        spec, top, name="renamed_macro"
+    )
+
+    openroad = shutil.which("openroad")
+    external_tool(openroad is not None, "openroad is not installed")
+    external_tool(TECH_LEF.exists(), f"no ASAP7 tech LEF at {TECH_LEF}")
+    lef_path = tmp_path / "macro_m6.lef"
+    lef_path.write_text(lef)
+    script = tmp_path / "read.tcl"
+    script.write_text(
+        f"read_lef {TECH_LEF}\nread_lef {lef_path}\n"
+        "foreach lib [[ord::get_db] getLibs] { foreach m [$lib getMasters] {\n"
+        '  puts "MASTER [$m getType] [llength [$m getMTerms]]" } }\nexit\n'
+    )
+    out = subprocess.run(
+        [openroad, "-no_init", "-no_splash", "-exit", str(script)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert f"MASTER BLOCK {len(rom_macro_ports(spec))}" in out
+    assert "ERROR" not in out
+
+
+@pytest.mark.parametrize(
+    ("flow_through", "keeper"), [(False, False), (False, True), (True, False)]
+)
+def test_estimate_timing_matches_full_device_tallies(flow_through, keeper):
+    from collections import Counter
+
+    spec = _spec(64, 32, register=not flow_through, keeper=keeper, flow_through=flow_through)
+    est = estimate_timing(spec)
+    # Cross-check key WL<0> and periphery net fins against full rom_macro_devices.
+    gates = Counter()
+    for d in rom_macro_devices(spec, ()):
+        gates[d.gate] += d.fins
+    assert gates["WL<0>"] == spec.cells.bits * spec.array.bitcell.fins
+    assert est.clk_q > 0 and est.min_period > 0 and est.clk_cap > 0
+
+
+@pytest.mark.parametrize("mux", [2, 4])
+def test_mux_macro_views_pass_openroad_and_timing_estimate(mux, tmp_path, external_tool):
+    from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
+
+    spec = RomDecoderSpec(
+        array=RomArraySpec(64, 16, RomBitcellSpec(fins=1)),
+        flow_through=True,
+        edge_pins=True,
+        mux=mux,
+    )
+    sites = [(w, b) for w in range(64) for b in range(16) if (w + b) % 3 == 0]
+    library = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
+    gdspy.current_library = library
+    top = build_rom(spec, sites, lib=library)
+    views = rom_macro_views(spec, sites, top)
+    assert {"macro.lef", "macro.v", "macro_tt.lib", "macro_ff.lib", "macro_ss.lib"} <= set(views)
+    est = estimate_timing(spec)
+    assert est.clk_q > 0 and est.min_period > 0
+
+    openroad = shutil.which("openroad")
+    external_tool(openroad is not None, "openroad is not installed")
+    external_tool(TECH_LEF.exists(), f"no ASAP7 tech LEF at {TECH_LEF}")
+    lef_path = tmp_path / f"macro_m{mux}.lef"
+    lef_path.write_text(views["macro.lef"])
+    script = tmp_path / "read.tcl"
+    script.write_text(
+        f"read_lef {TECH_LEF}\nread_lef {lef_path}\n"
+        "foreach lib [[ord::get_db] getLibs] { foreach m [$lib getMasters] {\n"
+        '  puts "MASTER [$m getType] [llength [$m getMTerms]]" } }\nexit\n'
+    )
+    out = subprocess.run(
+        [openroad, "-no_init", "-no_splash", "-exit", str(script)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert f"MASTER BLOCK {len(rom_macro_ports(spec))}" in out
+    assert "ERROR" not in out

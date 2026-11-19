@@ -19,7 +19,9 @@ from chipforge_asap7.devices import (
 )
 from chipforge_asap7.devices.rom_bitcell import (
     LATCHUP_REACH,
+    MID_TAP_HEIGHT,
     STRAP_HEIGHT,
+    STRAP_HEIGHT_2F,
     TAP_HEIGHT,
     main,
 )
@@ -89,14 +91,19 @@ def test_array_places_one_v1_per_programmed_site(boxes_on):
 
 
 def test_rows_step_over_the_straps():
-    spec = RomArraySpec(4, 5, RomBitcellSpec(fins=2), strap_every=2)
-    assert spec.straps == 3
-    assert spec.strap_ys == [0, 270, 540]
-    assert [spec.row_y(b) for b in range(5)] == [108, 189, 378, 459, 648]
-    assert spec.tap_y == 3 * STRAP_HEIGHT + 5 * 81
-    assert spec.height == spec.tap_y + TAP_HEIGHT
+    spec2 = RomArraySpec(4, 5, RomBitcellSpec(fins=2), strap_every=2)
+    assert spec2.strap_height == STRAP_HEIGHT_2F == 81
+    assert spec2.straps == 3
+    assert spec2.strap_ys == [0, 243, 486]
+    assert [spec2.row_y(b) for b in range(5)] == [81, 162, 324, 405, 567]
+    assert spec2.tap_y == 3 * STRAP_HEIGHT_2F + 5 * 81
+    assert spec2.height == spec2.tap_y + TAP_HEIGHT
     with pytest.raises(IndexError):
-        spec.row_y(5)
+        spec2.row_y(5)
+    spec1 = RomArraySpec(4, 5, RomBitcellSpec(fins=1), strap_every=2)
+    assert spec1.strap_height == STRAP_HEIGHT == 108
+    assert spec1.strap_ys == [0, 216, 432]
+    assert [spec1.row_y(b) for b in range(5)] == [108, 162, 324, 378, 540]
 
 
 def test_strap_contacts_every_gate_and_lands_wordlines_on_m3(boxes_on):
@@ -131,10 +138,28 @@ def test_tap_ties_p_plus_active_to_the_vss_column(boxes_on):
         assert gx1 + 9 <= x0 or x1 + 9 <= gx0  # GATE.ACTIVE.S.4
 
 
-def test_array_too_tall_for_one_tap_row():
-    rows = LATCHUP_REACH // 81
+def test_tall_array_inserts_intermediate_tap_rows_and_passes_drc(asap7_drc):
+    """Arrays taller than 30 um insert intermediate p+ tap rows (ACTIVE.LUP.1)."""
+    rows = LATCHUP_REACH // 81 + 30  # ~34.5 um tall 2-fin array
+    spec = RomArraySpec(4, rows, RomBitcellSpec(fins=2), strap_every=16)
+    assert spec.height > LATCHUP_REACH
+    assert len(spec.mid_tap_groups) >= 1
+    assert len(spec.mid_tap_ys) == len(spec.mid_tap_groups)
+    assert spec.tap_y == (
+        spec.straps * spec.strap_height
+        + len(spec.mid_tap_groups) * MID_TAP_HEIGHT
+        + spec.bits * spec.bitcell.height
+    )
+    library = _library()
+    sites = [(w, b) for w in range(spec.words) for b in range(spec.bits) if (w + b) % 2]
+    top = build_rom_array(spec, sites, lib=library, name="rom_tall_f2")
+    assert set(asap7_drc(library, top, tag=top.name)) == set()
+
+
+def test_tall_array_rejects_strap_interval_exceeding_latchup_reach():
+    rows = LATCHUP_REACH // 81 + 30
     with pytest.raises(ValueError, match="ACTIVE.LUP.1"):
-        RomArraySpec(2, rows, RomBitcellSpec(fins=2))
+        RomArraySpec(2, rows, RomBitcellSpec(fins=2), strap_every=rows)
 
 
 @pytest.mark.parametrize(

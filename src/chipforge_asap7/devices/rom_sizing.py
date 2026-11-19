@@ -73,7 +73,7 @@ def _wire_lengths(spec: RomDecoderSpec) -> dict[str, float]:
     for line, x in spec.joins.items():
         ys = [spec.rail_y(pair, line) for pair in spec.presence[line]]
         vertical[line, x].append((min(ys), max(ys)))
-    for word in range(spec.array.words):
+    for word in range(spec.wl_words):
         row = spec.row_of(word)
         for pin, line in zip(("A", "B"), spec.lines(word)):
             x = spec.slot_x(word) + spec.stubs(word % 2)[pin]
@@ -117,7 +117,7 @@ def _loads(
     wire.update(overrides)
     load = dict(wire)
     fanout: Counter[str] = Counter()
-    for word in range(spec.array.words):
+    for word in range(spec.wl_words):
         for line in spec.lines(word):
             load[line] += _input_cap(spec.nand, model)
             fanout[line] += 1
@@ -263,7 +263,7 @@ def size_rom_decoder(
         predecoder_driver_fingers=2,
         predecoder_nand_fingers=2,
     )
-    gate_load = spec.array.bits * spec.array.bitcell.fins * model.c_fin_fF
+    gate_load = spec.cells.bits * spec.cells.bitcell.fins * model.c_fin_fF
     roles = (
         ("driver", 1),
         ("nand", 2),
@@ -278,7 +278,7 @@ def size_rom_decoder(
             if wl_load_fF is not None
             else (
                 gate_load
-                + current.array.height / 1000 * poly_cap_fF_per_um
+                + current.cells.height / 1000 * poly_cap_fF_per_um
                 + longest / 1000 * model.wire_cap_fF_per_um
             )
         )
@@ -333,7 +333,7 @@ def size_rom_decoder(
             "pre_driver", current.pre_slot.inverter, 1, loads[2], model
         )
         gates = network(
-            current.address_bits,
+            current.wl_address_bits,
             current.pa_bits,
             current.row_bits,
             current.enable_line,
@@ -354,7 +354,7 @@ def size_rom_decoder(
                     arrival[line] = max(time(i) for i in gate.ins) + delay
             return arrival[line]
 
-        for word in range(current.array.words):
+        for word in range(current.wl_words):
             for line in current.lines(word):
                 time(line)
     delay = (

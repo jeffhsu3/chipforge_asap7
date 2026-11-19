@@ -8,6 +8,7 @@ level.  DRC and LVS skip when gdscheck or KLayout is missing;
 from __future__ import annotations
 
 from pathlib import Path
+from typing import ClassVar
 
 import gdspy
 import pytest
@@ -29,6 +30,15 @@ SPECS = [
     RomControlSpec(fingers=8, vt="lvt"),
     RomControlSpec(edge=True),
     RomControlSpec(edge=True, done_delay=1),
+    RomControlSpec(rows=2),
+    RomControlSpec(edge=True, rows=2),
+    RomControlSpec(edge=True, rows=3),
+    RomControlSpec(edge=True, done_delay=9, rows=2, vt="lvt"),
+    RomControlSpec(mux=2),
+    RomControlSpec(mux=4),
+    RomControlSpec(edge=True, rows=2, mux=2),
+    RomControlSpec(edge=True, rows=2, mux=4),
+    RomControlSpec(edge=True, rows=3, mux=4),
 ]
 
 
@@ -41,7 +51,7 @@ def _library():
 class _Controller:
     """The controller's netlist at switch level, stepped through input changes."""
 
-    NET = {"VDD": "VDD", "VSS": "VSS"}
+    NET: ClassVar[dict[str, str]] = {"VDD": "VDD", "VSS": "VSS"}
 
     def __init__(self, spec: RomControlSpec) -> None:
         self.devices = [
@@ -215,3 +225,45 @@ def test_a_crossed_input_fails(tmp_path: Path, require_klayout):
     assert not run_lvs(
         gds, reference, tmp_path / "lvs", cell_name=spec.cell_name, tie_bodies=True
     ).matched
+
+
+def test_folding_shrinks_width_and_preserves_netlist():
+    one = RomControlSpec(edge=True, rows=1)
+    two = RomControlSpec(edge=True, rows=2)
+    three = RomControlSpec(edge=True, rows=3)
+    assert one.width <= 4600  # down from 6264 nm uncompacted
+    assert two.width <= 2600  # ~2.6x narrower than 6264 nm
+    assert three.width <= 1800  # ~3.8x narrower than 6264 nm
+    assert one.height == 486
+    assert two.height == 972
+    assert three.height == 1458
+    assert one.devices == two.devices == three.devices
+    assert one.pins == two.pins == three.pins
+    assert two.cell_name.endswith("_r2")
+    assert three.cell_name.endswith("_r3")
+
+
+def test_invalid_rows_is_refused():
+    with pytest.raises(ValueError, match="rows must be >= 1"):
+        RomControlSpec(rows=0)
+    with pytest.raises(ValueError, match="cannot fold"):
+        RomControlSpec(rows=12)
+
+
+@pytest.mark.parametrize("mux", [2, 4])
+def test_mux_ysel_is_one_hot(mux):
+    spec = RomControlSpec(edge=True, rows=2, mux=mux)
+    c = _Controller(spec)
+    bits = mux.bit_length() - 1
+    for way in range(mux):
+        amux = {f"AMUX<{i}>": (way >> i) & 1 for i in range(bits)}
+        c.step(CLK=0, RESETN=1, READY=0, **amux)
+        ysel = [c.value[f"YSEL<{w}>"] for w in range(mux)]
+        assert ysel == [int(w == way) for w in range(mux)]
+
+
+def test_invalid_mux_is_refused():
+    with pytest.raises(ValueError, match="mux must be one of"):
+        RomControlSpec(mux=8)
+    with pytest.raises(TypeError, match="mux must be an integer"):
+        RomControlSpec(mux=False)

@@ -35,7 +35,29 @@ from chipforge_asap7.devices.rom_timing import (
 from chipforge_asap7.devices.rom_views import MEASURED_MARGIN, rom_macro_liberty
 from chipforge_asap7.devices.spice import find_default_model_card
 
-OSDI = Path("build/brom_timing/model/BSIMCMG107.osdi")
+
+def _find_osdi() -> Path:
+    rel = Path("build/brom_timing/model/BSIMCMG107.osdi")
+    if rel.is_file():
+        return rel
+    import subprocess
+
+    try:
+        common = subprocess.check_output(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=Path(__file__).resolve().parent,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        candidate = Path(common).resolve().parent / rel
+        if candidate.is_file():
+            return candidate
+    except (OSError, subprocess.CalledProcessError, IndexError):
+        pass
+    return rel
+
+
+OSDI = _find_osdi()
 
 
 def _macro(words: int = 16, bits: int = 6) -> RomDecoderSpec:
@@ -377,3 +399,47 @@ def test_wire_rc_read_holds_q_until_the_clock_rises(tmp_path: Path):
     )
     assert read_errors(w, stimulus, (1, 0, 1)) == []
     assert w.at("Q[0]", stimulus.rise(1)) > 0.8 * w.vdd
+
+
+@pytest.mark.parametrize("mux", [2, 4])
+def test_mux_reduced_read_covers_every_way(mux: int, tmp_path: Path):
+    """Reduced-netlist BSIM-CMG SPICE reads 0 and 1 across every mux way with
+    unselected bitlines on the same wordline actively discharging."""
+    spec = RomDecoderSpec(
+        array=RomArraySpec(64, 16),
+        flow_through=True,
+        edge_pins=True,
+        mux=mux,
+    )
+    wl_words = spec.wl_words
+    sites = [
+        (w, b)
+        for w in range(spec.array.words)
+        for b in range(spec.array.bits)
+        if b != 0
+        or (
+            ((w >> spec.wl_address_bits) % 2 == 0)
+            if (w & (wl_words - 1)) == 0
+            else (
+                ((w >> spec.wl_address_bits) % 2 == 1)
+                if (w & (wl_words - 1)) == wl_words - 1
+                else True
+            )
+        )
+    ]
+    site_set = set(sites)
+    reads = tuple(
+        [(way << spec.wl_address_bits) | 0 for way in range(mux)]
+        + [(way << spec.wl_address_bits) | (wl_words - 1) for way in range(mux)]
+    )
+    expected = tuple(int((w, 0) in site_set) for w in reads)
+    path = read_path(spec, sites, reads, (0,))
+    assert len(path.devices) + path.removed == len(rom_macro_devices(spec, sites))
+    assert any("YSEL" in pat for pat in wire_estimates(spec))
+
+    osdi = _spice()
+    stimulus = Stimulus(reads=reads, low=700.0, high=700.0, setup=200.0, edge=True)
+    w = simulate(
+        spec, path, stimulus, CORNERS["typical"], osdi, ["Q[0]", "SAMPLE"], tmp_path / f"m{mux}"
+    )
+    assert read_errors(w, stimulus, expected) == []
