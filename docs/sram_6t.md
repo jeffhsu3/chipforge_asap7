@@ -18,9 +18,11 @@ data bit's word slots are split between two half arrays that face one shared
 sense amplifier, write driver and output latch. Each half's bitlines are half
 as long as one array's of the same depth.
 
-This first milestone is one data bit's column. It is DRC checked, LVS checked
-and simulated. Decoders, wordline drivers, control and the centered macro
-(GT2N's two mirrored half words around one address and control band) come next.
+The first milestone is one data bit's column, DRC checked, LVS checked and
+simulated. The second adds the decode, the controller and the wordline driver
+strips: the macro's netlist is simulated whole, and the strips are drawn and
+checked under a column. The centered macro's layout (GT2N's two mirrored half
+words around one address and control band) comes next.
 
 ## The spine
 
@@ -112,12 +114,97 @@ At 8 word slots a side, 2 ns cycle, wordline 300 ps before sense:
 The bench gives the wordline 300 ps before sensing, so the bitlines are near
 full swing at SAE; it does not yet search for the shortest sense delay.
 
+## Decode and control
+
+`sram6t/periphery.py` is the macro's netlist: `MacroSpec(wordlines, bits)`,
+`2 x wordlines x 4` words, one split column per data bit. It follows the 1R1W
+macro's periphery (`sram1r1w/periphery.py`) with one port. Pins: `CLK`, `CEB`,
+`WEB`, `ADDR<k>`, `DIN<i>`, `DOUT<i>`.
+
+- **Enable latch.** One address latch on `CLK` holds `CEB` while CLK is high.
+- **Controller.** The NOR ROM's edge controller, as the 1R1W read port uses
+  it. CLK's rise with `CE` latches a request. `PRECHN` rises (precharge off),
+  then `WLEN` (the wordline enable). Once the replica bitline falls, `SAMPLE`
+  rises, and `DONE`, `done_delay` inverters later, ends the request.
+- **Mode gates.** `wrena = WLEN . WE` (and `wrenan`): a write drives its
+  bitlines for the whole wordline pulse. `SAE = SAMPLE . RE`: a read senses
+  once.
+- **Address, `WEB` and `DIN` latches** on `PRECHN`, held through the access.
+- **Decode.** From the latched address, with the side as its top bit:
+  - `YSEL[r]` and `YSEL_R[r]`: bits 0 and 1 and the side. The other side's
+    selects stay off.
+  - `B[j] = WLEN . a2 . a3`, shared by both sides.
+  - `PS[v]`: the upper bits and the side, one line per four word slots of
+    either side.
+  - Each half's slices: `WL{U,L}[4s + j] = PS[s] . B[j]` on the left, and
+    `WL{U,L}_R[4s + j] = PS[slices + s] . B[j]` on the right.
+- **Shared precharge.** Both sides share `PRECHN`. The side not accessed has
+  no wordline and no select on, so its bitlines float at the precharge.
+- **Replica.** `replica_cells` cells read 0 onto a bitline loaded like one
+  side's. Their wordline is loaded like a half's and driven through a slice
+  from `WLEN`. `SAMPLE` waits for it.
+
+A switch-level test settles the decode at 4 to 128 word slots a side. It
+checks that the addressed side gets one select row and one wordline in each
+half, the other side gets nothing, and there is no wordline without `WLEN`.
+
+### Wordline strips
+
+`sram6t/strips.py` puts one strip of `DriverSliceSpec` slices under each half
+array, with the left one mirrored to the right. Nothing goes under the spine;
+the centre band will use that room. The slices are the 1R1W macro's, on the
+same 108 nm wordline pitch, drawn as its port A strip: NANDs at the bottom,
+drivers on top, each output straight up on M3.
+
+- `B[j]` and `B_R[j]` join on M4 rails out to each strip's outer end.
+- `SEL[k]` and `SEL_R[k]` come up on M5 from the bottom edge.
+
+With the slice the sizing picks (a 4n2p NAND, a 2n2p driver), a strip is
+0.756 um tall. The strips match their netlist (KLayout, 2.4 s at 8 word slots
+a side, 2.8 s at 32). Under a column, DRC adds only M4 and M5 grid (AUX)
+findings, because no grid is given yet.
+
+### Macro bench
+
+`python -m chipforge_asap7.sram6t.macro_bench --wordlines 8 --corners typical`
+simulates `macro_cdl` whole: 64 words x 2 bits. Only CLK, `CEB`, `WEB`, the
+address and `DIN` are driven, and the inputs change half a period before each
+rise. The cycles:
+- write and read both sides;
+- read a word after a write to its twin on the other side;
+- read the last word and the first.
+
+The bench checks every read's `DOUT` before the next rise, every written word,
+and every cell at the end. The netlist has lumped bitline and wordline wire
+(0.2 fF/um).
+
+At typical and 2 ns, everything passes. Read path, from CLK's rise:
+- `PRECHN` off at 68 ps;
+- `WLEN` at 90 ps;
+- replica bitline at half VDD at 134 ps;
+- `SAMPLE` at 159 ps and `SAE` at 172 ps;
+- `DOUT` at 211–214 ps;
+- all off again by 252 ps.
+
+A write holds `wrena` from 104 to 242 ps. The written cell flips 125 ps
+before its wordline falls.
+
+Across corners (64 words x 2 bits), every check passes:
+
+| Corner | Periods run | CLK to DOUT | Write margin |
+|---|---|---|---|
+| typical | 2, 1, 0.5 ns | 214 ps | 125 ps |
+| slow | 2, 1 ns | 300 ps | 177 ps |
+| fast | 2, 0.5 ns | 161 ps | 94 ps |
+
+The timing does not move with the period: an access is over by about 250 ps
+at typical, inside half of a 0.5 ns cycle. The bench has not yet looked for
+the shortest period, which the input setup (half a period) also limits.
+
 ## Next
 
-- Wordline drivers on each half's open edge, and the row and column decode
-  per side.
-- A controller: precharge, wordline, sense and write enables, as the 1R1W's
-  edge controller does.
-- The centered macro: two mirrored half words around one captured-address
+- The centre band's layout: latches, controller, select and rank rows, and
+  the replica, as the 1R1W band (`sram1r1w/band.py`) lays its out. Then the
+  centered macro: two mirrored half words around one captured-address
   and control band. Then LEF, Liberty and the chipforge backend.
 - The dummy end rows in the LVS reference, and the M4 grid for macro DRC.
