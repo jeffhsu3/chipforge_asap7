@@ -284,7 +284,10 @@ def test_the_macro_netlist_has_one_split_column_per_bit():
     assert header.split()[2:] == list(macro_pins(spec))
     bits = [line for line in cdl.splitlines() if line.startswith("Xbit")]
     assert len(bits) == 4
-    assert all(line.split()[-1] == spec.column.name for line in bits)
+    # Each half's stack is closed by the dummy end rows: below its first
+    # column (next to the band) and above its last.
+    assert [line.split()[-1] for line in bits] == [spec.column_of(i).name for i in range(4)]
+    assert [spec.column_of(i).name[-5:] for i in range(4)] == ["_endb", "_endt", "_endb", "_endt"]
     # Bit 0 is in the upper half, bit 3 in the lower; both sides' wordlines reach each.
     assert "WLU[0]" in bits[0] and "WLU_R[7]" in bits[0] and "WLL_R[7]" in bits[3]
     # One replica column, its bitline RBLR.
@@ -672,6 +675,66 @@ def test_the_macro_matches_its_netlist(tmp_path: Path, require_klayout, wordline
     result = run_hierarchical_lvs(gds, cdl, tmp_path / "lvs", cell_name=macro.cell.name,
                                   flatten_circuits=MACRO_FLATTEN)  # fmt: skip
     assert result.matched, result.failing
+
+
+#: Compares two SPICE netlists flat (KLayout's `NetlistComparer`), run by
+#: ``klayout -b -r`` with ``a``, ``b`` and ``out`` set by ``-rd``.
+COMPARE_NETLISTS = """\
+import pya
+
+def load(path):
+    nl = pya.Netlist()
+    nl.read(path, pya.NetlistSpiceReader())
+    for c in [c for c in nl.each_circuit() if c.name != "TOP"]:
+        nl.flatten_circuit(c)
+    nl.combine_devices()
+    nl.make_top_level_pins()
+    nl.purge()
+    nl.simplify()
+    return nl
+
+ok = pya.NetlistComparer().compare(load(a), load(b))  # noqa: F821
+open(out, "w").write("match" if ok else "mismatch")  # noqa: F821
+"""
+
+
+def _for_comparison(cdl: str, top: str) -> str:
+    """`cdl` with its top renamed ``TOP`` and each ``nf=K`` device split into
+    K parallel ones (KLayout's SPICE reader ignores ``nf``)."""
+    import re
+
+    lines = []
+    for line in cdl.splitlines():
+        m = re.match(r"^(M\S+)(.*)\bnf=(\d+)(.*)$", line)
+        if m and int(m[3]) > 1:
+            lines += [f"{m[1]}_f{k}{m[2]}nf=1{m[4]}" for k in range(int(m[3]))]
+        else:
+            lines.append(line)
+    text = "\n".join(lines) + "\n"
+    return text.replace(f".SUBCKT {top} ", ".SUBCKT TOP ").replace(f".ENDS {top}", ".ENDS TOP")
+
+
+@pytest.mark.parametrize(("wordlines", "bits"), [(8, 2), (4, 8)])
+def test_the_simulated_netlist_is_the_drawn_one(tmp_path: Path, require_klayout, wordlines, bits):
+    """`macro_cdl`, which the bench simulates, is the drawn macro's netlist
+    flattened: its columns' dummy end rows, and its access latches cut into
+    the drawn rows (two at 32x8, each with its clock inverter)."""
+    import subprocess
+
+    from chipforge_asap7.sram6t.macro import build_macro
+    from chipforge_asap7.sram6t.periphery import MacroSpec, macro_cdl
+
+    spec = MacroSpec(wordlines, bits)
+    macro = build_macro(spec, load_cells())
+    assert len(spec.access_latches) == (2 if bits == 8 else 1)
+    drawn, simulated, out, script = (tmp_path / n for n in ("drawn.cdl", "sim.cdl", "out.txt", "cmp.py"))
+    drawn.write_text(_for_comparison(macro.netlist, macro.cell.name))
+    simulated.write_text(_for_comparison(macro_cdl(spec), spec.name))
+    script.write_text(COMPARE_NETLISTS)
+    run = subprocess.run([str(require_klayout), "-b", "-r", str(script), "-rd", f"a={drawn}", "-rd", f"b={simulated}",
+                          "-rd", f"out={out}"], capture_output=True, text=True, timeout=900, check=False)  # fmt: skip
+    assert out.is_file(), (run.stdout + run.stderr)[-1500:]
+    assert out.read_text() == "match"
 
 
 def test_each_dout_leaves_its_half_at_the_far_edge():

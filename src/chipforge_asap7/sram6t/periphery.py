@@ -25,7 +25,9 @@ The band holds:
   NAND), ``SAE = SAMPLE . !WE``.  A write holds its driver for the whole
   wordline pulse; a read samples once the replica says the bitlines have split.
 * **address latches** (`RomAddressLatchRowSpec` on ``PRECHN``): the address,
-  ``WEB`` and ``DIN``, held through the access.
+  ``WEB`` and ``DIN``, held through the access.  They are cut into the rows
+  the control end's width holds (`MacroSpec.access_latches`), each row with
+  its own clock inverter, as they are drawn.
 * **literal row** (`literal_row`): the complements of the latched bits,
   ``CE``, ``WE`` and ``ALN<k>``, each an inverter on its latch's ``Q``.  The
   latch row's layout has no pin on its own complement node.
@@ -54,7 +56,10 @@ waits for it.  A write's wordline pulse is the same replica delay plus the
 ``DONE`` chain.
 
 The netlist is flat outside the columns: one `Transistor` per device on the
-macro's nets.  Each bit's column is an instance of `column_netlist`.
+macro's nets.  Each bit's column is an instance of `column_netlist`, with
+the dummy end rows its place in its half's stack gives it
+(`MacroSpec.column_of`).  It is the drawn macro's netlist (`macro.py`)
+flattened, device for device.
 """
 
 from __future__ import annotations
@@ -80,7 +85,7 @@ from ..sram1r1w.periphery import (
     _taper,
 )
 from ..sram1r1w.periphery import control_row as _edge_controller
-from .column import MUX, ColumnSpec, column_netlist, column_pins
+from .column import MUX, ColumnSpec, column_netlist, column_pins, io_spec
 
 __all__ = [
     "MacroSpec",
@@ -111,6 +116,13 @@ SAE_FINS_PER_BIT = 18
 WRENA_FINS_PER_BIT = 6
 WRENAN_FINS_PER_BIT = 12
 SIDES = ("L", "R")
+#: The widths (nm) that set the band's: a half array's outer end (edge filler
+#: and cap) and each of its bitcells (`array.half_geometry` measures them),
+#: the strips' overhang past each edge of the columns, and the supply margin
+#: the control end gives up on the left (`centre.SUPPLY_MARGIN`).
+HALF_END_NM, BITCELL_NM, STRIP_OVERHANG_NM, SUPPLY_MARGIN_NM = 216, 108, 108, 108
+#: The control end's gate pitch, and a latch row's tap past its end (nm).
+GATE_PITCH_NM, LATCH_TAP_NM = 54, 108
 
 
 @dataclass(frozen=True)
@@ -180,8 +192,15 @@ class MacroSpec:
 
     @property
     def column(self) -> ColumnSpec:
-        """The netlist's column: without its dummy end rows."""
+        """A column inside a stack: without its dummy end rows."""
         return ColumnSpec(self.wordlines, bottom=False, top=False)
+
+    def column_of(self, bit: int) -> ColumnSpec:
+        """Bit `bit`'s column: the dummy end row closes its half's stack below
+        the column next to the band and above the last (`stack.py`)."""
+        bits = self.halves[self.half_of(bit)]
+        j = bits.index(bit)
+        return ColumnSpec(self.wordlines, bottom=j == 0, top=j == len(bits) - 1)
 
     @property
     def name(self) -> str:
@@ -225,12 +244,27 @@ class MacroSpec:
         return mode_row(self)
 
     @property
-    def latch_rows(self) -> dict[str, RomAddressLatchRowSpec]:
-        """The enable latch (on CLK); the address, ``WEB`` and ``DIN`` (on ``PRECHN``)."""
-        return {
-            "enable": RomAddressLatchRowSpec(latches=1),
-            "access": RomAddressLatchRowSpec(latches=self.address_bits + 1 + self.bits),
-        }
+    def control_width_nm(self) -> int:
+        """The control end's width, nm: the band's (a column and the strips'
+        overhang past each of its edges) less the supply margin.  `centre`
+        checks it against the drawn band."""
+        half = HALF_END_NM + (self.wordlines + 2) * BITCELL_NM
+        return 2 * half + io_spec().width + 2 * STRIP_OVERHANG_NM - SUPPLY_MARGIN_NM
+
+    @property
+    def access_latches(self) -> tuple[tuple[tuple[str, str], ...], ...]:
+        """The access latches' ``(D, Q)`` nets (the address, ``WEB``, each
+        ``DIN``), cut into the rows the control end holds: as many to a row as
+        fit, with its tap, a gate pitch inside the control end's width.  Each
+        row has its own clock inverter."""
+        a = self.address_bits
+        access = [(f"ADDR<{k}>", f"AL<{k}>") for k in range(a)] + [("WEB", "RE")]
+        access += [(f"DIN<{i}>", f"DL<{i}>") for i in range(self.bits)]
+        room = self.control_width_nm - GATE_PITCH_NM - LATCH_TAP_NM
+        fit = 1
+        while fit < len(access) and RomAddressLatchRowSpec(latches=fit + 1).width <= room:
+            fit += 1
+        return tuple(tuple(access[k : k + fit]) for k in range(0, len(access), fit))
 
     @property
     def literals(self) -> GateRowSpec:
@@ -422,29 +456,29 @@ def replica_row(spec: MacroSpec) -> GateRowSpec:
 
 def macro_devices(spec: MacroSpec) -> list[Transistor]:
     """Every transistor outside the columns."""
-    a, b = spec.address_bits, spec.bits
-    rows = spec.latch_rows
-    out = _latch_row(rows["enable"], "CLK", {"D<0>": "CEB", "Q<0>": "CEBL"}, "E_")
+    out = _latch_row(RomAddressLatchRowSpec(latches=1), "CLK", {"D<0>": "CEB", "Q<0>": "CEBL"}, "E_")
     out += _gate_row(spec.controller, "C_", {
         "CLK": "CLK", "EB": "CE", "RBL": "RBLR", "PRECHN": "PRECHN", "EVAL": "WLEN", "SAMPLE": "SAMPLE"})  # fmt: skip
     out += _gate_row(spec.mode, "W_")
-    access = {f"D<{k}>": f"ADDR<{k}>" for k in range(a)}
-    access |= {f"Q<{k}>": f"AL<{k}>" for k in range(a)}
-    access |= {f"D<{a}>": "WEB", f"Q<{a}>": "RE"}
-    access |= {f"D<{a + 1 + i}>": f"DIN<{i}>" for i in range(b)}
-    access |= {f"Q<{a + 1 + i}>": f"DL<{i}>" for i in range(b)}
-    out += _latch_row(rows["access"], "PRECHN", access, "A_")
+    for c, chunk in enumerate(spec.access_latches):
+        nets = {}
+        for k, (d, q) in enumerate(chunk):
+            nets |= {f"D<{k}>": d, f"Q<{k}>": q}
+        out += _latch_row(RomAddressLatchRowSpec(latches=len(chunk)), "PRECHN", nets, f"A{c}_")
     out += _gate_row(spec.literals, "N_")
     return out + decode_devices(spec) + _gate_row(spec.replica, "R_")
 
 
 def macro_cdl(spec: MacroSpec) -> str:
     """The macro: the column subcircuits, then the periphery flat and one column per bit."""
-    column = spec.column
     from .replica import replica_column_netlist, replica_nets
     from .stack import _cdl_blocks
 
-    blocks = _cdl_blocks(column_netlist(column))
+    columns = {i: spec.column_of(i) for i in range(spec.bits)}
+    blocks: dict[str, str] = {}
+    for s in dict.fromkeys(columns.values()):
+        for key, text in _cdl_blocks(column_netlist(s)).items():
+            blocks.setdefault(key, text)
     for key, text in _cdl_blocks(replica_column_netlist(spec)).items():
         blocks.setdefault(key, text)
     lines = list(blocks.values())
@@ -457,7 +491,7 @@ def macro_cdl(spec: MacroSpec) -> str:
         for w in range(spec.wordlines):
             nets[f"WL[{w}]"] = wordline_net(half, "L", w)
             nets[f"WL_R[{w}]"] = wordline_net(half, "R", w)
-        lines.append(f"Xbit{i} {' '.join(nets.get(p, p) for p in column_pins(column))} {column.name}")
+        lines.append(f"Xbit{i} {' '.join(nets.get(p, p) for p in column_pins(columns[i]))} {columns[i].name}")
     rep = replica_nets(spec)
     replica = list(_cdl_blocks(replica_column_netlist(spec)))[-1]
     lines.append(f"Xreplica {' '.join(rep[p] for p in [*column_pins(ColumnSpec(spec.wordlines)), 'RBL'])} {replica}")

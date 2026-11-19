@@ -496,6 +496,25 @@ The band is the fixed cost: about 10.6 um of height at 2 bits, 15.3 um at 32.
 Each further bit adds 0.54 um of height (one column on each side for every
 two bits).
 
+## The simulated netlist
+
+`macro_cdl`, which the bench simulates, is the drawn macro's netlist
+flattened, device for device:
+- **End rows.** Each bit's column has the dummy end rows of its place in its
+  half's stack (`MacroSpec.column_of`): below the column next to the band, and
+  above the last. Each end row puts a 2-fin nFET gate on every wordline of
+  its half.
+- **Latch rows.** The access latches are cut into the rows the control end
+  holds (`MacroSpec.access_latches`), each with its own clock inverter: two
+  rows at 32x8, three at 128x32. The cut follows from the control end's
+  width, which `MacroSpec.control_width_nm` works out from the cell widths;
+  the band raises an error if the drawn width differs.
+
+`test_the_simulated_netlist_is_the_drawn_one` compares the two flat with
+KLayout's netlist comparer at 64x2 and 32x8. The comparer reads each `nf=K`
+device as K parallel ones, since its SPICE reader ignores `nf`. They also
+match at 32x2, 128x8 and 128x32.
+
 ## The supply grid
 
 `sram6t/supply.py` joins every supply piece in the macro into one `VDD` and
@@ -531,10 +550,7 @@ and leaves the other sizes unchanged.
 
 ## Next
 
-- The drawn macro's netlist against `macro_cdl`, the simulated one. They
-  differ in how the access latches are cut into rows, each with its own `CK`
-  inverter. Then the macro bench on the drawn netlist, and on its
-  extraction.
+- The macro bench on the macro's extraction.
 - An M4 grid for the macro's DRC: the spine's M4 and the stack's jogs are off
   it today.
 - A rank past 32 word slots a side.

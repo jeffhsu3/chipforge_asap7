@@ -58,7 +58,7 @@ from ..layout.layers import LAYERS
 from ..layout.transform import rect, require_gdstk
 from ..sram1r1w.band import _row_cdl
 from ..sram1r1w.strips import _via_cells
-from .periphery import MacroSpec
+from .periphery import GATE_PITCH_NM, LATCH_TAP_NM, MacroSpec
 
 __all__ = ["ControlEnd", "Target", "build_control_end", "control_gates", "control_items"]
 
@@ -67,7 +67,7 @@ M4 = LAYERS["M4"]["layer"]
 M5 = LAYERS["M5"]["layer"]
 BOUNDARY = LAYERS["BOUNDARY"]["layer"]
 PIN_TEXTTYPE = 251
-GATE_PITCH = 54
+GATE_PITCH = GATE_PITCH_NM
 TRACK = 48
 TRACK_OFFSET = 12
 FIN = 27
@@ -86,7 +86,7 @@ TRUNK_GAP = GATE_PITCH
 FACING_TRACKS = 2
 #: A latch row's well and substrate tap past its end, the gate rows' 2 CPP
 #: tap.  The NOR ROM's latches take theirs from the lane beside them.
-LATCH_TAP_CPP = 2
+LATCH_TAP_CPP = LATCH_TAP_NM // GATE_PITCH
 
 
 @dataclass(frozen=True)
@@ -201,21 +201,17 @@ def _pack(gates: list[Gate], exported: set[str], max_width: int, name: str) -> l
 
 
 def _latch_items(spec: MacroSpec, max_width: int, name: str) -> list[Item]:
-    """The enable latch on ``CLK``, then the access latches on ``PRECHN`` cut to fit."""
-    a, b = spec.address_bits, spec.bits
+    """The enable latch on ``CLK``, then the access latches on ``PRECHN``, in
+    the rows `MacroSpec.access_latches` cuts them into."""
     items = [Item(f"{name}_le", RomAddressLatchRowSpec(latches=1), {"PRECHN": "CLK", "D<0>": "CEB", "Q<0>": "CEBL"})]
-    access = [(f"ADDR<{k}>", f"AL<{k}>") for k in range(a)] + [("WEB", "RE")]
-    access += [(f"DIN<{i}>", f"DL<{i}>") for i in range(b)]
-    fit = 1
-    tap = LATCH_TAP_CPP * GATE_PITCH
-    while fit < len(access) and RomAddressLatchRowSpec(latches=fit + 1).width + tap <= max_width:
-        fit += 1
-    for c, start in enumerate(range(0, len(access), fit)):
-        chunk = access[start : start + fit]
+    for c, chunk in enumerate(spec.access_latches):
         nets = {"PRECHN": "PRECHN"}
         for k, (d, q) in enumerate(chunk):
             nets |= {f"D<{k}>": d, f"Q<{k}>": q}
         items.append(Item(f"{name}_la{c}", RomAddressLatchRowSpec(latches=len(chunk)), nets))
+    for it in items:
+        if it.width > max_width:
+            raise ValueError(f"{it.name}: {it.width} nm of latches in a control end {max_width} nm wide")
     return items
 
 

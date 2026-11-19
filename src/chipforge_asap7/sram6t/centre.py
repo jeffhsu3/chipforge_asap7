@@ -68,7 +68,7 @@ from .cells import CellLibrary
 from .column import ColumnSpec, build_column, column_pins, io_spec
 from .control_end import ControlEnd, Target, _snap_track, build_control_end
 from .jogs import Shape, pack_jogs, span
-from .periphery import MacroSpec, wordline_net
+from .periphery import SUPPLY_MARGIN_NM, MacroSpec, wordline_net
 from .replica import (
     END,
     build_replica_column,
@@ -111,8 +111,8 @@ SPINE_NETS = {
 #: spine, so they go on up the column stack on M5.
 THROUGH_NETS = frozenset(n for n in SPINE_NETS.values() if n.startswith(("YSEL", "PRECHN")))
 #: The control end's rows start this far (um) in from the band's left edge,
-#: leaving the margin to the left supply straps' M3 (`_tie_rails`).
-SUPPLY_MARGIN = 0.108
+#: leaving the margin to the left supply straps' M3 (`supply.tie_band`).
+SUPPLY_MARGIN = SUPPLY_MARGIN_NM / 1000
 #: Clearance (nm) between the replica column and the control end or gap 1's track.
 REPLICA_CLEAR = 72
 #: Literal risers' spacing, um: their M4 pads in the gap keep 40 nm apart.
@@ -225,6 +225,9 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
     strap_m5 = tuple(x / 1000 for side in supply.values() for x in side.values())
     if any(abs(a - b) < 0.048 for a in ps_m5 for b in strap_m5):
         raise RuntimeError("a PS line falls on a supply strap's track")
+    if round((x_right - x_left - SUPPLY_MARGIN) * 1000) != spec.control_width_nm:
+        raise RuntimeError(f"the control end is {(x_right - x_left - SUPPLY_MARGIN) * 1000:.0f} nm wide, "
+                           f"the netlist's latch rows assume {spec.control_width_nm}")  # fmt: skip
     control = build_control_end(spec, library, x_left + SUPPLY_MARGIN, x_right, targets, _edge_nets(spec),
                                 ps_m5 + strap_m5,
                                 y_track=round((y_track - block_y) % TRACK))  # fmt: skip
