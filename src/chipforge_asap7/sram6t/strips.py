@@ -9,18 +9,18 @@ the column::
 
     ── split column above: WL[k] (left), WL_R[k] (right) on M3 ──────────────
        left strip: slices under the left array   │   right strip, mirrored
-    ── bottom: SEL[k], SEL_R[k] on M5; B[j], B_R[j] on M4 at the outer ends ─
+    ── bottom: SEL[k], SEL_R[k] on M3; B[j], B_R[j] on M4 at the inner ends ─
 
 Under the spine there is no strip: the macro's centre band takes that room.
 The decode comes in from the bottom edge, where the macro's ``PS`` rank
 stands:
 
 * each strip's ``B[j]`` are joined across its slices on an M4 rail
-  (`chipforge_asap7.sram1r1w.strips.B_JOIN`), which runs on to the strip's
-  outer end: pins ``B[j]`` and ``B_R[j]``;
-* each slice's ``SEL`` comes up on M5, on the track nearest the slice's
-  ``SEL`` pin, and drops onto the slice's M3 through a V4 and a V3 (the 1R1W port
-  A's way): pins ``SEL[k]`` and ``SEL_R[k]`` on M5.
+  (`chipforge_asap7.sram1r1w.strips.B_JOIN`), which runs the strip's whole
+  width: pins ``B[j]`` and ``B_R[j]`` at its inner end, by the spine;
+* each slice's ``SEL`` is its own M3, carried straight down to the bottom
+  edge (the NAND is the slice's bottom row): pins ``SEL[k]`` and ``SEL_R[k]``
+  on M3, where the rank's lines (`chipforge_asap7.sram6t.band`) meet them.
 
 A filler stands in every slot of the half that is not a slice's (the cap,
 the dummy, the row's tap); a tap and a filler past the half's outer end.
@@ -43,9 +43,7 @@ from ..sram1r1w.strips import (
     BOUNDARY,
     M3,
     M4,
-    M5,
     PIN_TEXTTYPE,
-    SEL_DROP,
     SLICE_WIDTH,
     SUPPORT,
     V2,
@@ -53,7 +51,6 @@ from ..sram1r1w.strips import (
     WORDLINE_PITCH,
     _slice_cells,
     _snap,
-    _via_cells,
 )
 from .array import half_geometry
 from .cells import CellLibrary
@@ -122,7 +119,6 @@ def _build_strip(cells: CellLibrary, column: Any, spec: DriverSliceSpec, wordlin
     x_right = g["width"]
     if x_right - x_left > 28.0:
         raise ValueError("a strip this long needs a second tap (ACTIVE.LUP.1, 30 um)")
-    via34, via45 = _via_cells(library)
     sx, sy, layer = pins["SEL"]
     if layer != M3:
         raise RuntimeError("the slice's SEL pin is not on M3")
@@ -149,18 +145,13 @@ def _build_strip(cells: CellLibrary, column: Any, spec: DriverSliceSpec, wordlin
             rect(strip, (x - 0.009, pin_y - 0.009, x + 0.009, pin_y + 0.009), V2)
             rect(strip, (x - 0.009, rail - 0.012, x + 0.009, rail + 0.012), V3)
             rect(strip, (x - 0.009, lo, x + 0.009, hi), M3)
-        rect(strip, (x_left, rail - 0.012, starts[-1] + jx + 0.020, rail + 0.012), M4)
-        strip.add(gdstk.Label(f"B[{j}]", (x_left + 0.010, rail), layer=M4, texttype=PIN_TEXTTYPE))
-    # SEL[k]: up from the bottom edge on M5, over on M4, down onto the slice's M3.
-    drop = track(sy + SEL_DROP)
+        rect(strip, (x_left, rail - 0.012, x_right, rail + 0.012), M4)
+        strip.add(gdstk.Label(f"B[{j}]", (x_right - 0.010, rail), layer=M4, texttype=PIN_TEXTTYPE))
+    # SEL[k]: the slice's own M3, down to the bottom edge.
     for k, x0 in enumerate(starts):
         x = x0 + sx
-        # The nearest M5 track: only other M5 can be in its way, and there is none.
-        x5 = _snap(x)
-        strip.add(gdstk.Reference(via34, (x, drop)), gdstk.Reference(via45, (x5, drop)))
-        rect(strip, (min(x, x5) - 0.020, drop - 0.012, max(x, x5) + 0.020, drop + 0.012), M4)
-        rect(strip, (x5 - 0.012, 0, x5 + 0.012, drop + 0.023), M5)
-        strip.add(gdstk.Label(f"SEL[{k}]", (x5, 0.005), layer=M5, texttype=PIN_TEXTTYPE))
+        rect(strip, (x - 0.009, 0, x + 0.009, sy), M3)
+        strip.add(gdstk.Label(f"SEL[{k}]", (x, 0.005), layer=M3, texttype=PIN_TEXTTYPE))
     for i, x in x_of.items():
         strip.add(gdstk.Label(f"WL[{i}]", (x, height - 0.005), layer=M3, texttype=PIN_TEXTTYPE))
     rect(strip, (x_left, 0, x_right, height), BOUNDARY)

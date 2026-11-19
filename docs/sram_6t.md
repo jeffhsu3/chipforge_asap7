@@ -156,13 +156,69 @@ the centre band will use that room. The slices are the 1R1W macro's, on the
 same 108 nm wordline pitch, drawn as its port A strip: NANDs at the bottom,
 drivers on top, each output straight up on M3.
 
-- `B[j]` and `B_R[j]` join on M4 rails out to each strip's outer end.
-- `SEL[k]` and `SEL_R[k]` come up on M5 from the bottom edge.
+- `B[j]` and `B_R[j]` join on M4 rails along each strip, with their pins at
+  its inner end, by the spine.
+- `SEL[k]` and `SEL_R[k]` are each slice's own M3, carried straight down to
+  the bottom edge. The NAND is the slice's bottom row, so nothing is in the
+  way.
 
-With the slice the sizing picks (a 4n2p NAND, a 2n2p driver), a strip is
-0.756 um tall. The strips match their netlist (KLayout, 2.4 s at 8 word slots
-a side, 2.8 s at 32). Under a column, DRC adds only M4 and M5 grid (AUX)
-findings, because no grid is given yet.
+With the slice the sizing picks for a 2-bit word (a 4n2p NAND, a 2n2p
+driver), a strip is 0.756 um tall; at 32 bits (6n3p, 11n11p) it is 1.188 um.
+The strips match their netlist (KLayout, 2.4 s at 8 word slots a side, 2.8 s
+at 32). Under a column, DRC adds only M4 grid (AUX) findings, because no grid
+is given yet.
+
+### Wordline core
+
+`sram6t/band.py`, `build_wordline_core(spec, cells)`, is the middle of the
+macro, as the 1R1W core is. The upper strips stand on the rank band, and the
+lower strips hang from it, mirrored. The upper half's columns stand on the
+upper strips, and the lower half's hang, mirrored, from the lower strips.
+
+```
+── upper strips: left │ (spine) │ right ─────────────
+   left rank row      │
+                      │   right rank row
+── lower strips (mirrored) ─────────────────────────
+```
+
+- **Two rows.** The strips' bottom rail is VSS, so the band is two
+  `GateRowSpec` rows, each with VSS outward, sharing a VDD rail along the
+  middle. Each slice gets a `PSN` NAND and a `PS` inverter, lined up under
+  it, with the inverter's output column on the slice's `SEL` x.
+- **Left row.** It holds the left side's gates and runs from the left strip's
+  outer end to the macro's centre.
+- **Right row.** It is the same placement turned a half turn about the
+  centre, with the right side's gates. The right strip is the left one
+  mirrored, so its `SEL` lines and its M1 source ties fall where the left
+  one's do, mirrored. Each NAND keeps its outer supply contacts off those
+  ties (as the 1R1W rank does).
+- **PS lines.** Each `PS` line runs on M3 the band's full height, straight into
+  both halves' strips. A left line crosses the band's lower-left quarter,
+  which the right row leaves empty; a right line crosses the upper-right.
+- **Literals.** The address literals reach each row on M2 at its spine end.
+  Until the control end is drawn they are pins of their own (the right row's
+  prefixed `R_`), as are each half's and side's `B` rails (`B_U[j]`,
+  `B_U_R[j]`, `B_L[j]`, `B_L_R[j]`).
+- **Height.** `rank_bands` and `band_foot` (from the 1R1W core) size the rows
+  (648 nm each at a 0.756 um strip) and place the band. Both halves' strips
+  then keep their M4 on the tracks.
+
+| Word slots a side x bits | Core (um) | LVS |
+|---|---|---|
+| 4 x 2 | 4.698 x 2.808 | match |
+| 8 x 2 | 5.562 x 2.808 | match (19 s) |
+| 16 x 2 | 7.290 x 2.808 | match |
+| 32 x 2 | 10.746 x 2.808 | match |
+| 16 x 32 | 7.290 x 4.104 | match |
+
+With a column on the upper strips and one, mirrored, under the lower, DRC
+finds nothing in the core. Every finding is one of the two columns' own tile
+findings.
+
+A row's M2 levels hold the literals of up to 32 word slots a side. At 64 the
+build stops with `NotImplementedError`; a larger rank needs its literals on
+other layers, as the 1R1W core does.
 
 ### Macro bench
 
@@ -203,8 +259,13 @@ the shortest period, which the input setup (half a period) also limits.
 
 ## Next
 
-- The centre band's layout: latches, controller, select and rank rows, and
-  the replica, as the 1R1W band (`sram1r1w/band.py`) lays its out. Then the
-  centered macro: two mirrored half words around one captured-address
+- The band's control end, under the spine: the enable and access latches,
+  the controller, the mode gates, the select row and the replica. Their M3
+  through-lines (`YSEL`, `YSELN`, `PRECHN`, `SAE`, `wrena`, `wrenan`) run up
+  and down into both halves' spines. They also feed the rank rows' literals
+  and the four sets of `B` rails. Each bit's `D` and `Q` need their own way
+  out of the column stack.
+- A rank past 32 word slots a side.
+- Then the centered macro: two mirrored half words around one captured-address
   and control band. Then LEF, Liberty and the chipforge backend.
 - The dummy end rows in the LVS reference, and the M4 grid for macro DRC.

@@ -307,7 +307,7 @@ def test_the_strips_drive_each_side_s_wordlines_from_below(cells):
     for k in range(spec.slices):
         for suffix in ("", "_R"):
             sel = ours[f"SEL{suffix}[{k}]"]
-            assert sel.layer == 50 and float(sel.origin[1]) < 0.01
+            assert sel.layer == 30 and float(sel.origin[1]) < 0.01
     # Nothing under the spine: the band goes there.
     half = half_geometry(cells, 8)["width"]
     _, _, x1, _ = edge_boundary(column)
@@ -343,7 +343,7 @@ def test_the_strips_add_only_grid_findings_under_a_column(cells, tmp_path: Path,
     gds = tmp_path / "tile.gds"
     cells.library.write_gds(str(gds))
     findings = run_drc(gds, tmp_path / "drc", cell_name=tile.name)
-    grid = {"M4.AUX.1", "M4.AUX.2", "M5.AUX.1", "M5.AUX.2"}  # no M4/M5 grid is given
+    grid = {"M4.AUX.1", "M4.AUX.2"}  # no M4 grid is given
     assert {f.category for f in findings if f.bbox[1] < (top + 0.05) * 1000} <= grid
     assert {f.category for f in findings} <= KNOWN_TILE_FINDINGS | grid
 
@@ -363,3 +363,86 @@ def test_the_macro_reads_and_writes_both_sides_from_the_clock(tmp_path: Path, ex
     result = run_macro_bench(MacroSpec(8, 2), CORNERS["typical"], osdi, tmp_path / "macro")
     assert result.passed, result
     assert result.min_write_margin_ps > 50
+
+
+# ── Wordline core ─────────────────────────────────────────────────────────────
+CORE_FLATTEN = ("wl_slice_*", "wl6t_strip_*", "wl_via*", "nand_fin*", "inv_fin*", "*__nand", "*__inv",
+                "*__drv", "tap_fin*", "filler_fin*", "sram6t_core_*_rank")  # fmt: skip
+
+
+def test_the_rank_lines_meet_both_halves_strips(cells):
+    """Each PS line runs from the lower strips' SEL to the upper's: the left
+    side's under the left slices, the right side's mirrored."""
+    from chipforge_asap7.sram6t.band import build_wordline_core
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+
+    spec = MacroSpec(8, 2)
+    core = build_wordline_core(spec, cells)
+    _, _, width, _ = edge_boundary(core.column)
+    sel = {lb.text: float(lb.origin[0]) for lb in core.strips.labels if lb.text.startswith("SEL")}
+    for k in range(spec.slices):
+        assert sel[f"SEL_R[{k}]"] == pytest.approx(width - sel[f"SEL[{k}]"])
+    for side, row in core.rows.items():
+        assert {g.out for g in row.gates if g.out.startswith("PS[")} == {
+            f"PS[{k + spec.slices * (side == 'R')}]" for k in range(spec.slices)
+        }
+    # The core's outer edges are the strips' column edges, the band between.
+    _, y0, _, y1 = edge_boundary(core.cell)
+    _, _, _, ph = edge_boundary(core.strips)
+    assert y1 - y0 == pytest.approx(2 * ph + core.band_height)
+    labels = {lb.text for lb in core.cell.labels}
+    assert {"WLU[0]", "WLU_R[7]", "WLL[0]", "WLL_R[7]", "B_U[0]", "B_L_R[3]"} <= labels
+
+
+def test_the_rank_takes_up_to_32_word_slots_a_side(cells):
+    from chipforge_asap7.sram6t.band import build_wordline_core
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+
+    with pytest.raises(NotImplementedError, match="M2 levels"):
+        build_wordline_core(MacroSpec(64, 2), cells)
+
+
+@pytest.mark.parametrize("wordlines", [4, 16])
+def test_the_wordline_core_matches_its_netlist(tmp_path: Path, require_klayout, wordlines):
+    from chipforge_asap7.sram6t.band import build_wordline_core
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+    from chipforge_asap7.verification import run_hierarchical_lvs
+
+    cells = load_cells()
+    core = build_wordline_core(MacroSpec(wordlines, 2), cells)
+    gds, cdl = tmp_path / "core.gds", tmp_path / "core.cdl"
+    cells.library.write_gds(str(gds))
+    cdl.write_text(core.netlist)
+    result = run_hierarchical_lvs(gds, cdl, tmp_path / "lvs", cell_name=core.cell.name,
+                                  flatten_circuits=CORE_FLATTEN)  # fmt: skip
+    assert result.matched, result.failing
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(("wordlines", "bits"), [(8, 2), (16, 32)])
+def test_the_wordline_core_adds_no_drc_finding_between_two_columns(tmp_path: Path, external_tool, wordlines, bits):
+    """A column on the upper strips, one mirrored under the lower: what is left
+    is the columns' own tile findings, none in the core."""
+    from conftest import find_gdscheck_or_none
+
+    from chipforge_asap7.sram6t.band import build_wordline_core
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+    from chipforge_asap7.verification.drc import run_drc
+
+    external_tool(find_gdscheck_or_none() is not None, "gdscheck is not installed")
+    cells = load_cells()
+    core = build_wordline_core(MacroSpec(wordlines, bits), cells)
+    column = core.column
+    _, cy0, _, _ = edge_boundary(column)
+    _, bottom, _, top = edge_boundary(core.cell)
+    tile = cells.library.new_cell("tile")
+    tile.add(
+        gdstk.Reference(core.cell),
+        gdstk.Reference(column, (0, top - cy0)),
+        gdstk.Reference(column, (0, bottom + cy0), x_reflection=True),
+    )
+    gds = tmp_path / "tile.gds"
+    cells.library.write_gds(str(gds))
+    findings = run_drc(gds, tmp_path / "drc", cell_name="tile")
+    assert {f.category for f in findings} <= KNOWN_TILE_FINDINGS | {"M4.AUX.1", "M4.AUX.2"}
+    assert not [f for f in findings if bottom * 1000 - 1 <= f.bbox[1] <= top * 1000 + 1]
