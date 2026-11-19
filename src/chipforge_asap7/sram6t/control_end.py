@@ -99,6 +99,8 @@ class Target:
     #: Keep the neighbouring tracks free: the core lands a via stack on the
     #: riser, whose M4 pad a riser beside it would meet.
     pad: bool = False
+    #: Search for a free track on one side of `x` only: +1 right, -1 left.
+    direction: int = 0
 
 
 @dataclass(frozen=True)
@@ -356,10 +358,13 @@ def build_control_end(
 
     padded: set[int] = set()
 
-    def place(net: str, x_want: float, lo: int, hi: int, pad: bool = False) -> int:
+    def place(net: str, x_want: float, lo: int, hi: int, pad: bool = False, direction: int = 0) -> int:
         x = _snap_track(x_want)
+        if direction and (x - x_want) * direction < 0:
+            x += direction * TRACK
         for step in range(400):
-            for cand in (x + step * TRACK, x - step * TRACK):
+            cands = (x + step * TRACK, x - step * TRACK) if not direction else (x + direction * step * TRACK,)
+            for cand in cands:
                 near = (cand - TRACK, cand + TRACK)
                 if not free(cand, lo, hi) or any(n in padded for n in near):
                     continue
@@ -380,7 +385,7 @@ def build_control_end(
             raise RuntimeError(f"target {net} is on no row")
         cs = where[net]
         for t in ts:
-            placed_targets.append((t, place(net, t.x * 1000, -1, top_edge, t.pad) / 1000))
+            placed_targets.append((t, place(net, t.x * 1000, -1, top_edge, t.pad, t.direction) / 1000))
     for net, cs in where.items():
         if len(cs) > 1 and net not in by_net:
             xs = [x for c in cs for x, _ in channels[c].pins[net]]

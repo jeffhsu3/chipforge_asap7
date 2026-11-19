@@ -56,6 +56,7 @@ __all__ = [
     "build_column",
     "column_netlist",
     "column_pins",
+    "end_row_netlist",
     "io_spec",
 ]
 
@@ -283,17 +284,35 @@ MPD QD VDD VDD VDD pmos_rvt nfin=1 l=20n nf=1 m=1
 """
 
 
+def end_row_netlist(wordlines: int) -> str:
+    """One half's dummy end row, as KLayout extracts it (RVT, fins merged).
+
+    Each ``dummy_vertical_6t122`` puts a two-fin nFET on its wordline with
+    both ends on VSS.  The rest of the row's devices have every terminal on a
+    supply: ``6 * wordlines + 12`` fins of nFET with all four on VSS, and
+    ``2 * wordlines + 3`` fins of pFET gated, sourced and drained by VSS in the
+    VDD well.  Measured at 4, 8 and 16 word slots, top and bottom alike.
+    """
+    lines = [f"* One half's dummy end row of {wordlines} word slots.",
+             f".SUBCKT end_row_6t_x{wordlines} {' '.join(f'WL[{k}]' for k in range(wordlines))} VDD VSS"]
+    for k in range(wordlines):
+        lines.append(f"MW{k} VSS WL[{k}] VSS VSS nmos_rvt nfin=2 l=20n nf=1 m=1")
+    lines.append(f"MNT VSS VSS VSS VSS nmos_rvt nfin={6 * wordlines + 12} l=20n nf=1 m=1")
+    lines.append(f"MPT VSS VSS VSS VDD pmos_rvt nfin={2 * wordlines + 3} l=20n nf=1 m=1")
+    lines += [f".ENDS end_row_6t_x{wordlines}", ""]
+    return "\n".join(lines)
+
+
 def column_netlist(spec: ColumnSpec | None = None) -> str:
-    """The column's CDL: the bitcell, the spine, and the column of their instances."""
+    """The column's CDL: the bitcell, the spine, the end rows asked for, and the column of their instances."""
     spec = spec or ColumnSpec()
     io = io_spec()
     block = "io6t_spine_block"
-    if spec.bottom or spec.top:
-        raise ValueError("the netlist covers a column without its dummy end rows")
     lines = [
         BITCELL_NETLIST,
         CAP_NETLIST,
         DUMMY_NETLIST,
+        end_row_netlist(spec.wordlines),
         sideways_block_netlist(io, name=block).replace(".END\n", ""),
     ]
     lines.append(f".SUBCKT {spec.name} {' '.join(column_pins(spec))}")
@@ -305,6 +324,10 @@ def column_netlist(spec: ColumnSpec | None = None) -> str:
                 )
             lines.append(f"X{side}_cap_{r} BLN{suffix}[{r}] VDD VSS col_cap_6t")
             lines.append(f"X{side}_dummy_{r} BLN{suffix}[{r}] VDD VSS dummy_6t")
+        wls = " ".join(f"WL{suffix}[{k}]" for k in range(spec.wordlines))
+        for end, wanted in (("bottom", spec.bottom), ("top", spec.top)):
+            if wanted:
+                lines.append(f"X{side}_end_{end} {wls} VDD VSS end_row_6t_x{spec.wordlines}")
     pins = io_column_pins(io)
     lines.append(f"Xspine {' '.join(pins)} {block}")
     lines += [f".ENDS {spec.name}", ".END", ""]

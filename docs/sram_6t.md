@@ -89,9 +89,14 @@ rows, which a stack of columns needs only at its two ends.
   - each row's dummy: an off pass gate on BLN, and a pull-down and pull-up
     tied on.
 
-  The column is compared without its dummy end rows. Those hang a two-fin
-  nFET on each wordline (gate on `WL[k]`, source and drain on VSS) and are
-  not yet in the reference.
+  With its dummy end rows, the reference adds one `end_row_6t_x{w}` per half
+  and end (`column.end_row_netlist`), as KLayout extracts the row:
+  - a two-fin nFET on each wordline, both ends on VSS;
+  - `6w + 12` fins of nFET with every terminal on VSS;
+  - `2w + 3` fins of pFET gated, sourced and drained by VSS.
+
+  These counts were measured at 4, 8 and 16 word slots, top and bottom alike.
+  The column matches with both end rows at 4 and 16.
 - **Bench.** `python -m chipforge_asap7.sram6t.column_bench --wordlines 8`
   simulates the column's own CDL (the LVS reference) in ngspice with lumped
   bitline wire (0.2 fF/um). It writes and reads both values on both sides, and
@@ -323,9 +328,15 @@ two rank rows, in the 1R1W core's frame:
 - **B lines.** Each `B[j]` rises on M5 just inside each strip's inner end, to
   that strip's rail in each half.
 - **Column lines.** Each spine line (`YSEL`, `YSELN`, `PRECHN`, `SAE`, `wrena`,
-  `wrenan`, both sides') rises on M5 near its spine pin, through the strips'
-  empty space under the spine, to both of the band's edges. Each `DL<i>` goes
-  the same way, to its own half's edge.
+  `wrenan`, both sides') rises on M5 near its spine pin, into the strips'
+  empty space under the spine.
+  - `YSEL`, `YSELN` and `PRECHN` run through every spine on M3. Each drops to
+    M3 there through an M4 jog (`jogs.pack_jogs`) and leaves the band on M3
+    at its pin.
+  - `SAE`, `wrena` and `wrenan` go on to both of the band's edges on M5.
+  - Each `DL<i>` goes on to its own half's edge on M5. Its riser is placed
+    right of the spine's `D`, so its drops into the columns stay clear of
+    `WRENA`'s.
 - **M5 ends.** Every internal M5 end is 36 nm above or 60 nm below an M4
   track: a multiple of 48 nm. Ends on neighbouring tracks are then aligned or
   48 nm apart.
@@ -355,13 +366,81 @@ Not yet in the band:
   name);
 - a rank past 32 word slots a side.
 
+## The column stack
+
+`sram6t/stack.py`, `build_stack`, stands one half word's columns on the band,
+spine over spine, 1.080 um apart. The dummy end rows close the stack below
+its first column and above its last. The lower half's stack is the same
+drawing turned over.
+
+- **Through-lines.** The wordlines and the spine's `YSEL`, `YSELN` and
+  `PRECHN` run up every column on M3. The stack carries the spine's lines
+  across the bottom end row from the band.
+- **Shared drops.** `SAE`, `wrena` and `wrenan` stop in each spine. Each is an
+  M5 line up the stack, with a drop into every column: an M4 jog from the
+  line to a V3 on the column's pin.
+- **Data.** Each bit's `DL<i>` is an M5 line up to its own column, dropping
+  into `D`. Above that, on the same track, its `Q` rises on M5 to the
+  stack's far edge as `DOUT<i>`.
+- **Output latch.** `OE` and `OEB` are tied in each column, on M4, to the
+  spine's own `VDD` and `VSS` lines beside them.
+
+The drops go where the spine leaves M4 free. `WRENAN`, `WRENA` and `D` reach
+only below its first M4 row, 0.145–0.235 um up the column. `SAE`, `Q`, `OE`
+and `OEB` reach only above its last, 0.81–1.08 um. `jogs.pack_jogs` places
+each jog on a track there, clear of the spine's M4 and of the other jogs.
+
+- **Jog ends.** A jog's ends sit on the control end's 54 nm trunk-end grid.
+  Each candidate is also checked directly against M4.S.1 to M4.S.5. The
+  spine's own M4 is not on that grid.
+- **Fixes.** A jog that breaks a rule is lengthened a grid step at either
+  end, then tried on the next track.
+- **M5 ends.** M5 line ends in a column sit on a 48 nm lattice from the
+  column's foot.
+
+## The macro
+
+`sram6t/macro.py`, `build_macro`, places the band and both stacks:
+
+```
+── DOUT of the upper half (M5) ──
+   upper stack: bits 0 .. ceil(b/2) - 1
+── band: inputs on M4 at its right edge ──
+   lower stack, turned over
+── DOUT of the lower half (M5) ──
+```
+
+The reference is the band's netlist and the two stacks', one instance each.
+The band joins both sides' `PRECHN`; the stacks keep them apart. Until the
+replica is drawn, `RB` and `RBLR` are macro pins.
+
+| Words x bits | Word slots a side | Macro (um) | Area | um^2/bit | LVS |
+|---|---|---|---|---|---|
+| 32 x 2 | 4 | 4.698 x 11.448 | 53.8 um^2 | 0.840 | match (2.8 s) |
+| 64 x 2 | 8 | 5.562 x 11.880 | 66.1 um^2 | 0.516 | match (3.4 s) |
+| 64 x 3 | 8 | 5.562 x 12.960 | 72.1 um^2 | 0.375 | match (4.1 s) |
+| 128 x 8 | 16 | 7.290 x 18.792 | 137.0 um^2 | 0.134 | match (30 s) |
+| 256 x 2 | 32 | 10.746 x 12.312 | 132.3 um^2 | 0.258 | match (10 s) |
+| 128 x 32 | 16 | 7.290 x 49.032 | 357.4 um^2 | 0.087 | match (239 s) |
+
+DRC (gdscheck) on the whole macro finds only the categories of the columns'
+own tile findings. M4.AUX also counts the stack's jogs, which are off the
+48 nm M4 grid, as the spine's own M4 is.
+
+The band is the fixed cost: about 8.4 um of height at 2 bits, 13.2 um at 32.
+Each further bit adds 0.54 um of height (one column on each side for every
+two bits).
+
 ## Next
 
-- The column stack: each half's columns, stacked, on the band. `YSEL`,
-  `YSELN` and `PRECHN` already run through each spine on M3. `SAE`, `wrena`,
-  `wrenan`, each bit's `D` and `Q`, and `OE`/`OEB` are local to each spine,
-  so they need M5 lines up the stack with a drop into each column.
-- The replica column, and the supply grid.
-- Then the centered macro: two mirrored half words around one captured-address
-  and control band. Then LEF, Liberty and the chipforge backend.
-- The dummy end rows in the LVS reference, and the M4 grid for macro DRC.
+- The replica column, and the supply grid. Today the band's rows and the
+  stacks' columns are joined into one `VDD` and one `VSS` only by their
+  labels, which the LVS deck joins by name.
+- The drawn macro's netlist against `macro_cdl`, the simulated one. They
+  differ in how the access latches are cut into rows, each with its own `CK`
+  inverter. Then the macro bench on the drawn netlist, and on its
+  extraction.
+- An M4 grid for the macro's DRC: the spine's M4 and the stack's jogs are off
+  it today.
+- A rank past 32 word slots a side.
+- LEF, Liberty and the chipforge backend, and a dashboard row.

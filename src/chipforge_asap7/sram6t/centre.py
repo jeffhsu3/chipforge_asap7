@@ -60,6 +60,7 @@ from .band import SIDES, _labels, _strip_net, rank_layout_row
 from .cells import CellLibrary
 from .column import ColumnSpec, build_column, io_spec
 from .control_end import ControlEnd, Target, _snap_track, build_control_end
+from .jogs import Shape, pack_jogs, span
 from .periphery import MacroSpec, wordline_net
 from .strips import build_strips, strips_netlist, strips_pins
 
@@ -89,6 +90,10 @@ SPINE_NETS = {
     "PRECHN": "PRECHN", "PRECHN_R": "PRECHN", "SAE": "SAE", "WRENA": "wrena", "WRENAN": "wrenan",
     **{f"{n}[{r}]": f"{n}[{r}]" for n in ("YSEL", "YSELN", "YSEL_R", "YSELN_R") for r in range(4)},
 }  # fmt: skip
+#: The spine lines that run through every column on M3: the band hands them
+#: over on M3.  The others (``SAE``, ``wrena``, ``wrenan``) stop in each
+#: spine, so they go on up the column stack on M5.
+THROUGH_NETS = frozenset(n for n in SPINE_NETS.values() if n.startswith(("YSEL", "PRECHN")))
 #: Literal risers' spacing, um: their M4 pads in the gap keep 40 nm apart.
 LITERAL_PITCH = 0.144
 
@@ -124,7 +129,8 @@ def centre_targets(
     targets = [Target(net, io_x + pins[pin][1][0] / 1000) for pin, net in SPINE_NETS.items()]
     for i in range(spec.bits):
         edge = "top" if spec.half_of(i) == "U" else "bottom"
-        targets.append(Target(f"DL<{i}>", io_x + pins["D"][1][0] / 1000, (edge,)))
+        # Right of D only: each column's D jog then stays clear of its WRENA's.
+        targets.append(Target(f"DL<{i}>", io_x + pins["D"][1][0] / 1000, (edge,), direction=1))
     _, _, strip_end, _ = edge_boundary(next(r.cell for r in strips.references))
     # Each B riser on its own track inside its rails' ends, so its V4's pad
     # stops short of them: M4.S.4 wants rail ends aligned or 40 nm apart.
@@ -136,6 +142,11 @@ def centre_targets(
     for i, net in enumerate(rows["R"].right):
         targets.append(Target(net, centre - 0.15 - i * LITERAL_PITCH, ("bottom",), pad=True))
     return targets
+
+
+def _shape(poly: Any) -> Shape:
+    (x0, y0), (x1, y1) = poly.bounding_box()
+    return Shape(round(x0 * 1000), round(y0 * 1000), round(x1 * 1000), round(y1 * 1000))
 
 
 def _gap_track(lo: float, y_track: float) -> float:
@@ -238,16 +249,22 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
     # ── Risers out of the control end ────────────────────────────────────────
     b_rails = {lb.text: float(lb.origin[1]) for lb in strips.labels if lb.text.startswith("B")}
     literal_x: dict[str, list[float]] = {"L": [], "R": []}
-    labels: list[tuple[str, float, float]] = []
+    labels: list[tuple[str, float, float, int]] = []
+    strip_m4 = [_shape(p) for p in strips.get_polygons(apply_repetitions=True, include_paths=True, depth=None)
+                if p.layer == M4]  # fmt: skip
+    drops = {"top": [], "bottom": []}
     for t, x in control.risers:
         up, down = "top" in t.edges, "bottom" in t.edges
-        if t.net in SPINE_NETS.values() or t.net.startswith("DL<"):
+        if t.net in THROUGH_NETS:
+            drops["top"].append((t, x))
+            drops["bottom"].append((t, x))
+        elif t.net in SPINE_NETS.values() or t.net.startswith("DL<"):
             if up:
                 rect(cell, (x - 0.012, um(block_top), x + 0.012, um(top)), M5)
-                labels.append((t.net, x, um(top - 5)))
+                labels.append((t.net, x, um(top - 5), M5))
             if down:
                 rect(cell, (x - 0.012, um(bottom), x + 0.012, um(block_y)), M5)
-                labels.append((t.net, x, um(bottom + 5)))
+                labels.append((t.net, x, um(bottom + 5), M5))
         elif t.net.startswith("B["):
             right = x > centre
             rail = b_rails[t.net.replace("B[", "B_R[") if right else t.net] * 1000
@@ -275,16 +292,41 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
                 rect(cell, (x - 0.012, um(block_top), x + 0.012, um(t1 + END_ABOVE)), M5)
             else:
                 rect(cell, (x - 0.012, um(t2 - END_BELOW), x + 0.012, um(block_y)), M5)
+    # The spine's through-lines change from M5 to M3 under the spine, where the
+    # strips leave room, and leave the band on M3 at their pins.
+    for edge, items in drops.items():
+        upper = edge == "top"
+        if upper:
+            ys = list(range(round(_gap_track(band_top + TRACK, 12)), round(top) - TRACK + 1, TRACK))
+            obstacles = [Shape(s.x0, s.y0 + band_top, s.x1, s.y1 + band_top) for s in strip_m4]
+        else:
+            ys = list(range(round(foot - TRACK - (foot - TRACK - 12) % TRACK), round(bottom) + TRACK - 1, -TRACK))
+            obstacles = [Shape(s.x0, foot - s.y1, s.x1, foot - s.y0) for s in strip_m4]
+        wanted = [(f"{t.net}@{x}", span(t.x * 1000, x * 1000), ys)
+                  for t, x in sorted(items, key=lambda tx: abs(tx[0].x - tx[1]))]  # fmt: skip
+        placed = pack_jogs(wanted, obstacles)
+        for t, x in items:
+            jog = placed[f"{t.net}@{x}"]
+            px = t.x
+            rect(cell, (um(jog.lo), um(jog.y - 12), um(jog.hi), um(jog.y + 12)), M4)
+            cell.add(gdstk.Reference(via34, (px, um(jog.y))), gdstk.Reference(via45, (x, um(jog.y))))
+            if upper:
+                rect(cell, (x - 0.012, um(block_top), x + 0.012, um(jog.y + END_ABOVE)), M5)
+                rect(cell, (px - 0.009, um(jog.y - 17), px + 0.009, um(top)), M3)
+                labels.append((t.net, px, um(top - 5), M3))
+            else:
+                rect(cell, (x - 0.012, um(jog.y - END_BELOW), x + 0.012, um(block_y)), M5)
+                rect(cell, (px - 0.009, um(bottom), px + 0.009, um(jog.y + 17)), M3)
+                labels.append((t.net, px, um(bottom + 5), M3))
     for side, found in literal_x.items():
         found.sort()
         if any(b - a < 2 * TRACK / 1000 - 1e-6 for a, b in pairwise(found)):
             raise RuntimeError(f"two of the {side} rank row's literal risers are on neighbouring tracks")
     for lb in control.cell.labels:
         if lb.layer == M4:
-            labels.append((lb.text, float(lb.origin[0]), float(lb.origin[1]) + um(block_y)))
-    for net, x, y in labels:
-        cell.add(gdstk.Label(net, (x, y), layer=M5 if y in (um(top - 5), um(bottom + 5)) else M4,
-                             texttype=PIN_TEXTTYPE))  # fmt: skip
+            labels.append((lb.text, float(lb.origin[0]), float(lb.origin[1]) + um(block_y), M4))
+    for net, x, y, layer in labels:
+        cell.add(gdstk.Label(net, (x, y), layer=layer, texttype=PIN_TEXTTYPE))
     for half, flipped in (("U", False), ("L", True)):
         for lb in strips.labels:
             if not lb.text.startswith("WL"):
