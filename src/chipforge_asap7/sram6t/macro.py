@@ -30,6 +30,7 @@ from .cells import CellLibrary
 from .centre import CentreBand, build_centre_band
 from .periphery import MacroSpec
 from .stack import Stack, _cdl_blocks, build_stack
+from .supply import draw_straps
 
 __all__ = ["Macro", "build_macro", "macro_layout_pins"]
 
@@ -61,7 +62,7 @@ def build_macro(spec: MacroSpec, cells: CellLibrary) -> Macro:
     library = cells.library
     band = build_centre_band(spec, cells)
     entries = {t.net: x for t, x in band.control.risers}
-    stacks = {h: build_stack(cells, spec, h, entries) for h in "UL" if spec.halves[h]}
+    stacks = {h: build_stack(cells, spec, h, entries, band.straps) for h in "UL" if spec.halves[h]}
     name = f"sram6t_{spec.words}x{spec.bits}"
     cell = library.new_cell(name)
     cell.add(gdstk.Reference(band.cell))
@@ -87,6 +88,7 @@ def build_macro(spec: MacroSpec, cells: CellLibrary) -> Macro:
                 lx, ly = lb.origin
                 cell.add(gdstk.Label(lb.text, (lx, y - ly if flip else y + ly), layer=lb.layer,
                                      texttype=PIN_TEXTTYPE))  # fmt: skip
+    draw_straps(cell, band.straps, bottom, top)
     rect(cell, (x0, bottom, x1, top), BOUNDARY)
 
     # ── Netlist ──────────────────────────────────────────────────────────────

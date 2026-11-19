@@ -32,8 +32,15 @@ What crosses the control end does so on M5, over its rows:
   to the band's outer edge: up and down for the spine lines, towards its own
   half for ``DL<i>``.  The column stack takes them there.
 
-The macro's inputs, and the replica's ``RB`` and ``RBLR`` (the replica is
-still to be drawn), are M4 pins at the band's right edge.
+The macro's inputs are M4 pins at the band's right edge.  The replica column
+(`replica.py`) stands above the control end, its ``RB`` and ``RBLR`` routed
+inside the band.
+
+The supplies (`supply.py`): the control end is narrowed by ``SUPPLY_MARGIN``
+on the left, so the band's edges hold an M3 strap under each of the macro's
+four M5 supply straps.  Every M1 rail of the band runs on to them, where
+clear, and takes a V1/V2 onto its net's straps; V3/V4 drops join the M3
+straps to the M5.
 
 Every internal M5 end is 36 nm past an M4 track (12 nm past a multiple of
 48), a multiple of 48, so ends on neighbouring tracks are aligned or 48 nm
@@ -46,7 +53,7 @@ Units are um.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import Any
 
@@ -71,6 +78,7 @@ from .replica import (
 )
 from .replica import _name as replica_name
 from .strips import build_strips, strips_netlist, strips_pins
+from .supply import straps, tie_band
 
 __all__ = ["CentreBand", "build_centre_band", "centre_targets"]
 
@@ -102,6 +110,9 @@ SPINE_NETS = {
 #: over on M3.  The others (``SAE``, ``wrena``, ``wrenan``) stop in each
 #: spine, so they go on up the column stack on M5.
 THROUGH_NETS = frozenset(n for n in SPINE_NETS.values() if n.startswith(("YSEL", "PRECHN")))
+#: The control end's rows start this far (um) in from the band's left edge,
+#: leaving the margin to the left supply straps' M3 (`_tie_rails`).
+SUPPLY_MARGIN = 0.108
 #: Clearance (nm) between the replica column and the control end or gap 1's track.
 REPLICA_CLEAR = 72
 #: Literal risers' spacing, um: their M4 pads in the gap keep 40 nm apart.
@@ -123,6 +134,8 @@ class CentreBand:
     pins: tuple[str, ...]
     #: The replica column's y range in the cell.
     replica: tuple[float, float] = (0.0, 0.0)
+    #: The supply straps' x (nm) at each edge (`supply.straps`).
+    straps: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 def _edge_nets(spec: MacroSpec) -> set[str]:
@@ -208,7 +221,12 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
     block_y = _fin_up(t2 + GAP_CLEAR, foot)
     ps_m5 = tuple(_snap_track(x * 1000) / 1000 for x in [*xs, *(sel_r[k] for k in sorted(sel_r))])
     targets = centre_targets(spec, cells, strips, rows, width)
-    control = build_control_end(spec, library, x_left, x_right, targets, _edge_nets(spec), ps_m5,
+    supply = straps(round(x_left * 1000), round(x_right * 1000))
+    strap_m5 = tuple(x / 1000 for side in supply.values() for x in side.values())
+    if any(abs(a - b) < 0.048 for a in ps_m5 for b in strap_m5):
+        raise RuntimeError("a PS line falls on a supply strap's track")
+    control = build_control_end(spec, library, x_left + SUPPLY_MARGIN, x_right, targets, _edge_nets(spec),
+                                ps_m5 + strap_m5,
                                 y_track=round((y_track - block_y) % TRACK))  # fmt: skip
     block_h = round(control.height * 1000)
     block_top = block_y + block_h
@@ -222,7 +240,7 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
         rep_y += 1
     rep_risers = {t.net: x for t, x in control.risers if t.net in ("RWLR", "RBLR")}
     rep_risers["PRECHN"] = min(x for t, x in control.risers if t.net == "PRECHN")
-    replica = build_replica_column(cells, spec, rep_risers)
+    replica = build_replica_column(cells, spec, rep_risers, supply)
     rep_top = rep_y + round(replica.height * 1000)
     t1 = _gap_track(rep_top + REPLICA_CLEAR, y_track)
     r1 = _fin_up(t1 + GAP_CLEAR, foot)
@@ -366,6 +384,10 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
             x, y = lb.origin
             origin = (x, um(foot) - y if flipped else um(band_top) + y)
             cell.add(gdstk.Label(_strip_net(lb.text, half, spec), origin, layer=lb.layer, texttype=PIN_TEXTTYPE))
+    untied = tie_band(cell, library, supply, (round(x_left * 1000), bottom, round(x_right * 1000), top),
+                      (rep_y, rep_top))  # fmt: skip
+    if untied:
+        raise RuntimeError(f"supply rails that reach no strap: {untied}")
     rect(cell, (x_left, um(bottom), x_right, um(top)), BOUNDARY)
 
     # ── Netlist ──────────────────────────────────────────────────────────────
@@ -395,4 +417,4 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
     lines.append(f"XREP {' '.join(rep_nets[p] for p in rep_pins)} {replica_name(spec)}")
     lines += [f".ENDS {name}", ".END", ""]
     return CentreBand(cell, column, strips, rows, control, um(bottom), um(top), "\n".join(lines), pins,
-                      (um(rep_y), um(rep_top)))  # fmt: skip
+                      (um(rep_y), um(rep_top)), supply)  # fmt: skip

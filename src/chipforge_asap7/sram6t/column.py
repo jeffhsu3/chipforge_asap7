@@ -40,6 +40,7 @@ import math
 import re
 import tempfile
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -164,6 +165,7 @@ def _spine_io(library: Any, spec: SplitIoColumnSpec) -> Any:
     block = _build_spine(spec, library)
     cell = library.new_cell(name)
     cell.add(gdstk.Reference(block))
+    _join_edge_rails(cell, block, spec)
     layers = {"M1": M1, "M2": M2, "M3": M3, "M4": M4}
     for pin, (metal, (x, y)) in spec.pin_positions.items():
         base = pin.split(".")[0]
@@ -176,6 +178,32 @@ def _spine_io(library: Any, spec: SplitIoColumnSpec) -> Any:
         )
     rect(cell, (0.0, 0.0, spec.width / 1000, spec.height / 1000), BOUNDARY)
     return cell
+
+
+def _join_edge_rails(cell: Any, block: Any, spec: SplitIoColumnSpec) -> None:
+    """Join the pieces of the spine's VSS rails at its bottom and top edges.
+
+    The output latch's piece of each stops short of its neighbours, the
+    pieces with a V1 (and V2) onto the spine's VSS lines, so it reached VSS
+    only through its tap.  Each gap between neighbouring pieces with no other
+    M1 within 18 nm is filled, at the pieces' own (half nm) coordinates.
+    """
+    tol = 1e-4
+    boxes = []
+    for p in block.get_polygons(depth=None):
+        if p.layer == M1 and p.datatype == 0:
+            (a, b), (c, d) = p.bounding_box()
+            boxes.append((float(a), float(b), float(c), float(d)))
+    h = spec.height / 1000
+    for lo, hi in ((-0.005, 0.03), (h - 0.005, h + 0.03)):
+        pieces = sorted(bx for bx in boxes if lo <= bx[1] and bx[3] <= hi)
+        others = [bx for bx in boxes if bx not in pieces]
+        for (_, b0, x0, d0), (x1, b1, _, d1) in pairwise(pieces):
+            if x1 <= x0 + tol or abs(b0 - b1) > tol or abs(d0 - d1) > tol:
+                continue
+            if not any(a < x1 + 0.018 and c > x0 - 0.018 and b < d0 + 0.018 and d > b0 - 0.018
+                       for a, b, c, d in others):  # fmt: skip
+                rect(cell, (x0, b0, x1, d0), M1)
 
 
 def build_column(cells: CellLibrary, spec: ColumnSpec | None = None) -> Any:

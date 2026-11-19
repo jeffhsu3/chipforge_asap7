@@ -50,6 +50,7 @@ from .array import END_ROW_HEIGHT, END_ROW_MARGIN, half_geometry
 from .cells import BITCELL, CellLibrary
 from .column import MUX, ColumnSpec, build_column, column_netlist, column_pins, io_spec
 from .jogs import Shape, pack_jogs, span
+from .supply import column_ties, draw_ties
 
 if TYPE_CHECKING:
     from .periphery import MacroSpec
@@ -178,9 +179,12 @@ def _spine_m4(column: Any) -> list[Shape]:
     return out
 
 
-def build_replica_column(cells: CellLibrary, spec: MacroSpec, risers: dict[str, float]) -> ReplicaColumn:
+def build_replica_column(
+    cells: CellLibrary, spec: MacroSpec, risers: dict[str, float], supply: dict[str, dict[str, int]] | None = None
+) -> ReplicaColumn:
     """The replica column, its foot `END` nm above y = 0, wired to the risers
-    (um) the band brings up from below: ``RWLR``, ``RBLR`` and a ``PRECHN``."""
+    (um) the band brings up from below: ``RWLR``, ``RBLR`` and a ``PRECHN``;
+    and, given the macro's supply straps (`supply.straps`), tied to them."""
     gdstk = require_gdstk()
     library = cells.library
     name = _name(spec)
@@ -227,15 +231,18 @@ def build_replica_column(cells: CellLibrary, spec: MacroSpec, risers: dict[str, 
             ("WRENAN", vdd, low), ("WRENA", vss, low), ("D", vss_r, low)]  # fmt: skip
     obstacles = [Shape(s.x0, s.y0 + END, s.x1, s.y1 + END)
                  for s in _spine_m4(build_column(cells, ColumnSpec(spec.wordlines, bottom=False, top=False)))]  # fmt: skip
+    supply_ties = column_ties(io_x, supply, END) if supply else []
+    draw_ties(cell, library, supply_ties)
+    obstacles += [t.shape for t in supply_ties]
     wanted = []
-    for pin, supply, cands in ties:
+    for pin, line, cands in ties:
         lo, hi = windows[pin]
-        wanted.append((pin, span(pin_x(pin), supply), [END + c for c in cands if lo <= c <= hi]))
+        wanted.append((pin, span(pin_x(pin), line), [END + c for c in cands if lo <= c <= hi]))
     placed = pack_jogs(wanted, obstacles)
-    for pin, supply, _ in ties:
+    for pin, line, _ in ties:
         jog = placed[pin]
         rect(cell, (um(jog.lo), um(jog.y - 12), um(jog.hi), um(jog.y + 12)), M4)
-        cell.add(gdstk.Reference(via34, (um(pin_x(pin)), um(jog.y))), gdstk.Reference(via34, (um(supply), um(jog.y))))
+        cell.add(gdstk.Reference(via34, (um(pin_x(pin)), um(jog.y))), gdstk.Reference(via34, (um(line), um(jog.y))))
 
     # ── The bottom end row's straps ──────────────────────────────────────────
     left, right = replica_slots(spec)

@@ -689,6 +689,35 @@ def test_each_dout_leaves_its_half_at_the_far_edge():
     assert y1 - y0 == pytest.approx(macro.band.top - macro.band.bottom + 2 * (0.648 + 2 * 1.08))
 
 
+@pytest.mark.parametrize(("wordlines", "bits"), [(4, 2), (8, 3)])
+def test_the_metal_joins_each_supply_into_one_net_at_the_m5_straps(wordlines, bits):
+    """Every VDD and VSS label in the macro sits on one piece of metal per net
+    (M1 up, vias included), and the M5 straps are the supplies' pins."""
+    from collections import Counter
+
+    from chipforge_asap7.sram6t.macro import build_macro
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+    from chipforge_asap7.verification.connectivity import MetalGraph
+
+    macro = build_macro(MacroSpec(wordlines, bits), load_cells())
+    flat = macro.cell.copy("flat", deep_copy=True).flatten()
+    graph = MetalGraph(flat)
+    pieces = {}
+    for net in ("VDD", "VSS"):
+        roots = Counter()
+        for lb in flat.labels:
+            if lb.text == net:
+                found = graph.at(lb.layer, (float(lb.origin[0]), float(lb.origin[1])))
+                assert len(found) == 1, (net, lb.layer, lb.origin)
+                roots[next(iter(found))] += 1
+        assert len(roots) == 1, (net, sorted(roots.values()))
+        pieces[net] = set(roots)
+    assert not pieces["VDD"] & pieces["VSS"]
+    m5 = sorted((lb.text, round(float(lb.origin[0]) * 1000)) for lb in macro.cell.labels if lb.layer == 50 and lb.text in ("VDD", "VSS"))
+    assert [n for n, _ in m5] == ["VDD", "VDD", "VSS", "VSS"]
+    assert {x for _, x in m5} == {x for side in macro.band.straps.values() for x in side.values()}
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize(("wordlines", "bits"), [(4, 2), (32, 2), (16, 32)])
 def test_the_macro_adds_no_drc_finding_to_its_columns(tmp_path: Path, external_tool, wordlines, bits):

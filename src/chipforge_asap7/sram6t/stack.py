@@ -54,6 +54,7 @@ from .cells import CellLibrary
 from .column import ColumnSpec, build_column, column_netlist, column_pins, io_spec
 from .jogs import Shape, pack_jogs, span
 from .periphery import MacroSpec, wordline_net
+from .supply import column_ties, draw_ties
 
 __all__ = ["LOCAL_NETS", "THROUGH_PINS", "Stack", "build_stack", "stack_pins"]
 
@@ -129,12 +130,16 @@ def _cdl_blocks(text: str) -> dict[str, str]:
     return blocks
 
 
-def build_stack(cells: CellLibrary, spec: MacroSpec, half: str, entries: dict[str, float]) -> Stack:
+def build_stack(
+    cells: CellLibrary, spec: MacroSpec, half: str, entries: dict[str, float],
+    supply: dict[str, dict[str, int]] | None = None,
+) -> Stack:
     """`half`'s stack, drawn upward from y = 0 (the band's edge).
 
     `entries` gives the x (um) of each M5 line the band hands over: ``SAE``,
-    ``wrena``, ``wrenan`` and this half's ``DL<i>``.
-    """
+    ``wrena``, ``wrenan`` and this half's ``DL<i>``; `supply` the macro's
+    supply straps (`supply.straps`), to which each column is tied.
+    """  # fmt: skip
     gdstk = require_gdstk()
     library = cells.library
     bits = tuple(spec.halves[half])
@@ -165,6 +170,9 @@ def build_stack(cells: CellLibrary, spec: MacroSpec, half: str, entries: dict[st
     # ── Drops ────────────────────────────────────────────────────────────────
     spine_m4 = _spine_m4(build_column(cells, ColumnSpec(spec.wordlines, bottom=False, top=False)))
     obstacles = [Shape(s.x0, s.y0 + y, s.x1, s.y1 + y) for y in ys for s in spine_m4]
+    supply_ties = [t for y in ys for t in column_ties(io_x, supply, y)] if supply else []
+    draw_ties(cell, library, supply_ties)
+    obstacles += [t.shape for t in supply_ties]
     x5 = {net: round(entries[net] * 1000) for net in LOCAL_NETS.values()}
     track = {i: round(entries[f"DL<{i}>"] * 1000) for i in bits}
     vdd_r, vss_r = pin_x("VDD.R"), pin_x("VSS.R")

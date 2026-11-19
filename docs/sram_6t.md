@@ -370,10 +370,7 @@ The control end takes most of the band's height. It is not yet packed
 tightly: the one-latch enable row and the last gate row's few gates each
 take a whole row.
 
-Not yet in the band:
-- supply straps between the rows' rails (the LVS deck joins supplies by
-  name);
-- a rank past 32 word slots a side.
+Not yet in the band: a rank past 32 word slots a side.
 
 ### Replica column
 
@@ -480,12 +477,12 @@ the inputs, each `DOUT` and the supplies.
 
 | Words x bits | Word slots a side | Macro (um) | Area | um^2/bit | LVS |
 |---|---|---|---|---|---|
-| 32 x 2 | 4 | 4.698 x 13.608 | 63.9 um^2 | 0.999 | match (3.0 s) |
-| 64 x 2 | 8 | 5.562 x 14.040 | 78.1 um^2 | 0.610 | match (3.9 s) |
-| 64 x 3 | 8 | 5.562 x 15.120 | 84.1 um^2 | 0.438 | match (4.5 s) |
-| 128 x 8 | 16 | 7.290 x 20.952 | 152.7 um^2 | 0.149 | match (30 s) |
-| 256 x 2 | 32 | 10.746 x 14.472 | 155.5 um^2 | 0.304 | match (15 s) |
-| 128 x 32 | 16 | 7.290 x 50.760 | 370.0 um^2 | 0.090 | match (259 s) |
+| 32 x 2 | 4 | 4.698 x 14.040 | 66.0 um^2 | 1.031 | match (3.8 s) |
+| 64 x 2 | 8 | 5.562 x 14.040 | 78.1 um^2 | 0.610 | match (4.7 s) |
+| 64 x 3 | 8 | 5.562 x 15.120 | 84.1 um^2 | 0.438 | match (5.7 s) |
+| 128 x 8 | 16 | 7.290 x 20.952 | 152.7 um^2 | 0.149 | match (38 s) |
+| 256 x 2 | 32 | 10.746 x 14.472 | 155.5 um^2 | 0.304 | match (18 s) |
+| 128 x 32 | 16 | 7.290 x 51.192 | 373.2 um^2 | 0.091 | match (426 s) |
 
 The replica column adds 1.7 to 2.2 um of height to the band: its 1.728 um,
 plus clearances that depend on where the control end's top falls on the
@@ -495,15 +492,45 @@ DRC (gdscheck) on the whole macro finds only the categories of the columns'
 own tile findings. M4.AUX also counts the stack's jogs, which are off the
 48 nm M4 grid, as the spine's own M4 is.
 
-The band is the fixed cost: about 10.6 um of height at 2 bits, 14.9 um at 32.
+The band is the fixed cost: about 10.6 um of height at 2 bits, 15.3 um at 32.
 Each further bit adds 0.54 um of height (one column on each side for every
 two bits).
 
+## The supply grid
+
+`sram6t/supply.py` joins every supply piece in the macro into one `VDD` and
+one `VSS` in metal, not just by label:
+
+- **M5 straps.** Four straps run the macro's full height, `VSS` outside
+  `VDD` at each edge, on M5 tracks whose on-grid M4 pads stay inside the
+  macro. They are its supply pins, as the NOR ROM's M5 straps are.
+- **Column ties.** Each column, in the stacks and the replica, has two M4
+  ties across the macro's full width: `VSS` 0.396 um and `VDD` 0.760 um above
+  its foot, the two heights the spine's M4 leaves clear across its width. Each
+  takes a V3 on both of its net's spine M3 lines and a V4 on both of its
+  straps. The stack's jogs pack around the ties.
+- **Band.** The control end is 0.108 um narrower on the left, so each edge
+  of the band has room for an M3 strap under each M5 strap. Every M1 rail in
+  the band runs on to the band's edges where nothing on M1 is in the way, and
+  takes a V1, an M2 pad and a V2 on each strap of its net. The M3 straps run
+  40 nm past the band, so the edge rails' V2s have their end enclosure.
+  V3/V4 drops on the M4 tracks join each M3 strap to its M5 strap about
+  every micron. The band raises an error if any labelled rail reaches no
+  strap.
+- **Spine rails.** At each spine's bottom and top edge, the output latch's
+  piece of the `VSS` rail stopped short of the pieces with vias onto the
+  spine's `VSS` lines; it reached `VSS` only through its tap. The column now
+  fills those gaps on M1.
+
+Checks. An extraction of metal and vias only, with every supply label
+renamed apart, finds one `VDD` and one `VSS` net at 64x2, 32x6 and 128x8.
+The new M4 is on the M4 grid, so it adds no M4.AUX finding.
+
+The narrower control end makes the band 0.432 um taller at 32x2 and 128x32,
+and leaves the other sizes unchanged.
+
 ## Next
 
-- The supply grid. Today the band's rows, the replica column and the
-  stacks' columns are joined into one `VDD` and one `VSS` only by their
-  labels, which the LVS deck joins by name.
 - The drawn macro's netlist against `macro_cdl`, the simulated one. They
   differ in how the access latches are cut into rows, each with its own `CK`
   inverter. Then the macro bench on the drawn netlist, and on its
