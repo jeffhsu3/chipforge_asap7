@@ -123,7 +123,7 @@ def _stimulus(spec: MacroSpec, cycles: Sequence[Cycle], period: float) -> dict[s
 
 
 def idle_state(spec: MacroSpec) -> dict[str, int]:
-    """The controller's nets and each bit's output latch between cycles (for the operating point)."""
+    """The controller's nets, each bit's output latch and the replica between cycles (for the operating point)."""
     local = {"CLKB": 1, "ARMED": 1, "ARMB": 0, "SET": 0, "REQB": 1, "REQ": 0, "EN": 1, "PN": 1,
              "ERN": 1, "EV0": 0, "SN": 1, "DONE": 0, "EVB": 1, "READY": 0}  # fmt: skip
     local |= {f"DL{i}": i % 2 for i in range(spec.done_delay - 1)}
@@ -131,7 +131,78 @@ def idle_state(spec: MacroSpec) -> dict[str, int]:
     state |= {"xm.prechn": 0, "xm.wlen": 0, "xm.sample": 0, "xm.sae": 0, "xm.wrena": 0, "xm.wrenan": 1}
     for b in range(spec.bits):
         state[f"xm.xbit{b}.xspine.ol_y2"] = 0
+    # The replica: its wordline off, its bitline precharged, its column's latch as a bit's.
+    state |= {"xm.rwlr": 0, "xm.r_rpwn": 1, "xm.rblr": 1, "xm.xreplica.xspine.ol_y2": 0}
     return state
+
+
+def _drop_shorted(cdl: str) -> str:
+    """`cdl` without the transistors that end up with every terminal on one
+    net (the replica column's end-row fills, and the fills on its wordlines
+    tied to VSS).  They carry no current and no charge, and the BSIM-CMG model
+    can stop the transient on one.
+
+    Each subcircuit is read through each instance's pin mapping; where that
+    mapping shorts one of its devices, the instance gets a copy without it
+    (named after the original, so the bench's node paths still hold).
+    """
+    lines = cdl.splitlines()
+    subckts: dict[str, tuple[list[str], list[str]]] = {}
+    order: list[str] = []
+    outside: list[str] = []
+    current: str | None = None
+    for line in lines:
+        f = line.split()
+        if f and f[0].upper() == ".SUBCKT":
+            current = f[1]
+            subckts[current] = (f[2:], [])
+            order.append(current)
+        elif f and f[0].upper() == ".ENDS":
+            current = None
+        elif current is not None:
+            subckts[current][1].append(line)
+        else:
+            outside.append(line)
+    made: dict[tuple[str, tuple[int, ...]], str] = {}
+    out: dict[str, list[str]] = {}
+
+    def emit(name: str, classes: tuple[int, ...]) -> str:
+        key = (name, classes)
+        if key in made:
+            return made[key]
+        pins, body = subckts[name]
+        net = dict(zip(pins, classes, strict=True))
+
+        def cls(n: str) -> object:
+            return net.get(n, n)
+
+        kept = []
+        for line in body:
+            f = line.split()
+            if f and f[0][0] in "Mm" and len(f) > 4 and len({cls(n) for n in f[1:5]}) == 1:
+                continue
+            if f and f[0][0] in "Xx" and f[-1] in subckts:
+                seen: dict[object, int] = {}
+                child = tuple(seen.setdefault(cls(n), len(seen)) for n in f[1:-1])
+                sub = emit(f[-1], child)
+                if sub != f[-1]:
+                    line = " ".join([*f[:-1], sub])
+            kept.append(line)
+        identity = tuple(range(len(pins)))
+        if classes == identity or kept == bodies.get(name):
+            made[key] = name
+        else:
+            made[key] = f"{name}__{len(made)}"
+        if classes == identity:
+            bodies[name] = kept
+        if made[key] not in out:
+            out[made[key]] = [f".SUBCKT {made[key]} {' '.join(pins)}", *kept, f".ENDS {made[key]}"]
+        return made[key]
+
+    bodies: dict[str, list[str]] = {}
+    for name in order:  # each as written (distinct pins) first, keeping its name
+        emit(name, tuple(range(len(subckts[name][0]))))
+    return "\n".join([*(line for block in out.values() for line in block), *outside]) + "\n"
 
 
 def render_deck(
@@ -170,6 +241,12 @@ def render_deck(
     for address in range(spec.words):
         for b in range(spec.bits):
             lines.append(f".ic v({_cell(spec, address, b)}.qb)={(1 - initial_bit(address, b)) * vdd:g}")
+    # The replica column's other cells hold 1, so they never pull RBLR down.
+    for side in "lr":
+        for row in range(MUX):
+            for k in range(spec.wordlines):
+                if not (side == "l" and row == 0 and k < spec.replica_cells):
+                    lines.append(f".ic v(xm.xreplica.x{side}_{row}_{k}.qb)=0")
     for net, level in idle_state(spec).items():
         lines.append(f".ic v({net})={level * vdd:g}")
     watch = [*(f"dout_{b}" for b in range(spec.bits)), "clk"]
@@ -207,7 +284,7 @@ def run_macro_bench(
             if a is not None and not 0 <= a < spec.words:
                 raise ValueError(f"address {a} is outside {spec.words} words")
     out.mkdir(parents=True, exist_ok=True)
-    netlist, models = _osdi_netlist(macro_cdl(spec))
+    netlist, models = _osdi_netlist(_drop_shorted(macro_cdl(spec)))
     card = corner.model_card().read_text()
     (out / "models.pm").write_text("\n".join(translate_asap7_model(card, m) for m in sorted(models)))
     deck, watch = render_deck(spec, cycles, corner, osdi, period, netlist)

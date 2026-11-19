@@ -149,12 +149,14 @@ def _renamed(row: GateRowSpec, tag: str, rename: dict[str, str]) -> list[Gate]:
 
 def control_gates(spec: MacroSpec) -> list[Gate]:
     """Every band gate outside the rank, on the macro's nets: the controller (its
-    own nets ``C_``), the mode gates (``W_``), the literals and the select row (``S_``)."""
+    own nets ``C_``), the mode gates (``W_``), the literals, the select row
+    (``S_``) and the replica wordline's driver (``R_``)."""
     gates = _renamed(spec.controller, "C_", {"CLK": "CLK", "EB": "CE", "RBL": "RBLR", "PRECHN": "PRECHN",
                                              "EVAL": "WLEN", "SAMPLE": "SAMPLE"})  # fmt: skip
     gates += _renamed(spec.mode, "W_", {})
     gates += _renamed(spec.literals, "N_", {})
     gates += _renamed(spec.select, "S_", {})
+    gates += _renamed(spec.replica, "R_", {})
     return gates
 
 
@@ -341,7 +343,8 @@ def build_control_end(
             driven |= {n for p, n in it.nets.items() if p.startswith("Q<")}
         else:
             driven |= {g.out for g in it.spec.gates}
-    missing = {n for n in where if n not in driven} - inputs
+    # A target may also be driven from the core (the replica's RBLR).
+    missing = {n for n in where if n not in driven} - inputs - {t.net for t in targets}
     if missing:
         raise RuntimeError(f"nets with no driver and no input pin: {sorted(missing)}")
     # Risers: (net, x nm, lowest channel or -1 for the bottom edge, highest or len for the top).

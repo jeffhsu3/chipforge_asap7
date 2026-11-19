@@ -47,10 +47,11 @@ Both sides share one ``PRECHN``: the side not accessed has neither a
 wordline nor a select on, so its bitlines just float at the precharge for
 the access.
 
-The replica (`_replica`): `replica_cells` cells read 0 onto a bitline loaded
-like one side's, on a wordline loaded like a half's and driven from ``WLEN``
-through a slice, as a real wordline is.  ``SAMPLE`` waits for it.  A write's
-wordline pulse is the same replica delay plus the ``DONE`` chain.
+The replica (`replica.py`): `replica_cells` replica cells read 0 onto a real
+column's bitline, ``RBLR``, on a wordline ``RWLR`` loaded about as a half's
+and driven from ``RB`` as a slice drives one (`replica_row`).  ``SAMPLE``
+waits for it.  A write's wordline pulse is the same replica delay plus the
+``DONE`` chain.
 
 The netlist is flat outside the columns: one `Transistor` per device on the
 macro's nets.  Each bit's column is an instance of `column_netlist`.
@@ -76,7 +77,6 @@ from ..sram1r1w.periphery import (
     _latch_row,
     _slice_driver,
     _slice_nand,
-    _t,
     _taper,
 )
 from ..sram1r1w.periphery import control_row as _edge_controller
@@ -92,6 +92,7 @@ __all__ = [
     "macro_pins",
     "mode_row",
     "rank_row",
+    "replica_row",
     "select_row",
 ]
 
@@ -238,6 +239,10 @@ class MacroSpec:
     @property
     def select(self) -> GateRowSpec:
         return select_row(self)
+
+    @property
+    def replica(self) -> GateRowSpec:
+        return replica_row(self)
 
     @property
     def rank(self) -> GateRowSpec:
@@ -399,38 +404,20 @@ def decode_devices(spec: MacroSpec) -> list[Transistor]:
     return _gate_row(spec.select, "S_") + _gate_row(spec.rank, "K_") + _slices(spec)
 
 
-def _replica(spec: MacroSpec) -> list[Transistor]:
-    """A bitline loaded as one side's, `replica_cells` cells reading 0 onto it, on a
-    wordline loaded as one half's and driven from ``RB`` through a slice."""
-    slice_ = spec.slice
-    out = _slice_nand(slice_.nand, "RB", "RB", "RPWN", "RPS_")
-    out += _slice_driver(slice_.inverter, "RPWN", "RWLR", "RPD_")
-    # RB carries one slice NAND; a B line one per slice on each side of each half.
-    nand = slice_.nand
-    for c in range(4 * spec.slices - 1):
-        for k in range(nand.fingers):
-            out += [
-                _t(f"MRPBN{c}_{k}", "VSS", "RB", "VSS", "n", nand.n_band.spec.fins),
-                _t(f"MRPBP{c}_{k}", "VDD", "RB", "VDD", "p", nand.p_band.spec.fins),
-            ]
-    cells = len(spec.halves["U"]) * MUX
-    for c in range(cells * 2 - spec.replica_cells):
-        out.append(Transistor(f"MRPL{c}", "VSS", "RWLR", "VSS", "VSS", "nmos_sram", 20, 2))
-    for c in range(spec.replica_cells):
-        q = f"RPQ{c}"
-        out += [
-            Transistor(f"MRPA{c}", "RBLR", "RWLR", q, "VSS", "nmos_sram", 20, 2),
-            Transistor(f"MRPD{c}", q, "VDD", "VSS", "VSS", "nmos_sram", 20, 2),
-        ]
-    for c in range(spec.wordlines - spec.replica_cells):
-        out.append(Transistor(f"MRPO{c}", "RBLR", "VSS", "VDD", "VSS", "nmos_sram", 20, 2))
-    # The precharge and a leaf's pass gates, as a real bitline's.
-    out += [
-        _t("MRPPRE", "RBLR", "PRECHN", "VDD", "p", 3),
-        _t("MRPMN", "RBLR", "VSS", "VDD", "n", 3),
-        _t("MRPMP", "VDD", "VDD", "RBLR", "p", 3),
-    ]
-    return out
+def replica_row(spec: MacroSpec) -> GateRowSpec:
+    """The replica wordline's driver: ``RWLR`` from ``RB`` as a slice drives a
+    wordline from its ``B`` line (a NAND, then an inverter), and on ``RB`` an
+    inverter whose input is about the rest of a ``B`` line's slice inputs."""
+    nand, inverter = spec.slice.nand, spec.slice.inverter
+    load_fins = (4 * spec.slices - 1) * spec._slice_input_fins
+    gate_fins = 4 + 4  # one finger of a row's inverter: 4 fins each way
+    drive = inverter.fingers * inverter.rows[0][0]
+    gates = (
+        Gate("RBX", "inv", ("RB",), max(1, round(load_fins / gate_fins))),
+        Gate("RPWN", "nand2", ("RB", "RB"), nand.fingers),
+        Gate("RWLR", "inv", ("RPWN",), max(1, round(drive / 4))),
+    )
+    return GateRowSpec(gates, inputs=("RB",), outputs=("RWLR",), name=f"sram6t_replica_{spec.words}x{spec.bits}")
 
 
 def macro_devices(spec: MacroSpec) -> list[Transistor]:
@@ -448,13 +435,19 @@ def macro_devices(spec: MacroSpec) -> list[Transistor]:
     access |= {f"Q<{a + 1 + i}>": f"DL<{i}>" for i in range(b)}
     out += _latch_row(rows["access"], "PRECHN", access, "A_")
     out += _gate_row(spec.literals, "N_")
-    return out + decode_devices(spec) + _replica(spec)
+    return out + decode_devices(spec) + _gate_row(spec.replica, "R_")
 
 
 def macro_cdl(spec: MacroSpec) -> str:
     """The macro: the column subcircuits, then the periphery flat and one column per bit."""
     column = spec.column
-    lines = [column_netlist(column).replace("\n.END\n", "\n")]
+    from .replica import replica_column_netlist, replica_nets
+    from .stack import _cdl_blocks
+
+    blocks = _cdl_blocks(column_netlist(column))
+    for key, text in _cdl_blocks(replica_column_netlist(spec)).items():
+        blocks.setdefault(key, text)
+    lines = list(blocks.values())
     lines.append(f".SUBCKT {spec.name} {' '.join(macro_pins(spec))}")
     lines += [d.cdl() for d in macro_devices(spec)]
     shared = {"OE": "VDD", "OEB": "VSS", "PRECHN_R": "PRECHN", "WRENA": "wrena", "WRENAN": "wrenan"}
@@ -465,5 +458,8 @@ def macro_cdl(spec: MacroSpec) -> str:
             nets[f"WL[{w}]"] = wordline_net(half, "L", w)
             nets[f"WL_R[{w}]"] = wordline_net(half, "R", w)
         lines.append(f"Xbit{i} {' '.join(nets.get(p, p) for p in column_pins(column))} {column.name}")
+    rep = replica_nets(spec)
+    replica = list(_cdl_blocks(replica_column_netlist(spec)))[-1]
+    lines.append(f"Xreplica {' '.join(rep[p] for p in [*column_pins(ColumnSpec(spec.wordlines)), 'RBL'])} {replica}")
     lines += [f".ENDS {spec.name}", ".END", ""]
     return "\n".join(lines)

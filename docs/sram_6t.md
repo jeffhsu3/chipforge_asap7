@@ -149,9 +149,10 @@ macro's periphery (`sram1r1w/periphery.py`) with one port. Pins: `CLK`, `CEB`,
     `WL{U,L}_R[4s + j] = PS[slices + s] . B[j]` on the right.
 - **Shared precharge.** Both sides share `PRECHN`. The side not accessed has
   no wordline and no select on, so its bitlines float at the precharge.
-- **Replica.** `replica_cells` cells read 0 onto a bitline loaded like one
-  side's. Their wordline is loaded like a half's and driven through a slice
-  from `WLEN`. `SAMPLE` waits for it.
+- **Replica.** `replica_cells` cells read 0 onto `RBLR`, a real column's
+  bitline (the replica column, below). Their wordline `RWLR` is loaded about
+  as a half's and driven from `RB` as a slice drives one (`replica_row`).
+  `SAMPLE` waits for `RBLR`.
 
 A switch-level test settles the decode at 4 to 128 word slots a side. It
 checks that the addressed side gets one select row and one wordline in each
@@ -243,28 +244,34 @@ The bench checks every read's `DOUT` before the next rise, every written word,
 and every cell at the end. The netlist has lumped bitline and wordline wire
 (0.2 fF/um).
 
-At typical and 2 ns, everything passes. Read path, from CLK's rise:
-- `PRECHN` off at 68 ps;
-- `WLEN` at 90 ps;
-- replica bitline at half VDD at 134 ps;
-- `SAMPLE` at 159 ps and `SAE` at 172 ps;
-- `DOUT` at 211–214 ps;
-- all off again by 252 ps.
+With the drawn replica column (below), at typical and 1 ns, everything
+passes. Read path, from CLK's rise:
+- `PRECHN` off at 71 ps;
+- `WLEN` at 93 ps;
+- `RBLR` at half VDD at 148 ps;
+- `SAMPLE` at 175 ps and `SAE` at 188 ps;
+- `DOUT` at 226–230 ps;
+- `PRECHN` on again at 269 ps.
 
-A write holds `wrena` from 104 to 242 ps. The written cell flips 125 ps
-before its wordline falls.
+A written cell flips 139 ps before its wordline falls.
 
-Across corners (64 words x 2 bits), every check passes:
+Across corners (64 words x 2 bits, 1 ns), every check passes:
 
-| Corner | Periods run | CLK to DOUT | Write margin |
+| Corner | CLK to DOUT | Write margin | Before the drawn replica |
 |---|---|---|---|
-| typical | 2, 1, 0.5 ns | 214 ps | 125 ps |
-| slow | 2, 1 ns | 300 ps | 177 ps |
-| fast | 2, 0.5 ns | 161 ps | 94 ps |
+| typical | 230 ps | 139 ps | 214 ps, 125 ps |
+| slow | 324 ps | 197 ps | 300 ps, 177 ps |
+| fast | 172 ps | 103 ps | 161 ps, 94 ps |
 
-The timing does not move with the period: an access is over by about 250 ps
-at typical, inside half of a 0.5 ns cycle. The bench has not yet looked for
-the shortest period, which the input setup (half a period) also limits.
+The drawn replica is about 15 ps slower to `RBLR`'s half-VDD point than the
+lumped model was. Its bitline carries the spine's mux, sense amplifier and
+write driver, which the model's did only in part. The earlier runs (2, 1 and
+0.5 ns at typical) found the same timing at every period.
+
+An access is over by about 270 ps at typical. That is now just past half of
+a 0.5 ns cycle, and 0.5 ns has not been rerun with the drawn replica. The
+bench has not yet looked for the shortest period, which the input setup
+(half a period) also limits.
 
 ## The centre band
 
@@ -296,8 +303,11 @@ inverters and the select row.
   line up at its edges (M5.S.3 to M5.S.5). Risers keep off the `PS` lines'
   tracks and their neighbours. A riser that will carry a via stack also keeps
   its own neighbours free.
-- **Edge pins.** The macro's inputs, and the replica's `RB` and `RBLR`, are M4
-  trunks run out to the right edge.
+- **Edge pins.** The macro's inputs are M4 trunks run out to the right edge.
+- **Replica.** The replica's driver (`RB` to `RWLR`) is in the gate rows.
+  `RWLR` and `RBLR` are risers up the control end's top edge to the replica
+  column. `RBLR` has no driver in the control end: its riser is a target the
+  core drives.
 
 Each row cell is its own subcircuit in the reference. The access latches are
 cut into rows of their own, each with its own `CK` inverter, where
@@ -361,10 +371,64 @@ tightly: the one-latch enable row and the last gate row's few gates each
 take a whole row.
 
 Not yet in the band:
-- the replica (`RB` out, `RBLR` in, for now at the right edge);
 - supply straps between the rows' rails (the LVS deck joins supplies by
   name);
 - a rank past 32 word slots a side.
+
+### Replica column
+
+`sram6t/replica.py`, `build_replica_column`, puts a real split column (both
+end rows) in the band, over the control end. Its row 0, left side, is
+`RBLR`: the controller's `SAMPLE` waits for it to fall to half VDD. So
+`RBLR` has a real bitline's cells, precharge, mux, sense amplifier and
+write driver. Its wordline `RWLR` comes up from the control end.
+
+- **Replica cell.** The released bitcell with a V0 and a short M1 from its
+  `BLN`-side storage node's LISD to the cell's VDD bar
+  (`sram_cell_6t_122_rep`). The `BL` side's pull-down is then always on, so
+  the cell reads 0 onto `BL`. The first `replica_cells` (2) word slots of
+  row 0, left side, are replica cells.
+- **`RWLR`.** It drives those slots, and as many of the right side's as make
+  its load about a real wordline's: one cell per row of each upper column
+  (`replica_slots`). Every other slot's wordline is on VSS.
+- **Spine.** `RBLR`'s select is held on (`YSEL[0]` on VDD, `YSELN[0]` on VSS)
+  and the others off. With every select off, the sense amplifier's nodes
+  float (about 0.2 V) and the transient stalls. Its precharge is on the
+  macro's `PRECHN`. `SAE`, `WRENA`, `D` and `OEB` are on VSS; `WRENAN` and
+  `OE` are on VDD. `Q` is left open.
+- **Wiring.** The bottom end row has no M4 of its own, so each tie gathers on
+  an M4 strap there:
+  - the VSS slots, the selects held off and the spine's VSS line;
+  - the selects held on and the spine's VDD line;
+  - both `PRECHN` lines, landed on the band's `PRECHN` riser;
+  - the `RWLR` slots, landed on its riser;
+  - `RBLR`'s M3, from a V2 on row 0's `BL` strap beside the spine, to its
+    riser.
+
+  The spine's own pins are tied on M4 jogs inside the spine, where the stack
+  drops its lines.
+- **Placement.** The column's foot is on the band's 48 nm M4 lattice and its
+  fins in phase with the stacks' columns. It sits 72 nm over the control
+  end, and the gap track above it moves up to clear it.
+
+The reference is `replica_column_netlist`: the column's netlist with the
+replica cells swapped in and row 0's left `BL` brought out as `RBL`. It
+matches alone and in the band. Its DRC findings are a plain column's, moved
+up by the end row's 324 nm: the tie adds none.
+
+The macro bench simulates the replica column itself (`Xreplica` in
+`macro_cdl`). Seeded like a bit's column, its other cells hold 1. The bench
+drops every transistor that ends up with all four terminals on one net, such
+as the end rows' fills, through each instance's pin mapping
+(`_drop_shorted`). They carry nothing, and the BSIM-CMG model stops the
+transient on one: on the 60-fin fill at typical, and on the fills of the
+wordlines tied to VSS at fast.
+
+What the replica does not match yet:
+- `RWLR` runs only across the replica column, not a half's width of strips,
+  so its wire is shorter than a real wordline's;
+- past `wordlines + replica_cells` columns in the upper half, its cell load
+  is short.
 
 ## The column stack
 
@@ -411,29 +475,33 @@ each jog on a track there, clear of the spine's M4 and of the other jogs.
 ```
 
 The reference is the band's netlist and the two stacks', one instance each.
-The band joins both sides' `PRECHN`; the stacks keep them apart. Until the
-replica is drawn, `RB` and `RBLR` are macro pins.
+The band joins both sides' `PRECHN`; the stacks keep them apart. The pins are
+the inputs, each `DOUT` and the supplies.
 
 | Words x bits | Word slots a side | Macro (um) | Area | um^2/bit | LVS |
 |---|---|---|---|---|---|
-| 32 x 2 | 4 | 4.698 x 11.448 | 53.8 um^2 | 0.840 | match (2.8 s) |
-| 64 x 2 | 8 | 5.562 x 11.880 | 66.1 um^2 | 0.516 | match (3.4 s) |
-| 64 x 3 | 8 | 5.562 x 12.960 | 72.1 um^2 | 0.375 | match (4.1 s) |
-| 128 x 8 | 16 | 7.290 x 18.792 | 137.0 um^2 | 0.134 | match (30 s) |
-| 256 x 2 | 32 | 10.746 x 12.312 | 132.3 um^2 | 0.258 | match (10 s) |
-| 128 x 32 | 16 | 7.290 x 49.032 | 357.4 um^2 | 0.087 | match (239 s) |
+| 32 x 2 | 4 | 4.698 x 13.608 | 63.9 um^2 | 0.999 | match (3.0 s) |
+| 64 x 2 | 8 | 5.562 x 14.040 | 78.1 um^2 | 0.610 | match (3.9 s) |
+| 64 x 3 | 8 | 5.562 x 15.120 | 84.1 um^2 | 0.438 | match (4.5 s) |
+| 128 x 8 | 16 | 7.290 x 20.952 | 152.7 um^2 | 0.149 | match (30 s) |
+| 256 x 2 | 32 | 10.746 x 14.472 | 155.5 um^2 | 0.304 | match (15 s) |
+| 128 x 32 | 16 | 7.290 x 50.760 | 370.0 um^2 | 0.090 | match (259 s) |
+
+The replica column adds 1.7 to 2.2 um of height to the band: its 1.728 um,
+plus clearances that depend on where the control end's top falls on the
+lattice.
 
 DRC (gdscheck) on the whole macro finds only the categories of the columns'
 own tile findings. M4.AUX also counts the stack's jogs, which are off the
 48 nm M4 grid, as the spine's own M4 is.
 
-The band is the fixed cost: about 8.4 um of height at 2 bits, 13.2 um at 32.
+The band is the fixed cost: about 10.6 um of height at 2 bits, 14.9 um at 32.
 Each further bit adds 0.54 um of height (one column on each side for every
 two bits).
 
 ## Next
 
-- The replica column, and the supply grid. Today the band's rows and the
+- The supply grid. Today the band's rows, the replica column and the
   stacks' columns are joined into one `VDD` and one `VSS` only by their
   labels, which the LVS deck joins by name.
 - The drawn macro's netlist against `macro_cdl`, the simulated one. They

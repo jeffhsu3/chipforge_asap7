@@ -287,6 +287,9 @@ def test_the_macro_netlist_has_one_split_column_per_bit():
     assert all(line.split()[-1] == spec.column.name for line in bits)
     # Bit 0 is in the upper half, bit 3 in the lower; both sides' wordlines reach each.
     assert "WLU[0]" in bits[0] and "WLU_R[7]" in bits[0] and "WLL_R[7]" in bits[3]
+    # One replica column, its bitline RBLR.
+    replica = [line.split() for line in cdl.splitlines() if line.startswith("Xreplica ")]
+    assert len(replica) == 1 and replica[0][-2] == "RBLR"
 
 
 # ── Wordline strips ───────────────────────────────────────────────────────────
@@ -452,7 +455,7 @@ def test_the_wordline_core_adds_no_drc_finding_between_two_columns(tmp_path: Pat
 
 
 # ── Control end and centre band ──────────────────────────────────────────────
-BAND_FLATTEN = (*CORE_FLATTEN, "*_core")
+BAND_FLATTEN = (*CORE_FLATTEN, "*_core", *FLATTEN, "col6t_*", "sram6t_replica_tie")
 
 
 def test_the_control_end_packs_every_gate_into_rows_no_wider_than_the_macro():
@@ -540,11 +543,100 @@ def test_the_centre_band_adds_no_drc_finding_between_two_columns(tmp_path: Path,
     cells.library.write_gds(str(gds))
     findings = run_drc(gds, tmp_path / "drc", cell_name="tile")
     assert {f.category for f in findings} <= KNOWN_TILE_FINDINGS | {"M4.AUX.1", "M4.AUX.2"}
-    assert not [f for f in findings if band.bottom * 1000 - 1 <= f.bbox[1] <= band.top * 1000 + 1]
+    # Inside the band, only the replica column's own tile findings.
+    r0, r1 = (round(y * 1000) for y in band.replica)
+    inside = [f for f in findings if band.bottom * 1000 - 1 <= f.bbox[1] <= band.top * 1000 + 1]
+    assert not [f for f in inside if not r0 <= f.bbox[1] <= r1]
+
+
+# ── The replica column ───────────────────────────────────────────────────────
+def test_the_replica_column_reads_0_from_its_first_cells_onto_rblr():
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+    from chipforge_asap7.sram6t.replica import (
+        REPLICA_CELL,
+        replica_column_netlist,
+        replica_nets,
+        replica_slots,
+    )
+
+    spec = MacroSpec(8, 2)
+    cdl = replica_column_netlist(spec)
+    cells = [line.split() for line in cdl.splitlines() if line.startswith(("Xl_", "Xr_")) and "_end_" not in line]
+    replicas = [c for c in cells if c[-1] == REPLICA_CELL]
+    assert [c[0] for c in replicas] == ["Xl_0_0", "Xl_0_1"]
+    assert all(c[2] == "RBL" for c in replicas)
+    nets = replica_nets(spec)
+    assert [nets[f"WL[{k}]"] for k in range(3)] == ["RWLR", "RWLR", "VSS"]
+    # RBLR's select held on, the rest off; the amplifier, driver and latch off.
+    assert (nets["YSEL[0]"], nets["YSELN[0]"]) == ("VDD", "VSS")
+    assert {nets[f"YSEL{s}[{r}]"] for s in ("", "_R") for r in range(4)} - {"VDD"} == {"VSS"}
+    assert [nets[p] for p in ("SAE", "WRENA", "WRENAN", "D")] == ["VSS", "VSS", "VDD", "VSS"]
+    # RWLR carries about a real wordline's cells: one per row of each upper column.
+    assert replica_slots(spec) == (range(2), range(0))
+    assert replica_slots(MacroSpec(8, 32)) == (range(2), range(8))
+
+
+def test_the_bench_drops_transistors_with_every_terminal_on_one_net():
+    from chipforge_asap7.sram6t.macro_bench import _drop_shorted
+
+    cdl = """.SUBCKT fill WL VSS
+M1 VSS VSS VSS VSS nmos_rvt nfin=60
+M2 VSS WL VSS VSS nmos_rvt nfin=2
+.ENDS fill
+.SUBCKT top A VSS
+X1 A VSS fill
+X2 VSS VSS fill
+.ENDS top
+.END
+"""
+    out = _drop_shorted(cdl).splitlines()
+    # M1 shorts everywhere, M2 only where WL is on VSS: X2 gets its own copy.
+    assert "X1 A VSS fill" in out
+    copy = next(line.split()[-1] for line in out if line.startswith("X2 "))
+    fill, empty = out[out.index(".SUBCKT fill WL VSS") :][:3], out[out.index(f".SUBCKT {copy} WL VSS") :][:2]
+    assert fill[1].startswith("M2") and fill[2] == ".ENDS fill"
+    assert copy.startswith("fill__") and empty[1] == f".ENDS {copy}"
+    assert ".SUBCKT top A VSS" in out
+    assert out[-1] == ".END"
+
+
+def test_the_replica_column_matches_its_netlist(tmp_path: Path, require_klayout):
+    from chipforge_asap7.sram6t.column import column_pins
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+    from chipforge_asap7.sram6t.replica import (
+        _name,
+        build_replica_column,
+        replica_column_netlist,
+        replica_nets,
+    )
+    from chipforge_asap7.verification import run_hierarchical_lvs
+
+    cells = load_cells()
+    spec = MacroSpec(8, 2)
+    risers = {"RWLR": 0.252, "RBLR": 1.308, "PRECHN": 1.452}  # stand-ins for the band's
+    replica = build_replica_column(cells, spec, risers)
+    top = cells.library.new_cell("replica_top")
+    top.add(gdstk.Reference(replica.cell))
+    for net, x in risers.items():
+        top.add(gdstk.Label(net, (x, 0.005), layer=50, texttype=251))
+    for lb in replica.cell.labels:
+        top.add(gdstk.Label(lb.text, tuple(lb.origin), layer=lb.layer, texttype=251))
+    nets = replica_nets(spec)
+    pins = [*column_pins(ColumnSpec(8)), "RBL"]
+    cdl = replica_column_netlist(spec) + (
+        f".SUBCKT replica_top RWLR RBLR PRECHN VDD VSS\nXR {' '.join(nets[p] for p in pins)} {_name(spec)}\n"
+        ".ENDS replica_top\n.END\n"
+    )
+    gds = tmp_path / "replica.gds"
+    cells.library.write_gds(str(gds))
+    (tmp_path / "replica.cdl").write_text(cdl)
+    result = run_hierarchical_lvs(gds, tmp_path / "replica.cdl", tmp_path / "lvs", cell_name="replica_top",
+                                  flatten_circuits=(*FLATTEN, "col6t_*", "sram6t_replica_tie"))  # fmt: skip
+    assert result.matched, result.failing
 
 
 # ── Column stacks and the macro ──────────────────────────────────────────────
-MACRO_FLATTEN = (*FLATTEN, *BAND_FLATTEN, "col6t_*")
+MACRO_FLATTEN = BAND_FLATTEN
 
 
 def test_jogs_keep_the_m4_rules_between_neighbouring_tracks():

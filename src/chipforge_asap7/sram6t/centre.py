@@ -58,10 +58,18 @@ from ..sram1r1w.strips import _via_cells
 from .array import half_geometry
 from .band import SIDES, _labels, _strip_net, rank_layout_row
 from .cells import CellLibrary
-from .column import ColumnSpec, build_column, io_spec
+from .column import ColumnSpec, build_column, column_pins, io_spec
 from .control_end import ControlEnd, Target, _snap_track, build_control_end
 from .jogs import Shape, pack_jogs, span
 from .periphery import MacroSpec, wordline_net
+from .replica import (
+    END,
+    build_replica_column,
+    replica_column_netlist,
+    replica_nets,
+    replica_targets,
+)
+from .replica import _name as replica_name
 from .strips import build_strips, strips_netlist, strips_pins
 
 __all__ = ["CentreBand", "build_centre_band", "centre_targets"]
@@ -94,6 +102,8 @@ SPINE_NETS = {
 #: over on M3.  The others (``SAE``, ``wrena``, ``wrenan``) stop in each
 #: spine, so they go on up the column stack on M5.
 THROUGH_NETS = frozenset(n for n in SPINE_NETS.values() if n.startswith(("YSEL", "PRECHN")))
+#: Clearance (nm) between the replica column and the control end or gap 1's track.
+REPLICA_CLEAR = 72
 #: Literal risers' spacing, um: their M4 pads in the gap keep 40 nm apart.
 LITERAL_PITCH = 0.144
 
@@ -111,10 +121,12 @@ class CentreBand:
     top: float
     netlist: str
     pins: tuple[str, ...]
+    #: The replica column's y range in the cell.
+    replica: tuple[float, float] = (0.0, 0.0)
 
 
 def _edge_nets(spec: MacroSpec) -> set[str]:
-    nets = {"CLK", "CEB", "WEB", "RBLR", "RB"}
+    nets = {"CLK", "CEB", "WEB"}
     nets |= {f"ADDR<{k}>" for k in range(spec.address_bits)}
     return nets | {f"DIN<{i}>" for i in range(spec.bits)}
 
@@ -139,6 +151,8 @@ def centre_targets(
         targets += [Target(f"B[{j}]", strip_end - inset), Target(f"B[{j}]", width - strip_end + inset)]
     for i, net in enumerate(rows["L"].right):
         targets.append(Target(net, centre + 0.15 + i * LITERAL_PITCH, ("top",), pad=True))
+    for net, x in replica_targets(spec, cells).items():
+        targets.append(Target(net, x, ("top",)))
     for i, net in enumerate(rows["R"].right):
         targets.append(Target(net, centre - 0.15 - i * LITERAL_PITCH, ("bottom",), pad=True))
     return targets
@@ -199,7 +213,18 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
     block_h = round(control.height * 1000)
     block_top = block_y + block_h
     top_is_channel = len(control.items) % 2 == 1
-    t1 = _gap_track(block_top + (TRUNK_CLEAR - 30 if top_is_channel else GAP_CLEAR), y_track)
+    # The replica column over the control end: its straps on the band's M4
+    # tracks (its foot on a multiple of 48), its fins in phase with the
+    # columns' (the upper columns' foot is `foot + h + p_nm` on the fin grid).
+    rep_y = round(block_top + (TRUNK_CLEAR - 30 if top_is_channel else REPLICA_CLEAR))
+    fin_phase = (foot + h + p_nm + END) % FIN
+    while (rep_y + END) % TRACK or (rep_y + END - fin_phase) % FIN:
+        rep_y += 1
+    rep_risers = {t.net: x for t, x in control.risers if t.net in ("RWLR", "RBLR")}
+    rep_risers["PRECHN"] = min(x for t, x in control.risers if t.net == "PRECHN")
+    replica = build_replica_column(cells, spec, rep_risers)
+    rep_top = rep_y + round(replica.height * 1000)
+    t1 = _gap_track(rep_top + REPLICA_CLEAR, y_track)
     r1 = _fin_up(t1 + GAP_CLEAR, foot)
     while (r1 + h + p_nm) % TRACK:
         r1 += FIN
@@ -218,6 +243,11 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
     cell.add(gdstk.Reference(row_cells["R"], (2 * centre - x_left, um(foot + (0 if flip else h))),
                              rotation=3.141592653589793, x_reflection=flip))  # fmt: skip
     cell.add(gdstk.Reference(control.cell, (0, um(block_y))))
+    cell.add(gdstk.Reference(replica.cell, (0, um(rep_y))))
+    for lb in replica.cell.labels:  # its supplies, which the deck joins by name
+        cell.add(gdstk.Label(lb.text, (lb.origin[0], lb.origin[1] + um(rep_y)), layer=lb.layer, texttype=PIN_TEXTTYPE))
+    for x in (rep_risers["RWLR"], rep_risers["RBLR"]):  # up from the control end to the replica's straps
+        rect(cell, (x - 0.012, um(block_top), x + 0.012, um(rep_y)), M5)
 
     def row_y(side: str, y_row: float) -> float:
         """nm: a rank row pin's y in the band."""
@@ -265,6 +295,8 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
             if down:
                 rect(cell, (x - 0.012, um(bottom), x + 0.012, um(block_y)), M5)
                 labels.append((t.net, x, um(bottom + 5), M5))
+        elif t.net in ("RWLR", "RBLR"):  # drawn with the replica column
+            continue
         elif t.net.startswith("B["):
             right = x > centre
             rail = b_rails[t.net.replace("B[", "B_R[") if right else t.net] * 1000
@@ -350,6 +382,7 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
     for row in rows.values():
         lines += _row_cdl(row)
     lines.append(control.netlist.replace("\n.END\n", "\n"))
+    lines.append(replica_column_netlist(spec))
     lines.append(f".SUBCKT {name} {' '.join(pins)}")
     spins = strips_pins(spec.slices, spec.wordlines)
     for half in "UL":
@@ -357,5 +390,9 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
     for side, row in rows.items():
         lines.append(f"XR{side} {' '.join(row.pins)} {row.name}")
     lines.append(f"XC {' '.join(control.pins)} {control.cell.name}")
+    rep_nets = replica_nets(spec)
+    rep_pins = [*column_pins(ColumnSpec(spec.wordlines)), "RBL"]
+    lines.append(f"XREP {' '.join(rep_nets[p] for p in rep_pins)} {replica_name(spec)}")
     lines += [f".ENDS {name}", ".END", ""]
-    return CentreBand(cell, column, strips, rows, control, um(bottom), um(top), "\n".join(lines), pins)
+    return CentreBand(cell, column, strips, rows, control, um(bottom), um(top), "\n".join(lines), pins,
+                      (um(rep_y), um(rep_top)))  # fmt: skip

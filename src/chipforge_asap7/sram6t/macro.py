@@ -11,8 +11,8 @@ on the band; the lower half's hangs from it, turned over::
     ── DOUT of the lower half ──────────────
 
 The macro's pins are its inputs (M4, at the band's right edge), each
-``DOUT<i>`` (M5, at its half's far edge) and the supplies.  The replica is
-not drawn yet: its ``RB`` and ``RBLR`` are pins at the right edge for now.
+``DOUT<i>`` (M5, at its half's far edge) and the supplies.  The replica
+column is in the band (`replica.py`).
 
 The reference is the band's netlist and the stacks', one instance of each.
 The band ties both sides' ``PRECHN`` together, which the stacks keep apart.
@@ -49,10 +49,10 @@ class Macro:
 
 
 def macro_layout_pins(spec: MacroSpec) -> list[str]:
-    """The drawn macro's pins: `periphery.macro_pins` and, until the replica is drawn, ``RB`` and ``RBLR``."""
+    """The drawn macro's pins: `periphery.macro_pins`."""
     pins = ["CLK", "CEB", "WEB", *(f"ADDR<{k}>" for k in range(spec.address_bits))]
     pins += [f"DIN<{i}>" for i in range(spec.bits)] + [f"DOUT<{i}>" for i in range(spec.bits)]
-    return [*pins, "RB", "RBLR", "VDD", "VSS"]
+    return [*pins, "VDD", "VSS"]
 
 
 def build_macro(spec: MacroSpec, cells: CellLibrary) -> Macro:
