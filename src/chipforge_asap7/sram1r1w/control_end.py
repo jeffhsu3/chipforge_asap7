@@ -2,7 +2,7 @@
 
 Everything the centre band holds besides the strips and the two rank rows
 (`chipforge_asap7.sram1r1w.periphery`): each port's enable latch on ``CLK``
-and access latches on its ``PRECHN``, both controllers, the literal row and
+and access latches on its ``LCK``, both controllers, the literal row and
 both select rows.  The gates are packed into `GateRowSpec` rows no wider than
 the control end, and the latches cut into rows as `MacroSpec.access_latches`
 cuts them, so the drawn rows are `periphery.macro_devices`'s.
@@ -27,18 +27,12 @@ from ..sram6t.control_end import (
     _renamed,
     route_control_end,
 )
-from .periphery import GATE_PITCH_NM, LATCH_CLOCKS, PORTS, MacroSpec
+from .periphery import CONTROLLER_NETS, GATE_PITCH_NM, LATCH_CLOCKS, PORTS, MacroSpec
 
 __all__ = ["INPUT_PIN_PITCH", "build_control_end", "control_gates", "control_items"]
 
 #: Least number of M4 tracks between two input pins at the band's edge.
 INPUT_PIN_PITCH = 2
-
-#: Each controller's pins on the macro's nets (as `periphery.macro_devices`).
-CONTROLLER_NETS = {
-    "W": {"CLK": "CLK", "EB": "WE", "PRECHN": "wprechn", "EVAL": "wrena", "SAMPLE": "WEN", "EVB": "wrenan"},
-    "R": {"CLK": "CLK", "EB": "RE", "RBL": "RBLR", "PRECHN": "rprechn", "EVAL": "REN", "SAMPLE": "sae"},
-}  # fmt: skip
 
 
 def control_gates(spec: MacroSpec) -> list[Gate]:

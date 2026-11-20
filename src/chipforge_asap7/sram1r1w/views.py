@@ -16,9 +16,9 @@ DEF name them; the layout and CDL keep the compiler's angle brackets
 `macro_liberty`'s timing is estimated from the pre-layout macro bench
 (`macro_bench`, 128x2 with estimated wire capacitance, `docs/sram_1r1w.md`):
 nothing is extracted or characterised yet.  ``DOUT`` launches at ``CLK``
-rising; every input is captured by a latch that closes when its port's
-precharge ends, after ``CLK`` rises, so the inputs' hold is long and their
-setup short.
+rising; every input is captured by a latch that closes as ``CLK`` rises
+(the enables) or two gates after it (each port's address and ``DIN``, on its
+``LCK``), so the inputs' hold and setup are both short.
 
 Units are um unless named.
 """
@@ -165,18 +165,19 @@ class CornerTiming:
     library: str
     clk_dout: float  # CLK rising to DOUT, benched at 128x2
     period: float  # the period the bench passed at
-    precharge_off: float  # CLK rising to the ports' latches closing
+    hold: float  # the access latches' hold to CLK rising
     slew: float = 30.0
 
 
 #: From the bench's table in `docs/sram_1r1w.md`: CLK to DOUT is its slowest
-#: read with the replica column; the latches close when the precharge ends,
-#: 86 ps after CLK rises at typical (65 and 122 ps at fast and slow, scaled by
-#: the corners' CLK-to-DOUT before the replica column, which does not move it).
+#: read with the replica column.  The hold is the latch bench's (the doc's
+#: hold table): the earliest change after CLK rises that a 128x28 macro's
+#: address and DIN latches all ignore, the worse port, on a 5 ps grid, with
+#: 10 fF of wire on each port's LCK.
 CORNERS = {
-    "tt": CornerTiming("tt_0p70v_25c", 272.0, 500.0, 86.0),
-    "ff": CornerTiming("ff_0p77v_m40c", 201.0, 1000.0, 86.0 * 159 / 211),
-    "ss": CornerTiming("ss_0p63v_125c", 390.0, 1000.0, 86.0 * 299 / 211, 45.0),
+    "tt": CornerTiming("tt_0p70v_25c", 272.0, 500.0, 15.0),
+    "ff": CornerTiming("ff_0p77v_m40c", 201.0, 1000.0, 10.0),
+    "ss": CornerTiming("ss_0p63v_125c", 390.0, 1000.0, 25.0, 45.0),
 }
 #: Margin on every estimate.
 MARGIN = 1.25
@@ -208,7 +209,7 @@ def macro_liberty(spec: MacroSpec, corner: str, area_um2: float) -> str:
     """The macro's Liberty at `corner` (``tt``, ``ff`` or ``ss``): estimated."""
     t = CORNERS[corner]
     a, b, name = spec.address_bits, spec.bits, spec.name
-    setup, hold = SETUP, MARGIN * t.precharge_off
+    setup, hold = SETUP, MARGIN * t.hold
     clk_dout, slew = MARGIN * t.clk_dout, MARGIN * t.slew
     def input_pin(pin: str, hold: float = hold, indent: str = "      ") -> str:
         body = f"direction : input;\n{indent}  capacitance : {INPUT_CAP:.3f};\n"

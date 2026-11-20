@@ -16,9 +16,14 @@ Each cycle can hold a write, a read, or both.  The bench checks four things:
 
 It also reports ``CLK`` to ``DOUT`` for every read that changes ``DOUT``.
 
+`run_hold_bench` measures the access latches' hold on the periphery alone
+(no columns): every ``DIN`` and address bit rises at ``CLK``'s rise plus its
+own delay, and a latch that ends high took a change it should have ignored.
+
 Usage::
 
     python -m chipforge_asap7.sram1r1w.macro_bench --corners typical --period 1.0
+    python -m chipforge_asap7.sram1r1w.macro_bench --bits 28 --hold --corners typical fast slow
 """
 
 from __future__ import annotations
@@ -41,7 +46,7 @@ from .cells import load_cell_library
 from .column_bench import bitline_ff
 from .periphery import REPLICA_ROW, MacroSpec, macro_cdl, macro_pins
 
-__all__ = ["Cycle", "MacroResult", "DEFAULT_CYCLES", "run_macro_bench"]
+__all__ = ["DEFAULT_CYCLES", "Cycle", "HoldResult", "MacroResult", "run_hold_bench", "run_macro_bench"]
 
 
 @dataclass(frozen=True)
@@ -222,7 +227,7 @@ def render_deck(
         lines.append(f".ic v({net})={level * vdd:g}")
     watch = [*(f"dout_{b}" for b in range(spec.bits)), "clk"]
     watch += [
-        f"xm.{n}" for n in ("sae", "ren", "wen", "wrena", "wprechn", "rprechn", "rblr")
+        f"xm.{n}" for n in ("sae", "ren", "wen", "wrena", "wprechn", "rprechn", "rblr", "wlck", "rlck")
     ]
     watch += [
         f"xm.wwl{h.lower()}_{i}" for h in spec.halves for i in range(spec.wordlines)
@@ -261,8 +266,8 @@ def idle_state(spec: MacroSpec) -> dict[str, int]:
     where they rest, for the operating point."""
     state: dict[str, int] = {}
     for port, delay, outs in (
-        ("W", spec.write_delay, ("wprechn", "wrena", "WEN")),
-        ("R", spec.read_delay, ("rprechn", "REN", "sae")),
+        ("W", spec.write_delay, ("wprechn", "wrena", "WEN", "wlck")),
+        ("R", spec.read_delay, ("rprechn", "REN", "sae", "rlck")),
     ):
         local = {"CLKB": 1, "ARMED": 1, "ARMB": 0, "SET": 0, "REQB": 1, "REQ": 0,
                  "EN": 1, "PN": 1, "ERN": 1, "EV0": 0, "SN": 1, "DONE": 0}  # fmt: skip
@@ -396,6 +401,101 @@ def run_macro_bench(
     )  # fmt: skip
 
 
+@dataclass(frozen=True)
+class HoldResult:
+    corner: str
+    #: Per port, the earliest delay after CLK rises (ps) whose change every
+    #: one of its latches ignored, and the latest one a latch took.
+    hold_ps: dict[str, float]
+    took_ps: dict[str, float | None]
+    #: CLK rising to each port's LCK and PRECHN rising, 50% to 50%.
+    lck_ps: dict[str, float]
+    prechn_ps: dict[str, float]
+
+
+def run_hold_bench(
+    spec: MacroSpec, corner: RomCorner, osdi: Path, out: Path, *,
+    step_ps: float = 5.0, span_ps: tuple[float, float] = (-20.0, 60.0), wire_ff: float = 10.0,
+    timeout_s: float = 3600,
+) -> HoldResult:  # fmt: skip
+    """The address and ``DIN`` latches' hold to CLK rising, periphery only.
+
+    Each input of a port rises at ``CLK``'s rise plus its own delay, the
+    delays `step_ps` apart through `span_ps`; a port with fewer inputs than
+    delays takes several runs.  `wire_ff` loads each ``LCK`` and ``PRECHN``."""
+    a, edge = spec.address_bits, 0.5
+    cdl = "\n".join(line for line in macro_cdl(spec, load_cell_library()).splitlines() if not line.startswith("X"))
+    netlist, models = _osdi_netlist(cdl)
+    ports = {
+        "W": [*(f"DIN<{i}>" for i in range(spec.bits)), *(f"WADDR<{k}>" for k in range(a))],
+        "R": [f"RADDR<{k}>" for k in range(a)],
+    }
+    latched = {f"DIN<{i}>": f"xm.dl_{i}" for i in range(spec.bits)}
+    latched |= {f"{p}ADDR<{k}>": f"xm.{p.lower()}al_{k}" for p in "WR" for k in range(a)}
+    points = list(np.arange(span_ps[0], span_ps[1] + step_ps / 2, step_ps))
+    runs = max(-(-len(points) // len(pins)) for pins in ports.values())
+    out.mkdir(parents=True, exist_ok=True)
+    card = corner.model_card().read_text()
+    (out / "models.pm").write_text("\n".join(translate_asap7_model(card, m) for m in sorted(models)))
+    simulator = shutil.which("ngspice")
+    if simulator is None:
+        raise FileNotFoundError("ngspice was not found")
+    vdd = corner.vdd
+    terminals = " ".join("vdd" if p == "VDD" else "0" if p == "VSS" else _node(p) for p in macro_pins(spec))
+    clocks = ("xm.wlck", "xm.rlck", "xm.wprechn", "xm.rprechn")
+    watch = ["clk", *clocks, *latched.values()]
+    vectors = " ".join(f"v({w})" for w in watch)
+    outcome: dict[str, list[tuple[float, bool]]] = {port: [] for port in ports}
+    after: dict[str, float] = {}
+    for run in range(runs):
+        # Run `run`'s delays, ps after the edge; the inputs past the sweep's end hold still.
+        delay = {pin: points[run * len(pins) + j] if run * len(pins) + j < len(points) else None
+                 for pins in ports.values() for j, pin in enumerate(pins)}  # fmt: skip
+        steps = {p: [(0.0, 0)] + ([(edge + d / 1000, 1)] if d is not None else []) for p, d in delay.items()}
+        lines = [
+            f"* {spec.name}: access latch hold at the {corner.name} corner", ".include models.pm", netlist,
+            f".temp {corner.temperature_c:g}",
+            ".options reltol=1e-3 abstol=1e-12 vntol=1e-6 chgtol=1e-16 trtol=3 method=gear rshunt=1e10",
+            f"Vsupply vdd 0 {vdd:g}", f"Xm {terminals} {spec.name}",
+            # No replica column: RBLR stays precharged, so the read waits at SAMPLE.
+            "CRBLR xm.rblr 0 2f", f".ic v(xm.rblr)={vdd:g}",
+            *(f"C{n} xm.{n} 0 {wire_ff:g}f" for n in ("wlck", "rlck", "wprechn", "rprechn")),
+            f"V_clk clk 0 {_pwl([(0.0, 0), (edge, 1), (edge + 1.0, 0)], vdd, 0.02)}",
+            "V_web web 0 0", "V_reb reb 0 0",
+            *(f"V_{_node(p)} {_node(p)} 0 {_pwl(st, vdd, 0.02)}" for p, st in steps.items()),
+            *(f".ic v({n})={v * vdd:g}" for n, v in idle_state(spec).items() if ".xbit" not in n),
+            ".control", "set num_threads=1", f"pre_osdi {_osdi_command_path(osdi)}", "set wr_singlescale",
+            "set wr_vecnames", "set numdgt=7", f"save {vectors}", "tran 1p 1.4n 0 1p",
+            f"wrdata hold.dat {vectors}", "quit", ".endc", ".end", "",
+        ]  # fmt: skip
+        (out / "hold.sp").write_text("\n".join(lines))
+        (out / "hold.dat").unlink(missing_ok=True)
+        done = subprocess.run([simulator, "-b", "hold.sp"], cwd=out, capture_output=True, text=True,
+                              timeout=timeout_s, check=False)  # fmt: skip
+        (out / f"hold_{run}.log").write_text(done.stdout + done.stderr)
+        if not (out / "hold.dat").is_file():
+            raise RuntimeError(f"ngspice wrote no waveform; see {out / f'hold_{run}.log'}")
+        data = np.loadtxt(out / "hold.dat", skiprows=1)
+        time = data[:, 0] * 1e9
+        trace = {w: data[:, j + 1] for j, w in enumerate(watch)}
+        rise = _crossings(time, trace["clk"], vdd / 2)[0]
+        after = {n: round(float(_crossings(time, trace[n], vdd / 2)[0] - rise) * 1000, 1) for n in clocks}
+        for port, port_pins in ports.items():
+            for p in port_pins:
+                if delay[p] is not None:
+                    late = round(float(delay[p] + (edge - rise) * 1000), 1)
+                    outcome[port].append((late, bool(trace[latched[p]][-1] > vdd / 2)))
+    hold, took = {}, {}
+    for port, seen in outcome.items():
+        latest = max((t for t, taken in seen if taken), default=None)
+        held = [t for t, _ in seen if latest is None or t > latest]
+        if not held:
+            raise RuntimeError(f"{port}: a latch took a change {latest} ps after CLK; widen the sweep")
+        hold[port], took[port] = min(held), latest
+    return HoldResult(corner.name, hold, took, {p: after[f"xm.{p.lower()}lck"] for p in ports},
+                      {p: after[f"xm.{p.lower()}prechn"] for p in ports})  # fmt: skip
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--wordlines", type=int, default=32)
@@ -411,9 +511,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         default=Path("build/sram1r1w/macro"),
     )
+    parser.add_argument("--hold", action="store_true", help="the access latches' hold (run_hold_bench)")
     args = parser.parse_args(argv)
     spec = MacroSpec(args.wordlines, args.bits)
     osdi = default_osdi(args.out)
+    if args.hold:
+        for name in args.corners:
+            print(name, asdict(run_hold_bench(spec, CORNERS[name], osdi, args.out / f"hold_{name}")))
+        return 0
     report, failed = {}, False
     for name in args.corners:
         result = run_macro_bench(spec, CORNERS[name], osdi, args.out / f"{name}_{args.period:g}ns",

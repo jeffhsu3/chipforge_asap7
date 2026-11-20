@@ -389,7 +389,13 @@ def route_control_end(
     def free(x: int, lo: int, hi: int) -> bool:
         if not x_lo <= x <= x_hi or any(abs(x - b) <= TRACK for b in blocked_nm):
             return False
-        return all(hi < a or lo > b for a, b in used[x])
+        if not all(hi < a or lo > b for a, b in used[x]):
+            return False
+        # A partial riser ending in the channel where one beside it starts:
+        # on adjacent trunks their ends meet corner to corner, 2 nm apart in
+        # y (M5.S.3).  Trunks are not assigned yet, so keep them a track apart.
+        return not any((lo >= 0 and b == lo) or (hi < top_edge and a == hi)
+                       for n in (x - TRACK, x + TRACK) for a, b in used[n])  # fmt: skip
 
     padded: set[int] = set()
 

@@ -28,7 +28,7 @@ Per port, the band holds four rows:
   ``DONE`` delay        `write_delay`        `read_delay`
   ====================  ===================  =========================
 
-* **address latches** (`RomAddressLatchRowSpec` on the port's ``PRECHN``),
+* **address latches** (`RomAddressLatchRowSpec` on the port's ``LCK``),
   and the write port's ``DIN`` latches, cut into rows as wide as the control
   end (`MacroSpec.access_latches`).  The literal row (`literal_row`) inverts
   each latched address bit into its complement, since a latch's own
@@ -69,6 +69,12 @@ fed through a gated clock, these are fused:
   controller's own inverter;
 * the write controller's ``SN`` is a NAND2, its ``READY`` being high.
 
+Each port's access latches hold while its ``LCK = NAND(CLKB, PN)`` is high:
+from one gate after ``CLKB`` falls (``CLK`` rising with the port enabled)
+until both ``CLK`` has fallen and the precharge is back on (``PN``, the
+complement of ``PRECHN``).  So their hold is two gates from ``CLK``, and a
+``CLK`` low phase shorter than the access cannot open them under it.
+
 The netlist is flat outside the columns: one `Transistor` per device on the
 macro's nets.  Each bit's column is an instance of `column_netlist`.
 """
@@ -92,6 +98,8 @@ from .cells import CellLibrary
 from .column import ColumnSpec, column_netlist, column_pins
 
 __all__ = [
+    "CONTROLLER_NETS",
+    "LATCH_CLOCKS",
     "MIN_DRIVER_FINS",
     "REPLICA_ROW",
     "MacroSpec",
@@ -116,7 +124,14 @@ GATE_PITCH_NM, LATCH_TAP_NM = 54, 108
 #: The replica column's replica row: its ``RBL`` is ``RBLR``.
 REPLICA_ROW = 0
 #: Each group of access latches' clock (`MacroSpec.access_latches`).
-LATCH_CLOCKS = {"DL": "wprechn", "W": "wprechn", "R": "rprechn", "DU": "wprechn"}
+LATCH_CLOCKS = {"DL": "wlck", "W": "wlck", "R": "rlck", "DU": "wlck"}
+#: Each controller's pins on the macro's nets.
+CONTROLLER_NETS = {
+    "W": {"CLK": "CLK", "EB": "WE", "PRECHN": "wprechn", "EVAL": "wrena", "SAMPLE": "WEN", "EVB": "wrenan",
+          "LCK": "wlck"},
+    "R": {"CLK": "CLK", "EB": "RE", "RBL": "RBLR", "PRECHN": "rprechn", "EVAL": "REN", "SAMPLE": "sae",
+          "LCK": "rlck"},
+}  # fmt: skip
 #: One column's height, um: a wordline crosses this much of each bit.
 COLUMN_UM = MUX_ROWS * 0.594
 #: What one 8T cell presents to its wordline, with its 0.594 um of wire: the
@@ -299,9 +314,25 @@ class MacroSpec:
     @property
     def controllers(self) -> dict[str, GateRowSpec]:
         return {
-            port: control_row(port, delay, self.control_fingers)
+            port: control_row(port, delay, self.control_fingers, self.latch_clock_fingers(port))
             for port, delay in (("W", self.write_delay), ("R", self.read_delay))
         }
+
+    def latch_clock_fingers(self, port: str) -> int:
+        """``LCK``'s NAND2: the clock input of every latch on the port's
+        ``LCK`` (`access_latches`), each row's ``CK`` inverter included; at
+        least `control_fingers`, as the controller's other outputs, for its
+        wire through the control end."""
+        clock = CONTROLLER_NETS[port]["LCK"]
+        fins = sum(
+            fins
+            for group, chunks in self.access_latches.items()
+            if LATCH_CLOCKS[group] == clock
+            for chunk in chunks
+            for _, _, gate, _, _, fins in RomAddressLatchRowSpec(latches=len(chunk)).devices
+            if gate == "PRECHN"
+        )
+        return max(self.control_fingers, _fingers(fins))
 
     @property
     def column_width_nm(self) -> int:
@@ -379,15 +410,18 @@ def literal_row(spec: MacroSpec) -> GateRowSpec:
     )
 
 
-def control_row(port: str, delay: int, fingers: int) -> GateRowSpec:
+def control_row(port: str, delay: int, fingers: int, latch_fingers: int = 1) -> GateRowSpec:
     """A port's controller: the NOR ROM's edge controller, fused for this macro.
 
     Inputs ``CLK``, the enable ``EB`` and, reading, the replica bitline
-    ``RBL``.  The write controller's ``EVB`` is ``wrenan``: a driver too."""
+    ``RBL``.  The write controller's ``EVB`` is ``wrenan``: a driver too.
+    ``LCK = NAND(CLKB, PN)``, of `latch_fingers`, clocks the port's access
+    latches; ``CLKB`` is sized for it and the two NOR2s it also drives."""
     read = port == "R"
     chain = [f"DL{i}" for i in range(delay - 1)] + ["DONE"]
+    clkb = _fingers((2 + latch_fingers) * FINGER_FINS)
     gates = [
-        Gate("CLKB", "nand2", ("CLK", "EB")),
+        Gate("CLKB", "nand2", ("CLK", "EB"), clkb),
         Gate("ARMED", "nor2", ("REQ", "ARMB")),
         Gate("ARMB", "nor2", ("CLKB", "ARMED")),
         Gate("SET", "nor2", ("CLKB", "ARMB")),
@@ -396,6 +430,7 @@ def control_row(port: str, delay: int, fingers: int) -> GateRowSpec:
         Gate("EN", "nor2", ("REQ", "EVAL")),
         Gate("PRECHN", "inv", ("EN",), fingers),
         Gate("PN", "inv", ("PRECHN",)),
+        Gate("LCK", "nand2", ("CLKB", "PN"), latch_fingers),
         Gate("ERN", "nor2", ("REQ", "SAMPLE")),
         Gate("EV0", "nor2", ("ERN", "PN")),
         Gate("EVB", "inv", ("EV0",), 1 if read else fingers),
@@ -416,10 +451,10 @@ def control_row(port: str, delay: int, fingers: int) -> GateRowSpec:
     return GateRowSpec(
         tuple(gates),
         inputs=("CLK", "EB", "RBL") if read else ("CLK", "EB"),
-        outputs=("PRECHN", "EVAL", "SAMPLE")
+        outputs=("PRECHN", "EVAL", "SAMPLE", "LCK")
         if read
-        else ("PRECHN", "EVAL", "SAMPLE", "EVB"),
-        name=f"sram1r1w_control_{PORTS[port]}_d{delay}_f{fingers}",
+        else ("PRECHN", "EVAL", "SAMPLE", "EVB", "LCK"),
+        name=f"sram1r1w_control_{PORTS[port]}_d{delay}_f{fingers}_l{latch_fingers}",
     )
 
 
@@ -611,10 +646,8 @@ def macro_devices(spec: MacroSpec) -> list[Transistor]:
     for k, port in enumerate(PORTS):
         enables |= {f"D<{k}>": f"{port}EB", f"Q<{k}>": f"{port}EBL"}
     out = _latch_row(RomAddressLatchRowSpec(latches=len(PORTS)), "CLK", enables, "E_")
-    out += _gate_row(spec.controllers["W"], "CW_", {
-        "CLK": "CLK", "EB": "WE", "PRECHN": "wprechn", "EVAL": "wrena", "SAMPLE": "WEN", "EVB": "wrenan"})  # fmt: skip
-    out += _gate_row(spec.controllers["R"], "CR_", {
-        "CLK": "CLK", "EB": "RE", "RBL": "RBLR", "PRECHN": "rprechn", "EVAL": "REN", "SAMPLE": "sae"})  # fmt: skip
+    for port in PORTS:
+        out += _gate_row(spec.controllers[port], f"C{port}_", CONTROLLER_NETS[port])
     for group, chunks in spec.access_latches.items():
         for c, chunk in enumerate(chunks):
             nets = {}

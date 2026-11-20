@@ -587,6 +587,46 @@ def test_each_decoder_selects_one_row_and_one_wordline(port, wordlines):
                 assert lines == ([slot] if on else []), (address, on, half)
 
 
+@pytest.mark.slow
+def test_the_access_latches_hold_within_the_liberty(tmp_path: Path, external_tool):
+    """The hold bench at 64x2, typical: each port's latches ignore a change
+    the Liberty's hold after CLK rises, and LCK rises well before PRECHN."""
+    from chipforge_asap7.devices.rom_timing import CORNERS, default_osdi
+    from chipforge_asap7.sram1r1w.macro_bench import run_hold_bench
+    from chipforge_asap7.sram1r1w.periphery import MacroSpec
+    from chipforge_asap7.sram1r1w.views import CORNERS as TIMING
+
+    external_tool(shutil.which("ngspice") is not None, "ngspice is not installed")
+    try:
+        osdi = default_osdi(tmp_path)
+    except FileNotFoundError as error:
+        pytest.skip(str(error))
+    result = run_hold_bench(MacroSpec(16, 2), CORNERS["typical"], osdi, tmp_path / "hold")
+    for port in "WR":
+        assert result.hold_ps[port] <= TIMING["tt"].hold, result
+        assert result.lck_ps[port] < result.prechn_ps[port] - 20, result
+
+
+@pytest.mark.parametrize(("wordlines", "bits"), [(16, 2), (32, 28)])
+def test_the_access_latches_close_one_gate_after_clkb(wordlines, bits):
+    """Each port's address and ``DIN`` latches are clocked on its ``LCK``, not
+    its ``PRECHN``: closed (high) while ``CLKB`` is low (``CLK`` high, the
+    port enabled) or the precharge is off (``PN`` low), switch level."""
+    from chipforge_asap7.sram1r1w.periphery import LATCH_CLOCKS, MacroSpec, macro_devices
+
+    spec = MacroSpec(wordlines, bits)
+    devices = macro_devices(spec)
+    clocks = {d.gate for d in devices if re.match(r"M(DL|W|R|DU)A\d+_M(PT|NF|PC|NC)", d.name)}
+    assert clocks == {"wlck", "rlck"} == set(LATCH_CLOCKS.values())
+    for port, lck in (("W", "wlck"), ("R", "rlck")):
+        gate = [d for d in devices if re.match(rf"MC{port}_M[NP]_LCK_\d+$", d.name)]
+        clkb, pn = f"C{port}_CLKB", f"C{port}_PN"
+        assert {d.gate for d in gate} == {clkb, pn}
+        for a in (0, 1):
+            for b in (0, 1):
+                assert _settle(gate, {clkb: a, pn: b})[lck] == 1 - (a & b), (port, a, b)
+
+
 # ── The macro: band, stacks, supply straps, and its views ───────────────────
 MACRO_FLATTEN = ("sram_cell_*", "*tap*", "*filler*", "*FILLER*", "*__row", "*__leaf*", "*_core", "*__nand",
                  "*__inv", "*__drv", "nand_fin*", "inv_fin*", "wl_via*", "row_support*", "*slice*",

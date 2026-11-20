@@ -175,7 +175,7 @@ Per port, the band holds four rows of custom gates (see [Gate rows](#gate-rows))
 |---|---|---|
 | enable latch, on `CLK` | `WEB`; its `Y` node is `WE` | `REB`; its `Y` node is `RE` |
 | controller | `control_row("W", write_delay)` | `control_row("R", read_delay)` |
-| latches, on the port's `PRECHN` | `WADDR`, `DIN` | `RADDR` |
+| latches, on the port's `LCK` | `WADDR`, `DIN` | `RADDR` |
 | select row | column select and `B` lines | the same |
 
 The enable latch is open while `CLK` is low. The controller is the NOR ROM's
@@ -215,9 +215,36 @@ The read IO's output latch takes the word at `sae` and holds it until the
 next read.
 
 The address and `DIN` latches are the NOR ROM's
-(`chipforge_asap7.devices.rom_latch`). They are open while the port's
-`PRECHN` is low, and closed from just after `CLK`'s rise to the end of the
-access.
+(`chipforge_asap7.devices.rom_latch`), on the port's `LCK = NAND(CLKB, PN)`
+(`wlck`, `rlck`), a NAND2 in its controller:
+- `CLKB = NAND(CLK, WE)` is the controller's first gate, so the latches
+  close two gates after `CLK` rises with the port enabled;
+- `PN` is `PRECHN`'s complement, so they stay closed until the access
+  ends, even if `CLK` falls first. They open again once `CLK` is low and
+  the precharge is back on;
+- an idle port's latches stay open, and its decode moves with them under
+  `B` lines that stay low.
+
+Until 2026-11-20 they were clocked on `PRECHN` itself, so they closed when
+the precharge ended, 86 ps after `CLK` rose at typical. Each input then
+needed about 100 ps of hold buffering in a flow (see the chipforge backend).
+
+`LCK` is sized for every latch on it (`MacroSpec.latch_clock_fingers`, at
+least `control_fingers`): 10 fingers on the write port at 28 bits and 4 on
+the read port. `CLKB` is sized for `LCK` and its two NOR2s, at 3 fingers on
+the write port at 16 bits and up.
+
+`run_hold_bench` (`sram1r1w/macro_bench.py`, `--hold`) measures the hold on
+the periphery's netlist, without the columns. It gives each input its own
+delay after `CLK`'s rise, sweeping −20 to 60 ps in 5 ps steps, and checks
+which latches took the change. Each `LCK` and `PRECHN` carries 10 fF of
+estimated wire. At 128x28, the earliest change every latch ignored:
+
+| corner | write port | read port | `CLK` to `LCK` / `PRECHN` |
+|---|---|---|---|
+| typical | 15 ps | 10 ps | 24 / 64 ps |
+| fast | 10 ps | 5 ps | 18 / 47 ps |
+| slow | 25 ps | 20 ps | 33 / 91 ps |
 
 ### Decode
 
@@ -456,6 +483,10 @@ in the band's middle, and without the tap they fail ACTIVE.LUP.1.
   | fast | 1 ns | 185–201 ps | 51–52 ps |
   | slow | 1 ns | 364–390 ps | 91–93 ps |
 
+  Rerun at typical with the two-row drivers and the latches on `LCK`
+  (2026-11-20), every check passes: `CLK` to `DOUT` 253–272 ps, write
+  margin 69–70 ps. The fast and slow corners have not been rerun.
+
   The write margin is how long the written cell has flipped before its
   wordline falls. Reads are 5–12 ps slower than milestone 2's: the select
   is now NAND2 → INV → INV, and the `PS` rank has one finger. At typical,
@@ -507,8 +538,13 @@ Its rows run bottom to top:
 4. the gate rows;
 5. the upper half's `DIN` latches.
 
-Two latch rows on different clocks never stand back to back: their
-`PRECHN` M3 would meet, so a gate row goes between them.
+Two latch rows on different clocks never stand back to back: their clock
+M3 would meet, so a gate row goes between them.
+
+With `partial` risers, the router keeps two risers off adjacent tracks when
+one ends going down in the channel where the other starts going up. If
+their trunks were adjacent too, their ends would meet corner to corner, 2 nm
+apart in y (`M5.S.3`, two errors at 128x16 when `LCK` was added).
 
 Each column line leaves the band on M5 over its IO block: the write port's
 on the left and the read port's on the right. Each `DL<i>` leaves only
@@ -587,9 +623,9 @@ The Liberty is **estimated**. It comes from the pre-layout bench above at
 128x2, with a margin of 1.25:
 - `CLK` to `DOUT` is the bench's slowest read;
 - `min_period` is the period each corner passed at;
-- the address and `DIN` latches close when their port's precharge ends,
-  86 ps after `CLK` rises at typical. Their hold is that, and their setup
-  short;
+- the address and `DIN` latches' hold is the hold bench's at 128x28 (the
+  table under Clocking): 15, 10 and 25 ps at typical, fast and slow,
+  before the margin. Their setup is a 30 ps estimate;
 - `WEB` and `REB` are latched on `CLK` itself;
 - the pin capacitances are guesses.
 
@@ -664,10 +700,24 @@ The provider also owns its macro names for core's flow (`owns_macro`,
 
 Core's `scripts/synthesis/macros/synthesize_1r1w_sram.py --backend asap7
 --depth 128 --bits 16` places and routes one memory between registers. At
-128x16 it runs the whole flow:
+128x16 it closes timing (closure mode, 2 ns):
 - every macro pin is reached, none by a single access point;
 - detailed routing ends with no DRC errors;
-- hold fails on every input by up to 120 ps.
+- setup slack is 1.54 ns and hold slack 17 ps after repair.
+
+Before repair, the hold violations are the 32 register-to-macro paths, by
+35 to 52 ps. Of that, 50 ps is the flow's hold uncertainty and about 10 ps
+is the macro's `CLK` arriving after its registers' (96 ps against 85 ps).
+The repair inserts 130 hold buffers.
+
+The bench's inputs have a minimum input delay of 150 ps
+(`--input-min-delay-ns`), standing for a flop on the same clock tree.
+At the flow's default of 0, each bare input port's hold to its input
+register misses by 118 ps (85 ps of clock latency and the 50 ps
+uncertainty). Those 32 paths and `sys_rst`'s 16 ran the repair past its
+buffer limit (281 buffers, `RSZ-0060`). Explore mode skips hold repair
+(`rsz_skip_hold_repair`), so its 80 hold violations at 128x16 were these
+48 and the 32 register-to-macro paths, never repaired.
 
 The flow needs Yosys 0.55 (`/usr/local/bin`); `~/.local/bin`'s 0.69 dropped
 `abc -fast`.
@@ -684,13 +734,11 @@ tracks, their V4s and M5 up from the edge crowded one another: 23 errors at
 128x16, all `V4` cut spacing and M5 end-of-line. The band grows 0.9 µm at
 128x16 and 1.3 µm at 128x28.
 
-One thing stands between this and a timing-clean flow:
-- **Hold.** The address and `DIN` latches stay open until the port's
-  precharge ends (86 ps after `CLK` rises at typical, 107 ps with the
-  Liberty's margin). This keeps the access independent of the clock's duty
-  cycle, but each input needs about 100 ps of hold buffering from a flop on
-  the same clock. That was 80 endpoints at 128x16, past the repair's buffer
-  limit. `tests/test_sram1r1w_backend.py` checks the grid in three ways:
+Until the access latches moved to `LCK` (see Clocking), the Liberty's
+hold was 107 ps, so each register-to-macro path missed by about 88 ps
+more, 125 to 140 ps in all.
+
+`tests/test_sram1r1w_backend.py` checks the grid in three ways:
 - core's `check_two_port` runs it, with migen models of the macros;
 - Icarus runs the hard grid, its `Instance`s on the macros' own Verilog
   models, against a reference memory;
@@ -703,8 +751,7 @@ One thing stands between this and a timing-clean flow:
 - Characterise the Liberty: bench the drawn macro, extracted (as the 6T's
   `sram6t/extraction.py`), for its setup, hold, pin loads and `CLK` to
   `DOUT`.
-- Cut the inputs' hold (latch them nearer `CLK`) or plan for its buffering.
-- Re-bench with the two-row drivers: the bench's table predates
-  `even_driver_rows` (at 128x2, two `2n2p` rows in place of one).
+- Re-bench the fast and slow corners with the two-row drivers and `LCK`
+  (typical is rerun).
 - A chipforge consumer of `create_1r1w_sram`.
 - Redraw the IO cells on taller rows for gdscheck v0.2.1's `M1.S.2`/`M2.S.2`.
