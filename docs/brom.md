@@ -64,12 +64,14 @@ same text comes from `macro_lef(circuit, top)` and
 
 The macro's bus pins are named `A[3]` and `Q[3]` everywhere (GDS labels,
 CDL, LEF, Verilog), as a gate netlist and DEF name them, so chip-level LVS
-needs no pin map; nets inside the macro keep `<>`. Neither view carries timing: there is no Liberty file yet,
-since it needs characterized, extracted timing (`timing_qualified` is still
-false). Tests check the LEF pins against the GDS labels and read it with
-KLayout, and run the Verilog under Icarus against the transistor switch-level
-model on random reads, comparing Q and, where the macro generates them,
-PRECHN, EVAL and SAMPLE at every step.
+needs no pin map; nets inside the macro keep `<>`. Neither LEF nor Verilog
+carries timing; an experimental, research-grade [Liberty view](brom_liberty.md)
+now exists for two configurations (4x2 and 64x16, registered self-timed,
+TT/SS) as characterized estimates from ideal-wire transients — not extracted,
+not qualified, `timing_qualified: false`. Tests check the LEF pins against
+the GDS labels and read it with KLayout, and run the Verilog under Icarus against
+the transistor switch-level model on random reads, comparing Q and, where the
+macro generates them, PRECHN, EVAL and SAMPLE at every step.
 
 Every cell a macro carries is named by its contents, so macros merged into one
 chip GDS cannot clash: the macro and selector array by a hash of their

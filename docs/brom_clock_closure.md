@@ -6,6 +6,14 @@ complement. With routed clock RC, that complement could cross a logic threshold
 while the other gate control was still active, permitting master/slave overlap.
 Increasing the period did not remove that transition-local problem.
 
+> Update after RC extraction: every cell of this register — the nine
+> acknowledgment/enable interlock cells, the per-bit TG drivers, and the
+> per-bit latch data paths — is now built 4-fin (2x the base fin count); see
+> [brom_extraction.md](brom_extraction.md). The equations below are unchanged;
+> only the default drive strength is wider. The 2-fin→4-fin change invalidates
+> all register/macro reports compiled before it (see the staleness notes in
+> `brom_timing_estimates.md` and `brom_registered_output.md`).
+
 The implemented equations are:
 
 ```

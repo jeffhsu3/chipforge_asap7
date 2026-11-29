@@ -5,18 +5,26 @@ from dataclasses import replace
 from .circuit import Circuit
 
 
-def add_register_bank(c, connections):
+def add_register_bank(c, connections, *, strength: int = 2):
     """Two 8T latches per bit with both-rail closure feedback.
 
-    The receiving master data still has a finite setup/hold aperture around
-    CLK rising. This is not a synchronizer or an asynchronous-ready handshake.
+    The interlock/clock cells are built with `strength` x the base fin count:
+    the both-rail acknowledgment loop is long enough that, on extracted RC,
+    unit-fin cells cannot open/close the transmission gates decisively inside
+    the phase window (Q floats mid-rail). The per-bit latches and their TG
+    drivers use the same factor. NOT a synchronizer or an asynchronous-ready
+    handshake.
     """
     if c.output_register is not None:
         raise ValueError("output register already present")
+    strength = max(1, int(strength))
+    fins = c.n.fins * strength
 
     def gate(kind, name, *nets):
+        # Circuit's own builders keep each gate one logic unit, so the bank
+        # places it as a cell instead of as loose transistors.
         start = len(c.devices)
-        getattr(c, kind)(*nets)
+        getattr(c, kind)(*nets, fins=fins)
         c.group_since(name, start)
 
     gate("inv", "register_clock_inverter", "CLK", "REG_CLKB")
@@ -64,7 +72,7 @@ def add_register_bank(c, connections):
     }
 
 
-def add_registered_output(c, bits):
+def add_registered_output(c, bits, *, strength: int = 2):
     """Keep the replica-controlled sampling latches ahead of the edge register."""
     if c.output_register is not None or "CLK" not in c.pins:
         raise ValueError("registered output requires an unregistered clocked macro")
@@ -72,7 +80,8 @@ def add_registered_output(c, bits):
     c.devices = [
         replace(d, nodes=tuple(rename.get(n, n) for n in d.nodes)) for d in c.devices
     ]
-    add_register_bank(c, [(f"SAMPLED<{i}>", f"Q[{i}]") for i in range(bits)])
+    add_register_bank(c, [(f"SAMPLED<{i}>", f"Q[{i}]") for i in range(bits)],
+                      strength=strength)
     c.name += "_posedge"
 
 

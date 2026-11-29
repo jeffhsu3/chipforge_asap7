@@ -103,23 +103,23 @@ class Circuit:
         )
 
     @logic_unit
-    def inv(self, a: str, y: str) -> None:
-        self.fet(False, y, a, "VSS")
-        self.fet(True, y, a, "VDD")
+    def inv(self, a: str, y: str, *, fins: int | None = None) -> None:
+        self.fet(False, y, a, "VSS", fins=fins)
+        self.fet(True, y, a, "VDD", fins=fins)
 
     @logic_unit
-    def nand(self, a: str, b: str, y: str) -> None:
+    def nand(self, a: str, b: str, y: str, *, fins: int | None = None) -> None:
         middle = self.node()
-        self.fet(False, y, a, middle)
-        self.fet(False, middle, b, "VSS")
-        self.fet(True, y, a, "VDD")
-        self.fet(True, y, b, "VDD")
+        self.fet(False, y, a, middle, fins=fins)
+        self.fet(False, middle, b, "VSS", fins=fins)
+        self.fet(True, y, a, "VDD", fins=fins)
+        self.fet(True, y, b, "VDD", fins=fins)
 
     @logic_unit
-    def and2(self, a: str, b: str, y: str) -> None:
+    def and2(self, a: str, b: str, y: str, *, fins: int | None = None) -> None:
         inverted = self.node()
-        self.nand(a, b, inverted)
-        self.inv(inverted, y)
+        self.nand(a, b, inverted, fins=fins)
+        self.inv(inverted, y, fins=fins)
 
     @logic_unit
     def or2(self, a: str, b: str, y: str) -> None:
@@ -167,18 +167,18 @@ class Circuit:
         self.inv(a, mid)
         self.inv(mid, y)
 
-    def tg(self, a: str, b: str, en: str, enb: str) -> None:
-        self.fet(False, b, en, a)
-        self.fet(True, b, enb, a)
+    def tg(self, a: str, b: str, en: str, enb: str, *, fins: int | None = None) -> None:
+        self.fet(False, b, en, a, fins=fins)
+        self.fet(True, b, enb, a, fins=fins)
 
     @logic_unit
-    def latch(self, d: str, q: str, en: str, enb: str) -> None:
+    def latch(self, d: str, q: str, en: str, enb: str, *, fins: int | None = None) -> None:
         """Static noninverting transmission-gate latch, transparent on en."""
         storage, qb = self.node(), self.node()
-        self.tg(d, storage, en, enb)
-        self.inv(storage, qb)
-        self.inv(qb, q)
-        self.tg(q, storage, enb, en)
+        self.tg(d, storage, en, enb, fins=fins)
+        self.inv(storage, qb, fins=fins)
+        self.inv(qb, q, fins=fins)
+        self.tg(q, storage, enb, en, fins=fins)
 
     def netlist(self) -> str:
         return "\n".join(

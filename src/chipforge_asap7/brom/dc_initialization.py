@@ -55,7 +55,7 @@ def idle_logic_state(c, address_bits):
         for net, value in fixed.items():
             driven.setdefault(root(net), set()).add(value)
         new = dict(values)
-        for net in terminals:
+        for net in sorted(terminals):
             levels = driven.get(root(net), set())
             if len(levels) == 1:
                 new[net] = next(iter(levels))

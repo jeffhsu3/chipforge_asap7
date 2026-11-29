@@ -1,5 +1,11 @@
 # Rising-edge registered BROM output
 
+> The whole output register — the shared interlock driving its transmission
+> gates and the per-bit latch data paths — is now built from 4-fin devices
+> (2x the base fin count). The numerical margins quoted in this document were
+> measured on the earlier 2-fin register; regenerate them against the current
+> cell before relying on a number here.
+
 Set `BromSpec(..., registered_output=True)` with `clocked_macro_circuit()` or
 `self_timed_macro_circuit()`, or add `--registered-output` to either CLI mode:
 

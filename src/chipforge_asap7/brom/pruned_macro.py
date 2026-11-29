@@ -369,7 +369,6 @@ def _decode_block_selb(
     c: Circuit,
     row_addr: list[str],
     built_blocks: Sequence[int],
-    eval_sig: str,
     *,
     off_vt: str,
     fast_vt: str,
@@ -382,6 +381,12 @@ def _decode_block_selb(
     drives one gate per low line rather than one per block (a single inverter
     for all 64 blocks of 256x30 stays near half-rail through the precharge
     window), and the per-block decode NAND2 goes away.
+
+    Past 12 blocks, ``EVAL`` is likewise gated per high predecode line,
+    ``EVH<hi> = EVAL & BLK_H<hi>`` (``NAND2`` + inverter), and ``SELB<b>`` is
+    ``NAND2(EVH<hi>, BPRE<b>)``. Each ``EVH`` drives only its own run of
+    blocks, and only the selected one switches, where a single two-inverter
+    buffer drove every block's ``SELB`` gate (64 at 256x30) on one net.
 
     The bank's fallback placement keeps device order, so each block's ``BPRE``
     and ``SELB`` gates are emitted back to back, and each ``BLK_HB<hi>``
@@ -415,21 +420,37 @@ def _decode_block_selb(
                 3 if fanout > 4 else 2,
                 vt=off_vt,
             )
+    gate_eval = n > 2 and len(built_blocks) > 12
     hb_emitted: set[int] = set()
     for b in built_blocks:
         bpre = f"BPRE<{b}>"
+        eval_sig = "EVAL"
         if n > 2:
-            if b >> half not in hb_emitted:
-                hb_emitted.add(b >> half)
+            hi = b >> half
+            if hi not in hb_emitted:
+                hb_emitted.add(hi)
                 _add_sized_inv(
-                    c,
-                    f"blk_hb_{b >> half}",
-                    f"BLK_H<{b >> half}>",
-                    f"BLK_HB<{b >> half}>",
-                    1,
-                    1,
-                    vt=off_vt,
+                    c, f"blk_hb_{hi}", f"BLK_H<{hi}>", f"BLK_HB<{hi}>", 1, 1, vt=off_vt
                 )
+                if gate_eval:
+                    # EVAL arrives last: it sits on the NMOS next to the output.
+                    group = sum(1 for x in built_blocks if x >> half == hi)
+                    evb = c.node()
+                    _add_nand2(
+                        c, f"evb_{hi}", "EVAL", f"BLK_H<{hi}>", evb, 1, 3, vt=fast_vt
+                    )
+                    _add_sized_inv(
+                        c,
+                        f"evh_{hi}",
+                        evb,
+                        f"EVH<{hi}>",
+                        3,
+                        2,
+                        fingers=2 if group > 4 else 1,
+                        vt=fast_vt,
+                    )
+            if gate_eval:
+                eval_sig = f"EVH<{hi}>"
             _add_nor2(
                 c,
                 f"bpre_{b}",
@@ -1062,15 +1083,7 @@ def pruned_macro_circuit(
         _add_nand2(c, "selb_0", "EVAL", "PRECHN", "SELB<0>", 2, 3, vt=fast_vt)
     else:
         row_addr = [f"ADDR<{i}>" for i in range(shift + 2, ab)]
-        eval_sig = "EVAL"
-        if len(built_blocks) > 12:
-            ev_b = c.node()
-            eval_sig = c.node()
-            _add_sized_inv(c, "eval_inv0", "EVAL", ev_b, 3, 3, vt=fast_vt)
-            _add_sized_inv(c, "eval_inv1", ev_b, eval_sig, 3, 3, fingers=2, vt=fast_vt)
-        _decode_block_selb(
-            c, row_addr, built_blocks, eval_sig, off_vt=off_vt, fast_vt=fast_vt
-        )
+        _decode_block_selb(c, row_addr, built_blocks, off_vt=off_vt, fast_vt=fast_vt)
 
     # 4. Sense + Column Mux + Output Latches (direct SAMPLE for <=32b, chunked above)
     pre_fins = 1 if spec.blocks <= 32 else 2
