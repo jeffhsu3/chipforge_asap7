@@ -1064,6 +1064,45 @@ every other bitline floats.
 uv run asap7-rom --array.words 64 --array.bits 8 --out build/rom.gds
 ```
 
+## Array LVS
+
+The array is electrically complete -- the tap row ties the substrate, and the
+strap rows tie every wordline to M3 and every ISO gate to VSS -- so it can be
+compared against a flat unit-fin reference, one MOS per FIN x GATE channel,
+with no subcircuit pairing:
+
+```python
+from chipforge_asap7.verification import render_rom_array_lvs_schematic, run_lvs
+
+reference = tmp_path / "rom_array.lvs.spice"
+reference.write_text(render_rom_array_lvs_schematic(spec, sites))
+result = run_lvs(gds, reference, out, cell_name=top.name,
+                 merge_fin_diffusion=True)
+```
+
+- **Devices:** every word transistor (`M_W<w>_B<b>_f<fin>`) and every tile's
+  `ISO` isolation device (`M_ISO_T<t>_B<b>_f<fin>`). The strap and tap rows
+  contribute none -- their poly stripes cross no ACTIVE.
+- **Nets:** a word's drain sits on its bitline exactly when that bit is
+  programmed, otherwise on its own floating net `F_W<w>_B<b>`. Bodies are
+  `VSS`, reached through the tap row's p+ ties, not through a global tie, so
+  a broken tap shows up as a body-net mismatch. The last tile's ISO far
+  diffusion ends the strip and is modelled as a dangling net,
+  `F_ISO_END_B<b>`.
+- The reference is flat: the rows' ACTIVE strips touch across the tile
+  boundaries, so the extractor cannot keep the tiles apart. `first_word` and
+  `bitline` mirror `build_rom_array`'s labels for the half-array builds.
+
+`tests/test_rom_lvs.py` compares 1- and 2-fin RVT arrays and a 1-fin LVT
+array, and pins the extracted pin set to `WL<*>`, `BL<*>` and `VSS`. The
+negative controls fail as they should: a reference that programs one extra
+bit, and one whose two floating nets are bridged into one.
+
+The decoder and the full macro (halves plus center lane) have no LVS yet.
+The NAND and inverter cells they are built from carry their own unit-fin
+references and LVS tests; wiring those into a macro-level comparison is the
+remaining step.
+
 ## Status
 
 `build_rom_array` builds the strap rows and the tap row, then closes the
@@ -1087,4 +1126,5 @@ Still to do, in the periphery:
 - Extracted transient validation of the sized decoder and distributed
   wordline RC; the load-based sizing model is an initial estimate.
 - Bitline precharge, sensing and the `BLL`/`BLR` select, in the center lane.
-- KLayout LVS against `RomBitcellSpec.netlist`.
+- LVS of the decoder and the full macro; the array itself is compared
+  against a unit-fin reference (see [Array LVS](#array-lvs)).

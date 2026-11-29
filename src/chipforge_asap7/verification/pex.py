@@ -580,6 +580,7 @@ def run_open_pex(
     fastercap_threads: int | None = None,
     asap7_standard_cell: bool = False,
     tie_bodies: bool | None = None,
+    merge_fin_diffusion: bool | None = None,
     substrate_net: str | None = None,
     model_card: str | Path | None = None,
     dialect: str = "ngspice_osdi",
@@ -640,6 +641,7 @@ def run_open_pex(
         klayout=klayout,
         asap7_standard_cell=asap7_standard_cell,
         tie_bodies=tie_bodies,
+        merge_fin_diffusion=merge_fin_diffusion,
         timeout=timeout,
     )
     if not lvs.matched:

@@ -6,7 +6,7 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,12 +24,13 @@ from ..devices.io_column import (
 )
 from ..devices.nand import NAND_PINS, NandSpec
 from ..devices.output_latch import OUTPUT_LATCH_PINS, OutputLatchSpec
+from ..devices.rom_bitcell import ROM_TILE_WORDS, RomArraySpec
 from ..devices.row_support import RowSupportSpec
 from ..devices.sense_amp import SENSE_AMP_PINS
 from ..devices.sense_amp_row import SenseAmpRowSpec
 from ..devices.sizing import WORDLINES_PER_SLICE
 from ..devices.write_driver import WRITE_DRIVER_PINS, WriteDriverSpec
-from ..layout.grid import FIN_WIDTH
+from ..layout.grid import FIN_WIDTH, GATE_WIDTH
 
 __all__ = [
     "LVSResult",
@@ -42,6 +43,7 @@ __all__ = [
     "render_inverter_row_lvs_schematic",
     "render_nand_lvs_schematic",
     "render_nand_row_lvs_schematic",
+    "render_rom_array_lvs_schematic",
     "render_row_support_lvs_schematic",
     "run_lvs",
 ]
@@ -544,6 +546,80 @@ def _inverter_units(
         for finger in range(spec.fingers)
         for fin in range(band.fins)
     ]
+
+
+def render_rom_array_lvs_schematic(
+    spec: RomArraySpec,
+    programmed: Iterable[tuple[int, int]] = (),
+    *,
+    bitline: str = "BL",
+    first_word: int = 0,
+    cell_name: str | None = None,
+) -> str:
+    """Render a ROM array as one flat unit-fin reference.
+
+    The bit rows abut edge to edge and their ACTIVE strips touch across the
+    tile boundaries, so the diffusion an ISO transistor ends in is completed
+    by the neighbouring tile's shapes too -- the extractor cannot keep the
+    tiles apart, and the reference is flat for the same reason the row
+    references are.
+
+    The pins match `build_rom_array`'s labels: ``WL<first_word + w>`` per
+    word, ``<bitline><b>`` per bit and ``VSS``.  A word's drain is on its
+    bitline's net exactly when that bit is programmed; otherwise it is its
+    own floating net, ``F_W<word>_B<bit>``.  Each tile's ``ISO`` gate is on
+    ``VSS``, shared with the rest of the ground plane.  The last tile's ISO
+    far diffusion ends the strip, so it is modelled as its own dangling net,
+    ``F_ISO_END_B<bit>`` -- a placed array never sees a neighbour complete it,
+    and dropping the device instead would quietly shrink the extracted
+    inventory.
+
+    The strap and tap rows contribute no devices: their gate-poly stripes
+    cross no ACTIVE.  The substrate body reaches ``VSS`` through the tap
+    row's p+ ties, so the body terminals are ``VSS`` here and the extracted
+    wells have to agree through the taps, not through a global tie.
+    """
+
+    bitcell = spec.bitcell
+    sites = set(programmed)
+    name = cell_name or spec.cell_name
+    model = f"nmos_{bitcell.vt}"
+    size = f"L={GATE_WIDTH}n W={FIN_WIDTH}n"
+
+    def drain(word: int, bit: int) -> str:
+        if (word, bit) in sites:
+            return f"{bitline}<{bit}>"
+        return f"F_W{word}_B{bit}"
+
+    word_pins = [f"WL<{first_word + word}>" for word in range(spec.words)]
+    bit_pins = [f"{bitline}<{bit}>" for bit in range(spec.bits)]
+    body: list[str] = []
+    for bit in range(spec.bits):
+        for word in range(spec.words):
+            for fin in range(bitcell.fins):
+                body.append(
+                    f"M_W{word}_B{bit}_f{fin} {drain(word, bit)} "
+                    f"WL<{first_word + word}> VSS VSS {model} {size}"
+                )
+    for bit in range(spec.bits):
+        for tile in range(spec.tiles):
+            left = drain(ROM_TILE_WORDS * tile + 1, bit)
+            right_word = ROM_TILE_WORDS * tile + 2
+            right = (
+                drain(right_word, bit)
+                if right_word < spec.words
+                else f"F_ISO_END_B{bit}"
+            )
+            for fin in range(bitcell.fins):
+                body.append(
+                    f"M_ISO_T{tile}_B{bit}_f{fin} {left} VSS {right} VSS {model} {size}"
+                )
+    return (
+        "* ASAP7 NOR-ROM array LVS reference: one MOS per FIN x GATE channel\n"
+        f".SUBCKT {name} {' '.join([*word_pins, *bit_pins, 'VSS'])}\n"
+        + "\n".join(body)
+        + f"\n.ENDS {name}\n.END\n"
+    )
 
 
 def normalize_asap7_cdl_reference(source: str | Path, output: str | Path) -> Path:
