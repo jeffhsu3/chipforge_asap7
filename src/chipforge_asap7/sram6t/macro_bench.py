@@ -16,6 +16,12 @@ sides, and read a word right after a write to its twin on the other side
 Usage::
 
     python -m chipforge_asap7.sram6t.macro_bench --wordlines 8 --corners typical --period 1.0
+
+With ``--extraction rc`` (or ``r``) the bench simulates the macro's
+post-layout netlist instead (`extraction`): the drawn devices, one per fin,
+on the extracted resistance network and, for ``rc``, its coupling
+capacitance in place of the bitline and wordline estimates.  The extraction
+is kept in the output directory and reused.
 """
 
 from __future__ import annotations
@@ -35,6 +41,7 @@ from ..devices.spice import _osdi_command_path, translate_asap7_model
 from ..sram1r1w.macro_bench import _crossings, _node, _osdi_netlist, _pwl
 from .column import MUX
 from .column_bench import bitline_ff
+from .extraction import bench_netlist, extract_macro, extracted
 from .periphery import COLUMN_UM, SIDES, MacroSpec, macro_cdl, macro_pins, wordline_net
 
 __all__ = ["Cycle", "MacroResult", "default_cycles", "run_macro_bench"]
@@ -207,10 +214,12 @@ def _drop_shorted(cdl: str) -> str:
 
 def render_deck(
     spec: MacroSpec, cycles: Sequence[Cycle], corner: RomCorner, osdi: Path, period: float, netlist: str,
-    *, slew: float = 0.02, max_step_ps: float = 2.0,
+    *, slew: float = 0.02, max_step_ps: float = 2.0, wire_estimates: bool = True,
 ) -> tuple[str, list[str]]:  # fmt: skip
+    """`wire_estimates` adds the bitlines' and wordlines' estimated wire
+    capacitance, for a netlist (the schematic) that carries none."""
     vdd = corner.vdd
-    wire = bitline_ff(spec.column)
+    wire = bitline_ff(spec.column) if wire_estimates else 0.0
     lines = [
         f"* {spec.name} at the {corner.name} corner, {period:g} ns",
         ".include models.pm",
@@ -221,17 +230,18 @@ def render_deck(
         "Xm " + " ".join("vdd" if p == "VDD" else "0" if p == "VSS" else _node(p) for p in macro_pins(spec))
         + f" {spec.name}",
         *(f"CDOUT{b} dout_{b} 0 2f" for b in range(spec.bits)),
-        f"CRBLR xm.rblr 0 {wire:.3f}f",
     ]  # fmt: skip
     for pin, steps in _stimulus(spec, cycles, period).items():
         lines.append(f"V_{_node(pin)} {_node(pin)} 0 {_pwl(steps, vdd, slew)}")
-    for b in range(spec.bits):
+    if wire_estimates:
+        lines.append(f"CRBLR xm.rblr 0 {wire:.3f}f")
+    for b in range(spec.bits if wire_estimates else 0):
         for side in ("", "_r"):
             for prefix in ("bl", "bln"):
                 for k in range(MUX):
                     net = f"{prefix}{side}_{k}"
                     lines.append(f"C{b}{net} xm.xbit{b}.{net} 0 {wire:.3f}f")
-    for half, bits in spec.halves.items():
+    for half, bits in spec.halves.items() if wire_estimates else ():
         wordline_ff = len(bits) * COLUMN_UM * spec.model.wire_cap_fF_per_um
         for side in SIDES:
             for i in range(spec.wordlines):
@@ -276,18 +286,28 @@ def render_deck(
 def run_macro_bench(
     spec: MacroSpec, corner: RomCorner, osdi: Path, out: Path, *,
     cycles: Sequence[Cycle] | None = None, period: float = 2.0, timeout_s: float = 7200,
+    extraction: tuple[Path, Path] | None = None, max_step_ps: float = 2.0,
 ) -> MacroResult:  # fmt: skip
-    """Simulate `cycles` at `period` ns and check every read, write and cell."""
+    """Simulate `cycles` at `period` ns and check every read, write and cell.
+
+    `extraction` is a post-layout netlist and its LVS database
+    (`extraction.extracted`), simulated in place of `periphery.macro_cdl`."""
     cycles = default_cycles(spec) if cycles is None else cycles
     for c in cycles:
         for a in (c.write, c.read):
             if a is not None and not 0 <= a < spec.words:
                 raise ValueError(f"address {a} is outside {spec.words} words")
     out.mkdir(parents=True, exist_ok=True)
-    netlist, models = _osdi_netlist(_drop_shorted(macro_cdl(spec)))
+    if extraction is None:
+        netlist, models = _osdi_netlist(_drop_shorted(macro_cdl(spec)))
+        estimates = True
+    else:
+        netlist, models = bench_netlist(*extraction)
+        estimates = not any(line[:1] in "Cc" for line in netlist.splitlines())
     card = corner.model_card().read_text()
     (out / "models.pm").write_text("\n".join(translate_asap7_model(card, m) for m in sorted(models)))
-    deck, watch = render_deck(spec, cycles, corner, osdi, period, netlist)
+    deck, watch = render_deck(spec, cycles, corner, osdi, period, netlist, wire_estimates=estimates,
+                              max_step_ps=max_step_ps)  # fmt: skip
     (out / "macro.sp").write_text(deck)
     simulator = shutil.which("ngspice")
     if simulator is None:
@@ -365,12 +385,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--period", type=float, default=2.0, help="ns")
     parser.add_argument("--corners", nargs="+", choices=sorted(CORNERS), default=["typical"])
     parser.add_argument("--output-dir", "--out", dest="out", type=Path, default=Path("build/sram6t/macro"))
+    parser.add_argument("--extraction", choices=("none", "r", "rc"), default="none",
+                        help="simulate the post-layout netlist: resistance, or resistance and capacitance")  # fmt: skip
+    parser.add_argument("--max-step-ps", type=float, default=2.0)
     args = parser.parse_args(argv)
     spec = MacroSpec(args.wordlines, args.bits)
     osdi = default_osdi(args.out)
+    pex = None
+    if args.extraction != "none":
+        where = args.out / f"extraction_{args.extraction}"
+        pex = extracted(where, spec.name)
+        if pex is None:
+            extract_macro(spec, where, capacitance=args.extraction == "rc")
+            pex = extracted(where, spec.name)
+        if pex is None:
+            raise RuntimeError(f"the extraction left no post-layout netlist in {where}")
+    tag = "" if pex is None else f"_{args.extraction}"
     report, failed = {}, False
     for name in args.corners:
-        result = run_macro_bench(spec, CORNERS[name], osdi, args.out / f"{name}_{args.period:g}ns", period=args.period)
+        result = run_macro_bench(spec, CORNERS[name], osdi, args.out / f"{name}_{args.period:g}ns{tag}",
+                                 period=args.period, extraction=pex, max_step_ps=args.max_step_ps)  # fmt: skip
         report[name] = asdict(result)
         failed |= not result.passed
         print(f"{name} {args.period:g} ns: {'pass' if result.passed else 'FAIL'}; CLK->DOUT {result.clk_to_dout_ps}; "
@@ -380,7 +414,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         for w in result.writes:
             print("  write", w)
     corners = "_".join(args.corners)
-    (args.out / f"macro_{corners}_{args.period:g}ns.json").write_text(json.dumps(report, indent=2) + "\n")
+    (args.out / f"macro_{corners}_{args.period:g}ns{tag}.json").write_text(json.dumps(report, indent=2) + "\n")
     return 1 if failed else 0
 
 
