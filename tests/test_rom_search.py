@@ -330,3 +330,26 @@ def test_cli_accepts_mux_fins_strap_and_search_flags(tmp_path):
     assert any(
         c["parameters"]["array"]["bitcell"]["fins"] == 1 for c in report["candidates"]
     )
+
+
+def test_search_enumerates_mux8_and_dual_bank_shapes():
+    base = RomDecoderSpec(
+        RomArraySpec(256, 16, RomBitcellSpec(fins=1), strap_every=64),
+        interleave=8,
+        flow_through=True,
+        edge_pins=True,
+    )
+    result = search_rom_shapes(
+        base,
+        interleaves=(8,),
+        muxes=(1, 2, 4, 8),
+        banks=(1, 2),
+        packing_evaluations=1,
+    )
+    assert {c.spec.mux for c in result.candidates} == {1, 2, 4, 8}
+    assert {c.spec.banks for c in result.candidates} == {1, 2}
+    # Invalid bank count is rejected cleanly.
+    bad = search_rom_shapes(
+        base, interleaves=(8,), banks=(3,), packing_evaluations=1
+    )
+    assert not bad.candidates and bad.rejected and bad.rejected[0].banks == 3

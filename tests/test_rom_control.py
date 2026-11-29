@@ -36,9 +36,11 @@ SPECS = [
     RomControlSpec(edge=True, done_delay=9, rows=2, vt="lvt"),
     RomControlSpec(mux=2),
     RomControlSpec(mux=4),
+    RomControlSpec(mux=8),
     RomControlSpec(edge=True, rows=2, mux=2),
     RomControlSpec(edge=True, rows=2, mux=4),
     RomControlSpec(edge=True, rows=3, mux=4),
+    RomControlSpec(edge=True, rows=2, mux=8),
 ]
 
 
@@ -250,7 +252,7 @@ def test_invalid_rows_is_refused():
         RomControlSpec(rows=12)
 
 
-@pytest.mark.parametrize("mux", [2, 4])
+@pytest.mark.parametrize("mux", [2, 4, 8])
 def test_mux_ysel_is_one_hot(mux):
     spec = RomControlSpec(edge=True, rows=2, mux=mux)
     c = _Controller(spec)
@@ -264,6 +266,6 @@ def test_mux_ysel_is_one_hot(mux):
 
 def test_invalid_mux_is_refused():
     with pytest.raises(ValueError, match="mux must be one of"):
-        RomControlSpec(mux=8)
+        RomControlSpec(mux=16)
     with pytest.raises(TypeError, match="mux must be an integer"):
         RomControlSpec(mux=False)

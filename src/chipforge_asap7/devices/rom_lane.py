@@ -183,6 +183,11 @@ class RomLaneSpec:
     replica: bool = False
     q_labels: bool = True
     mux: int = 1
+    y_origin: int = 0
+    array_y: int | None = None
+    flip_bitlines: bool = False
+    bit_offset: int = 0
+    bitline_names: tuple[str, str] = ("BLL", "BLR")
 
     def __post_init__(self) -> None:
         rs = self.row_spec(1)
@@ -240,12 +245,19 @@ class RomLaneSpec:
 
     @cached_property
     def rows(self) -> int:
-        """Rows that fit under the array's top edge, where the VSS bar runs.
+        """Rows that fit inside the array height.
 
-        The top rail's strap pad is M2 too: a VSS rail may meet the bar, a
-        VDD rail has to stand `TOP_CLEAR` under it.
+        When the array's VSS bar runs along the top edge (``flip_bitlines=False``),
+        the top rail's strap pad is M2 too: a VSS rail may meet the bar, a VDD
+        rail has to stand `TOP_CLEAR` under it.  When ``flip_bitlines=True``
+        (top bank of a dual-bank macro), the lane starts ``y_origin - array_y``
+        above the VSS bar at ``array_y`` so row 0's M2 pads stay clear of the bar.
         """
         top, h = self.half.height, self.row_height
+        if self.flip_bitlines:
+            base = self.y_origin if self.array_y is None else self.array_y
+            avail = top - (self.y_origin - base)
+            return avail // h
         rows = top // h
         while rows and not (
             top - rows * h >= TOP_CLEAR or (top == rows * h and rows % 2 == 0)
@@ -258,10 +270,14 @@ class RomLaneSpec:
         return self.rows * self.row_height
 
     def row_y(self, row: int) -> int:
-        return row * self.row_height
+        return self.y_origin + row * self.row_height
 
     def bitline_y(self, bit: int) -> int:
-        return self.half.row_y(bit) + self.half.bitcell.contact_y
+        y_local = self.half.row_y(bit) + self.half.bitcell.contact_y
+        base = self.y_origin if self.array_y is None else self.array_y
+        if self.flip_bitlines:
+            return base + self.half.height - y_local
+        return base + y_local
 
     def tracks(self, row: int) -> list[int]:
         """M4 track centres a bitline column in `row` can take a V3 at."""
@@ -417,7 +433,7 @@ class RomLaneSpec:
             | None
         ):
             rs_probe = self.row_spec(slot + 1)
-            m6_way_order = (0, 2, 1, 3) if self.mux == 4 else (0, 1)
+            m6_way_order = (*range(0, self.mux, 2), *range(1, self.mux, 2))
             max_m6 = self.mux if allow_m6 else 0
             for n_m6 in range(max_m6 + 1):
                 if len(m6_free[r]) < n_m6:
@@ -485,7 +501,9 @@ class RomLaneSpec:
         if self.replica:
             bit = self.replica_bit
             y = self.bitline_y(bit)
-            replica_home = min(max(y // self.row_height, 0), self.rows - 1)
+            replica_home = min(
+                max((y - self.y_origin) // self.row_height, 0), self.rows - 1
+            )
             best_rep = None
             for r in (
                 replica_home,
@@ -547,8 +565,12 @@ class RomLaneSpec:
                 home = min(
                     leaf * self.rows // max(self.logical_leaves, 1), self.rows - 1
                 )
+                if self.flip_bitlines:
+                    home = self.rows - 1 - home
             else:
-                home = min(max(y_mid // self.row_height, 0), self.rows - 1)
+                home = min(
+                    max((y_mid - self.y_origin) // self.row_height, 0), self.rows - 1
+                )
             nearby = [
                 r
                 for r in (
@@ -637,7 +659,14 @@ class RomLaneSpec:
         # When M6 is enabled, reserve each non-replica row's M4 staircase pad
         # track up front so M4 bitlines cannot starve a row of M6 access.
         replica_home = (
-            min(max(self.bitline_y(self.replica_bit) // self.row_height, 0), self.rows - 1)
+            min(
+                max(
+                    (self.bitline_y(self.replica_bit) - self.y_origin)
+                    // self.row_height,
+                    0,
+                ),
+                self.rows - 1,
+            )
             if self.replica
             else -1
         )
@@ -656,8 +685,12 @@ class RomLaneSpec:
                 # `rows * row_height` do not pile into the top row and create
                 # long overlapping M6 lifts.
                 home = min(bit * self.rows // self.half.bits, self.rows - 1)
+                if self.flip_bitlines:
+                    home = self.rows - 1 - home
             else:
-                home = min(max(y // self.row_height, 0), self.rows - 1)
+                home = min(
+                    max((y - self.y_origin) // self.row_height, 0), self.rows - 1
+                )
             best = None
             for r in (home, home - 1, home + 1, home - 2, home + 2):
                 if r not in free:
@@ -984,13 +1017,22 @@ class RomLaneSpec:
     def cell_name(self) -> str:
         vt_tag = "" if self.vt == "rvt" else f"_{self.vt}"
         mux_tag = "" if self.mux == 1 else f"_m{self.mux}"
+        bank_tag = ""
+        if self.y_origin:
+            bank_tag += f"_y{self.y_origin}"
+        if self.flip_bitlines:
+            bank_tag += "_fb"
+        if self.bit_offset:
+            bank_tag += f"_o{self.bit_offset}"
+        if self.bitline_names != ("BLL", "BLR"):
+            bank_tag += f"_{self.bitline_names[0]}"
         return (
             f"rom_lane{'_q' if self.sample else ''}{'r' if self.register else ''}"
             f"{'k' if self.keeper else ''}{mux_tag}"
             f"_{self.half.cell_name.removeprefix('rom_array_')}"
             f"_x{self.x_right}_{self.n_fins}n{self.p_fins}p"
             f"_h{self.band_height[0]}x{self.band_height[1]}{vt_tag}"
-            f"{'' if self.q_labels else '_nq'}"
+            f"{'' if self.q_labels else '_nq'}{bank_tag}"
         )
 
     # ── Netlist ───────────────────────────────────────────────────────────────
@@ -1001,13 +1043,14 @@ class RomLaneSpec:
         outputs are ``SAMPLEB_R<row>`` and ``SAMPLEL_R<row>``.
         """
         rs = self.row_spec(1)
+        bll_name, blr_name = self.bitline_names
         out = []
         for p in self.leaf_plan:
             leaf = p.leaf
             is_rep = self.replica and leaf == self.replica_leaf
             rename: dict[str, str] = {
                 "D<0>": self.d_net(leaf),
-                "Q<0>": f"Q<{leaf}>",
+                "Q<0>": "Q_REPLICA" if is_rep else f"Q<{self.bit_offset + leaf}>",
                 "X0": f"X{leaf}",
                 "LX0": f"LX{leaf}",
                 "LY0": f"LY{leaf}",
@@ -1023,16 +1066,16 @@ class RomLaneSpec:
                 },
             }
             if self.mux == 1:
-                rename["BLL<0>"] = f"BLL<{leaf}>"
-                rename["BLR<0>"] = f"BLR<{leaf}>"
+                rename["BLL<0>"] = f"{bll_name}<{leaf}>"
+                rename["BLR<0>"] = f"{blr_name}<{leaf}>"
             else:
                 rename["SAL0"] = f"SAL{leaf}"
                 rename["SAR0"] = f"SAR{leaf}"
                 rename["PRECHNL"] = f"PRECHNL_R{p.row}"
                 for way in range(self.mux):
                     phys_b = self.replica_bit if is_rep else leaf * self.mux + way
-                    rename[f"BLL<0_{way}>"] = f"BLL<{phys_b}>"
-                    rename[f"BLR<0_{way}>"] = f"BLR<{phys_b}>"
+                    rename[f"BLL<0_{way}>"] = f"{bll_name}<{phys_b}>"
+                    rename[f"BLR<0_{way}>"] = f"{blr_name}<{phys_b}>"
                     rename[f"YSELL{way}"] = f"YSELL{way}_R{p.row}"
             for device, drain, gate, source, flavor, fins in rs.leaf_devices(0):
                 out.append(
@@ -1074,7 +1117,11 @@ class RomLaneSpec:
 
     def d_net(self, bit: int) -> str:
         """The net of logical leaf `bit`'s output: ``READY`` for the replica."""
-        return "READY" if self.replica and bit == self.replica_leaf else f"D<{bit}>"
+        return (
+            "READY"
+            if self.replica and bit == self.replica_leaf
+            else f"D<{self.bit_offset + bit}>"
+        )
 
     @property
     def data_bits(self) -> range:
@@ -1085,11 +1132,16 @@ class RomLaneSpec:
     def pins(self) -> tuple[str, ...]:
         phys_bits = range(self.half.bits)
         leaves = range(self.logical_leaves)
+        bll_name, blr_name = self.bitline_names
         return (
-            *(f"BLL<{b}>" for b in phys_bits),
-            *(f"BLR<{b}>" for b in phys_bits),
+            *(f"{bll_name}<{b}>" for b in phys_bits),
+            *(f"{blr_name}<{b}>" for b in phys_bits),
             *(self.d_net(leaf) for leaf in leaves),
-            *((f"Q<{b}>" for b in self.data_bits) if self.sample else ()),
+            *(
+                (f"Q<{self.bit_offset + b}>" for b in self.data_bits)
+                if self.sample
+                else ()
+            ),
             "PRECHN",
             *(("SAMPLE",) if self.sample else ()),
             *(tuple(f"YSEL<{w}>" for w in range(self.mux)) if self.mux > 1 else ()),
@@ -1226,7 +1278,7 @@ def build_rom_lane(
                     y_bl + HALF,
                 )
                 square(cell, "V2", x, y_bl)
-                _label(cell, f"{('BLL', 'BLR')[side]}<{p.bit}>", "M2", (x, y_bl))
+                _label(cell, f"{spec.bitline_names[side]}<{p.bit}>", "M2", (x, y_bl))
                 box(cell, "M3", x - HALF, lo, x + HALF, hi)
                 far_leaf = max(leaf_cols[side]) if side == 0 else min(leaf_cols[side])
                 inner = far_leaf + (V3_M4_CAP if side == 0 else -V3_M4_CAP)
@@ -1262,7 +1314,7 @@ def build_rom_lane(
                     y_bl + HALF,
                 )
                 square(cell, "V2", x_lift, y_bl)
-                _label(cell, f"{('BLL', 'BLR')[side]}<{p.bit}>", "M2", (x_lift, y_bl))
+                _label(cell, f"{spec.bitline_names[side]}<{p.bit}>", "M2", (x_lift, y_bl))
                 box(cell, "M3", x_lift - HALF, lo, x_lift + HALF, hi)
                 # Staircases M3 -> V3 -> M4 pad -> V4 -> M5 stub -> V5 at both ends.
                 x5_lift = spec._nearest_m5(x_lift)
@@ -1317,7 +1369,7 @@ def build_rom_lane(
     for lp in spec.leaf_plan:
         _label(cell, spec.d_net(lp.leaf), "M3", spec.d_pin(lp.leaf))
         if spec.sample and spec.q_labels and lp.leaf in spec.data_bits:
-            _label(cell, f"Q<{lp.leaf}>", "M3", spec.q_pin(lp.leaf))
+            _label(cell, f"Q<{spec.bit_offset + lp.leaf}>", "M3", spec.q_pin(lp.leaf))
 
     if spec.replica:
         # READY: a V3 off the replica's D column onto its own track, and a V4
@@ -1333,7 +1385,7 @@ def build_rom_lane(
         box(cell, "V3", x_d - HALF, y - M4_HALF, x_d + HALF, y + M4_HALF)
         half5 = M5_WIDTH // 2
         box(cell, "V4", x5 - half5, y - half5, x5 + half5, y + half5)
-        box(cell, "M5", x5 - half5, y - V4_CAP, x5 + half5, spec.height)
+        box(cell, "M5", x5 - half5, y - V4_CAP, x5 + half5, spec.y_origin + spec.height)
 
     # PRECHN, SAMPLE and (with mux > 1) YSEL<0..mux-1>: full-height M3 columns.
     columns = {"PRECHN": spec.prechn_x}
@@ -1342,23 +1394,31 @@ def build_rom_lane(
     if spec.mux > 1:
         for way in range(spec.mux):
             columns[f"YSEL<{way}>"] = spec.ysel_x(way)
+    y_bot, y_top = spec.y_origin, spec.y_origin + spec.height
     for net, x in columns.items():
-        box(cell, "M3", x - HALF, 0, x + HALF, spec.height)
-        _label(cell, net, "M3", (x, spec.height - h / 2))
+        box(cell, "M3", x - HALF, y_bot, x + HALF, y_top)
+        _label(cell, net, "M3", (x, y_top - h / 2))
 
     # Supplies: a via stack on every rail of the strap's net.
     for net, x in spec.strap_xs.items():
-        y1 = spec.height if net == "VDD" or top is None else top
-        box(cell, "M3", x - HALF, -CAP, x + HALF, y1 + CAP)
+        y0_s = y_bot
+        y1_s = y_top
+        if net == "VSS" and top is not None:
+            y0_s = min(y0_s, top)
+            y1_s = max(y1_s, top)
+        box(cell, "M3", x - HALF, y0_s - CAP, x + HALF, y1_s + CAP)
+        vss_rail_ys = set()
         for r in range(spec.rows + 1):
             rail_net = "VSS" if r % 2 == 0 else "VDD"
             if rail_net != net:
                 continue
             y = spec.row_y(r)
+            if rail_net == "VSS":
+                vss_rail_ys.add(y)
             square(cell, "V1", x, y)
             box(cell, "M2", x - PAD, y - HALF, x + PAD, y + HALF)
             square(cell, "V2", x, y)
-        if net == "VSS" and top is not None:
+        if net == "VSS" and top is not None and top not in vss_rail_ys:
             square(cell, "V2", x, top)
-        _label(cell, net, "M3", (x, spec.height - h / 2))
+        _label(cell, net, "M3", (x, y_top - h / 2))
     return cell

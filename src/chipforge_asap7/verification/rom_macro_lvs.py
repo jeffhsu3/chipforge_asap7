@@ -66,11 +66,14 @@ def floating_drains(
     """
     out = []
     for array, sites, _, _, tag, x in rom_macro_halves(spec, programmed):
+        is_top = tag.startswith("AT")
+        y_ref = (spec.top_array_y + array.height) if is_top else 0
         for bit in range(array.bits):
             for word in range(array.words):
                 if (word, bit) not in sites:
                     sx, sy = array.site(word, bit)
-                    out.append((f"{tag}F_W{word}_B{bit}", (x + sx, sy)))
+                    my = (y_ref - sy) if is_top else sy
+                    out.append((f"{tag}F_W{word}_B{bit}", (x + sx, my)))
     return out
 
 

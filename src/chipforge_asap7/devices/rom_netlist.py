@@ -30,6 +30,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 from ..layout.grid import FIN_WIDTH, GATE_WIDTH
 from .inverter import InverterSpec
@@ -270,19 +271,26 @@ def _decoder(spec: RomDecoderSpec) -> list[Transistor]:
     return out
 
 
-def _lane(spec: RomDecoderSpec) -> list[Transistor]:
-    lane = spec.sense_lane
+def _lane_block(lane: Any, prefix: str) -> list[Transistor]:
     devices = lane.devices()
     nets = {n for d in devices for n in d[1:4]}
     series = {n for n in nets if re.fullmatch(r"X\d+|K[LR]\d+_\d+", n)}
     local = {
         n
         for n in nets
-        if re.fullmatch(
+        if n == "Q_REPLICA"
+        or re.fullmatch(
             r"(LX|LY|LQ|RX|RY|SAL|SAR)\d+|(SAMPLE|PRECHN)[BL]_R\d+|YSEL[BL]\d+_R\d+", n
         )
     }
-    return _rows(devices, lane.row_spec(1).bands, "S_", {}, local, series)
+    return _rows(devices, lane.row_spec(1).bands, prefix, {}, local, series)
+
+
+def _lane(spec: RomDecoderSpec) -> list[Transistor]:
+    out = _lane_block(spec.sense_lane, "S_")
+    if spec.banks == 2:
+        out += _lane_block(spec.top_sense_lane, "ST_")
+    return out
 
 
 def _latches(spec: RomDecoderSpec) -> list[Transistor]:
@@ -322,17 +330,26 @@ def _controller(spec: RomDecoderSpec) -> list[Transistor]:
 def rom_macro_halves(spec: RomDecoderSpec, programmed: Iterable[tuple[int, int]]):
     """``(array, sites, bitline, first_word, tag, x)`` for each array cell
     `build_rom` places, its sites in that cell's own physical word numbering;
-    with ``control`` the replica bit is programmed in every physical wordline."""
-    sites = {spec.map_site(w, b) for w, b in programmed}
+    with ``control`` the replica bit is programmed in every physical wordline.
+
+    With ``banks == 2`` the bottom halves come first (``AL_``, ``AR_`` on
+    ``BLL``/``BLR``), followed by the x-reflected top halves (``ATL_``,
+    ``ATR_`` on ``BLLT``/``BLRT``).
+    """
+    bot_sites: set[tuple[int, int]] = set()
+    top_sites: set[tuple[int, int]] = set()
+    for w, b in programmed:
+        bank, wl, phys_bit = spec.map_bank_site(w, b)
+        (top_sites if bank else bot_sites).add((wl, phys_bit))
     if spec.control:
-        sites |= {(w, spec.replica_bit) for w in range(spec.wl_words)}
+        bot_sites |= {(w, spec.replica_bit) for w in range(spec.wl_words)}
     if not spec.lane:
-        return [(spec.cells, sites, "BL", 0, "", 0)]
+        return [(spec.cells, bot_sites, "BL", 0, "", 0)]
     n = spec.half.words
-    return [
+    halves = [
         (
             spec.half,
-            {(w - side * n, b) for w, b in sites if (w >= n) == side},
+            {(w - side * n, b) for w, b in bot_sites if (w >= n) == side},
             label,
             side * n,
             f"A{label[2]}_",
@@ -340,6 +357,19 @@ def rom_macro_halves(spec: RomDecoderSpec, programmed: Iterable[tuple[int, int]]
         )
         for side, label in enumerate(("BLL", "BLR"))
     ]
+    if spec.banks == 2:
+        halves += [
+            (
+                spec.top_half,
+                {(w - side * n, b) for w, b in top_sites if (w >= n) == side},
+                label,
+                side * n,
+                f"AT{label[2]}_",
+                (0, spec.right_x)[side],
+            )
+            for side, label in enumerate(("BLLT", "BLRT"))
+        ]
+    return halves
 
 
 def rom_macro_devices(
@@ -377,6 +407,9 @@ def rom_macro_pins(spec: RomDecoderSpec) -> tuple[str, ...]:
     pins = [f"WL<{w}>" for w in words]
     if spec.lane:
         pins += [f"BLL<{b}>" for b in bits] + [f"BLR<{b}>" for b in bits]
+        if spec.banks == 2:
+            tbits = range(spec.top_cells.bits)
+            pins += [f"BLLT<{b}>" for b in tbits] + [f"BLRT<{b}>" for b in tbits]
     else:
         pins += [f"BL<{b}>" for b in bits]
     lines = sorted(
@@ -392,6 +425,11 @@ def rom_macro_pins(spec: RomDecoderSpec) -> tuple[str, ...]:
     if spec.sense:
         lane = spec.sense_lane
         pins += [p for p in lane.pins if p not in pins and p not in ("VDD", "VSS")]
+        if spec.banks == 2:
+            top_lane = spec.top_sense_lane
+            pins += [
+                p for p in top_lane.pins if p not in pins and p not in ("VDD", "VSS")
+            ]
     if spec.latch:
         pins += [f"A<{i}>" for i in range(spec.address_bits)]
     if spec.control:

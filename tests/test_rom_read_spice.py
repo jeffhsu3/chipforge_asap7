@@ -14,7 +14,9 @@ import pytest
 
 from chipforge_asap7.devices.rom_predecode_spice import (
     ADDRESS_BUFFERS,
+    M4_M6_VERTICAL_COUPLING_FF_PER_UM,
     RAIL_COUPLING_FF_PER_UM,
+    RAIL_PITCH_BY_LAYER,
     predecode_network,
 )
 from chipforge_asap7.devices.rom_read_spice import (
@@ -341,6 +343,47 @@ def test_decoder_resistance_follows_routed_layers_and_shared_drop():
                 rel=1e-5,
             )
     assert layers == {"M4", "M6"}
+
+
+def test_m4_m6_vertical_coupling_conserves_total_cap_and_models_pad_overhang():
+    assert RAIL_PITCH_BY_LAYER == {"M4": 48, "M6": 64}
+    assert M4_M6_VERTICAL_COUPLING_FF_PER_UM > 0
+    spec = decoder_spec(1, 256, RomReadConditions(bits=64))
+    lat = predecode_network(
+        spec, 0, nmos="n", pmos="p", wire_ff_per_um=0.2, vertical_coupling=False
+    )
+    vert = predecode_network(
+        spec, 0, nmos="n", pmos="p", wire_ff_per_um=0.2, vertical_coupling=True
+    )
+    assert lat.vertical_couplers == 0
+    assert vert.vertical_couplers > 0
+    assert vert.couplers == lat.couplers + vert.vertical_couplers
+
+    def total_cap_ff(net):
+        gnd = sum(
+            float(line.split()[3].rstrip("f"))
+            for line in net.lines
+            if line.startswith("CQ_")
+        )
+        # Each mutual cap C between two nodes contributes C to each node's self-cap.
+        mut = sum(
+            2.0 * float(line.split()[3].rstrip("f"))
+            for line in net.lines
+            if line.startswith("CC")
+        )
+        return gnd + mut
+
+    # Vertical coupling reallocates ground cap into M4<->M6 mutual couplers
+    # without double-counting total rail self-capacitance.
+    assert total_cap_ff(vert) == pytest.approx(total_cap_ff(lat), rel=1e-6)
+    # Every M6 drop M4 pad carries capacitance even when V3 and V4 share X.
+    cq_nodes = {line.split()[1] for line in lat.lines if line.startswith("CQ_")}
+    for (pair, line), drops in spec.m6_drops.items():
+        if line not in lat.tree:
+            continue
+        net_tag = line.replace("<", "v").replace(">", "")
+        for x, _, _, _, x5, _, _ in drops:
+            assert f"{net_tag}_p{pair}_d{x}_m4x{x5}" in cq_nodes
 
 
 def test_grounded_rails_have_no_couplers_or_aggressors():

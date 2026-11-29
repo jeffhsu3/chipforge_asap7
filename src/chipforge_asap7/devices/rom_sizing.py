@@ -265,7 +265,8 @@ def size_rom_decoder(
         predecoder_driver_fingers=2,
         predecoder_nand_fingers=2,
     )
-    gate_load = spec.cells.bits * spec.cells.bitcell.fins * model.c_fin_fF
+    total_bits = spec.cells.bits + (spec.top_cells.bits if spec.banks == 2 else 0)
+    gate_load = total_bits * spec.cells.bitcell.fins * model.c_fin_fF
     roles = (
         ("driver", 1),
         ("nand", 2),
@@ -275,13 +276,21 @@ def size_rom_decoder(
     for iteration in range(1, 65):
         load, wire, fanout = _loads(current, model, overrides)
         longest = max(current.pin_y(row, "Y") for row in range(current.interleave))
+        array_h = current.cells.height + (
+            current.top_cells.height if current.banks == 2 else 0
+        )
+        m3_len = (
+            current.top_array_y + current.top_cells.height
+            if current.banks == 2
+            else longest
+        )
         wl_total = (
             wl_load_fF
             if wl_load_fF is not None
             else (
                 gate_load
-                + current.cells.height / 1000 * poly_cap_fF_per_um
-                + longest / 1000 * model.wire_cap_fF_per_um
+                + array_h / 1000 * poly_cap_fF_per_um
+                + m3_len / 1000 * model.wire_cap_fF_per_um
             )
         )
         outputs = {p.gate.out for p in current.predecoder}

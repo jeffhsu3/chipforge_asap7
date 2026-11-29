@@ -38,10 +38,13 @@ SPECS = [
     RomSenseRowSpec(leaves=3, sample=True, register=True, keeper=True),
     RomSenseRowSpec(leaves=2, mux=2),
     RomSenseRowSpec(leaves=2, mux=4),
+    RomSenseRowSpec(leaves=2, mux=8),
     RomSenseRowSpec(leaves=2, sample=True, mux=2),
     RomSenseRowSpec(leaves=2, sample=True, mux=4),
+    RomSenseRowSpec(leaves=2, sample=True, mux=8),
     RomSenseRowSpec(leaves=2, sample=True, register=True, mux=2),
     RomSenseRowSpec(leaves=2, sample=True, register=True, mux=4),
+    RomSenseRowSpec(leaves=2, sample=True, register=True, mux=8),
 ]
 
 
@@ -84,17 +87,17 @@ def test_terminated_row_is_clean(spec, asap7_drc):
 
 @pytest.mark.parametrize(
     "sample",
-    [False, True, "register", "keeper", "mux2", "mux4"],
-    ids=["leaves", "sampled", "registered", "kept", "mux2", "mux4"],
+    [False, True, "register", "keeper", "mux2", "mux4", "mux8"],
+    ids=["leaves", "sampled", "registered", "kept", "mux2", "mux4", "mux8"],
 )
 def test_mirrored_rows_stack_cleanly(asap7_drc, sample):
     """Rows flipped about their shared rail, as the lane stacks them."""
     library = _library()
-    mux = 2 if sample == "mux2" else 4 if sample == "mux4" else 1
+    mux = 2 if sample == "mux2" else 4 if sample == "mux4" else 8 if sample == "mux8" else 1
     spec = RomSenseRowSpec(
         leaves=2 if mux > 1 else 3,
         sample=bool(sample),
-        register=sample in ("register", "keeper", "mux2", "mux4"),
+        register=sample in ("register", "keeper", "mux2", "mux4", "mux8"),
         keeper=sample == "keeper",
         mux=mux,
     )

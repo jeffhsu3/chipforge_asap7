@@ -52,6 +52,21 @@ CONFIGS: dict[str, dict[str, Any]] = {
     "64x32_registered": {"words": 64, "bits": 32, "control": True, "register": True},
     "64x16_mux2": {"words": 64, "bits": 16, "flow_through": True, "mux": 2},
     "64x16_mux4": {"words": 64, "bits": 16, "flow_through": True, "mux": 4},
+    "128x16_mux8": {"words": 128, "bits": 16, "flow_through": True, "mux": 8},
+    "64x16_mux2_banks2": {
+        "words": 64,
+        "bits": 16,
+        "flow_through": True,
+        "mux": 2,
+        "banks": 2,
+    },
+    "128x16_mux8_banks2": {
+        "words": 128,
+        "bits": 16,
+        "flow_through": True,
+        "mux": 8,
+        "banks": 2,
+    },
 }
 
 

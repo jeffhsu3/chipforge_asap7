@@ -1,0 +1,344 @@
+"""Deterministic & BSIM-CMG 107 SPICE tests for NOR ROM Phase 1B signoff."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+from pathlib import Path
+
+import pytest
+
+from chipforge_asap7.devices.rom_signoff import (
+    DEFAULT_DVTH_SWEEP_MV,
+    HERO_GEOMETRIES,
+    M1_OHM_PER_UM,
+    M2_OHM_PER_UM,
+    M5_OHM_PER_UM,
+    SIGMA_VT_1FIN_MV,
+    SIGMA_VT_2FIN_MV,
+    SIGNOFF_CORNERS,
+    V1_OHM,
+    build_hero_spec,
+    build_power_grid_mesh,
+    find_model_card,
+    find_osdi,
+    render_ir_drop_deck,
+    render_leakage_droop_deck,
+    render_weak_drive_deck,
+    run_ir_drop_analysis,
+    run_leakage_droop_point,
+    run_weak_drive_point,
+    sigma_vt_mv,
+)
+
+
+def _require_spice() -> Path:
+    """Return OSDI path or skip (unless ASAP7_REQUIRE_TOOLS=1)."""
+    require = os.environ.get("ASAP7_REQUIRE_TOOLS") == "1"
+    if shutil.which("ngspice") is None:
+        if require:
+            pytest.fail("ngspice required when ASAP7_REQUIRE_TOOLS=1")
+        pytest.skip("ngspice not installed")
+    try:
+        find_model_card("7nm_TT_160803.pm")
+        osdi = find_osdi()
+    except FileNotFoundError as exc:
+        if require:
+            pytest.fail(str(exc))
+        pytest.skip(str(exc))
+    return osdi
+
+
+# ── Deterministic geometry, mismatch & deck-generation checks ─────────────────
+def test_sigma_vt_pelgrom_scaling() -> None:
+    assert 35.0 <= SIGMA_VT_1FIN_MV <= 45.0
+    assert 25.0 <= SIGMA_VT_2FIN_MV <= 32.0
+    assert sigma_vt_mv(1) == pytest.approx(SIGMA_VT_1FIN_MV)
+    assert sigma_vt_mv(2) == pytest.approx(SIGMA_VT_1FIN_MV / (2.0**0.5))
+    assert sigma_vt_mv(12) < sigma_vt_mv(8) < sigma_vt_mv(6) < sigma_vt_mv(2)
+    with pytest.raises(ValueError):
+        sigma_vt_mv(0)
+
+
+def test_hero_geometries_and_corners() -> None:
+    assert [g.name for g in HERO_GEOMETRIES] == [
+        "1024x148_m2_b1",
+        "4096x148_m4_b1",
+        "8192x148_m8_b2",
+        "16384x148_m8_b2",
+    ]
+    assert [g.half_words for g in HERO_GEOMETRIES] == [256, 512, 512, 1024]
+    assert {
+        "TT_0.70V_25C",
+        "FF_0.77V_125C",
+        "SS_0.63V_125C",
+        "SS_0.60V_125C",
+        "SS_0.55V_125C",
+    } <= set(SIGNOFF_CORNERS)
+    assert DEFAULT_DVTH_SWEEP_MV[0] == 0.0
+    assert DEFAULT_DVTH_SWEEP_MV[-1] == 240.0
+
+
+def test_weak_drive_and_leakage_decks_render_cleanly(tmp_path: Path) -> None:
+    g = HERO_GEOMETRIES[1]  # 4096x148_m4_b1
+    spec = build_hero_spec(g.words, g.bits, g.mux, g.banks, fins=1)
+    fake_models = tmp_path / "models.pm"
+    fake_osdi = tmp_path / "BSIMCMG107.osdi"
+
+    wd = render_weak_drive_deck(
+        spec,
+        SIGNOFF_CORNERS["SS_0.63V_125C"],
+        models=fake_models,
+        osdi=fake_osdi,
+        dvth_cell_mv=160.0,
+        dvth_mux_mv=56.57,
+    )
+    assert "Vshift_cell WL_FAR WL_SEL_EFF 0.16" in wd
+    assert "Vshift_mux YSEL0 YSEL0_EFF 0.05657" in wd
+    assert "Ncell_sel" in wd
+    assert "NMNM_SEL" in wd
+    assert "NMNM_UNS" in wd
+    assert ".measure tran clk_q" in wd
+
+    ld_no_k = render_leakage_droop_deck(
+        spec,
+        SIGNOFF_CORNERS["FF_0.77V_125C"],
+        models=fake_models,
+        osdi=fake_osdi,
+        dvth_leak_mv=120.0,
+        mismatch_mode="statistical",
+        post_mux_keeper=False,
+    )
+    assert "Vleak_out G_LEAK_OUT 0 0.12" in ld_no_k
+    assert "NBL0_OUTLIER" in ld_no_k
+    assert "NMNM_UNS" in ld_no_k
+    assert "NMK_SAL0" not in ld_no_k
+
+    ld_k = render_leakage_droop_deck(
+        spec,
+        SIGNOFF_CORNERS["FF_0.77V_125C"],
+        models=fake_models,
+        osdi=fake_osdi,
+        dvth_leak_mv=120.0,
+        mismatch_mode="uniform",
+        post_mux_keeper=True,
+    )
+    assert "Vleak_bg G_LEAK_BG 0 0.12" in ld_k
+    assert "NMK_SAL0" in ld_k
+    assert "NMK_SAL1" in ld_k
+
+
+def test_power_grid_mesh_topology_and_strap_scaling() -> None:
+    g = HERO_GEOMETRIES[3]  # 16384x148_m8_b2
+    meshes = {}
+    for s in (16, 32, 64):
+        spec = build_hero_spec(g.words, g.bits, g.mux, g.banks, fins=1, strap_every=s)
+        meshes[s] = build_power_grid_mesh(spec, geometry_name=g.name, pdn_tier="m3_ring")
+        m = meshes[s]
+        # Total tiles preserved exactly across graded X-slices, active tile is 1-tile wide
+        assert sum(m.x_slice_tiles) == m.tiles_per_half == 512
+        assert m.x_slice_tiles[m.active_slice_idx] == 1
+        # All-1 physical WL (unselected_density=1.0): 74 * 8 = 592 physical BLs/bank,
+        # while decoupled logical sense-leaf D switching stays at 74/bank!
+        assert sum(pw for _, pw, _, _ in m.vss_injection_nodes) == 592
+        assert sum(sw for _, _, sw, _ in m.vss_injection_nodes) == 74
+        assert m.simultaneous_physical_bits == 1184
+        assert m.vss_mid_strap_node in {n for n, _, _, _ in m.vss_injection_nodes}
+        # Exact V1 via resistance on the 1-tile active column
+        active_v1 = [
+            ohm
+            for name, _, _, ohm in m.resistors
+            if name == f"RV1_c{m.active_slice_idx}_r0"
+        ]
+        assert active_v1 == [pytest.approx(V1_OHM, rel=1e-4)]
+
+    # 50%-unselected LLM weight pattern scales physical BLs to 333/bank (666 total),
+    # while logical sense-leaf D switching remains 74/bank.
+    spec64 = build_hero_spec(g.words, g.bits, g.mux, g.banks, fins=1, strap_every=64)
+    m_half = build_power_grid_mesh(
+        spec64, geometry_name=g.name, pdn_tier="m3_ring", unselected_density=0.5
+    )
+    assert sum(pw for _, pw, _, _ in m_half.vss_injection_nodes) == 333
+    assert sum(sw for _, _, sw, _ in m_half.vss_injection_nodes) == 74
+    assert m_half.simultaneous_physical_bits == 666
+
+    # Coarser strap_every reduces strap count and increases intra-strap M1 span resistance
+    assert meshes[16].strap_count > meshes[32].strap_count > meshes[64].strap_count
+    assert (
+        meshes[16].r_active_m1_strap_span_ohm
+        < meshes[32].r_active_m1_strap_span_ohm
+        < meshes[64].r_active_m1_strap_span_ohm
+    )
+    # Check sheet-resistance constants match ASAP7 stack
+    assert M1_OHM_PER_UM == pytest.approx(168.415, rel=1e-3)
+    assert M2_OHM_PER_UM == pytest.approx(168.415, rel=1e-3)
+    assert M5_OHM_PER_UM == pytest.approx(94.733, rel=1e-3)
+
+    # PDN tiers have strictly monotonic pin resistance: edge_pins >> m3_ring > m5_mesh
+    spec16 = build_hero_spec(g.words, g.bits, g.mux, g.banks, fins=1, strap_every=16)
+    m_edge = build_power_grid_mesh(spec16, geometry_name=g.name, pdn_tier="edge_pins")
+    m_ring = build_power_grid_mesh(spec16, geometry_name=g.name, pdn_tier="m3_ring")
+    m_m5 = build_power_grid_mesh(spec16, geometry_name=g.name, pdn_tier="m5_mesh")
+    assert m_edge.r_vss_pin_equiv_ohm > 500.0
+    assert m_edge.r_vdd_pin_equiv_ohm > 500.0
+    assert m_edge.r_vss_pin_equiv_ohm > m_ring.r_vss_pin_equiv_ohm > m_m5.r_vss_pin_equiv_ohm
+
+    # IR deck renders unclamped NOFF_C NF (> 20000 on s=64) and decoupled NMP_D NF
+    deck_s64 = render_ir_drop_deck(
+        spec64,
+        meshes[64],
+        SIGNOFF_CORNERS["TT_0.70V_25C"],
+        models=Path("models.pm"),
+        osdi=Path("BSIMCMG107.osdi"),
+        ideal_supply=False,
+    )
+    assert "RM1_c" in deck_s64
+    assert "RM2_r0_s0" in deck_s64
+    assert "RBAR_VSS_L" in deck_s64
+    assert "NACT_C0" in deck_s64
+    # On 16384x148 s=64 (W_half=1024 -> off_per_bl=1023), a 64-BL cluster has NF=65472 (> 20000)
+    assert f"NF={1023 * 64}" in deck_s64
+    # Verify sense-leaf NMP_D sums to 74 logical leaves (not 592 physical BLs)
+    nmp_nfs = [int(x) for x in re.findall(r"NMP_D\d+ .* NF=(\d+)", deck_s64)]
+    assert sum(nmp_nfs) == 74
+
+
+# ── Real BSIM-CMG 107 SPICE smoke tests (fast, < 20s total) ───────────────────
+def test_spice_weak_drive_1fin_vs_2fin_mismatch(tmp_path: Path) -> None:
+    """High-Vt shift slows weak-drive read; 2-fin beats 1-fin at same k*sigma."""
+    osdi = _require_spice()
+    g = HERO_GEOMETRIES[0]  # 1024x148_m2_b1 (fast smoke geometry)
+    corner = SIGNOFF_CORNERS["SS_0.63V_125C"]
+    sp1 = build_hero_spec(g.words, g.bits, g.mux, g.banks, fins=1)
+    sp2 = build_hero_spec(g.words, g.bits, g.mux, g.banks, fins=2)
+
+    p1_nom = run_weak_drive_point(
+        sp1, corner, geometry_name=g.name, dvth_cell_mv=0.0, osdi=osdi, work_dir=tmp_path / "f1_0"
+    )
+    p1_4s = run_weak_drive_point(
+        sp1,
+        corner,
+        geometry_name=g.name,
+        dvth_cell_mv=4.0 * sigma_vt_mv(1),
+        osdi=osdi,
+        work_dir=tmp_path / "f1_4s",
+    )
+    p2_4s = run_weak_drive_point(
+        sp2,
+        corner,
+        geometry_name=g.name,
+        dvth_cell_mv=4.0 * sigma_vt_mv(2),
+        osdi=osdi,
+        work_dir=tmp_path / "f2_4s",
+    )
+
+    assert p1_nom.passed_2ns
+    assert p1_4s.passed_2ns
+    assert p2_4s.passed_2ns
+    assert p1_nom.clk_q_ps is not None
+    assert p1_4s.clk_q_ps is not None
+    assert p2_4s.clk_q_ps is not None
+    # +4 sigma Vt shift strictly slows down sense & clk_q
+    assert p1_4s.clk_q_ps > p1_nom.clk_q_ps
+    assert p1_4s.t_sense_100mv_ps is not None and p1_nom.t_sense_100mv_ps is not None
+    assert p1_4s.t_sense_100mv_ps > p1_nom.t_sense_100mv_ps
+    # At equal 4*sigma, 2-fin has smaller mV shift (113 mV vs 160 mV) and stronger drive
+    assert p2_4s.t_sense_100mv_ps is not None
+    assert p2_4s.t_sense_100mv_ps < p1_4s.t_sense_100mv_ps
+
+
+def test_spice_leakage_droop_and_post_mux_keeper(tmp_path: Path) -> None:
+    """FF 125C unprogrammed-0 droops over 20ns without keeper; post-mux keeper holds SAL."""
+    osdi = _require_spice()
+    g = HERO_GEOMETRIES[1]  # 4096x148_m4_b1 (mux=4, W_half=512)
+    corner = SIGNOFF_CORNERS["FF_0.77V_125C"]
+    sp2 = build_hero_spec(g.words, g.bits, g.mux, g.banks, fins=2)
+
+    no_keeper = run_leakage_droop_point(
+        sp2,
+        corner,
+        geometry_name=g.name,
+        dvth_leak_mv=120.0,
+        mismatch_mode="statistical",
+        post_mux_keeper=False,
+        osdi=osdi,
+        work_dir=tmp_path / "nok",
+    )
+    with_keeper = run_leakage_droop_point(
+        sp2,
+        corner,
+        geometry_name=g.name,
+        dvth_leak_mv=120.0,
+        mismatch_mode="statistical",
+        post_mux_keeper=True,
+        osdi=osdi,
+        work_dir=tmp_path / "k1",
+    )
+
+    assert no_keeper.sal_droop_20ns_mv is not None
+    assert with_keeper.sal_droop_20ns_mv is not None
+    # Without keeper, 20 ns hold at FF 125C droops heavily and fails
+    assert not no_keeper.pass_20ns
+    assert no_keeper.sal_droop_20ns_mv > 300.0
+    # Post-mux keeper holds SAL firmly across 1 ns, 5 ns, and 20 ns
+    assert with_keeper.pass_1ns and with_keeper.pass_5ns and with_keeper.pass_20ns
+    assert with_keeper.sal_droop_20ns_mv < 100.0
+    assert with_keeper.d_20ns_v is not None and with_keeper.d_20ns_v < 0.05
+
+
+def test_spice_ir_drop_strap_every_and_m5_mesh(tmp_path: Path) -> None:
+    """Coarser strap_every worsens VSS bounce; over-array M5 mesh mitigates IR drop."""
+    osdi = _require_spice()
+    g = HERO_GEOMETRIES[0]  # 1024x148_m2_b1 (fast BSIM-CMG smoke)
+    corner = SIGNOFF_CORNERS["TT_0.70V_25C"]
+
+    sp32 = build_hero_spec(g.words, g.bits, g.mux, g.banks, fins=2, strap_every=32)
+    sp64 = build_hero_spec(g.words, g.bits, g.mux, g.banks, fins=2, strap_every=64)
+
+    r32_ring = run_ir_drop_analysis(
+        sp32,
+        corner,
+        geometry_name=g.name,
+        pdn_tier="m3_ring",
+        osdi=osdi,
+        work_dir=tmp_path / "s32_ring",
+    )
+    r64_ring = run_ir_drop_analysis(
+        sp64,
+        corner,
+        geometry_name=g.name,
+        pdn_tier="m3_ring",
+        osdi=osdi,
+        work_dir=tmp_path / "s64_ring",
+    )
+    r32_m5 = run_ir_drop_analysis(
+        sp32,
+        corner,
+        geometry_name=g.name,
+        pdn_tier="m5_mesh",
+        osdi=osdi,
+        work_dir=tmp_path / "s32_m5",
+    )
+
+    r32_m5_sel = run_ir_drop_analysis(
+        sp32,
+        corner,
+        geometry_name=g.name,
+        pdn_tier="m5_mesh",
+        unselected_density=0.0,
+        osdi=osdi,
+        work_dir=tmp_path / "s32_m5_sel",
+    )
+
+    assert r32_ring.simultaneous_physical_bits == 296
+    assert r32_m5_sel.simultaneous_physical_bits == 148
+    assert r32_ring.peak_vss_bounce_mv > 0.0
+    assert r64_ring.peak_vss_bounce_mv > r32_ring.peak_vss_bounce_mv
+    assert r32_m5.peak_vss_bounce_mv < 0.7 * r32_ring.peak_vss_bounce_mv
+    assert r32_m5.peak_vdd_droop_mv < 0.7 * r32_ring.peak_vdd_droop_mv
+    # Full physical-WL discharge (M=2, 296 BLs) causes strictly higher VSS bounce than 148 selected-only
+    assert r32_m5.peak_vss_bounce_mv > r32_m5_sel.peak_vss_bounce_mv
+    assert r32_ring.delay_degradation_ps is not None and r32_ring.delay_degradation_ps > 0.0
+    assert r32_m5.delay_degradation_ps is not None
+    assert r32_m5.delay_degradation_ps < r32_ring.delay_degradation_ps

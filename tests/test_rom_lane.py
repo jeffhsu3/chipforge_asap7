@@ -420,6 +420,7 @@ def test_a_pin_shut_out_of_the_first_routing_pass_goes_first(monkeypatch):
         (32, 16, 2, 4, "register", True),
         (32, 16, 1, 2, "register", True),
         (32, 16, 1, 4, "register", True),
+        (32, 16, 1, 8, True, True),
     ],
     ids=[
         "f2_m2_leaves",
@@ -428,6 +429,7 @@ def test_a_pin_shut_out_of_the_first_routing_pass_goes_first(monkeypatch):
         "f2_m4_reg_rep",
         "f1_m2_reg_rep",
         "f1_m4_reg_rep",
+        "f1_m8_sampled_rep",
     ],
 )
 def test_mux_lane_drc_and_lvs(

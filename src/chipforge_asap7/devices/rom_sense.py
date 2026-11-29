@@ -144,15 +144,17 @@ LANDING_CLEAR = 51
 #: and DP its l4.
 SAMPLE_LEVELS = ("D", "PRECHN", "Q", "CK", "DP", "CKB", "Y", "X")
 #: Supported bitline column-mux ratios.
-VALID_MUX = (1, 2, 4)
+VALID_MUX = (1, 2, 4, 8)
 #: The defaults of each kind of row: ``(n_fins, p_fins, band_height)``.
 ROW_DEFAULTS = {False: (2, 2, (162, 189)), True: (4, 4, (243, 270))}
 #: Defaults when ``mux > 1``, keyed by ``(sample, mux)``.
 MUX_ROW_DEFAULTS: dict[tuple[bool, int], tuple[int, int, tuple[int, int]]] = {
     (False, 2): (3, 3, (189, 243)),
     (False, 4): (4, 4, (243, 270)),
+    (False, 8): (8, 8, (297, 324)),
     (True, 2): (6, 6, (243, 324)),
     (True, 4): (8, 8, (297, 324)),
+    (True, 8): (12, 12, (378, 378)),
 }
 #: How far a full-height M3 column stops short of the row edge.  Mirrored
 #: rows stack column on column, so two ends face each other at twice this,
@@ -898,29 +900,27 @@ def _draw_mux_block(
     m = [spec.mux_x(k, side, i) for i in range(spec.mux_block_columns)]
     pre_reach = _reach(lv["PRECHN"], seam)
 
-    if spec.mux == 2:
-        island(cell, p, m[0:2])
-        supply_contact(cell, p, m[0])
-        island(cell, p, m[3:5])
-        supply_contact(cell, p, m[4])
-        for gx in (m[0] + GATE_PITCH // 2, m[3] + GATE_PITCH // 2):
-            gate_contact(cell, seam, [gx], gx, pre_reach)
-            prechn_gates.append(gx)
-    else:  # spec.mux == 4
-        island(cell, p, m[0:2])
-        supply_contact(cell, p, m[0])
-        island(cell, p, m[3:6])
-        supply_contact(cell, p, m[4])
-        island(cell, p, m[7:9])
-        supply_contact(cell, p, m[8])
-        g0 = m[0] + GATE_PITCH // 2
-        g3 = m[3] + GATE_PITCH // 2
-        g4 = m[4] + GATE_PITCH // 2
-        g7 = m[7] + GATE_PITCH // 2
-        gate_contact(cell, seam, [g0], g0, pre_reach)
-        gate_contact(cell, seam, [g3, g4], g3, pre_reach)
-        gate_contact(cell, seam, [g7], g7, pre_reach)
-        prechn_gates.extend([g0, g3, g7])
+    # Leftmost p island: m[0:2], VDD at m[0], PRECHN gate g0.
+    island(cell, p, m[0:2])
+    supply_contact(cell, p, m[0])
+    g0 = m[0] + GATE_PITCH // 2
+    gate_contact(cell, seam, [g0], g0, pre_reach)
+    prechn_gates.append(g0)
+    # Interior shared-VDD p islands at c = 4, 8, ..., 2*mux - 4 (empty for mux=2).
+    for c in range(4, 2 * spec.mux, 4):
+        island(cell, p, m[c - 1 : c + 2])
+        supply_contact(cell, p, m[c])
+        gl = m[c - 1] + GATE_PITCH // 2
+        gr = m[c] + GATE_PITCH // 2
+        gate_contact(cell, seam, [gl, gr], gl, pre_reach)
+        prechn_gates.append(gl)
+    # Rightmost p island: m[2*mux-1 : 2*mux+1], VDD at m[2*mux], PRECHN gate.
+    last = 2 * spec.mux
+    island(cell, p, m[last - 1 : last + 1])
+    supply_contact(cell, p, m[last])
+    glast = m[last - 1] + GATE_PITCH // 2
+    gate_contact(cell, seam, [glast], glast, pre_reach)
+    prechn_gates.append(glast)
 
     sa_cols: list[int] = []
     for pair in range(0, spec.mux, 2):

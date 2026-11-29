@@ -536,3 +536,36 @@ def test_4096x148_flow_through_captures_far_bit_at_published_period(tmp_path, co
             )
             is not None
         )
+
+
+def test_dual_bank_mux8_read_path_and_parallel_wl_ladders():
+    spec = RomDecoderSpec(
+        RomArraySpec(128, 16, RomBitcellSpec(fins=1), strap_every=64),
+        mux=8,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+    )
+    sites = [(0, 0), (127, 8)]
+    path = read_path(spec, sites, (0, 127), (0, 8))
+    dev_names = {d.name for d in path.devices}
+    assert any(n.startswith("MAL_W0_B0") for n in dev_names)
+    assert any(n.startswith("MATR_W7_B7") for n in dev_names)
+    assert any(n.startswith("MS_") for n in dev_names)
+    assert any(n.startswith("MST_") for n in dev_names)
+    rc, devices, _ = _ladders(spec, path)
+    assert any(name.startswith("RWT") for name, _, _, _ in rc)
+    assert any(
+        d.name.startswith("MAT") and "@T" in d.gate for d in devices
+    )
+    # Branch WL resistance is ~half (and RC ~quarter) of banks=1.
+    single = RomDecoderSpec(
+        RomArraySpec(128, 16, RomBitcellSpec(fins=1), strap_every=64),
+        mux=8,
+        banks=1,
+        flow_through=True,
+        edge_pins=True,
+    )
+    w_dual = wire_estimates(spec)[r"WL<\d+>"]
+    w_single = wire_estimates(single)[r"WL<\d+>"]
+    assert w_dual[0] < w_single[0] * 0.65

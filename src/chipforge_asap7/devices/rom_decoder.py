@@ -116,7 +116,10 @@ from .rom_sense import VALID_MUX
 from .row import RowStack
 from .row_support import RowSupportSpec, build_row_support
 
-__all__ = ["RomDecoderSpec", "build_rom", "build_rom_decoder"]
+__all__ = ["VALID_BANKS", "RomDecoderSpec", "build_rom", "build_rom_decoder"]
+
+#: Supported array bank counts (1 = single bottom array; 2 = top + bottom split).
+VALID_BANKS = (1, 2)
 
 HALF = CONTACT_SIZE // 2
 PAD = HALF + M2_V1_ENCLOSURE  # 17: M2 past a V1 or V2, along the pad
@@ -473,10 +476,14 @@ class RomDecoderSpec:
             edge, labelled there, as a placed block needs
             (`chipforge_asap7.devices.rom_pins`).  The bus pins become
             ``A[i]`` and ``Q[b]``, the B-ROM's names.  Turns on control.
-        mux: bitline column mux ratio (``1``, ``2``, or ``4``).  Folds
+        mux: bitline column mux ratio (``1``, ``2``, ``4``, or ``8``).  Folds
             ``words`` into ``words // mux`` physical wordlines and ``bits * mux``
             physical bitlines with in-lane column selection; ``mux > 1`` turns
             on control.
+        banks: number of vertical array banks sharing the central wordline
+            decoder (``1`` = bottom array only; ``2`` = bottom + x-reflected top
+            array splitting ``bits`` into ``bot_bits`` and ``top_bits``, cutting
+            wordline M3 RC by 4x).
     """
 
     array: RomArraySpec = field(default_factory=RomArraySpec)
@@ -507,18 +514,30 @@ class RomDecoderSpec:
     done_delay: int = 15
     edge_pins: bool = False
     mux: int = 1
+    banks: int = 1
 
     def __post_init__(self) -> None:
         if isinstance(self.mux, bool) or not isinstance(self.mux, int):
             raise TypeError(f"mux must be an integer, got {self.mux!r}")
         if self.mux not in VALID_MUX:
             raise ValueError(f"mux must be one of {VALID_MUX}, got {self.mux}")
+        if isinstance(self.banks, bool) or not isinstance(self.banks, int):
+            raise TypeError(f"banks must be an integer, got {self.banks!r}")
+        if self.banks not in VALID_BANKS:
+            raise ValueError(f"banks must be one of {VALID_BANKS}, got {self.banks}")
         if self.mux > 1:
             object.__setattr__(self, "control", True)
         for part, needs in _NEEDS:
             if getattr(self, part):
                 for need in needs:
                     object.__setattr__(self, need, True)
+        if self.banks == 2:
+            if not self.lane:
+                raise ValueError("dual-bank top+bottom layout requires lane=True")
+            if self.array.bits < 2:
+                raise ValueError(
+                    f"banks=2 requires at least 2 logical bits, got {self.array.bits}"
+                )
         if self.mux > 1 and self.keeper:
             raise ValueError("keeper is not supported with bitline mux > 1")
         k = self.interleave
@@ -644,15 +663,42 @@ class RomDecoderSpec:
         return self.wl_words.bit_length() - 1
 
     @cached_property
+    def bot_bits(self) -> int:
+        """Logical data bits in the bottom bank (all bits when ``banks == 1``)."""
+        return self.array.bits // 2 if self.banks == 2 else self.array.bits
+
+    @cached_property
+    def top_bits(self) -> int:
+        """Logical data bits in the top bank (0 when ``banks == 1``)."""
+        return self.array.bits - self.bot_bits
+
+    @cached_property
+    def bot_phys_data_bits(self) -> int:
+        """Physical data bitlines in each bottom half (``bot_bits * mux``)."""
+        return self.bot_bits * self.mux
+
+    @cached_property
+    def top_phys_data_bits(self) -> int:
+        """Physical data bitlines in each top half (``top_bits * mux``)."""
+        return self.top_bits * self.mux
+
+    @cached_property
     def phys_data_bits(self) -> int:
-        """Physical data bitlines in each half (``array.bits * mux``)."""
+        """Total physical data bitlines across all banks (``array.bits * mux``)."""
         return self.array.bits * self.mux
 
-    def map_site(self, word: int, bit: int) -> tuple[int, int]:
-        """Map logical ``(word, bit)`` to physical ``(wl, phys_bit)``."""
+    def map_bank_site(self, word: int, bit: int) -> tuple[int, int, int]:
+        """Map logical ``(word, bit)`` to ``(bank, wl, phys_bit)``."""
         wl = word & (self.wl_words - 1)
         way = word >> self.wl_address_bits
-        return wl, bit * self.mux + way
+        if self.banks == 2 and bit >= self.bot_bits:
+            return 1, wl, (bit - self.bot_bits) * self.mux + way
+        return 0, wl, bit * self.mux + way
+
+    def map_site(self, word: int, bit: int) -> tuple[int, int]:
+        """Map logical ``(word, bit)`` to physical ``(wl, phys_bit)`` within its bank."""
+        _, wl, phys_bit = self.map_bank_site(word, bit)
+        return wl, phys_bit
 
     @cached_property
     def row_bits(self) -> int:
@@ -676,7 +722,12 @@ class RomDecoderSpec:
             try:
                 cand = replace(self, split=a, predecoder_placement=None)
                 lo, hi = cand.rows_span
-                key = ((hi - lo) * (cand.y0 + cand.height), cand.pair_height, a)
+                tot_h = (
+                    cand.top_array_y + cand.top_cells.height
+                    if cand.banks == 2
+                    else cand.y0 + cand.height
+                )
+                key = ((hi - lo) * tot_h, cand.pair_height, a)
             except ValueError:
                 continue
             if best is None or key < best[0]:
@@ -1146,6 +1197,13 @@ class RomDecoderSpec:
                     return False, None
 
         # 3. Route M3 -> V3 -> M4 pad -> V4 -> M5 -> V5 -> M6 via drops.
+        # Reserve vertical M5 bridge tracks crossing the central decoder in
+        # dual-bank mode so M6 via drops stay clear of them.
+        if self.bridge_nets:
+            y_res_lo = self.y0 - 200
+            y_res_hi = self.y0 + self.pairs * height + 200
+            for x_br in self.bridge_m5_xs.values():
+                m5_taken[x_br].append((y_res_lo, y_res_hi))
         # Keep M5/M6 inside slots_span so outer supply straps remain clear.
         x_min, x_max = self.slots_span
         for (pair, line), layer in layers.items():
@@ -1528,16 +1586,16 @@ class RomDecoderSpec:
 
     @cached_property
     def cells(self) -> RomArraySpec:
-        """The physical array as drawn: ``(wl_words, phys_data_bits [+ 1])``.
+        """The bottom physical array as drawn: ``(wl_words, bot_phys_data_bits [+ 1])``.
 
         Its strap rows are as close as `array` says or closer: the lane's rows
         are taller than a few bits, and a narrow array whose lane has too few
         tracks gets the height for another row from more straps.
         """
-        phys_bits = self.phys_data_bits + (1 if self.control else 0)
+        phys_bits = self.bot_phys_data_bits + (1 if self.control else 0)
         cells = (
             replace(self.array, words=self.wl_words, bits=phys_bits)
-            if self.control or self.mux > 1
+            if self.control or self.mux > 1 or self.banks == 2
             else self.array
         )
         if not self.lane or not self.sense:
@@ -1554,12 +1612,39 @@ class RomDecoderSpec:
                 return candidate
         return cells
 
+    @cached_property
+    def top_cells(self) -> RomArraySpec:
+        """The top physical array for ``banks == 2``: ``(wl_words, top_phys_data_bits)``."""
+        if self.banks != 2:
+            raise ValueError("only a dual-bank ROM (banks=2) has a top array")
+        cells = replace(
+            self.array, words=self.wl_words, bits=self.top_phys_data_bits
+        )
+        if not self.sense:
+            return cells
+        every = cells.strap_every
+        while every >= 1:
+            try:
+                candidate = replace(cells, strap_every=every)
+                half = replace(candidate, words=candidate.words // 2)
+                self._top_lane_of(half, None, y_origin=2 * FIN_PITCH, array_y=0).plan  # noqa: B018
+            except ValueError:
+                every //= 2
+            else:
+                return candidate
+        return cells
+
+    @cached_property
+    def top_half(self) -> RomArraySpec:
+        """The top bank's half array on each side of the lane (``banks == 2``)."""
+        return replace(self.top_cells, words=self.top_cells.words // 2)
+
     @property
     def replica_bit(self) -> int:
-        """The replica's physical bit row, over the data bitlines."""
+        """The replica's physical bit row in the bottom bank, over its data bitlines."""
         if not self.control:
             raise ValueError("this ROM has no replica bit (control=False)")
-        return self.phys_data_bits
+        return self.bot_phys_data_bits
 
     @cached_property
     def half_xs(self) -> tuple[int, ...]:
@@ -1595,6 +1680,13 @@ class RomDecoderSpec:
         right = -(-(end - self.side_span(0)[0]) // tile) * tile
         if self.sense:
             right = max(right, self._lane().min_right_x)
+            if self.banks == 2:
+                # Extra lift-column margin absorbs any 1-column lift variance
+                # across absolute M4/M6 track phases at `top_lane_y`.
+                top_min = self._top_min_lane
+                margin = 6 * GATE_PITCH if top_min.m6_lifts else 2 * GATE_PITCH
+                top_need = top_min.min_right_x + margin
+                right = max(right, -(-top_need // tile) * tile)
         if self.latch:
             # The right half's wordlines climb through the gap the latches sit in.
             end = self.latch_ends[1] + GATE_PITCH
@@ -1743,14 +1835,56 @@ class RomDecoderSpec:
         return (*lines, "EVAL") if self.control else lines
 
     @property
+    def bridge_nets(self) -> tuple[str, ...]:
+        """Sense-lane control signals bridged vertically on M5 across the
+        central decoder from the bottom gap to the top lane (``banks == 2``)."""
+        if self.banks != 2 or not self.sense:
+            return ()
+        nets: list[str] = ["PRECHN"]
+        if self.sample:
+            nets.append("SAMPLE")
+        if self.mux > 1:
+            nets.extend(f"YSEL<{w}>" for w in range(self.mux))
+        return tuple(nets)
+
+    @cached_property
+    def bridge_m5_xs(self) -> dict[str, int]:
+        """Reserved M5 column X (96 nm apart) for each net in `bridge_nets`."""
+        nets = self.bridge_nets
+        if not nets:
+            return {}
+        lane = self._lane()
+        x_base = lane.ysel_x(0) if self.mux > 1 else lane.prechn_x
+        x_m5 = (
+            M5_TRACK_OFFSET
+            + round((x_base - M5_TRACK_OFFSET) / M5_PITCH) * M5_PITCH
+        )
+        avoid = (
+            {lane.ready_x - M5_PITCH, lane.ready_x, lane.ready_x + M5_PITCH}
+            if self.control
+            else set()
+        )
+        out: dict[str, int] = {}
+        cur = x_m5
+        for net in nets:
+            while cur in avoid:
+                cur += 2 * M5_PITCH
+            out[net] = cur
+            cur += 2 * M5_PITCH
+        return out
+
+    @property
     def channel_nets(self) -> tuple[str, ...]:
         """Every net on the channel: the controller/mux nets, and the decoder lines."""
         under: tuple[str, ...] = ("SAMPLE", "READY") if self.control else ()
+        if self.banks == 2 and self.sense:
+            extra = tuple(n for n in self.bridge_nets if n not in under)
+            under = (*under, *extra)
         if self.mux > 1:
             under = (
                 *under,
                 *(("SAMPLE_ACKB",) if self.sample_feedback else ()),
-                *(f"YSEL<{w}>" for w in range(self.mux)),
+                *(f"YSEL<{w}>" for w in range(self.mux) if f"YSEL<{w}>" not in under),
                 *(f"AMUX<{i}>" for i in range(self.mux_bits)),
             )
         return (*under, *self.channel_lines)
@@ -1767,13 +1901,19 @@ class RomDecoderSpec:
 
     def _channel_span(self, net: str) -> tuple[int, int]:
         """Snapped M4 X span of gap channel net `net`."""
-        if net in ("SAMPLE", "READY"):
+        if net in ("SAMPLE", "READY") and self.control:
             lane = self._lane()
             xc = self.control_pin_x(net)
             x_far = lane.sample_x if net == "SAMPLE" else lane.ready_x
             cap = SEGMENT_END if net == "SAMPLE" else V4_CAP
             x0 = min(xc - SEGMENT_END, x_far - cap)
             x1 = max(xc + SEGMENT_END, x_far + cap)
+        elif net == "PRECHN" or (net == "SAMPLE" and not self.control):
+            lane = self._lane()
+            x_m3 = lane.prechn_x if net == "PRECHN" else lane.sample_x
+            x_m5 = self.bridge_m5_xs[net]
+            x0 = min(x_m3 - SEGMENT_END, x_m5 - V4_M4_CAP)
+            x1 = max(x_m3 + SEGMENT_END, x_m5 + V4_M4_CAP)
         elif net.startswith("YSEL<") or net == "SAMPLE_ACKB":
             lane = self._lane()
             xc = self.control_pin_x(net)
@@ -1790,6 +1930,10 @@ class RomDecoderSpec:
             xq, xj = self.channel_source_x(net), self.joins[net]
             x0 = min(xq, xj) - SEGMENT_END
             x1 = max(xq, xj) + SEGMENT_END
+        if net in self.bridge_m5_xs:
+            x_br = self.bridge_m5_xs[net]
+            x0 = min(x0, x_br - V4_M4_CAP)
+            x1 = max(x1, x_br + V4_M4_CAP)
         x0 -= x0 % SEGMENT_GRID
         x1 += -x1 % SEGMENT_GRID
         return x0, x1
@@ -1845,7 +1989,7 @@ class RomDecoderSpec:
                 t += 1
 
         under_xs: dict[str, tuple[int, ...]] = {}
-        min_line_t = 0
+        max_under_t = -1
         if self.control:
             lane = self._lane()
             t_sample = assign("SAMPLE", 0)
@@ -1871,7 +2015,15 @@ class RomDecoderSpec:
                         self.control_pin_x(net),
                     )
                     max_under_t = max(max_under_t, t_am)
-            min_line_t = max_under_t + 1
+        if self.banks == 2 and self.sense:
+            lane = self._lane()
+            for net in self.bridge_nets:
+                if net not in result:
+                    t_br = assign(net, 0)
+                    x_m3 = lane.prechn_x if net == "PRECHN" else lane.sample_x
+                    under_xs[net] = (x_m3,)
+                    max_under_t = max(max_under_t, t_br)
+        min_line_t = max_under_t + 1
 
         row_h = self.control_row.height if self.control else self.latch_row.height
         strap_top = self.latch_y + row_h + CAP
@@ -1921,8 +2073,15 @@ class RomDecoderSpec:
         rs, lane = self.latch_row, self.sense_lane
         ctrl_top = self.latch_y + self.control_row.height - M3_EDGE_LATCH
         names = self.port_names
+        q_pts = {
+            names[f"Q<{b}>"]: lane.q_pin(b) for b in range(self.bot_bits)
+        }
+        if self.banks == 2:
+            top_lane = self.top_sense_lane
+            for b in range(self.top_bits):
+                q_pts[names[f"Q<{self.bot_bits + b}>"]] = top_lane.q_pin(b)
         return {
-            **{names[f"Q<{b}>"]: lane.q_pin(b) for b in range(self.array.bits)},
+            **q_pts,
             **{
                 names[f"A<{i}>"]: (
                     self.latch_x + rs.d_x(i),
@@ -1960,7 +2119,93 @@ class RomDecoderSpec:
     @cached_property
     def effective_gap(self) -> int:
         """Drawn gap after fitting this geometry's latch row and channel tracks."""
-        return max(self.gap, self._latch_gap) if self.latch else self.gap
+        if self.latch:
+            return max(self.gap, self._latch_gap)
+        if self.banks == 2 and self.sense:
+            # Bare dual-bank sense lane needs space in the bottom gap for the
+            # VDD stripe plus M4 bridge launches to the top lane.
+            top = self.cells.height
+            y_vdd = top + (M4_TRACK_OFFSET - top) % M4_PITCH
+            y_hi = y_vdd + len(self.bridge_nets) * M4_PITCH
+            need = y_hi + LATCH_CHANNEL_TOP - top
+            return max(self.gap, -(-need // FIN_PITCH) * FIN_PITCH)
+        return self.gap
+
+    @cached_property
+    def top_vdd_stripe_y(self) -> int:
+        """Y of the top gap's M4 VDD stripe (``banks == 2``)."""
+        if self.banks != 2:
+            raise ValueError("only a dual-bank ROM (banks=2) has a top VDD stripe")
+        y_lo = self.y0 + self.height + LATCH_STRAP_CLEAR + V3_CAP
+        return y_lo + (M4_TRACK_OFFSET - y_lo) % M4_PITCH
+
+    @cached_property
+    def top_array_y(self) -> int:
+        """Bottom Y of the x-reflected top array (where its tap row and Top VSS M2 bar sit)."""
+        if self.banks != 2:
+            raise ValueError("only a dual-bank ROM (banks=2) has a top array")
+        if not self.sense:
+            need = self.y0 + self.height + MIN_GAP
+            return -(-need // FIN_PITCH) * FIN_PITCH
+        # Reserve top_vdd_stripe_y plus (len(bridge_nets) + 2) M4 tracks for
+        # top-gap bridge landings, keeping >= 1 M4_PITCH clear of top_sense_lane.
+        y_max = self.top_vdd_stripe_y + (len(self.bridge_nets) + 2) * M4_PITCH
+        need = y_max + M4_PITCH
+        return -(-need // FIN_PITCH) * FIN_PITCH
+
+    def _top_bridge_col_x(self, net: str) -> int:
+        top_lane = self.top_sense_lane
+        if net == "PRECHN":
+            return top_lane.prechn_x
+        if net == "SAMPLE":
+            return top_lane.sample_x
+        return top_lane.ysel_x(int(net[5:-1]))
+
+    def _top_bridge_span(self, net: str) -> tuple[int, int]:
+        x_m5 = self.bridge_m5_xs[net]
+        x_m3 = self._top_bridge_col_x(net)
+        x0 = min(x_m5 - V4_M4_CAP, x_m3 - SEGMENT_END)
+        x1 = max(x_m5 + V4_M4_CAP, x_m3 + SEGMENT_END)
+        x0 -= x0 % SEGMENT_GRID
+        x1 += -x1 % SEGMENT_GRID
+        return x0, x1
+
+    @cached_property
+    def top_bridge_tracks(self) -> dict[str, int]:
+        """Top-gap M4 track Y for each net in `bridge_nets`, packed DRC-cleanly."""
+        if not self.bridge_nets:
+            return {}
+        taken: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        # Keep clear of the top VDD stripe at top_vdd_stripe_y.
+        vdd_xs = [*self.strap_xs["VDD"], self.top_sense_lane.strap_xs["VDD"]]
+        vx0 = (min(vdd_xs) - SEGMENT_END) // SEGMENT_GRID * SEGMENT_GRID
+        vx1 = -(-(max(vdd_xs) + SEGMENT_END) // SEGMENT_GRID) * SEGMENT_GRID
+        taken[self.top_vdd_stripe_y].append((vx0, vx1))
+        first = self.top_vdd_stripe_y + M4_PITCH
+        result: dict[str, int] = {}
+        for net in self.bridge_nets:
+            x0, x1 = self._top_bridge_span(net)
+            t = 0
+            while True:
+                y = first + t * M4_PITCH
+                if _fits_track(taken, y, M4_PITCH, x0, x1):
+                    taken[y].append((x0, x1))
+                    result[net] = y
+                    break
+                t += 1
+        assert max(result.values()) <= self.top_array_y - M4_PITCH
+        return result
+
+    @cached_property
+    def bot_bridge_tracks(self) -> dict[str, int]:
+        """Bottom-gap M4 track Y for each net in `bridge_nets`."""
+        if not self.bridge_nets:
+            return {}
+        if self.latch:
+            tracks = self.channel_track_y
+            return {net: tracks[net] for net in self.bridge_nets}
+        first = self.vdd_stripe_y + M4_PITCH
+        return {net: first + i * M4_PITCH for i, net in enumerate(self.bridge_nets)}
 
     @property
     def _latch_gap(self) -> int:
@@ -2003,7 +2248,7 @@ class RomDecoderSpec:
             p_fins=rs.p_fins,
             band_height=rs.band_height,
             vt=rs.vt,
-            rows=2 if self.mux == 4 else 1,
+            rows=2 if self.mux >= 4 else 1,
             mux=self.mux,
         )
 
@@ -2084,18 +2329,41 @@ class RomDecoderSpec:
 
     @cached_property
     def sense_lane(self) -> RomLaneSpec:
-        """The read leaves and bitline routes in the lane beside the array."""
+        """The read leaves and bitline routes in the lane beside the bottom array."""
         if not self.sense:
             raise ValueError("this ROM has no sense lane (sense=False)")
         return self._lane(right_x=self.right_x)
 
     @cached_property
+    def top_sense_lane(self) -> RomLaneSpec:
+        """The top bank's sense lane (``banks == 2``, ``sense=True``).
+
+        Starts ``2 * FIN_PITCH`` (54 nm) above `top_array_y` so row 0's M2
+        landings stay clear of the top array's VSS M2 bar (`M2.S.2`).
+        """
+        if self.banks != 2 or not self.sense:
+            raise ValueError("top_sense_lane requires banks=2 and sense=True")
+        return self._top_lane_of(
+            self.top_half,
+            right_x=self.right_x,
+            y_origin=self.top_array_y + 2 * FIN_PITCH,
+            array_y=self.top_array_y,
+        )
+
+    @cached_property
     def _min_lane(self) -> RomLaneSpec:
-        """Cached narrowest sense lane (``right_x=None``)."""
+        """Cached narrowest bottom sense lane (``right_x=None``)."""
         return self._lane_of(self.half, None)
 
+    @cached_property
+    def _top_min_lane(self) -> RomLaneSpec:
+        """Cached narrowest top sense lane at ``array_y=0`` (for width sizing)."""
+        return self._top_lane_of(
+            self.top_half, None, y_origin=2 * FIN_PITCH, array_y=0
+        )
+
     def _lane(self, right_x: int | None = None) -> RomLaneSpec:
-        """The sense lane, at `right_x` or at its narrowest."""
+        """The bottom sense lane, at `right_x` or at its narrowest."""
         if right_x is None:
             return self._min_lane
         return self._lane_of(self.half, right_x)
@@ -2110,6 +2378,30 @@ class RomDecoderSpec:
             replica=self.control,
             q_labels=not self.edge_pins,
             mux=self.mux,
+        )
+
+    def _top_lane_of(
+        self,
+        half: RomArraySpec,
+        right_x: int | None = None,
+        *,
+        y_origin: int = 2 * FIN_PITCH,
+        array_y: int = 0,
+    ) -> RomLaneSpec:
+        return RomLaneSpec(
+            half,
+            right_x=right_x,
+            sample=self.sample,
+            register=self.register,
+            keeper=self.keeper,
+            replica=False,
+            q_labels=not self.edge_pins,
+            mux=self.mux,
+            y_origin=y_origin,
+            array_y=array_y,
+            flip_bitlines=True,
+            bit_offset=self.bot_bits,
+            bitline_names=("BLLT", "BLRT"),
         )
 
     def wordline_x(self, word: int) -> int:
@@ -2292,6 +2584,7 @@ class RomDecoderSpec:
         return (
             f"rom_decoder_{self.array.cell_name.removeprefix('rom_array_')}"
             f"{'' if self.mux == 1 else f'_m{self.mux}'}"
+            f"{'' if self.banks == 1 else f'_b{self.banks}'}"
             f"_k{self.interleave}_a{self.pa_bits}{'' if self.predecode else '_np'}"
             f"{'' if self.lane else '_edge'}{'_e' if self.enable else ''}"
             f"{'_l' if self.latch else ''}"
@@ -2669,10 +2962,12 @@ def build_rom_decoder(
             put(left[1], spec.lane_tap_x)
 
         for w, x in zip(words, xs):
-            # The wordline: from its V2 down to the array's top edge.
+            # The wordline: from its V2 down to the bottom array's top edge
+            # (and, with banks=2, up to the x-reflected top array's bottom edge).
             y_v2 = spec.pin_y(row, "Y")
             x_wl = spec.wordline_x(w)
-            box(cell, "M3", x_wl - HALF, spec.cells.height, x_wl + HALF, y_v2 + CAP)
+            y_wl_top = spec.top_array_y if spec.banks == 2 else y_v2 + CAP
+            box(cell, "M3", x_wl - HALF, spec.cells.height, x_wl + HALF, y_wl_top)
             # A and B: M3 stubs up or down to a V3 on their M4 rail or drop pad.
             stubs = spec.stubs(w % 2)
             for pin, line in zip(("A", "B"), spec.lines(w)):
@@ -2770,13 +3065,14 @@ def _supply_grid(spec: RomDecoderSpec, cell: Any) -> None:
     for net, xs in spec.strap_xs.items():
         ys = [y for y, n in rails if n == net]
         y_lo = top if net == "VSS" else min(ys)
+        y_hi = spec.top_array_y if (spec.banks == 2 and net == "VSS") else max(ys)
         for x in xs:
-            box(cell, "M3", x - HALF, y_lo - CAP, x + HALF, max(ys) + CAP)
+            box(cell, "M3", x - HALF, y_lo - CAP, x + HALF, y_hi + CAP)
             for y in ys:
                 _square(cell, "V1", x, y)
                 box(cell, "M2", x - PAD, y - HALF, x + PAD, y + HALF)
                 _square(cell, "V2", x, y)
-            _label(cell, net, "M3", (x, (y_lo + max(ys)) / 2))
+            _label(cell, net, "M3", (x, (y_lo + y_hi) / 2))
 
 
 def _tie_array_vss(spec: RomDecoderSpec, cell: Any) -> None:
@@ -2798,6 +3094,21 @@ def _tie_array_vss(spec: RomDecoderSpec, cell: Any) -> None:
             _square(cell, "V1", x_s, top)
 
 
+def _tie_top_array_vss(spec: RomDecoderSpec, cell: Any) -> None:
+    """An M2 bar along the x-reflected top array's bottom edge (`top_array_y`)."""
+    y_bar = spec.top_array_y
+    vss = spec.strap_xs["VSS"]
+    box(cell, "M2", min(vss) - PAD, y_bar - HALF, max(vss) + PAD, y_bar + HALF)
+    for x in vss:
+        _square(cell, "V2", x, y_bar)
+    bitcell = spec.top_half.bitcell
+    for x_half in spec.half_xs:
+        for t in range(spec.top_half.tiles):
+            x_s = x_half + t * bitcell.width + bitcell.sd_xs["S"]
+            box(cell, "M1", x_s - HALF, y_bar - CAP, x_s + HALF, y_bar + HALF)
+            _square(cell, "V1", x_s, y_bar)
+
+
 def build_rom(
     spec: RomDecoderSpec,
     programmed: Any = (),
@@ -2805,7 +3116,8 @@ def build_rom(
     name: str | None = None,
     lib: Any = None,
 ) -> Any:
-    """The array with its decoder on top, sharing every wordline's M3 and VSS.
+    """The array with its decoder on top (or centered between top & bottom banks),
+    sharing every wordline's M3 and VSS.
 
     With the lane the array is two halves, each its own cell: the left one's
     bitlines ``BLL<b>`` leave its right edge and the right one's ``BLR<b>``
@@ -2819,9 +3131,13 @@ def build_rom(
                 f"programmed site {(word, bit)} is outside "
                 f"{spec.array.words} x {spec.array.bits}"
             )
-    phys_sites = [spec.map_site(w, b) for w, b in sites]
+    bot_sites: list[tuple[int, int]] = []
+    top_sites: list[tuple[int, int]] = []
+    for w, b in sites:
+        bank, wl, phys_bit = spec.map_bank_site(w, b)
+        (top_sites if bank else bot_sites).append((wl, phys_bit))
     if spec.control:
-        phys_sites += [(w, spec.replica_bit) for w in range(spec.wl_words)]
+        bot_sites += [(w, spec.replica_bit) for w in range(spec.wl_words)]
     decoder = build_rom_decoder(spec, lib=lib)
     cell = _new_cell(lib, name or spec.macro_name)
     if spec.lane:
@@ -2831,7 +3147,7 @@ def build_rom(
         ):
             array = build_rom_array(
                 half,
-                [(w - side * n, b) for w, b in phys_sites if (w >= n) == side],
+                [(w - side * n, b) for w, b in bot_sites if (w >= n) == side],
                 name=f"{cell.name}_{('left', 'right')[side]}",
                 lib=lib,
                 bitline=label,
@@ -2839,16 +3155,41 @@ def build_rom(
                 first_word=side * n,
             )
             cell.add(gdspy.CellReference(array, (x, 0)))
+        if spec.banks == 2:
+            top_half = spec.top_half
+            y_ref = spec.top_array_y + top_half.height
+            for side, (x, label, edge) in enumerate(
+                ((0, "BLLT", "right"), (spec.right_x, "BLRT", "left"))
+            ):
+                array = build_rom_array(
+                    top_half,
+                    [(w - side * n, b) for w, b in top_sites if (w >= n) == side],
+                    name=f"{cell.name}_top_{('left', 'right')[side]}",
+                    lib=lib,
+                    bitline=label,
+                    bitline_side=edge,  # type: ignore[arg-type]
+                    first_word=side * n,
+                )
+                cell.add(gdspy.CellReference(array, (x, y_ref), x_reflection=True))
     else:
-        cell.add(gdspy.CellReference(build_rom_array(spec.cells, phys_sites, lib=lib)))
+        cell.add(gdspy.CellReference(build_rom_array(spec.cells, bot_sites, lib=lib)))
     cell.add(gdspy.CellReference(decoder))
     _tie_array_vss(spec, cell)
+    if spec.banks == 2:
+        _tie_top_array_vss(spec, cell)
     if spec.sense:
         lane = build_rom_lane(spec.sense_lane, top=spec.cells.height, lib=lib)
         cell.add(gdspy.CellReference(lane))
         _tie_lane_vdd(spec, cell)
     if spec.latch:
         _draw_address_latches(spec, cell, lib)
+    if spec.banks == 2 and spec.sense:
+        top_lane = build_rom_lane(
+            spec.top_sense_lane, top=spec.top_array_y, lib=lib
+        )
+        cell.add(gdspy.CellReference(top_lane))
+        _tie_top_lane_vdd(spec, cell)
+        _draw_bank_bridge(spec, cell)
     if spec.edge_pins:
         from .rom_pins import draw_macro_pins
 
@@ -2946,6 +3287,22 @@ def _draw_address_latches(spec: RomDecoderSpec, cell: Any, lib: Any) -> None:
     )
     if spec.control:
         _draw_controller(spec, cell, lib, ctrl_top, q_top)
+    if spec.banks == 2 and spec.sense:
+        # Bring PRECHN (and SAMPLE when control=False) up from the latch/lane
+        # to their bottom-gap M4 channel tracks for the vertical M5 bridge.
+        for net, x_m3, y_bot_m3 in (
+            ("PRECHN", x_pre, y),
+            *(
+                (("SAMPLE", spec.sense_lane.sample_x, spec.sense_lane.height),)
+                if spec.sample and not spec.control
+                else ()
+            ),
+        ):
+            track = spec.channel_track_y[net]
+            box(cell, "M3", x_m3 - HALF, y_bot_m3, x_m3 + HALF, track + V3_CAP)
+            box(cell, "V3", x_m3 - HALF, track - _HALF_M4, x_m3 + HALF, track + _HALF_M4)
+            x0, x1 = spec._channel_span(net)
+            box(cell, "M4", x0, track - _HALF_M4, x1, track + _HALF_M4)
     for line in spec.channel_lines:
         track = spec.latch_tracks[line]
         xq, xj = spec.channel_source_x(line), spec.joins[line]
@@ -3000,11 +3357,7 @@ def _draw_controller(
         x_far = lane.sample_x if net == "SAMPLE" else lane.ready_x
         box(cell, "M3", xc - HALF, top, xc + HALF, track + V3_CAP)
         box(cell, "V3", xc - HALF, track - _HALF_M4, xc + HALF, track + _HALF_M4)
-        cap = SEGMENT_END if net == "SAMPLE" else V4_CAP
-        x0 = min(xc - SEGMENT_END, x_far - cap)
-        x1 = max(xc + SEGMENT_END, x_far + cap)
-        x0 -= x0 % SEGMENT_GRID
-        x1 += -x1 % SEGMENT_GRID
+        x0, x1 = spec._channel_span(net)
         box(cell, "M4", x0, track - _HALF_M4, x1, track + _HALF_M4)
         if net == "SAMPLE":
             box(cell, "V3", x_far - HALF, track - _HALF_M4, x_far + HALF,
@@ -3096,6 +3449,57 @@ def _tie_lane_vdd(spec: RomDecoderSpec, cell: Any) -> None:
     box(cell, "M3", x - HALF, spec.sense_lane.height, x + HALF, y + V3_CAP)
 
 
+def _tie_top_lane_vdd(spec: RomDecoderSpec, cell: Any) -> None:
+    """An M4 VDD stripe in the top gap joining the decoder's VDD straps to the top lane's."""
+    y = spec.top_vdd_stripe_y
+    top_lane = spec.top_sense_lane
+    xs = [*spec.strap_xs["VDD"], top_lane.strap_xs["VDD"]]
+    x0 = min(xs) - SEGMENT_END
+    x1 = max(xs) + SEGMENT_END
+    x0 -= x0 % SEGMENT_GRID
+    x1 += -x1 % SEGMENT_GRID
+    box(cell, "M4", x0, y - _HALF_M4, x1, y + _HALF_M4)
+    for x in xs:
+        box(cell, "V3", x - HALF, y - _HALF_M4, x + HALF, y + _HALF_M4)
+    last_vdd = max(y_rail for y_rail, net in spec.supply_rails if net == "VDD")
+    for x in spec.strap_xs["VDD"]:
+        box(cell, "M3", x - HALF, last_vdd, x + HALF, y + V3_CAP)
+    x_top = top_lane.strap_xs["VDD"]
+    box(cell, "M3", x_top - HALF, y - V3_CAP, x_top + HALF, top_lane.y_origin)
+
+
+def _draw_bank_bridge(spec: RomDecoderSpec, cell: Any) -> None:
+    """Bridge ``PRECHN``, ``SAMPLE`` and ``YSEL<0..M-1>`` vertically on M5
+    across the central decoder from the bottom gap to the top sense lane."""
+    bot_tracks = spec.bot_bridge_tracks
+    top_tracks = spec.top_bridge_tracks
+    bot_lane = spec.sense_lane
+    top_lane_y = spec.top_sense_lane.y_origin
+    for net in spec.bridge_nets:
+        x_m5 = spec.bridge_m5_xs[net]
+        y_bot = bot_tracks[net]
+        y_top = top_tracks[net]
+        x_top_m3 = spec._top_bridge_col_x(net)
+        if not spec.latch:
+            # Bare dual-bank sense lane without latches: launch M3 -> V3 -> M4 in bottom gap.
+            x_bot_m3 = bot_lane.prechn_x if net == "PRECHN" else bot_lane.sample_x
+            box(cell, "M3", x_bot_m3 - HALF, bot_lane.height, x_bot_m3 + HALF, y_bot + V3_CAP)
+            box(cell, "V3", x_bot_m3 - HALF, y_bot - _HALF_M4, x_bot_m3 + HALF, y_bot + _HALF_M4)
+            bx0 = min(x_bot_m3 - SEGMENT_END, x_m5 - V4_M4_CAP)
+            bx1 = max(x_bot_m3 + SEGMENT_END, x_m5 + V4_M4_CAP)
+            bx0 -= bx0 % SEGMENT_GRID
+            bx1 += -bx1 % SEGMENT_GRID
+            box(cell, "M4", bx0, y_bot - _HALF_M4, bx1, y_bot + _HALF_M4)
+        # Bottom V4 -> vertical M5 bridge -> top V4 -> top M4 -> top V3 -> top lane M3.
+        box(cell, "V4", x_m5 - _HALF_M5, y_bot - _HALF_M4, x_m5 + _HALF_M5, y_bot + _HALF_M4)
+        box(cell, "M5", x_m5 - _HALF_M5, y_bot - V4_M5_CAP, x_m5 + _HALF_M5, y_top + V4_M5_CAP)
+        box(cell, "V4", x_m5 - _HALF_M5, y_top - _HALF_M4, x_m5 + _HALF_M5, y_top + _HALF_M4)
+        tx0, tx1 = spec._top_bridge_span(net)
+        box(cell, "M4", tx0, y_top - _HALF_M4, tx1, y_top + _HALF_M4)
+        box(cell, "V3", x_top_m3 - HALF, y_top - _HALF_M4, x_top_m3 + HALF, y_top + _HALF_M4)
+        box(cell, "M3", x_top_m3 - HALF, y_top - V3_CAP, x_top_m3 + HALF, top_lane_y)
+
+
 def main(argv: list[str] | None = None) -> None:
     """Write a ROM with its decoder: ``asap7-rom --array.words 64 --array.bits 8``.
 
@@ -3160,7 +3564,13 @@ def main(argv: list[str] | None = None) -> None:
                 "search_muxes",
                 tuple[int, ...] | None,
                 None,
-                "Bitline column mux ratios to search (1, 2, 4); default: retain the current mux.",
+                "Bitline column mux ratios to search (1, 2, 4, 8); default: retain the current mux.",
+            ),
+            Option(
+                "search_banks",
+                tuple[int, ...] | None,
+                None,
+                "Vertical array bank counts to search (1, 2); default: retain the current banks.",
             ),
             Option(
                 "packing_evaluations",
@@ -3301,6 +3711,7 @@ def main(argv: list[str] | None = None) -> None:
                     strap_intervals=args.search_straps,
                     fins=args.search_fins,
                     muxes=args.search_muxes,
+                    banks=args.search_banks,
                     packing_evaluations=args.packing_evaluations,
                     seed=args.search_seed,
                     sizing=size_options,
@@ -3311,6 +3722,7 @@ def main(argv: list[str] | None = None) -> None:
                     or args.search_straps is not None
                     or args.search_fins is not None
                     or args.search_muxes is not None
+                    or args.search_banks is not None
                 ):
                     raise ValueError("shape choices require --search")
                 packed = optimize_rom_packing(
@@ -3329,6 +3741,7 @@ def main(argv: list[str] | None = None) -> None:
             or args.search_straps is not None
             or args.search_fins is not None
             or args.search_muxes is not None
+            or args.search_banks is not None
         ):
             raise ValueError("search options require --search or --pack")
         elif size_options is not None:

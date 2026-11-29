@@ -527,7 +527,8 @@ def estimate_timing(
         diffusion[source] += d.fins
         side[drain] += d.fins
         side[source] += d.fins
-    wl_fins = spec.cells.bits * spec.array.bitcell.fins
+    wl_bits = spec.cells.bits + (spec.top_cells.bits if spec.banks == 2 else 0)
+    wl_fins = wl_bits * spec.array.bitcell.fins
     for w in range(spec.wl_words):
         gates[f"WL<{w}>"] += wl_fins
 
@@ -581,7 +582,17 @@ def estimate_timing(
         tau * bitline_fF / (2 * (lane.n_fins or 4) * c_fin) if spec.mux > 1 else 0.0
     )
     discharge = tau * bitline_fF / (2 * fins * c_fin) + mux_pass
-    decode = 2 * stage("DW0_N") + stage("WL<0>", spec.cells.height / 1000)
+    wl_cap_um = (
+        spec.cells.height + (spec.top_cells.height if spec.banks == 2 else 0)
+    ) / 1000
+    wl_branch_um = (
+        max(spec.cells.height, spec.top_cells.height) / 1000
+        if spec.banks == 2
+        else spec.cells.height / 1000
+    )
+    wl_branch_cap = load("WL<0>", wl_cap_um) / spec.banks
+    wl_rc = OHM_PER_UM["M3"] * wl_branch_um * wl_branch_cap / 2000
+    decode = 2 * stage("DW0_N") + stage("WL<0>", wl_cap_um) + wl_rc
     capture = stage("READY", across_um) + stage("C_SN") + stage("SAMPLE", across_um)
     read = request + evaluate + decode + discharge + capture
     # CLK rises: SAMPLE falls, EVAL falls, PRECHN falls and the bitlines recover

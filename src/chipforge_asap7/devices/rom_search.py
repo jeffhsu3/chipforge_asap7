@@ -75,7 +75,11 @@ def rom_metrics(spec: RomDecoderSpec) -> RomMetrics:
     x_lo = min(x_lo, 0)
     x_hi = max(x_hi, spec.half_xs[-1] + spec.half.width)
     y_lo = -FIN_PITCH
-    y_hi = spec.y0 + spec.height
+    y_hi = (
+        spec.top_array_y + spec.top_cells.height + FIN_PITCH
+        if spec.banks == 2
+        else spec.y0 + spec.height
+    )
 
     layers = spec.segment_layers
     for key, (y, sx0, sx1) in spec.segments.items():
@@ -88,6 +92,10 @@ def rom_metrics(spec: RomDecoderSpec) -> RomMetrics:
         lane = spec.sense_lane
         y_hi = max(y_hi, lane.height)
         vdd_xs = [*spec.strap_xs["VDD"], lane.strap_xs["VDD"]]
+        if spec.banks == 2:
+            top_lane = spec.top_sense_lane
+            y_hi = max(y_hi, top_lane.y_origin + top_lane.height)
+            vdd_xs.append(top_lane.strap_xs["VDD"])
         vx0 = min(vdd_xs) - SEGMENT_END
         vx1 = max(vdd_xs) + SEGMENT_END
         vx0 -= vx0 % SEGMENT_GRID
@@ -258,6 +266,7 @@ class RomRejectedShape:
     reason: str
     fins: int | None = None
     mux: int | None = None
+    banks: int | None = None
 
 
 @dataclass(frozen=True)
@@ -311,16 +320,17 @@ def search_rom_shapes(
     strap_intervals: Sequence[int] | None = None,
     fins: Sequence[int] | None = None,
     muxes: Sequence[int] | None = None,
+    banks: Sequence[int] | None = None,
     packing_evaluations: int = 64,
     seed: int = 0,
     sizing: Mapping[str, Any] | None = None,
 ) -> RomShapeSearch:
-    """Enumerate split/interleave/strap/fin/mux choices at fixed word count and width.
+    """Enumerate split/interleave/strap/fin/mux/bank choices at fixed word count and width.
 
-    Defaults retain the caller's strap interval, bitcell fins, and column mux,
-    and try its interleave plus 8 and 16. An explicit ``spec.split`` restricts
-    the split unless ``splits`` is supplied. Every candidate is packed; a
-    budget of 1 keeps its existing greedy placement. Invalid physical
+    Defaults retain the caller's strap interval, bitcell fins, column mux, and
+    bank count, and try its interleave plus 8 and 16. An explicit ``spec.split``
+    restricts the split unless ``splits`` is supplied. Every candidate is
+    packed; a budget of 1 keeps its existing greedy placement. Invalid physical
     combinations are reported, not clipped.
     """
     if (
@@ -347,6 +357,9 @@ def search_rom_shapes(
     mux_choices = tuple(
         dict.fromkeys(muxes if muxes is not None else (spec.mux,))
     )
+    bank_choices = tuple(
+        dict.fromkeys(banks if banks is not None else (spec.banks,))
+    )
     if splits is not None:
         splits = tuple(dict.fromkeys(splits))
     for name, values in (
@@ -355,6 +368,7 @@ def search_rom_shapes(
         ("splits", splits),
         ("fins", fin_choices),
         ("muxes", mux_choices),
+        ("banks", bank_choices),
     ):
         if values is not None and (
             not values
@@ -365,76 +379,83 @@ def search_rom_shapes(
             raise ValueError(f"{name} must contain positive integers")
     candidates, rejected = [], []
     for fin in fin_choices:
-        for mux in mux_choices:
-            for interleave in interleaves:
-                for strap in straps:
-                    try:
-                        bitcell = replace(spec.array.bitcell, fins=fin)
-                        array = replace(
-                            spec.array, bitcell=bitcell, strap_every=strap
-                        )
-                        shape = replace(
-                            spec,
-                            interleave=interleave,
-                            split=None,
-                            predecoder_placement=None,
-                            array=array,
-                            mux=mux,
-                        )
-                    except ValueError as exc:
-                        rejected.append(
-                            RomRejectedShape(
-                                interleave,
-                                None,
-                                strap,
-                                str(exc),
-                                fins=fin,
-                                mux=mux,
-                            )
-                        )
-                        continue
-                    if splits is not None:
-                        choices: Sequence[int] = splits
-                    elif spec.split is not None:
-                        choices = (spec.split,)
-                    else:
-                        all_splits = range(shape.row_bits, shape._max_pa_bits + 1)
-                        base = min(
-                            all_splits, key=lambda a: (shape._pair_rails(a), a)
-                        )
-                        choices = [a for a in all_splits if base - 2 <= a <= base + 1]
-                    for split in choices:
+        for bank in bank_choices:
+            for mux in mux_choices:
+                for interleave in interleaves:
+                    for strap in straps:
                         try:
-                            trial = replace(shape, split=split)
-                            if (interleave, split, strap, fin, mux) == (
-                                spec.interleave,
-                                spec.pa_bits,
-                                spec.array.strap_every,
-                                spec.array.bitcell.fins,
-                                spec.mux,
-                            ):
-                                trial = replace(
-                                    trial,
-                                    predecoder_placement=spec.predecoder_placement,
-                                )
-                            result = optimize_rom_packing(
-                                trial,
-                                evaluations=packing_evaluations,
-                                seed=seed,
-                                sizing=sizing,
+                            bitcell = replace(spec.array.bitcell, fins=fin)
+                            array = replace(
+                                spec.array, bitcell=bitcell, strap_every=strap
                             )
-                            candidates.append(result.selected)
+                            shape = replace(
+                                spec,
+                                interleave=interleave,
+                                split=None,
+                                predecoder_placement=None,
+                                array=array,
+                                mux=mux,
+                                banks=bank,
+                            )
                         except ValueError as exc:
                             rejected.append(
                                 RomRejectedShape(
                                     interleave,
-                                    split,
+                                    None,
                                     strap,
                                     str(exc),
                                     fins=fin,
                                     mux=mux,
+                                    banks=bank,
                                 )
                             )
+                            continue
+                        if splits is not None:
+                            choices: Sequence[int] = splits
+                        elif spec.split is not None:
+                            choices = (spec.split,)
+                        else:
+                            all_splits = range(shape.row_bits, shape._max_pa_bits + 1)
+                            base = min(
+                                all_splits, key=lambda a: (shape._pair_rails(a), a)
+                            )
+                            choices = [
+                                a for a in all_splits if base - 2 <= a <= base + 1
+                            ]
+                        for split in choices:
+                            try:
+                                trial = replace(shape, split=split)
+                                if (interleave, split, strap, fin, mux, bank) == (
+                                    spec.interleave,
+                                    spec.pa_bits,
+                                    spec.array.strap_every,
+                                    spec.array.bitcell.fins,
+                                    spec.mux,
+                                    spec.banks,
+                                ):
+                                    trial = replace(
+                                        trial,
+                                        predecoder_placement=spec.predecoder_placement,
+                                    )
+                                result = optimize_rom_packing(
+                                    trial,
+                                    evaluations=packing_evaluations,
+                                    seed=seed,
+                                    sizing=sizing,
+                                )
+                                candidates.append(result.selected)
+                            except ValueError as exc:
+                                rejected.append(
+                                    RomRejectedShape(
+                                        interleave,
+                                        split,
+                                        strap,
+                                        str(exc),
+                                        fins=fin,
+                                        mux=mux,
+                                        banks=bank,
+                                    )
+                                )
     return RomShapeSearch(
         tuple(candidates), tuple(rejected), seed, packing_evaluations
     )

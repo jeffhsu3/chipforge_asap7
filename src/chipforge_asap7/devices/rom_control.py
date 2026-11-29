@@ -319,6 +319,19 @@ def _mux_gates(fingers: int, mux: int) -> tuple[GateSpec, ...]:
             GateSpec("YSN3", "nand2", ("AMUX<0>", "AMUX<1>")),
             GateSpec("YSEL<3>", "inv", ("YSN3",), fingers),
         )
+    if mux == 8:
+        gates: list[GateSpec] = [
+            GateSpec("AMUXN0", "inv", ("AMUX<0>",)),
+            GateSpec("AMUXN1", "inv", ("AMUX<1>",)),
+            GateSpec("AMUXN2", "inv", ("AMUX<2>",)),
+        ]
+        for way in range(8):
+            a0 = "AMUX<0>" if way & 1 else "AMUXN0"
+            a1 = "AMUX<1>" if way & 2 else "AMUXN1"
+            a2 = "AMUX<2>" if way & 4 else "AMUXN2"
+            gates.append(GateSpec(f"YSN{way}", "nand3", (a0, a1, a2)))
+            gates.append(GateSpec(f"YSEL<{way}>", "inv", (f"YSN{way}",), fingers))
+        return tuple(gates)
     raise ValueError(f"mux must be one of {VALID_MUX}, got {mux}")
 
 

@@ -702,17 +702,21 @@ def test_estimate_timing_matches_full_device_tallies(flow_through, keeper):
     assert est.clk_q > 0 and est.min_period > 0 and est.clk_cap > 0
 
 
-@pytest.mark.parametrize("mux", [2, 4])
-def test_mux_macro_views_pass_openroad_and_timing_estimate(mux, tmp_path, external_tool):
+@pytest.mark.parametrize(("mux", "banks"), [(2, 1), (4, 1), (8, 1), (2, 2), (8, 2)])
+def test_mux_macro_views_pass_openroad_and_timing_estimate(
+    mux, banks, tmp_path, external_tool
+):
     from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
 
+    words = 128 if mux == 8 else 64
     spec = RomDecoderSpec(
-        array=RomArraySpec(64, 16, RomBitcellSpec(fins=1)),
+        array=RomArraySpec(words, 16, RomBitcellSpec(fins=1)),
         flow_through=True,
         edge_pins=True,
         mux=mux,
+        banks=banks,
     )
-    sites = [(w, b) for w in range(64) for b in range(16) if (w + b) % 3 == 0]
+    sites = [(w, b) for w in range(words) for b in range(16) if (w + b) % 3 == 0]
     library = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
     gdspy.current_library = library
     top = build_rom(spec, sites, lib=library)
@@ -724,7 +728,7 @@ def test_mux_macro_views_pass_openroad_and_timing_estimate(mux, tmp_path, extern
     openroad = shutil.which("openroad")
     external_tool(openroad is not None, "openroad is not installed")
     external_tool(TECH_LEF.exists(), f"no ASAP7 tech LEF at {TECH_LEF}")
-    lef_path = tmp_path / f"macro_m{mux}.lef"
+    lef_path = tmp_path / f"macro_m{mux}_b{banks}.lef"
     lef_path.write_text(views["macro.lef"])
     script = tmp_path / "read.tcl"
     script.write_text(
@@ -740,3 +744,14 @@ def test_mux_macro_views_pass_openroad_and_timing_estimate(mux, tmp_path, extern
     ).stdout
     assert f"MASTER BLOCK {len(rom_macro_ports(spec))}" in out
     assert "ERROR" not in out
+
+
+def test_dual_bank_reduces_tall_macro_timing_estimate():
+    from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
+
+    arr = RomArraySpec(4096, 148, RomBitcellSpec(fins=1), strap_every=64)
+    single = RomDecoderSpec(arr, mux=8, banks=1, flow_through=True, edge_pins=True)
+    dual = RomDecoderSpec(arr, mux=8, banks=2, flow_through=True, edge_pins=True)
+    e1, e2 = estimate_timing(single), estimate_timing(dual)
+    assert e2.clk_q < e1.clk_q
+    assert e2.min_period < e1.min_period

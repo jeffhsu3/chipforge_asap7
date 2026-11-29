@@ -145,10 +145,10 @@ def read_sites(spec: RomDecoderSpec) -> list[tuple[int, int]]:
             if not (b == 0 and w == last)]  # fmt: skip
 
 
-_ARRAY = re.compile(r"^MA[LR]_W\d+_B(\d+)$")
+_ARRAY = re.compile(r"^MA(T?[LR])_W\d+_B(\d+)$")
 _DECODER = re.compile(r"^MDW(\d+)_")
-_LEAF = re.compile(r"^MS_\w+_B(\d+)$")
-_ROW = re.compile(r"^MS_\w+_R(\d+)$")
+_LEAF = re.compile(r"^MS(T?)_\w+_B(\d+)$")
+_ROW = re.compile(r"^MS(T?)_\w+_R(\d+)$")
 _WORD = re.compile(r"^WL<(\d+)>$")
 
 
@@ -165,28 +165,45 @@ def read_path(
     """
     lane = spec.sense_lane
     kept_wls = {w & (spec.wl_words - 1) for w in words}
-    kept_leaves = {*bits, lane.replica_leaf}
-    kept_phys_bits = {
-        b * spec.mux + way for b in bits for way in range(spec.mux)
+    bot_leaves = {b for b in bits if b < spec.bot_bits} | {lane.replica_leaf}
+    bot_phys_bits = {
+        b * spec.mux + way for b in bits if b < spec.bot_bits for way in range(spec.mux)
     } | {spec.replica_bit}
-    rows = {lane.leaf_plan[leaf].row for leaf in kept_leaves}
+    bot_rows = {lane.leaf_plan[leaf].row for leaf in bot_leaves}
     if spec.sample_feedback:
-        rows.add(lane.feedback_row)
+        bot_rows.add(lane.feedback_row)
+    top_leaves: set[int] = set()
+    top_phys_bits: set[int] = set()
+    top_rows: set[int] = set()
+    if spec.banks == 2:
+        top_lane = spec.top_sense_lane
+        top_leaves = {b - spec.bot_bits for b in bits if b >= spec.bot_bits}
+        top_phys_bits = {
+            (b - spec.bot_bits) * spec.mux + way
+            for b in bits
+            if b >= spec.bot_bits
+            for way in range(spec.mux)
+        }
+        top_rows = {top_lane.leaf_plan[leaf].row for leaf in top_leaves}
     lines = {f"WL<{wl}>" for wl in kept_wls}
 
     def keep(d: Transistor) -> bool:
         if match := _ARRAY.match(d.name):
-            return d.gate in lines and int(match[1]) in kept_phys_bits
+            is_top = match[1].startswith("T")
+            phys = int(match[2])
+            return d.gate in lines and phys in (top_phys_bits if is_top else bot_phys_bits)
         # These dummy fingers touch only an ideal rail and otherwise floating
         # diffusion and poly. They add no load to the read path.
-        if d.name.startswith(("MAL_ISO", "MAR_ISO")) or d.gate.endswith("_EDGE_G"):
+        if d.name.startswith(("MAL_ISO", "MAR_ISO", "MATL_ISO", "MATR_ISO")) or d.gate.endswith("_EDGE_G"):
             return False
         if match := _DECODER.match(d.name):
             return int(match[1]) in kept_wls
         if match := _LEAF.match(d.name):
-            return int(match[1]) in kept_leaves
+            is_top = bool(match[1])
+            return int(match[2]) in (top_leaves if is_top else bot_leaves)
         if match := _ROW.match(d.name):
-            return int(match[1]) in rows
+            is_top = bool(match[1])
+            return int(match[2]) in (top_rows if is_top else bot_rows)
         return True
 
     every = rom_macro_devices(spec, programmed)
@@ -227,7 +244,13 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
     half_um = spec.half.width / 1000
     lane_um = (spec.right_x - spec.half.width) / 1000
     array_um = spec.cells.height / 1000
-    macro_um = array_um + spec.height / 1000
+    top_um = spec.top_cells.height / 1000 if spec.banks == 2 else 0.0
+    branch_um = max(array_um, top_um)
+    macro_um = (
+        (spec.top_array_y + spec.top_cells.height) / 1000
+        if spec.banks == 2
+        else array_um + spec.height / 1000
+    )
     # Keep the reduced ladders' nominal run lengths. Use the routed layer
     # of each bitline and the metal mix of each decoder net across row pairs.
     bitlines = {}
@@ -237,6 +260,13 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
             bitlines[rf"BL[LR]<({'|'.join(bits)})>"] = wire_rc(
                 (("M2", half_um), (layer, lane_um / 2))
             )
+    if spec.banks == 2:
+        for layer in ("M4", "M6"):
+            tbits = [str(p.bit) for p in spec.top_sense_lane.plan if p.layer == layer]
+            if tbits:
+                bitlines[rf"BL[LR]T<({'|'.join(tbits)})>"] = wire_rc(
+                    (("M2", half_um), (layer, lane_um / 2))
+                )
     rails: dict[str, Counter] = {}
     for key, (_, x0, x1) in spec.segments.items():
         _, line = key
@@ -249,17 +279,20 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
             (layer, span * length / lengths.total())
             for layer, length in lengths.items()
         )
+    # For banks=2, each wordline drives two parallel H/2 M3 branches from the
+    # central decoder (cutting WL RC by 4x); model the single worst branch RC
+    # here and total capacitance via both banks' device loads.
     return {
         **bitlines,
         **decoder,
-        r"WL<\d+>": wire_rc((("M3", array_um),)),
-        r"PRECHN|SAMPLE|YSEL<\d+>": wire_rc((("M3", array_um),)),
-        r"S_SAMPLE[BL]_R\d+|S_PRECHN[BL]_R\d+|S_YSEL[BL]\d+_R\d+": wire_rc(
+        r"WL<\d+>": wire_rc((("M3", branch_um),)),
+        r"PRECHN|SAMPLE|YSEL<\d+>": wire_rc((("M3", branch_um),)),
+        r"S_SAMPLE[BL]_R\d+|S_PRECHN[BL]_R\d+|S_YSEL[BL]\d+_R\d+|ST_SAMPLE[BL]_R\d+|ST_PRECHN[BL]_R\d+|ST_YSEL[BL]\d+_R\d+": wire_rc(
             (("M2", lane_um / 2),)
         ),
         r"READY": wire_rc((("M5", array_um),)),
-        r"CLK|A\[\d+\]": wire_rc((("M5", macro_um),)),
-        r"Q\[\d+\]": wire_rc((("M5", array_um),)),
+        r"CLK|A\[\d+\]": wire_rc((("M5", array_um + spec.height / 1000),)),
+        r"Q\[\d+\]": wire_rc((("M5", macro_um if spec.banks == 2 else array_um),)),
     }
 
 
@@ -269,14 +302,17 @@ def _along(spec: RomDecoderSpec, d: Transistor, net: str) -> float:
     if net.startswith(("BLL", "BLR")):
         if d.drain != net and d.source != net or not d.name.startswith("MA"):
             return 0.0
-        match = re.match(r"^MA([LR])_W(\d+)_", d.name)
+        match = re.match(r"^MAT?([LR])_W(\d+)_", d.name)
         word = int(match[2])
         return 1 - word / half if match[1] == "L" else (word + 1) / half
     if net.startswith("WL<"):
         if not d.name.startswith("MA"):
             return 0.0
-        bit = int(_ARRAY.match(d.name)[1])
-        return 1 - bit / spec.cells.bits
+        match = _ARRAY.match(d.name)
+        is_top = match[1].startswith("T")
+        bit = int(match[2])
+        n_bits = spec.top_cells.bits if is_top else spec.cells.bits
+        return 1 - bit / n_bits
     if net.startswith(("PA<", "PB<")):
         word = int(_DECODER.match(d.name)[1]) if _DECODER.match(d.name) else None
         if word is None:
@@ -286,7 +322,20 @@ def _along(spec: RomDecoderSpec, d: Transistor, net: str) -> float:
     if net in ("PRECHN", "SAMPLE") or net.startswith("YSEL<"):
         return _lane_row(spec, d)
     if net.startswith(
-        ("S_SAMPLEB", "S_SAMPLEL", "S_PRECHNB", "S_PRECHNL", "S_YSELB", "S_YSELL")
+        (
+            "S_SAMPLEB",
+            "S_SAMPLEL",
+            "S_PRECHNB",
+            "S_PRECHNL",
+            "S_YSELB",
+            "S_YSELL",
+            "ST_SAMPLEB",
+            "ST_SAMPLEL",
+            "ST_PRECHNB",
+            "ST_PRECHNL",
+            "ST_YSELB",
+            "ST_YSELL",
+        )
     ):
         return 1.0 if _LEAF.match(d.name) else 0.0
     if net == "CLK" or net.startswith(("A[", "READY")):
@@ -297,15 +346,18 @@ def _along(spec: RomDecoderSpec, d: Transistor, net: str) -> float:
 
 
 def _lane_row(spec: RomDecoderSpec, d: Transistor) -> float:
-    """Leaves and clock inverters by their row, down from the controller."""
-    lane = spec.sense_lane
+    """Leaves and clock inverters by their row, away from the central controller."""
     if match := _LEAF.match(d.name):
-        row = lane.leaf_plan[int(match[1])].row
-    elif match := _ROW.match(d.name):
-        row = int(match[1])
-    else:
-        return 0.0
-    return 1 - row / lane.rows
+        is_top = bool(match[1])
+        lane = spec.top_sense_lane if is_top else spec.sense_lane
+        row = lane.leaf_plan[int(match[2])].row
+        return (row + 1) / lane.rows if is_top else 1 - row / lane.rows
+    if match := _ROW.match(d.name):
+        is_top = bool(match[1])
+        lane = spec.top_sense_lane if is_top else spec.sense_lane
+        row = int(match[2])
+        return (row + 1) / lane.rows if is_top else 1 - row / lane.rows
+    return 0.0
 
 
 def _node(net: str, step: int) -> str:
@@ -325,11 +377,27 @@ def _ladders(
             if pattern.match(net):
                 wired[net] = ohms, ff
                 break
+    split_nets = (
+        {
+            net
+            for net in wired
+            if net.startswith(("WL<", "YSEL<")) or net in ("PRECHN", "SAMPLE")
+        }
+        if spec.banks == 2
+        else set()
+    )
     for i, (net, (ohms, ff)) in enumerate(wired.items()):
         for step in range(LADDER):
             near, far = _node(net, step), _node(net, step + 1)
             lines.append((f"RW{i}_{step}", near, far, f"{ohms / LADDER:.3f}"))
             lines.append((f"CW{i}_{step}", far, "VSS", f"{ff / LADDER:.4f}f"))
+        if net in split_nets:
+            # Parallel top-bank M3 branch driven from the same central driver node.
+            for step in range(LADDER):
+                near = net if step == 0 else f"{net}@T{step}"
+                far = f"{net}@T{step + 1}"
+                lines.append((f"RWT{i}_{step}", near, far, f"{ohms / LADDER:.3f}"))
+                lines.append((f"CWT{i}_{step}", far, "VSS", f"{ff / LADDER:.4f}f"))
 
     if spec.sample_feedback:
         lane = spec.sense_lane
@@ -341,6 +409,8 @@ def _ladders(
             lines.append((f"CACK{step}", far, "VSS", f"{ff / LADDER:.4f}f"))
 
     def moved(d: Transistor) -> Transistor:
+        is_top_dev = d.name.startswith(("MATL_", "MATR_", "MST_"))
+
         def at(net: str) -> str:
             if (
                 spec.sample_feedback
@@ -350,7 +420,10 @@ def _ladders(
                 return _node("SAMPLE_ACKB", LADDER)
             if net not in wired:
                 return net
-            return _node(net, round(_along(spec, d, net) * LADDER))
+            step = round(_along(spec, d, net) * LADDER)
+            if is_top_dev and net in split_nets and step > 0:
+                return f"{net}@T{step}"
+            return _node(net, step)
 
         return replace(d, drain=at(d.drain), gate=at(d.gate), source=at(d.source))
 
@@ -358,6 +431,22 @@ def _ladders(
     for load in path.loads:
         if load.net not in wired:
             loads.append(load)
+            continue
+        if load.net in split_nets:
+            # Distribute removed bank loads across both parallel H/2 branches.
+            bot_fins = load.fins // 2
+            top_fins = load.fins - bot_fins
+            for branch_fins, prefix in ((bot_fins, ""), (top_fins, "T")):
+                share, rest = divmod(branch_fins, LADDER)
+                for step in range(LADDER):
+                    fins = share + (step < rest)
+                    if fins:
+                        node = (
+                            f"{load.net}@T{step + 1}"
+                            if prefix
+                            else _node(load.net, step + 1)
+                        )
+                        loads.append(replace(load, net=node, fins=fins))
             continue
         share, rest = divmod(load.fins, LADDER)
         for step in range(LADDER):

@@ -800,26 +800,29 @@ def test_write_rom_package_without_abstract_files(tmp_path: Path):
     assert fast_m["artifacts"]["macro"] == full_m["artifacts"]["macro"]
 
 
-@pytest.mark.parametrize("mux", [2, 4])
-def test_mux_package_has_frozen_abstract_and_cli_flag(mux: int, tmp_path: Path):
-    words, bits = 64, 16
+@pytest.mark.parametrize(("mux", "banks"), [(2, 1), (4, 1), (8, 1), (2, 2), (8, 2)])
+def test_mux_package_has_frozen_abstract_and_cli_flag(
+    mux: int, banks: int, tmp_path: Path
+):
+    words, bits = (128 if mux == 8 else 64), 16
     img_a = [((w * 37 + 11) & ((1 << bits) - 1)) for w in range(words)]
     img_b = [((w * 53 + 3) & ((1 << bits) - 1)) for w in range(words)]
     p_a, p_b = tmp_path / "a.json", tmp_path / "b.json"
     p_a.write_text(json.dumps(img_a))
     p_b.write_text(json.dumps(img_b))
-    out_a, out_b = tmp_path / f"m{mux}_a", tmp_path / f"m{mux}_b"
+    out_a, out_b = tmp_path / f"m{mux}_b{banks}_a", tmp_path / f"m{mux}_b{banks}_b"
     for p_img, out in ((p_a, out_a), (p_b, out_b)):
         main(
             [
                 "--array.words", str(words), "--array.bits", str(bits),
-                "--mux", str(mux), "--flow-through",
+                "--mux", str(mux), "--banks", str(banks), "--flow-through",
                 "--words", str(p_img), "--package", str(out),
             ]
         )  # fmt: skip
     ma = json.loads((out_a / "manifest.json").read_text())
     mb = json.loads((out_b / "manifest.json").read_text())
     assert ma["spec"]["mux"] == mux
+    assert ma["spec"]["banks"] == banks
     assert ma["abstract"]["frozen_geometry_sha256"] == mb["abstract"]["frozen_geometry_sha256"]
     assert ma["abstract"]["lef_sha256"] == mb["abstract"]["lef_sha256"]
     assert (out_a / "abstract.gds").read_bytes() == (out_b / "abstract.gds").read_bytes()

@@ -50,19 +50,25 @@ if TYPE_CHECKING:
 ASAP7_NOR_ROM_BACKEND = "asap7_nor_rom"
 ASAP7_NOR_ROM_ROOT = rom_macros_dir() / "asap7_nor_rom"
 #: Supported in-macro bitline column mux ratios.
-NOR_ROM_WAYS = (1, 2, 4)
-#: Default bitcell fin count and array strap interval (kept untagged in macro names).
+NOR_ROM_WAYS = (1, 2, 4, 8)
+#: Supported vertical array bank counts (1 = bottom-only; 2 = top+bottom shared decoder).
+NOR_ROM_BANKS = (1, 2)
+#: Default bitcell fin count, array strap interval, and bank count (kept untagged in macro names).
 NOR_ROM_DEFAULT_FINS = 2
 NOR_ROM_DEFAULT_STRAP_EVERY = 16
-#: The depths the compiler builds a clocked macro at (up to 4096 words at mux=4).
+NOR_ROM_DEFAULT_BANKS = 1
+#: The depths the compiler builds a clocked macro at (up to 16384 words at mux=8).
 NOR_ROM_MIN_WORDS = 16
-NOR_ROM_MAX_WORDS = 4096
+NOR_ROM_MAX_WORDS = 16384
 #: Widest macro a word is split into (M5/M6 pin escape supports up to 280 bits).
 NOR_ROM_MAX_SLICE_BITS = 280
 
 
 def _validate_nor_rom_options(
-    column_mux: int, fins: int, strap_every: int
+    column_mux: int,
+    fins: int,
+    strap_every: int,
+    banks: int = NOR_ROM_DEFAULT_BANKS,
 ) -> None:
     if isinstance(column_mux, bool) or column_mux not in NOR_ROM_WAYS:
         raise ValueError(
@@ -77,6 +83,10 @@ def _validate_nor_rom_options(
     ):
         raise ValueError(
             f"NOR ROM strap_every must be a positive integer, got {strap_every!r}"
+        )
+    if isinstance(banks, bool) or banks not in NOR_ROM_BANKS:
+        raise ValueError(
+            f"NOR ROM banks must be one of {NOR_ROM_BANKS}, got {banks!r}"
         )
 
 
@@ -103,14 +113,16 @@ def nor_rom_lunit_name(
     column_mux: int = 1,
     fins: int = NOR_ROM_DEFAULT_FINS,
     strap_every: int = NOR_ROM_DEFAULT_STRAP_EVERY,
+    banks: int = NOR_ROM_DEFAULT_BANKS,
 ) -> str:
     """The name of the L-Unit macro hardened on a NOR ROM bank.
 
-    Default ``column_mux=1, fins=2, strap_every=16`` keeps the legacy untagged
-    name; non-default high-density options (e.g. ``column_mux=2|4, fins=1,
-    strap_every=64``) append deterministic suffixes before any ``_x{lanes}``.
+    Default ``column_mux=1, fins=2, strap_every=16, banks=1`` keeps the legacy
+    untagged name; non-default high-density options (e.g. ``column_mux=2|4|8,
+    fins=1, strap_every=64, banks=2``) append deterministic suffixes before any
+    ``_x{lanes}``.
     """
-    _validate_nor_rom_options(column_mux, fins, strap_every)
+    _validate_nor_rom_options(column_mux, fins, strap_every, banks)
     name = f"LUnitNORROM_asap7_Macro_d{depth}_in{input_size}"
     if weight_width != 4:
         name += f"_w{weight_width}"
@@ -120,6 +132,8 @@ def nor_rom_lunit_name(
         name += f"_f{fins}"
     if strap_every != NOR_ROM_DEFAULT_STRAP_EVERY:
         name += f"_s{strap_every}"
+    if banks != NOR_ROM_DEFAULT_BANKS:
+        name += f"_b{banks}"
     return name + (f"_x{lanes}" if lanes > 1 else "")
 
 
@@ -130,10 +144,11 @@ def nor_rom_spec(
     column_mux: int = 1,
     fins: int = NOR_ROM_DEFAULT_FINS,
     strap_every: int = NOR_ROM_DEFAULT_STRAP_EVERY,
+    banks: int = NOR_ROM_DEFAULT_BANKS,
     interleave: int = 8,
 ) -> RomDecoderSpec:
     """Build the flow-through, edge-pinned `RomDecoderSpec` for one bank slice."""
-    _validate_nor_rom_options(column_mux, fins, strap_every)
+    _validate_nor_rom_options(column_mux, fins, strap_every, banks)
     if words > NOR_ROM_MAX_WORDS:
         raise ValueError(
             f"{words} words exceed NOR_ROM_MAX_WORDS ({NOR_ROM_MAX_WORDS})"
@@ -156,6 +171,7 @@ def nor_rom_spec(
         flow_through=True,
         edge_pins=True,
         mux=column_mux,
+        banks=banks,
     )
 
 

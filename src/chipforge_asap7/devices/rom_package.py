@@ -131,8 +131,17 @@ def _site_axes(spec: RomDecoderSpec) -> tuple[frozenset[float], frozenset[float]
         for x in spec.half_xs
         for word in range(half.words)
     )
-    ys = frozenset(round(half.site(0, bit)[1], 1) for bit in range(spec.phys_data_bits))
-    return xs, ys
+    ys_list = [
+        round(half.site(0, bit)[1], 1) for bit in range(spec.bot_phys_data_bits)
+    ]
+    if spec.banks == 2:
+        top_half = spec.top_half
+        y_ref = spec.top_array_y + top_half.height
+        ys_list.extend(
+            round(y_ref - top_half.site(0, bit)[1], 1)
+            for bit in range(spec.top_phys_data_bits)
+        )
+    return xs, frozenset(ys_list)
 
 
 def programming_sites(spec: RomDecoderSpec) -> set[tuple[float, float]]:
@@ -150,9 +159,11 @@ def _is_data_v1(
     oy: float,
     site_xs: frozenset[float],
     site_ys: frozenset[float],
+    xref: bool = False,
 ) -> bool:
     x, y = (polygon.min(axis=0) + polygon.max(axis=0)) / 2
-    return round(float(x) + ox, 1) in site_xs and round(float(y) + oy, 1) in site_ys
+    my = oy - float(y) if xref else float(y) + oy
+    return round(float(x) + ox, 1) in site_xs and round(my, 1) in site_ys
 
 
 def _own_polygons_by_spec(cell: Any) -> dict[tuple[int, int], list[Any]]:
@@ -179,10 +190,17 @@ def frozen_geometry_sha256(spec: RomDecoderSpec, top: Any) -> str:
     """
     via = LAYERS["V1"]["layer"], LAYERS["V1"]["datatype"]
     site_xs, site_ys = _site_axes(spec)
-    half_names = {f"{top.name}_left", f"{top.name}_right"}
+    half_names = {
+        f"{top.name}_left",
+        f"{top.name}_right",
+        f"{top.name}_top_left",
+        f"{top.name}_top_right",
+    }
     memo: dict[int, bytes] = {}
 
-    def hash_cell(cell: Any, filter_offset: tuple[float, float] | None) -> bytes:
+    def hash_cell(
+        cell: Any, filter_offset: tuple[float, float, bool] | None
+    ) -> bytes:
         if filter_offset is None:
             cached = memo.get(id(cell))
             if cached is not None:
@@ -193,11 +211,11 @@ def frozen_geometry_sha256(spec: RomDecoderSpec, top: Any) -> str:
         for layer, polygons in sorted(own_polys.items()):
             # Adding 0.0 turns any -0.0 into 0.0, which differs byte for byte.
             if filter_offset is not None and layer == via:
-                ox, oy = filter_offset
+                ox, oy, xref_f = filter_offset
                 kept = [
                     p.round(1) + 0.0
                     for p in polygons
-                    if not _is_data_v1(p, ox, oy, site_xs, site_ys)
+                    if not _is_data_v1(p, ox, oy, site_xs, site_ys, xref_f)
                 ]
                 if not kept:
                     continue
@@ -241,16 +259,15 @@ def frozen_geometry_sha256(spec: RomDecoderSpec, top: Any) -> str:
                 if is_array
                 else None
             )
-            child_filter: tuple[float, float] | None = None
+            child_filter: tuple[float, float, bool] | None = None
             if (
                 cell is top
                 and not is_array
                 and rot == 0.0
                 and mag == 1.0
-                and not xref
-                and (ref.ref_cell.name in half_names or not spec.lane)
+                and (ref.ref_cell.name in half_names or (not spec.lane and not xref))
             ):
-                child_filter = (float(ref.origin[0]), float(ref.origin[1]))
+                child_filter = (float(ref.origin[0]), float(ref.origin[1]), xref)
             child_hash = hash_cell(ref.ref_cell, child_filter)
             refs.append((child_hash, ox, oy, rot, mag, xref, arr_info))
         refs.sort()
@@ -264,7 +281,7 @@ def frozen_geometry_sha256(spec: RomDecoderSpec, top: Any) -> str:
             memo[id(cell)] = out_digest
         return out_digest
 
-    return hash_cell(top, (0.0, 0.0)).hex()
+    return hash_cell(top, (0.0, 0.0, False)).hex()
 
 
 def _strip_data_v1s(
@@ -273,6 +290,7 @@ def _strip_data_v1s(
     oy: float,
     site_xs: frozenset[float],
     site_ys: frozenset[float],
+    xref: bool = False,
 ) -> None:
     """Remove programmed data-bit V1 polygons from `cell` in place."""
     via = LAYERS["V1"]["layer"], LAYERS["V1"]["datatype"]
@@ -281,7 +299,7 @@ def _strip_data_v1s(
     for ps in cell.polygons:
         if len(ps.polygons) == 1:
             if (ps.layers[0], ps.datatypes[0]) == via and _is_data_v1(
-                ps.polygons[0], ox, oy, site_xs, site_ys
+                ps.polygons[0], ox, oy, site_xs, site_ys, xref
             ):
                 continue
             kept.append(ps)
@@ -290,7 +308,8 @@ def _strip_data_v1s(
             (poly, layer, dt)
             for poly, layer, dt in zip(ps.polygons, ps.layers, ps.datatypes)
             if not (
-                (layer, dt) == via and _is_data_v1(poly, ox, oy, site_xs, site_ys)
+                (layer, dt) == via
+                and _is_data_v1(poly, ox, oy, site_xs, site_ys, xref)
             )
         ]
         if len(sub) == len(ps.polygons):
@@ -319,6 +338,15 @@ def _write_abstract_gds_from_lib(
             half_cell = lib.cells[old_half]
             _strip_data_v1s(half_cell, float(ox), 0.0, site_xs, site_ys)
             rename[old_half] = f"{name}_{side}"
+        if spec.banks == 2:
+            y_ref = float(spec.top_array_y + spec.top_half.height)
+            for side, ox in zip(("left", "right"), spec.half_xs):
+                old_half = f"{old_name}_top_{side}"
+                half_cell = lib.cells[old_half]
+                _strip_data_v1s(
+                    half_cell, float(ox), y_ref, site_xs, site_ys, xref=True
+                )
+                rename[old_half] = f"{name}_top_{side}"
     else:
         for ref in top.references:
             if not hasattr(ref, "columns"):
