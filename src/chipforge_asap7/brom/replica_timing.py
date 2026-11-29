@@ -37,6 +37,7 @@ def render_replica_bench(
     wire_rc_controls=False,
     startup_ramp_ps=0,
     compact_layout=False,
+    addresses=None,
 ):
     if (
         not math.isfinite(startup_ramp_ps)
@@ -89,7 +90,20 @@ def render_replica_bench(
     signals += [f"C<{b},{k}>" for b in range(spec.blocks) for k in range(16)]
     if getattr(c, "dense_left_columns", 0):
         signals += [f"LC<{b},{k}>" for b in range(spec.blocks) for k in range(16)]
-    signals += [f"BL<{i}>" for i in range(spec.columns)]
+    needs_gnd_probe = False
+    for b in range(spec.blocks):
+        for prefix in ("C", "LC") if getattr(c, "dense_left_columns", 0) else ("C",):
+            net = f"{prefix}<{b},0>"
+            if net not in nodes:
+                aliases[net] = "GND_PROBE"
+                needs_gnd_probe = True
+    if needs_gnd_probe:
+        nodes["GND_PROBE"] = "gnd_probe"
+    if spec.banks == 2:
+        signals += [f"BL_BOT<{i}>" for i in range(spec.columns)]
+        signals += [f"BL_TOP<{i}>" for i in range(spec.columns)]
+    else:
+        signals += [f"BL<{i}>" for i in range(spec.columns)]
     signals += [f"DATA<{i}>" for i in range(spec.bits)] + [
         f"Q[{i}]" for i in range(spec.bits)
     ]
@@ -98,16 +112,19 @@ def render_replica_bench(
         signals += [net for net in c.output_register["clock_nets"] if net != "CLK"]
     signals += [
         "RBL",
-        f"RC<{spec.blocks + replica.extra_blocks - 1},15>",
+        f"RC<{spec.replica_blocks + replica.extra_blocks - 1},15>",
     ]
+    seq = list(range(spec.depth)) if addresses is None else list(addresses)
+    if not seq or any(type(a) is not int or not 0 <= a < spec.depth for a in seq):
+        raise ValueError("read sequence must contain valid addresses")
     initial = {
         "CLK": 1,
         "RESETN": 0,
         **{f"A[{i}]": 0 for i in range(spec.address_bits)},
     }
     changes = {net: [] for net in initial}
-    changes["RESETN"] = [(100, 1), (spec.depth * 1000 + 260, 0)]
-    for cycle, address in enumerate([*range(spec.depth), 0]):
+    changes["RESETN"] = [(100, 1), (len(seq) * 1000 + 260, 0)]
+    for cycle, address in enumerate([*seq, 0]):
         base = cycle * 1000
         changes["CLK"] += [(base + 200, 0), (base + 750, 1)]
         for bit in range(spec.address_bits):
@@ -124,7 +141,7 @@ def render_replica_bench(
         for net, edges in changes.items()
     }
     # Cancel 60 ps after the final falling clock edge regardless of period.
-    changes["RESETN"][-1] = ((spec.depth * 1000 + 200) * conditions.phase_scale + 60, 0)
+    changes["RESETN"][-1] = ((len(seq) * 1000 + 200) * conditions.phase_scale + 60, 0)
     lines = [
         "* BROM replica closed loop; real generated transistors; wire model recorded in report",
         f".include {_spice_path(model_card)}",
@@ -140,6 +157,8 @@ def render_replica_bench(
             else f"Vsupply vdd 0 {conditions.vdd:g}"
         ),
     ]
+    if needs_gnd_probe:
+        lines.append("Rgnd_probe gnd_probe 0 1")
     rc_nets = {}
     if wire_rc_controls:
         for record in c.distribution["nets"]:
@@ -199,10 +218,19 @@ def render_replica_bench(
     if conditions.bitline_load_ff:
         # Intentionally load real bitlines only: useful as an adversarial test
         # of insufficient replica margin, not an assumed matched wire model.
-        for col in range(spec.columns):
-            lines.append(
-                f"CBL{col} {nodes[f'BL<{col}>']} 0 {conditions.bitline_load_ff:g}f"
-            )
+        if spec.banks == 2:
+            for col in range(spec.columns):
+                lines.append(
+                    f"CBLB{col} {nodes[f'BL_BOT<{col}>']} 0 {conditions.bitline_load_ff:g}f"
+                )
+                lines.append(
+                    f"CBLT{col} {nodes[f'BL_TOP<{col}>']} 0 {conditions.bitline_load_ff:g}f"
+                )
+        else:
+            for col in range(spec.columns):
+                lines.append(
+                    f"CBL{col} {nodes[f'BL<{col}>']} 0 {conditions.bitline_load_ff:g}f"
+                )
     for members in groups.values():
         if len(members) == 8:
             for index, voltage in ((0, 0), (2, conditions.vdd), (4, 0)):
@@ -241,7 +269,7 @@ def render_replica_bench(
         vectors.append(f"v({nodes['CLK']})")
         vectors[signals.index("CLK")] = f"v(rcdrv_{nodes['CLK']})"
 
-    stop = ((spec.depth + 1) * 1000 + 200) * conditions.phase_scale
+    stop = ((len(seq) + 1) * 1000 + 200) * conditions.phase_scale
     lines += [
         ".control",
         "set num_threads=1",
@@ -276,7 +304,10 @@ def crossing(time, values, start, end, threshold, rising):
     )
 
 
-def analyze_replica(time, traces, spec, words, vdd, *, phase_scale=1):
+def analyze_replica(
+    time, traces, spec, words, vdd, *, phase_scale=1, addresses=None
+):
+    seq = list(range(spec.depth)) if addresses is None else list(addresses)
     if "SAMPLE_RX<0>" in traces:
         # Conservative envelope of all actual receiving TG controls, including
         # the dummy replica latch. Never substitute the unloaded command net.
@@ -301,11 +332,12 @@ def analyze_replica(time, traces, spec, words, vdd, *, phase_scale=1):
             words,
             vdd,
             phase_scale=phase_scale,
+            addresses=seq,
         )
         from .register_timing import analyze_registered_output
 
         reg = analyze_registered_output(
-            time, traces, spec, words, vdd, phase_scale=phase_scale
+            time, traces, spec, words, vdd, phase_scale=phase_scale, addresses=seq
         )
         result["registered_output"] = reg
         result["failures"].extend(reg["failures"])
@@ -336,12 +368,12 @@ def analyze_replica(time, traces, spec, words, vdd, *, phase_scale=1):
     ):
         failures.append("latch input open outside evaluation")
     starts = []
-    for address in range(spec.depth):
-        base = address * 1000
+    for cycle in range(len(seq)):
+        base = cycle * 1000
         sample = crossing(t, traces["SAMPLE"], base + 200, base + 750, 0.1 * vdd, True)
         starts.append(sample)
-    for address, sample in enumerate(starts):
-        base = address * 1000
+    for cycle, (address, sample) in enumerate(zip(seq, starts, strict=True)):
+        base = cycle * 1000
         if sample is None:
             failures.append(
                 f"address {address}: no sample (replica/controller stalled)"
@@ -352,9 +384,15 @@ def analyze_replica(time, traces, spec, words, vdd, *, phase_scale=1):
                 failures.append(
                     f"address {address}: {net} not idle before clock request"
                 )
+        bl_prefixes = ("BL_BOT", "BL_TOP") if spec.banks == 2 else ("BL",)
         for col in range(spec.columns):
-            if np.interp(base + 180, t, traces[f"BL<{col}>"]) < 0.9 * vdd:
-                failures.append(f"address {address}: bitline {col} not restored")
+            for bl_prefix in bl_prefixes:
+                if np.interp(base + 180, t, traces[f"{bl_prefix}<{col}>"]) < 0.9 * vdd:
+                    failures.append(
+                        f"address {address}: {bl_prefix}<{col}> not restored"
+                        if spec.banks == 2
+                        else f"address {address}: bitline {col} not restored"
+                    )
         # The next request starts at +1200 ps; its precharge checkpoint is
         # +1180 ps. Return may cross the nominal cycle boundary (+1000).
         end = base + 1180
@@ -396,8 +434,8 @@ def analyze_replica(time, traces, spec, words, vdd, *, phase_scale=1):
             else:
                 read_margins.append(sample - (base + 200 + valid_delay))
             hold_end = (
-                starts[address + 1]
-                if address + 1 < len(starts) and starts[address + 1] is not None
+                starts[cycle + 1]
+                if cycle + 1 < len(starts) and starts[cycle + 1] is not None
                 else t[-1]
             )
             q = traces[f"Q[{bit}]"][(t >= closure) & (t < hold_end)]
@@ -418,7 +456,7 @@ def analyze_replica(time, traces, spec, words, vdd, *, phase_scale=1):
                 else p_on - (base + 750 + candidate_delay),
             }
         )
-    abort = (t >= spec.depth * 1000) & (t <= t[-1])
+    abort = (t >= len(seq) * 1000) & (t <= t[-1])
     if np.any(traces["SAMPLE"][abort] > 0.1 * vdd):
         failures.append("reset-canceled request sampled data")
     for net in ("PRECHN", "EVAL", "SAMPLE", "READ_READY", "CANDIDATE_BUSY"):
@@ -476,6 +514,7 @@ def characterize_replica(
     startup_ramp_ps=0,
     compact_layout=False,
     timeout_s=600,
+    addresses=None,
 ):
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         raise ValueError("timeout must be finite and positive")
@@ -552,6 +591,7 @@ def characterize_replica(
         from .dense_macro import dense_macro_layout
 
         report["physical_sha256"] = dense_macro_layout(physical)[1]["physical_sha256"]
+        seq = list(range(spec.depth)) if addresses is None else list(addresses)
         deck, signals = render_replica_bench(
             spec,
             words,
@@ -564,6 +604,7 @@ def characterize_replica(
             wire_rc_controls=wire_rc_controls,
             startup_ramp_ps=startup_ramp_ps,
             compact_layout=compact_layout,
+            addresses=seq,
         )
         spice = out / "replica.sp"
         spice.write_text(deck)
@@ -574,7 +615,7 @@ def characterize_replica(
             or values.shape[1] != len(signals) + 1
             or not np.isfinite(values).all()
             or values[-1, 0]
-            < ((spec.depth + 1) * 1000 + 200)
+            < ((len(seq) + 1) * 1000 + 200)
             * 1e-12
             * conditions.phase_scale
             * (1 - 1e-6)
@@ -590,6 +631,7 @@ def characterize_replica(
                 words,
                 conditions.vdd,
                 phase_scale=conditions.phase_scale,
+                addresses=seq,
             )
         )
         if report["passed"]:
@@ -602,6 +644,7 @@ def characterize_replica(
                 words,
                 conditions.vdd,
                 phase_scale=conditions.phase_scale,
+                addresses=seq,
             )
         report.update(
             status="passed" if report["passed"] else "failed",
@@ -625,7 +668,8 @@ def main():
     p.add_argument("--keeper-fins", type=int, choices=(0, 1, 2, 3), default=0)
     p.add_argument("--keeper-stack", type=int, choices=(1, 2, 3, 4), default=2)
     p.add_argument("--fins", type=int, choices=(1, 2, 3), default=2)
-    p.add_argument("--ways", type=int, choices=(1, 4), default=1)
+    p.add_argument("--ways", type=int, choices=(1, 2, 4, 8), default=1)
+    p.add_argument("--banks", type=int, choices=(1, 2), default=1)
     p.add_argument(
         "--klu", action="store_true", help="Use KLU (requires a KLU-enabled ngspice)"
     )
@@ -650,6 +694,12 @@ def main():
     p.add_argument("--slew-ps", type=float, default=5)
     p.add_argument("--startup-ramp-ps", type=float, default=0)
     p.add_argument("--timeout-s", type=float, default=600)
+    p.add_argument(
+        "--addresses",
+        type=int,
+        nargs="+",
+        help="Optional read sequence (default: 0..depth-1)",
+    )
     args = p.parse_args()
     if args.model_card is None:
         p.error("model card required")
@@ -662,6 +712,7 @@ def main():
             keeper_fins=args.keeper_fins,
             keeper_stack=args.keeper_stack,
             registered_output=args.registered_output,
+            banks=args.banks,
         ),
         out=args.out,
         model_card=args.model_card,
@@ -673,6 +724,7 @@ def main():
         startup_ramp_ps=args.startup_ramp_ps,
         timeout_s=args.timeout_s,
         compact_layout=args.compact_periphery,
+        addresses=args.addresses,
         conditions=TimingConditions(
             vdd=args.vdd,
             temperature_c=args.temperature_c,

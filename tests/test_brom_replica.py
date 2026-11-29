@@ -9,15 +9,17 @@ from chipforge_asap7.brom import (
     build_macro,
     self_timed_macro_circuit,
 )
-from chipforge_asap7.brom.dense_units import dense_units
 from chipforge_asap7.brom.dense_macro import (
     bank_circuit,
     dense_macro_layout,
     verify_dense_routes,
 )
+from chipforge_asap7.brom.dense_units import dense_units
 
 
-@pytest.mark.parametrize("ways,depth,bits", [(1, 8, 2), (4, 32, 2), (1, 8, 32)])
+@pytest.mark.parametrize(
+    "ways,depth,bits", [(1, 8, 2), (2, 16, 4), (4, 32, 2), (8, 64, 4), (1, 8, 32)]
+)
 def test_replica_loads_and_public_interface(ways, depth, bits):
     spec = BromSpec(depth, bits, ways=ways)
     c = self_timed_macro_circuit(spec, [i % 4 for i in range(depth)])
@@ -78,10 +80,59 @@ def test_bad_replica_parameters(kwargs):
         ReplicaSpec(**kwargs)
 
 
-def test_replica_tap_limit_is_enforced():
-    spec = BromSpec(276, 1)
-    with pytest.raises(ValueError, match="tap row reach"):
-        self_timed_macro_circuit(spec, [0] * spec.depth)
+@pytest.mark.parametrize(
+    "depth,bits,ways,expected_taps",
+    [
+        (276, 1, 1, (64,)),
+        (2048, 16, 4, (64, 128)),
+        (4096, 16, 4, (64, 128, 192, 256)),
+    ],
+)
+def test_deep_replica_inserts_periodic_mid_taps(depth, bits, ways, expected_taps):
+    from chipforge_asap7.brom.selector import array_height, mid_tap_blocks
+
+    spec = BromSpec(depth, bits, ways=ways)
+    c = self_timed_macro_circuit(spec, [0] * spec.depth)
+    rows = spec.blocks + 1
+    assert len(c.replica.selector.mapping) == rows
+    assert mid_tap_blocks(rows) == expected_taps
+    assert array_height(c.replica.selector.plan, rows) == (
+        rows + len(expected_taps)
+    ) * c.replica.selector.plan.height
+
+
+@pytest.mark.parametrize("depth", [2048, 4096])
+def test_deep_replica_strip_passes_drc_and_lvs(
+    depth, tmp_path, asap7_drc, require_klayout
+):
+    from chipforge_asap7.brom.selector import (
+        build_selector_array,
+        selector_lvs_reference,
+    )
+    from chipforge_asap7.verification.lvs import run_lvs
+    from chipforge_asap7.verification.lvs_report import summarize_lvsdb
+
+    spec = BromSpec(depth, 16, ways=4)
+    c = self_timed_macro_circuit(spec, [0] * spec.depth)
+    inst = c.replica.selector
+    lib = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
+    top = build_selector_array(inst.plan, inst.mapping, lib=lib)
+    assert asap7_drc(lib, top, tag=f"{top.name}_replica_{depth}") == []
+    gds = tmp_path / f"replica_{depth}.gds"
+    ref = tmp_path / f"replica_{depth}.spice"
+    lib.write_gds(str(gds))
+    ref.write_text(selector_lvs_reference(inst.plan, inst.mapping, top.name))
+    result = run_lvs(
+        gds,
+        ref,
+        tmp_path / f"lvs_replica_{depth}",
+        cell_name=top.name,
+        merge_fin_diffusion=True,
+    )
+    assert result.matched, result.log.read_text()
+    assert not any(
+        r["renamed_pins"] for r in summarize_lvsdb(result.report)["circuits"]
+    )
 
 
 def test_disconnected_replica_bitline_is_rejected():
@@ -230,3 +281,20 @@ def test_replica_precharge_deadline_is_before_next_request():
     traces["PRECHN"][1060:1190] = 1
     result = analyze_replica(t, traces, spec, words, 1)
     assert not result["passed"]
+
+
+def test_dual_bank_replica_tracks_half_bank_height_and_nand_readout():
+    spec = BromSpec(64, 16, ways=4, banks=2, registered_output=True)
+    words = [(i * 257 + 13) & 0xFFFF for i in range(64)]
+    c = self_timed_macro_circuit(spec, words, replica=ReplicaSpec(share=4))
+    assert spec.blocks == 4 and spec.bottom_blocks == 2 and spec.replica_blocks == 2
+    assert len(c.replica.selector.mapping) == spec.bottom_blocks + 1
+    assert c.replica.port_nets["BL<0>"] == "RBL"
+    assert c.replica.port_nets["C<2,15>"] == "RC<2,15>"
+    groups = dict(c.placement_groups)
+    assert "replica_eval_bank" in groups
+    # Dual-bank readout mirrored on replica: 1 PMOS precharge + 4T NAND2.
+    assert len(groups["replica_readout"]) == 5
+    _, plan = dense_macro_layout(c)
+    assert plan["banks"] == 2
+    build_macro(c)

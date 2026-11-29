@@ -83,7 +83,10 @@ def settle(circuit, inputs, previous=None, *, ideal_controls=()):
     raise AssertionError("circuit did not settle")
 
 
-@pytest.mark.parametrize("ways,depth", [(1, 4), (1, 12), (1, 32), (4, 16), (4, 48)])
+@pytest.mark.parametrize(
+    "ways,depth",
+    [(1, 4), (1, 12), (1, 32), (2, 8), (2, 24), (4, 16), (4, 48), (8, 32), (8, 64)],
+)
 def test_encoding(ways, depth):
     spec = BromSpec(depth, 7, ways)
     words = [(i * 43 + 9) % 128 for i in range(depth)]
@@ -108,7 +111,16 @@ def test_cgen_all_candidates_and_disabled_state():
             ]
 
 
-@pytest.mark.parametrize("spec", [BromSpec(4, 1), BromSpec(12, 1), BromSpec(48, 1, 4)])
+@pytest.mark.parametrize(
+    "spec",
+    [
+        BromSpec(4, 1),
+        BromSpec(12, 1),
+        BromSpec(24, 1, 2),
+        BromSpec(48, 1, 4),
+        BromSpec(64, 1, 8),
+    ],
+)
 def test_decoder_transistors(spec):
     c = decoder_circuit(spec)
     for address in range(1 << spec.address_bits):
@@ -129,15 +141,26 @@ def test_decoder_transistors(spec):
             assert [v[f"G<{k}>"] for k in range(16)] == [
                 k >> offset & 1 for k in range(16)
             ]
-            assert [v[f"CSEL<{w}>"] for w in range(spec.ways)] == [
-                int(w == way) for w in range(spec.ways)
-            ]
+            if spec.ways == 8:
+                assert [v[f"CSEL<{w}>"] for w in range(4)] == [
+                    int(w == (way & 3)) for w in range(4)
+                ]
+                assert [v[f"CSEL_H<{w}>"] for w in range(2)] == [
+                    int(w == (way >> 2)) for w in range(2)
+                ]
+            else:
+                assert [v[f"CSEL<{w}>"] for w in range(spec.ways)] == [
+                    int(w == way) for w in range(spec.ways)
+                ]
 
 
-@pytest.mark.parametrize("ways", [1, 4])
-def test_macro_reads_and_holds_every_four_bit_pattern(ways):
+@pytest.mark.parametrize(
+    "ways,banks", [(1, 1), (2, 1), (4, 1), (8, 1), (4, 2), (8, 2)]
+)
+def test_macro_reads_and_holds_every_four_bit_pattern(ways, banks):
     # Each output stores one of the 16 candidate patterns; every way differs.
-    spec = BromSpec(8 * ways, 16, ways)
+    depth = 16 * ways if (banks == 2 and ways == 4) else 8 * ways
+    spec = BromSpec(depth, 16, ways, banks=banks)
     words = [
         sum((((k + (a % ways)) % 16) >> ((a // ways) % 4) & 1) << k for k in range(16))
         for a in range(spec.depth)
@@ -145,12 +168,15 @@ def test_macro_reads_and_holds_every_four_bit_pattern(ways):
     c = macro_circuit(spec, words)
     state = None
     held = None
+    bl_prefixes = ("BL_BOT", "BL_TOP") if banks == 2 else ("BL",)
     for address, expected in enumerate(words):
         pins = {f"A[{i}]": address >> i & 1 for i in range(spec.address_bits)}
         state = settle(c, {**pins, "PRECHN": 0, "EVAL": 0, "SAMPLE": 0}, state)
         if held is not None:
             assert sum(state[f"Q[{i}]"] << i for i in range(spec.bits)) == held
-        assert all(state[f"BL<{i}>"] == 1 for i in range(spec.columns))
+        assert all(
+            state[f"{p}<{i}>"] == 1 for p in bl_prefixes for i in range(spec.columns)
+        )
         state = settle(c, {**pins, "PRECHN": 1, "EVAL": 1, "SAMPLE": 0}, state)
         # External address changes must not disturb the closed address latches.
         noise = {key: 1 - value for key, value in pins.items()}
@@ -164,13 +190,19 @@ def test_macro_reads_and_holds_every_four_bit_pattern(ways):
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"ways": 2},
+        {"ways": 3},
+        {"ways": 16},
+        {"banks": 0},
+        {"banks": 3},
+        {"banks": True},
+        {"depth": 16, "ways": 4, "banks": 2},
+        {"depth": 0},
         {"depth": 6},
+        {"depth": 12, "ways": 2},
         {"bits": 0},
         {"depth": True},
         {"fins": 0},
         {"fins": 4},  # no qualified selector plan
-        {"depth": 280},  # past the single tap row's latch-up reach
     ],
 )
 def test_invalid_specs(kwargs):
@@ -447,10 +479,10 @@ def test_periphery_metal_audit_rejects_shared_net_short():
 
 
 def test_mux4_macro_has_its_documented_size():
-    # docs/brom.md quotes this example's footprint; update both together.
+    # Dual-NOR2 CGEN shrunk this example from 16416x1907 (31.3 um^2) to 11232x2339 (26.3 um^2).
     c = macro_circuit(BromSpec(16, 3, ways=4), [i % 8 for i in range(16)])
     (x0, y0), (x1, y1) = build_macro(c).get_bounding_box()
-    assert (x1 - x0, y1 - y0) == (16_416, 1_907)
+    assert (x1 - x0, y1 - y0) == (11_232, 2_339)
 
 
 def test_macro_pins_are_bracketed_in_the_gds_and_cdl():
@@ -479,3 +511,103 @@ def test_device_cells_are_named_by_their_geometry():
     before = geometry_digest(cell)
     box(cell, "M1", 0, 0, 18, 18)
     assert geometry_digest(cell) != before
+
+
+def test_selector_mid_tap_helpers_and_backwards_compat():
+    from chipforge_asap7.brom.selector import (
+        MID_TAP_HEIGHT,
+        TAP_EVERY_BLOCKS,
+        array_height,
+        block_y,
+        build_selector_array,
+        default_selector_plan,
+        mid_tap_blocks,
+        mid_tap_ys,
+    )
+    from chipforge_asap7.layout.layers import LAYERS
+
+    plan = default_selector_plan(2, "rvt")
+    assert MID_TAP_HEIGHT == 432
+    assert TAP_EVERY_BLOCKS == 64
+
+    # Arrays up to 69 blocks keep 0 mid-taps and unchanged block Ys / height.
+    for blocks in (1, 16, 64, 69):
+        assert mid_tap_blocks(blocks) == ()
+        assert mid_tap_ys(plan, blocks) == ()
+        assert array_height(plan, blocks) == blocks * plan.height
+        assert all(block_y(plan, b, blocks) == b * plan.height for b in range(blocks))
+
+    # Crossing 69 blocks inserts periodic mid-taps every 64 blocks on the 432 nm grid.
+    assert mid_tap_blocks(70) == (64,)
+    assert mid_tap_blocks(128) == (64,)
+    assert mid_tap_blocks(129) == (64, 128)
+    assert mid_tap_blocks(256) == (64, 128, 192)
+    assert mid_tap_ys(plan, 128) == (64 * 432,)
+    assert mid_tap_ys(plan, 256) == (64 * 432, 129 * 432, 194 * 432)
+    assert block_y(plan, 63, 128) == 63 * 432
+    assert block_y(plan, 64, 128) == 65 * 432
+    assert block_y(plan, 127, 128) == 128 * 432
+    assert array_height(plan, 128) == 129 * 432
+    assert array_height(plan, 256) == 259 * 432
+    assert block_y(plan, 64, 69) == 64 * 432
+    assert block_y(plan, 64, 70) == 65 * 432
+
+    # BromSpec accepts 2048w / 4096w m4 depths and exposes tap metadata.
+    for depth, expected_blocks, expected_taps in (
+        (280, 70, (64,)),
+        (2048, 128, (64,)),
+        (4096, 256, (64, 128, 192)),
+    ):
+        ways = 1 if depth == 280 else 4
+        spec = BromSpec(depth, 16, ways=ways)
+        assert spec.blocks == expected_blocks
+        assert spec.mid_tap_blocks == expected_taps
+        assert spec.array_height_nm == array_height(plan, expected_blocks)
+
+    # 69-block array has only the top PSELECT band; 70-block array adds 1 mid-tap band.
+    pselect = (LAYERS["PSELECT"]["layer"], 0)
+    c69 = build_selector_array(plan, ((0, 1),) * 69)
+    c70 = build_selector_array(plan, ((0, 1),) * 70)
+    assert len(c69.get_polygons(by_spec=True)[pselect]) == 1
+    assert len(c70.get_polygons(by_spec=True)[pselect]) == 2
+    assert c69.get_bounding_box()[1][1] == 69 * 432 + 108
+    assert c70.get_bounding_box()[1][1] == 71 * 432 + 108
+
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError):
+            mid_tap_blocks(bad)
+    with pytest.raises(ValueError):
+        block_y(plan, 10, 10)
+    with pytest.raises(ValueError):
+        block_y(plan, -1, 10)
+
+
+@pytest.mark.parametrize("depth,bits,ways", [(2048, 16, 4), (4096, 16, 4)])
+def test_deep_selector_array_mid_taps_pass_drc_and_lvs(
+    depth, bits, ways, tmp_path, asap7_drc, require_klayout
+):
+    from chipforge_asap7.brom.selector import (
+        build_selector_array,
+        default_selector_plan,
+        selector_lvs_reference,
+    )
+    from chipforge_asap7.verification.lvs import run_lvs
+    from chipforge_asap7.verification.lvs_report import summarize_lvsdb
+
+    spec = BromSpec(depth, bits, ways=ways)
+    words = [(i * 131 + 7) & ((1 << bits) - 1) for i in range(depth)]
+    mapping = selector_map(spec, words)
+    plan = default_selector_plan(spec.fins, spec.vt)
+    lib = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
+    top = build_selector_array(plan, mapping, lib=lib)
+    assert asap7_drc(lib, top, tag=f"{top.name}_{depth}") == []
+    gds, ref = tmp_path / f"sel_{depth}.gds", tmp_path / f"sel_{depth}.spice"
+    lib.write_gds(str(gds))
+    ref.write_text(selector_lvs_reference(plan, mapping, top.name))
+    result = run_lvs(
+        gds, ref, tmp_path / f"lvs_{depth}", cell_name=top.name, merge_fin_diffusion=True
+    )
+    assert result.matched, result.log.read_text()
+    assert not any(
+        r["renamed_pins"] for r in summarize_lvsdb(result.report)["circuits"]
+    )

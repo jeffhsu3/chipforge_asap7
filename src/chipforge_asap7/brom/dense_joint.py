@@ -10,6 +10,7 @@ from collections import defaultdict
 from copy import deepcopy
 from math import ceil
 
+from .dense_bank_router import BOTTOM
 from .dense_cell import wall_gap
 from .dense_place import TAP_PERIOD, TAP_SEGMENT, unit_gap
 from .dense_slices import _BIT_UNIT, _LATCH
@@ -240,10 +241,13 @@ def solve_window(packed, candidate, left, right, *, move=864, seconds=60):
             if window and window[0] <= old <= window[1]:
                 low = max(low, -(-(window[0] - 12) // 48))
                 high = min(high, (window[1] - 12) // 48)
+            reaches_bottom = s["column_spans"][i][0] == BOTTOM
+            blocked_bot = s.get("blocked_bottom", ())
             allowed = [
                 k
                 for k in range(low, high + 1)
-                if not window or 48 * k + 12 not in s["blocked"]
+                if (not window or 48 * k + 12 not in s["blocked"])
+                and (not reaches_bottom or 48 * k + 12 not in blocked_bot)
             ]
             v = m.new_int_var_from_domain(
                 cp_model.Domain.from_values(allowed), f"col_{i}"

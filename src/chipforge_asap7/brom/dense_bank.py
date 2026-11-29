@@ -9,7 +9,7 @@ from ..layout.layers import require_gdspy
 from .dense_bank_router import BOTTOM, route_bank, route_header
 from .dense_cell import cell_routes, wall_gap
 from .dense_place import TAP_PERIOD, TAP_SEGMENT, anchored_rows, unit_gap
-from .dense_slices import banded_rows, sliced_rows
+from .dense_slices import banded_min_rows, banded_rows, sliced_rows
 from .dense_units import dense_units
 
 #: Placement spreads tried in turn for each row count; see `anchored_rows`.
@@ -19,7 +19,7 @@ FILL = (1.0, 0.75, 0.5)
 #: Prefer local bit tiles once flat placement has a wide parallel datapath.
 SLICE_FIRST_BITS = 64
 #: Band fills, and spare rows below the bands, that `banded_rows` tries.
-BAND_FILL = (1.0, 0.85, 0.7)
+BAND_FILL = (1.0, 0.85, 0.7, 0.55)
 BAND_SPARE = 6
 
 
@@ -121,9 +121,12 @@ def _route_plan(
     external,
     *,
     diagnostics=False,
+    bottom_windows=None,
+    blocked_bottom=(),
 ):
     """`route_bank` with the port classes the parent's drops imply."""
     edges = set(pins if external is None else external) - set(bottom)
+    bottom_windows = bottom_windows or {}
     return route_bank(
         points,
         tuple(pins),
@@ -138,6 +141,10 @@ def _route_plan(
         diagnostics=diagnostics,
         # Supply pins sit at the row ends, beside each row's tap drops.
         right=tuple(sorted({"VDD", "VSS"} & set(bottom))),
+        bottom_anchors=tuple(
+            sorted((n, *window) for n, window in bottom_windows.items())
+        ),
+        blocked_bottom=tuple(sorted(blocked_bottom)),
     )
 
 
@@ -152,6 +159,8 @@ def _anchored(
     windows=None,
     bottom=(),
     blocked=(),
+    bottom_windows=None,
+    blocked_bottom=(),
 ):
     """Route function bands, else local bit tiles or an anchor-driven flat bank.
 
@@ -170,6 +179,9 @@ def _anchored(
     usable = width - 324
     anchors = spans(width) or {}
     windows = (windows(width) if callable(windows) else windows) or {}
+    bottom_windows = (
+        bottom_windows(width) if callable(bottom_windows) else bottom_windows
+    ) or {}
     total = sum(u.plan.width for u in units)
     first = max(1, -(-total // usable))
 
@@ -190,6 +202,8 @@ def _anchored(
             blocked,
             external,
             diagnostics=joint,
+            bottom_windows=bottom_windows,
+            blocked_bottom=blocked_bottom,
         )
         if plan is not None and "overfull" in plan:
             if not repair:
@@ -205,21 +219,40 @@ def _anchored(
         header, height, certificate = route_header(plan)
         return packed, row_width, plan, header, height, certificate
 
-    def slices():
-        result = routed(sliced_rows(units, anchors, usable, first + 4, sinks=bottom))
-        if result is not None:
-            return result
+    def price(result):
+        _, _, _, header, height, _ = result
+        header_top = max((y for y, _, _ in header.values()), default=0)
+        return (cost or (lambda _top, h: h))(header_top, height), height
+
+    def min_price(rows):
+        min_height = ceil_grid(rows * 432 + 60, 54)
+        return (cost or (lambda _top, h: h))(0, min_height), min_height
+
+    def slices(limit_price=None):
+        readout_extra = 4 if any(u.name.startswith("output_mux_") for u in units) else 0
+        if limit_price is not None and min_price(first + 4 + readout_extra) >= limit_price:
+            return None
+        packed = sliced_rows(units, anchors, usable, first + 4, sinks=bottom)
+        if packed is not None and (
+            limit_price is None or min_price(len(packed)) < limit_price
+        ):
+            result = routed(packed)
+            if result is not None:
+                return result
         # A larger decoder needs vertical room before its columns and cells
         # can be optimized together. Row counts scale with the cell area.
         for rows in (2 * first + 2, 3 * first + 3):
-            result = routed(
-                sliced_rows(
-                    units, anchors, usable, rows, sinks=bottom, spread_decoder=True
-                ),
-                joint=True,
+            if limit_price is not None and min_price(rows + readout_extra) >= limit_price:
+                break
+            packed = sliced_rows(
+                units, anchors, usable, rows, sinks=bottom, spread_decoder=True
             )
-            if result is not None:
-                return result
+            if packed is not None and (
+                limit_price is None or min_price(len(packed)) < limit_price
+            ):
+                result = routed(packed, joint=True)
+                if result is not None:
+                    return result
         return None
 
     def bands():
@@ -227,29 +260,104 @@ def _anchored(
 
         The first that routes without joint repair wins: repair can take
         minutes, while a band placement with one more row routes in seconds.
+        Candidates are materialized lazily per fill so looser fills and larger
+        spare counts are skipped once a tighter placement routes cleanly.
         """
-        seen, candidates = set(), []
-        for fill in BAND_FILL:
-            for spare in range(BAND_SPARE):
-                packed = banded_rows(
-                    units, anchors, usable, fill=fill, spare=spare, sinks=bottom
-                )
-                if packed is None:
+        unfetched = object()
+        lower_bounds = [
+            banded_min_rows(units, anchors, usable, fill=fill, sinks=bottom)
+            for fill in BAND_FILL
+        ]
+        if all(lb is None for lb in lower_bounds):
+            return None
+        next_spare = [0] * len(BAND_FILL)
+        pending: list[object] = [
+            unfetched if lb is not None else None for lb in lower_bounds
+        ]
+        seen = set()
+        near_miss = None
+        while True:
+            best_idx = None
+            best_rows = None
+            for idx, item in enumerate(pending):
+                if item is None:
                     continue
-                key = tuple(tuple((u.name, x) for u, x in row) for row in packed)
-                if key not in seen:
-                    seen.add(key)
-                    candidates.append(packed)
-        for packed in sorted(candidates, key=len):
-            result = routed(packed, repair=False)
-            if result is not None:
-                return result
-        return None
+                rows_est = lower_bounds[idx] if item is unfetched else len(item)
+                if best_rows is None or rows_est < best_rows:
+                    best_rows = rows_est
+                    best_idx = idx
+            if best_idx is None:
+                if near_miss is not None:
+                    _, _, packed_nm, _row_width_nm, plan_nm = near_miss
+                    from .dense_joint import refine_route
 
-    def price(result):
-        _, _, _, header, height, _ = result
-        header_top = max((y for y, _, _ in header.values()), default=0)
-        return (cost or (lambda _top, h: h))(header_top, height), height
+                    repaired = refine_route(packed_nm, plan_nm)
+                    if repaired is not None:
+                        packed_r, plan_r = repaired
+                        if plan_r["width"] == width:
+                            occ_r = max(
+                                (x + u.plan.width for row in packed_r for u, x in row),
+                                default=0,
+                            )
+                            rw_r = ceil_grid(occ_r, 108)
+                            header, height, certificate = route_header(plan_r)
+                            return packed_r, rw_r, plan_r, header, height, certificate
+                return None
+            if pending[best_idx] is unfetched:
+                spare = next_spare[best_idx]
+                next_spare[best_idx] = spare + 1
+                packed = banded_rows(
+                    units,
+                    anchors,
+                    usable,
+                    fill=BAND_FILL[best_idx],
+                    spare=spare,
+                    sinks=bottom,
+                )
+                pending[best_idx] = (
+                    packed
+                    if packed is not None
+                    else (unfetched if next_spare[best_idx] < BAND_SPARE else None)
+                )
+                continue
+            packed = pending[best_idx]
+            pending[best_idx] = (
+                unfetched if next_spare[best_idx] < BAND_SPARE else None
+            )
+            key = tuple(tuple((u.name, x) for u, x in row) for row in packed)
+            if key in seen:
+                continue
+            seen.add(key)
+            occupied = max(
+                (x + u.plan.width for row in packed for u, x in row), default=0
+            )
+            row_width = ceil_grid(occupied, 108)
+            plan = _route_plan(
+                _accesses(packed, row_width),
+                pins,
+                row_width,
+                len(packed),
+                width,
+                anchors,
+                windows,
+                bottom,
+                blocked,
+                external,
+                diagnostics=True,
+                bottom_windows=bottom_windows,
+                blocked_bottom=blocked_bottom,
+            )
+            if plan is None:
+                continue
+            if "overfull" in plan:
+                cand_key = (len(plan["overfull"][0]), len(packed))
+                if near_miss is None or cand_key < near_miss[:2]:
+                    near_miss = (*cand_key, packed, row_width, plan)
+                continue
+            if plan["width"] != width:
+                continue
+            header, height, certificate = route_header(plan)
+            return packed, row_width, plan, header, height, certificate
 
     # Pitch-matched function bands: each bit's cells stack under its
     # bitlines, so the bank needs few rows and its columns stay short.
@@ -257,25 +365,33 @@ def _anchored(
     wide = sum(u.name.startswith("output_latch_") for u in units) >= SLICE_FIRST_BITS
     if wide:
         # Bands leave rows part-empty when bits are sparse across the
-        # array; bit tiles pack them. Keep the cheaper.
-        found = [r for r in (banded, slices()) if r is not None]
+        # array; bit tiles pack them. Keep the cheaper, skipping bit tiles when
+        # their minimum feasible height already exceeds the routed band bank.
+        limit_price = None if banded is None else price(banded)
+        sliced = slices(limit_price=limit_price)
+        found = [r for r in (banded, sliced) if r is not None]
         if found:
             return min(found, key=price)
     best = None if banded is None else (price(banded), banded)
-    for rows in range(first, first + 1 + extra_rows):
-        for spread in SPREAD:
-            packed = anchored_rows(
-                units, anchors, usable, rows, pins, spread=spread, sinks=bottom
-            )
-            if packed is None:
-                continue
-            packed = [row for row in packed if row]
-            result = routed(packed)
-            if result is None:
-                continue
-            if best is None or price(result) < best[0]:
-                best = price(result), result
-            break
+    if best is None or min_price(first) < best[0]:
+        for rows in range(first, first + 1 + extra_rows):
+            if best is not None and min_price(rows) >= best[0]:
+                break
+            for spread in SPREAD:
+                packed = anchored_rows(
+                    units, anchors, usable, rows, pins, spread=spread, sinks=bottom
+                )
+                if packed is None:
+                    continue
+                packed = [row for row in packed if row]
+                if best is not None and min_price(len(packed)) >= best[0]:
+                    continue
+                result = routed(packed)
+                if result is None:
+                    continue
+                if best is None or price(result) < best[0]:
+                    best = price(result), result
+                break
     if best is not None:
         return best[1]
     return None if wide else slices()
@@ -295,6 +411,8 @@ def build_dense_bank(
     anchors=None,
     bottom=(),
     blocked=(),
+    bottom_anchors=None,
+    blocked_bottom=(),
 ):
     """Place and route a bank; only ``external`` pins (default all) get edge ports.
 
@@ -305,11 +423,19 @@ def build_dense_bank(
     directly, with ``blocked`` the x positions such a column may not take;
     columns of different kinds never sit on adjacent lattice slots.
     ``bottom`` names the external pins placed on the lower edge.
+    ``bottom_anchors`` optionally provides column windows for lower-edge ports
+    without pulling them up to the top header, and ``blocked_bottom`` forbids
+    lower-edge columns from taking those x positions.
     """
     gdspy = require_gdspy()
     units = dense_units(circuit, exclude=exclude) if units is None else units
     spans = header_spans if callable(header_spans) else lambda _: header_spans
     windows = anchors if callable(anchors) else lambda _: anchors or {}
+    bot_windows = (
+        bottom_anchors
+        if callable(bottom_anchors)
+        else lambda _: bottom_anchors or {}
+    )
     bottom = set(bottom) & set(circuit.pins)
     result = None
     if header_spans is not None and pin_width:
@@ -323,6 +449,8 @@ def build_dense_bank(
             windows=windows,
             bottom=bottom,
             blocked=blocked,
+            bottom_windows=bot_windows,
+            blocked_bottom=blocked_bottom,
         )
     if result is None:
         # Preserve the electrical placement order. When the escapes do not
@@ -348,6 +476,8 @@ def build_dense_bank(
                     bottom,
                     blocked,
                     external,
+                    bottom_windows=bot_windows(bank_width) or {},
+                    blocked_bottom=blocked_bottom,
                 )
                 if plan is not None:
                     break

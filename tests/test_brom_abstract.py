@@ -92,3 +92,101 @@ def test_a_different_shape_has_a_different_abstract(images):
         other["abstract"]["frozen_geometry_sha256"]
         != zero["abstract"]["frozen_geometry_sha256"]
     )
+
+
+def test_frozen_geometry_hash_invariants():
+    from copy import deepcopy
+
+    gdspy = pytest.importorskip("gdspy")
+    from chipforge_asap7.brom import BromSpec, build_macro, self_timed_macro_circuit
+    from chipforge_asap7.brom.abstract import frozen_geometry_sha256
+    from chipforge_asap7.devices.rowcell import box
+
+    spec = BromSpec(4, 2, registered_output=True)
+    top_a = build_macro(self_timed_macro_circuit(spec, [0, 0, 0, 0]))
+    top_b = build_macro(self_timed_macro_circuit(spec, [0, 1, 2, 3]))
+    base = frozen_geometry_sha256(top_a)
+    assert frozen_geometry_sha256(top_b) == base
+
+    # Adding V2/V3 programming vias leaves the frozen hash unchanged.
+    v_only = deepcopy(top_a)
+    box(v_only, "V2", 100, 100, 118, 118)
+    box(v_only, "V3", 200, 200, 218, 224)
+    assert frozen_geometry_sha256(v_only) == base
+
+    # Adding a non-programming shape on top or inside a child cell changes the hash.
+    extra_top = deepcopy(top_a)
+    box(extra_top, "M4", 100, 100, 200, 124)
+    assert frozen_geometry_sha256(extra_top) != base
+
+    extra_child = deepcopy(top_a)
+    child = extra_child.references[0].ref_cell
+    box(child, "M1", 10, 10, 40, 30)
+    assert frozen_geometry_sha256(extra_child) != base
+
+    # Moving a label changes the hash.
+    moved_label = deepcopy(top_a)
+    lbl = moved_label.labels[0]
+    moved_label.labels[0] = gdspy.Label(
+        lbl.text,
+        (lbl.position[0] + 48.0, lbl.position[1]),
+        layer=lbl.layer,
+        texttype=lbl.texttype,
+    )
+    assert frozen_geometry_sha256(moved_label) != base
+
+
+@pytest.mark.parametrize(
+    "depth,bits,ways,banks",
+    [(64, 4, 8, 1), (32, 4, 4, 2)],
+)
+def test_mux8_and_dual_bank_differ_only_in_v2_v3(depth, bits, ways, banks, tmp_path):
+    kdb = pytest.importorskip("klayout.db")
+    mask = (1 << bits) - 1
+    zero_words = [0] * depth
+    pat_words = [(i * 7 + 3) & mask for i in range(depth)]
+    a_dir = tmp_path / "zero"
+    b_dir = tmp_path / "pat"
+    for out_dir, words in ((a_dir, zero_words), (b_dir, pat_words)):
+        wfile = tmp_path / f"{out_dir.name}.json"
+        wfile.write_text(json.dumps(words))
+        main(
+            [
+                str(wfile),
+                "--bits",
+                str(bits),
+                "--column-mux",
+                str(ways),
+                "--banks",
+                str(banks),
+                "--self-timed",
+                "--registered-output",
+                "--out",
+                str(out_dir),
+            ]
+        )
+    ma = json.loads((a_dir / "manifest.json").read_text())
+    mb = json.loads((b_dir / "manifest.json").read_text())
+    assert ma["top_cell"] != mb["top_cell"]
+    assert ma["abstract"] == mb["abstract"]
+    assert (a_dir / "abstract.lef").read_text() == (b_dir / "abstract.lef").read_text()
+
+    def load(path):
+        layout = kdb.Layout()
+        layout.read(str(path))
+        return layout
+
+    la, lb = load(a_dir / "macro.gds"), load(b_dir / "macro.gds")
+    programming = {
+        (LAYERS[layer]["layer"], LAYERS[layer]["datatype"]) for layer in ("V2", "V3")
+    }
+    differing = set()
+    for info in {*la.layer_infos(), *lb.layer_infos()}:
+        key = (info.layer, info.datatype)
+        regs = [
+            kdb.Region(layout.top_cell().begin_shapes_rec(layout.layer(*key)))
+            for layout in (la, lb)
+        ]
+        if not (regs[0] ^ regs[1]).is_empty():
+            differing.add(key)
+    assert differing and differing <= programming

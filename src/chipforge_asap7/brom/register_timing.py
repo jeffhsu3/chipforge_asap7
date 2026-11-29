@@ -5,11 +5,14 @@ import numpy as np
 from .timing import settling_delay
 
 
-def analyze_registered_output(time, traces, spec, words, vdd, *, phase_scale=1):
+def analyze_registered_output(
+    time, traces, spec, words, vdd, *, phase_scale=1, addresses=None
+):
     from .replica_timing import crossing
 
     t = time * 1e12
     failures, reads = [], []
+    seq = list(range(len(words))) if addresses is None else list(addresses)
     active = t > 150 * phase_scale
     master_open = (traces["REG_M"] > 0.2 * vdd) | (traces["REG_MB"] < 0.8 * vdd)
     slave_open = (traces["REG_S"] > 0.2 * vdd) | (traces["REG_SB"] < 0.8 * vdd)
@@ -24,7 +27,7 @@ def analyze_registered_output(time, traces, spec, words, vdd, *, phase_scale=1):
     if np.any(overlap):
         failures.append("output register master/slave input gates overlap")
     handoffs = []
-    for cycle in range(len(words)):
+    for cycle in range(len(seq)):
         for edge_name, start, end, closing, opening in (
             ("falling", 200, 750, "REG_S", "REG_M"),
             ("rising", 750, 1200, "REG_M", "REG_S"),
@@ -55,9 +58,10 @@ def analyze_registered_output(time, traces, spec, words, vdd, *, phase_scale=1):
                 failures.append(
                     f"cycle {cycle}: negative {edge_name} register nonoverlap margin"
                 )
-    for address, word in enumerate(words):
-        start = (address * 1000 + 750) * phase_scale
-        end = (address * 1000 + 1000) * phase_scale
+    for cycle, address in enumerate(seq):
+        word = words[address]
+        start = (cycle * 1000 + 750) * phase_scale
+        end = (cycle * 1000 + 1000) * phase_scale
         edge = crossing(t, traces["CLK"], start, end, 0.5 * vdd, True)
         if edge is None:
             failures.append(f"address {address}: missing rising capture edge")
@@ -70,8 +74,8 @@ def analyze_registered_output(time, traces, spec, words, vdd, *, phase_scale=1):
         master_closed = max(master_off, master_bar)
         margins, delays = [], []
         hold_end = (
-            ((address + 1) * 1000 + 750) * phase_scale
-            if address + 1 < len(words)
+            ((cycle + 1) * 1000 + 750) * phase_scale
+            if cycle + 1 < len(seq)
             else t[-1]
         )
         for bit in range(spec.bits):
@@ -79,7 +83,7 @@ def analyze_registered_output(time, traces, spec, words, vdd, *, phase_scale=1):
             data_delay = settling_delay(
                 t,
                 traces[f"SAMPLED<{bit}>"],
-                (address * 1000 + 200) * phase_scale,
+                (cycle * 1000 + 200) * phase_scale,
                 edge,
                 high,
                 vdd,
@@ -90,7 +94,7 @@ def analyze_registered_output(time, traces, spec, words, vdd, *, phase_scale=1):
                 )
             else:
                 margins.append(
-                    edge - ((address * 1000 + 200) * phase_scale + data_delay)
+                    edge - ((cycle * 1000 + 200) * phase_scale + data_delay)
                 )
             aperture = traces[f"SAMPLED<{bit}>"][(t >= edge) & (t <= master_closed)]
             if np.any(aperture < 0.9 * vdd if high else aperture > 0.1 * vdd):

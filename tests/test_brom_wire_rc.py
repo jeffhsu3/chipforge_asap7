@@ -148,7 +148,7 @@ def test_scaled_checker_keeps_physical_margin_units():
 
 
 def test_left_and_right_candidates_enter_wire_rc_optimization():
-    c = macro_circuit(BromSpec(4, 4), [0, 15, 0, 15])
+    c = macro_circuit(BromSpec(4, 4), [15, 15, 15, 15])
     size_wire_rc_distribution(c, WireRCSpec(wire_cap_ff_per_um=2.0, max_rounds=1))
     objective = set(c.distribution["objective_nets"])
     right = {n.removeprefix("C<") for n in objective if n.startswith("C<")}

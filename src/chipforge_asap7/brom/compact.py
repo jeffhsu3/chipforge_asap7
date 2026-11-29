@@ -6,6 +6,7 @@ budget runs out; it is not a transistor-area minimum. Keep functional placement
 groups and all device dimensions intact.
 """
 
+from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
 from math import ceil
@@ -27,6 +28,8 @@ def compact_periphery(circuit):
 #: Sweeps to try for the clique bound before falling back to CP-SAT. A stuck
 #: sweep stops early, so a problem whose bound is out of reach costs little.
 SWEEP_TRIES = 200
+#: Local backtrack budget per sweep attempt for tight tip-touching channels.
+SWEEP_BACKTRACKS = 16
 
 
 @dataclass(frozen=True)
@@ -135,33 +138,168 @@ def _clique(intervals):
     )
 
 
-def _sweep(intervals, end_space, count, rng):
+def _banned_from(tracks, count):
+    banned = set()
+    for t in tracks:
+        banned.add(t)
+        if t > 0:
+            banned.add(t - 1)
+        if t + 1 < count:
+            banned.add(t + 1)
+    return banned
+
+
+def _sweep(intervals, end_space, count, rng, max_backtracks=SWEEP_BACKTRACKS):
     """One pass in start order into ``count`` tracks; None if it gets stuck.
 
-    Mostly takes the free track that filled up last, which keeps the longer
-    gaps open, and otherwise a random one so that retries differ.
+    Checks tip-touching lookahead so tight channels prefer outer or already
+    banned tracks that keep future touching starts feasible, and uses a small
+    bounded backtrack budget before giving up on a seed.
     """
+    n = len(intervals)
+    order = _start_order(intervals)
+    start_counts = Counter(lo for lo, _ in intervals) if end_space else {}
+    rem_starts = dict(start_counts)
     last_end = [None] * count
-    tracks, tips = [None] * len(intervals), {}
-    for i in _start_order(intervals):
+    tracks = [None] * n
+    tips_at, starts_at = {}, {}
+
+    def candidates(idx):
+        i = order[idx]
         lo, hi = intervals[i]
-        banned = {x for t in tips.get(lo, ()) for x in (t - 1, t, t + 1)}
+        tip = hi - end_space
+        banned = set()
+        if end_space:
+            banned |= _banned_from(tips_at.get(lo, ()), count)
+            if tip <= lo:
+                banned |= _banned_from(starts_at.get(tip, ()), count)
         free = [
             t
             for t in range(count)
             if t not in banned and (last_end[t] is None or last_end[t] <= lo)
         ]
         if not free:
-            return None
-        rng.shuffle(free)
-        if rng.random() < 0.8:
-            free.sort(key=lambda t: -1 if last_end[t] is None else last_end[t])
-            tracks[i] = free[-1]
+            return []
+        if not end_space:
+            rng.shuffle(free)
+            if rng.random() < 0.8:
+                free.sort(
+                    key=lambda t: -1 if last_end[t] is None else last_end[t],
+                    reverse=True,
+                )
+            return free
+
+        active_future = [
+            x for x in tips_at if lo < x < hi and x != tip and rem_starts[x] > 0
+        ]
+        tip_need = (
+            rem_starts.get(tip, 0) - (1 if tip == lo else 0) if tip >= lo else 0
+        )
+        if not active_future and not tip_need:
+            rng.shuffle(free)
+            if rng.random() < 0.8:
+                free.sort(
+                    key=lambda t: -1 if last_end[t] is None else last_end[t],
+                    reverse=True,
+                )
+            return free
+
+        future_info = []
+        for x in active_future:
+            b = _banned_from(tips_at[x], count)
+            avail = sum(
+                1
+                for k in range(count)
+                if k not in b and (last_end[k] is None or last_end[k] <= x)
+            )
+            future_info.append((b, avail - rem_starts[x]))
+
+        tip_base_free = None
+        if tip_need:
+            b = _banned_from(tips_at.get(tip, ()), count)
+            tip_base_free = {
+                k
+                for k in range(count)
+                if k not in b and (last_end[k] is None or last_end[k] <= tip)
+            }
+
+        valid, slack_of = [], {}
+        for t in free:
+            min_slack = 2
+            if tip_need:
+                lost = sum(1 for k in (t - 1, t, t + 1) if k in tip_base_free)
+                slack = len(tip_base_free) - lost - tip_need
+                if slack < 0:
+                    continue
+                min_slack = min(min_slack, slack)
+            ok = True
+            for b, base_slack in future_info:
+                slack = base_slack if t in b else base_slack - 1
+                if slack < 0:
+                    ok = False
+                    break
+                min_slack = min(min_slack, slack)
+            if ok:
+                valid.append(t)
+                slack_of[t] = min_slack
+        if not valid:
+            return []
+        rng.shuffle(valid)
+        use_last_end = rng.random() < 0.8
+        valid.sort(
+            key=lambda t: (
+                slack_of[t],
+                (-1 if last_end[t] is None else last_end[t]) if use_last_end else 0,
+            ),
+            reverse=True,
+        )
+        return valid
+
+    stack = []
+    idx = 0
+    backtracks = 0
+    cands = candidates(0)
+    pos = 0
+    while True:
+        if pos < len(cands):
+            t = cands[pos]
+            i = order[idx]
+            lo, hi = intervals[i]
+            tip = hi - end_space
+            prev_end = last_end[t]
+            added_tip = bool(end_space and tip >= lo and tip in start_counts)
+            tracks[i] = t
+            last_end[t] = hi
+            if end_space:
+                rem_starts[lo] -= 1
+                starts_at.setdefault(lo, []).append(t)
+                if added_tip:
+                    tips_at.setdefault(tip, []).append(t)
+            stack.append((idx, cands, pos + 1, prev_end, added_tip, t))
+            idx += 1
+            if idx == n:
+                return tracks
+            cands = candidates(idx)
+            pos = 0
         else:
-            tracks[i] = free[0]
-        last_end[tracks[i]] = hi
-        tips.setdefault(hi - end_space, []).append(tracks[i])
-    return tracks
+            backtracks += 1
+            if not stack or backtracks > max_backtracks:
+                return None
+            idx, cands, pos, prev_end, added_tip, t = stack.pop()
+            i = order[idx]
+            lo, hi = intervals[i]
+            tip = hi - end_space
+            tracks[i] = None
+            last_end[t] = prev_end
+            if end_space:
+                rem_starts[lo] += 1
+                starts_at[lo].pop()
+                if not starts_at[lo]:
+                    del starts_at[lo]
+                if added_tip:
+                    tips_at[tip].pop()
+                    if not tips_at[tip]:
+                        del tips_at[tip]
 
 
 def solve_tracks(intervals, end_space=0):

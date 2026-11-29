@@ -11,20 +11,22 @@ name them, so GDS labels, CDL, LEF and Verilog all agree.
 
 from __future__ import annotations
 
+import math
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 from ..layout.layers import LAYERS
 from .compiler import BromSpec, selector_map
 
-__all__ = ["macro_lef", "macro_verilog"]
+__all__ = ["macro_lef", "macro_verilog", "rename_lef_macro"]
 
 _BUS = re.compile(r"^(\w+)\[(\d+)\]$")
 #: Layers the router must treat as fully blocked over the macro.
 COVERED = ("M1", "M2", "M3")
 #: Layers whose drawn shapes are emitted exactly, so pins on M4 stay reachable.
 EXACT = ("M4", "M5", "M6")
+_IDENTITY = ((1.0, 0.0), (0.0, 1.0))
 
 
 def _direction(pin: str) -> tuple[str, str]:
@@ -41,19 +43,207 @@ def _um(nm: float) -> str:
     return f"{nm / 1000:.3f}"
 
 
-def _rects(top: Any, layer: str) -> list[tuple[float, float, float, float]]:
-    spec = (LAYERS[layer]["layer"], LAYERS[layer]["datatype"])
-    polygons = top.get_polygons(by_spec=True).get(spec, [])
-    rects = set()
-    for points in polygons:
+def _ref_matrix(
+    rotation: float | None, magnification: float | None, x_reflection: bool
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    mag = 1.0 if magnification is None else float(magnification)
+    sx, sy = mag, (-mag if x_reflection else mag)
+    if not rotation:
+        return ((sx, 0.0), (0.0, sy))
+    rad = math.radians(float(rotation))
+    c, s = math.cos(rad), math.sin(rad)
+    return ((c * sx, -s * sy), (s * sx, c * sy))
+
+
+def _matmul(
+    a: tuple[tuple[float, float], tuple[float, float]],
+    b: tuple[tuple[float, float], tuple[float, float]],
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    return (
+        (a[0][0] * b[0][0] + a[0][1] * b[1][0], a[0][0] * b[0][1] + a[0][1] * b[1][1]),
+        (a[1][0] * b[0][0] + a[1][1] * b[1][0], a[1][0] * b[0][1] + a[1][1] * b[1][1]),
+    )
+
+
+def _apply_bbox(
+    points: Any,
+    mat: tuple[tuple[float, float], tuple[float, float]],
+    offset: tuple[float, float],
+) -> tuple[float, float, float, float]:
+    tx, ty = offset
+    if mat == _IDENTITY:
         lo, hi = points.min(axis=0), points.max(axis=0)
-        if len(points) != 4:
-            raise ValueError(f"non-rectangular {layer} shape in BROM macro")
-        rects.add((float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1])))
-    return sorted(rects)
+        return (
+            float(lo[0]) + tx,
+            float(lo[1]) + ty,
+            float(hi[0]) + tx,
+            float(hi[1]) + ty,
+        )
+    xs = points[:, 0]
+    ys = points[:, 1]
+    nx = mat[0][0] * xs + mat[0][1] * ys + tx
+    ny = mat[1][0] * xs + mat[1][1] * ys + ty
+    return (float(nx.min()), float(ny.min()), float(nx.max()), float(ny.max()))
 
 
-def macro_lef(circuit: Any, top: Any, name: str | None = None) -> str:
+def _rects_by_layer(
+    top: Any, layers: Iterable[str]
+) -> dict[str, list[tuple[float, float, float, float]]]:
+    """Extract rectangular shapes on `layers` in one hierarchical pass.
+
+    Subtrees that contain none of `layers` (for instance dense CMOS cells,
+    fillers, taps and spacers) are skipped without flattening.
+    """
+    layer_list = tuple(layers)
+    target = {
+        (LAYERS[layer]["layer"], LAYERS[layer]["datatype"]): layer
+        for layer in layer_list
+    }
+    has_cache: dict[int, bool] = {}
+
+    def has_target(cell: Any) -> bool:
+        cid = id(cell)
+        cached = has_cache.get(cid)
+        if cached is not None:
+            return cached
+        found = any(
+            (layer, dt) in target
+            for ps in cell.polygons
+            for layer, dt in zip(ps.layers, ps.datatypes)
+        )
+        if not found and cell.paths:
+            found = any(
+                (layer, dt) in target
+                for path in cell.paths
+                for layer, dt in zip(path.layers, path.datatypes)
+            )
+        if not found:
+            found = any(has_target(ref.ref_cell) for ref in cell.references)
+        has_cache[cid] = found
+        return found
+
+    own_cache: dict[int, list[tuple[str, float, float, float, float]]] = {}
+
+    def own_rects(cell: Any) -> list[tuple[str, float, float, float, float]]:
+        cid = id(cell)
+        cached = own_cache.get(cid)
+        if cached is not None:
+            return cached
+        items: list[tuple[str, float, float, float, float]] = []
+        for collection in (cell.polygons, cell.paths):
+            for ps in collection:
+                for points, layer, dt in zip(ps.polygons, ps.layers, ps.datatypes):
+                    layer_name = target.get((int(layer), int(dt)))
+                    if layer_name is None:
+                        continue
+                    if len(points) != 4:
+                        raise ValueError(
+                            f"non-rectangular {layer_name} shape in BROM macro"
+                        )
+                    lo, hi = points.min(axis=0), points.max(axis=0)
+                    items.append(
+                        (layer_name, float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1]))
+                    )
+        own_cache[cid] = items
+        return items
+
+    rects: dict[str, set[tuple[float, float, float, float]]] = {
+        layer: set() for layer in layer_list
+    }
+
+    def add_polygons(
+        by_spec: dict[tuple[int, int], list[Any]],
+        mat: tuple[tuple[float, float], tuple[float, float]],
+        offset: tuple[float, float],
+    ) -> None:
+        for spec_key, layer_name in target.items():
+            for points in by_spec.get(spec_key, ()):
+                if len(points) != 4:
+                    raise ValueError(
+                        f"non-rectangular {layer_name} shape in BROM macro"
+                    )
+                rects[layer_name].add(_apply_bbox(points, mat, offset))
+
+    def walk(
+        cell: Any,
+        mat: tuple[tuple[float, float], tuple[float, float]],
+        offset: tuple[float, float],
+    ) -> None:
+        if not has_target(cell):
+            return
+        if cell.polygons or cell.paths:
+            tx, ty = offset
+            if mat == _IDENTITY:
+                for layer_name, x0, y0, x1, y1 in own_rects(cell):
+                    rects[layer_name].add((x0 + tx, y0 + ty, x1 + tx, y1 + ty))
+            elif mat[0][1] == 0.0 and mat[1][0] == 0.0:
+                sx, sy = mat[0][0], mat[1][1]
+                for layer_name, x0, y0, x1, y1 in own_rects(cell):
+                    ax0, ax1 = sx * x0 + tx, sx * x1 + tx
+                    ay0, ay1 = sy * y0 + ty, sy * y1 + ty
+                    rects[layer_name].add(
+                        (
+                            min(ax0, ax1),
+                            min(ay0, ay1),
+                            max(ax1, ax0),
+                            max(ay1, ay0),
+                        )
+                    )
+            else:
+                for collection in (cell.polygons, cell.paths):
+                    for ps in collection:
+                        for points, layer, dt in zip(
+                            ps.polygons, ps.layers, ps.datatypes
+                        ):
+                            layer_name = target.get((int(layer), int(dt)))
+                            if layer_name is None:
+                                continue
+                            if len(points) != 4:
+                                raise ValueError(
+                                    f"non-rectangular {layer_name} shape in BROM macro"
+                                )
+                            rects[layer_name].add(_apply_bbox(points, mat, offset))
+        for ref in cell.references:
+            if not has_target(ref.ref_cell):
+                continue
+            if hasattr(ref, "columns"):
+                add_polygons(ref.get_polygons(by_spec=True), mat, offset)
+                continue
+            ox, oy = float(ref.origin[0]), float(ref.origin[1])
+            tx = mat[0][0] * ox + mat[0][1] * oy + offset[0]
+            ty = mat[1][0] * ox + mat[1][1] * oy + offset[1]
+            local = _ref_matrix(
+                ref.rotation, ref.magnification, bool(ref.x_reflection)
+            )
+            child_mat = mat if local == _IDENTITY else _matmul(mat, local)
+            walk(ref.ref_cell, child_mat, (tx, ty))
+
+    walk(top, _IDENTITY, (0.0, 0.0))
+    return {layer: sorted(rects[layer]) for layer in layer_list}
+
+
+def _rects(top: Any, layer: str) -> list[tuple[float, float, float, float]]:
+    return _rects_by_layer(top, (layer,))[layer]
+
+
+def rename_lef_macro(lef: str, old_name: str, new_name: str) -> str:
+    """Rename a single-macro LEF produced by `macro_lef` without re-extracting."""
+    if old_name == new_name:
+        return lef
+    return (
+        lef.replace(f"\nMACRO {old_name}\n", f"\nMACRO {new_name}\n", 1)
+        .replace(f"\n  FOREIGN {old_name} ", f"\n  FOREIGN {new_name} ", 1)
+        .replace(f"\nEND {old_name}\n", f"\nEND {new_name}\n", 1)
+    )
+
+
+def macro_lef(
+    circuit: Any,
+    top: Any,
+    name: str | None = None,
+    *,
+    plan: dict[str, Any] | None = None,
+) -> str:
     """LEF 5.8 abstract of `top`, the cell `build_macro(circuit)` returned.
 
     Coordinates move so the boundary's lower-left corner is the LEF origin.
@@ -63,13 +253,16 @@ def macro_lef(circuit: Any, top: Any, name: str | None = None) -> str:
     shape under its label: an M5 column reaching the bottom edge, or an M4
     bar reaching a side. M1-M3 are blocked over the whole footprint, M4-M6
     only where they are drawn. `name` overrides the macro's name in the LEF.
+    Pass `plan` from `dense_macro_layout(circuit)` when already computed to
+    avoid repeating layout lookup and cell copying.
     """
     name = name or circuit.name
     (x0, y0), (x1, y1) = top.get_bounding_box()
-    from .dense_macro import dense_macro_layout
+    if plan is None:
+        from .dense_macro import dense_macro_layout
 
-    _, plan = dense_macro_layout(circuit)
-    labels = {pin: point for pin, point in plan["ports"].items()}
+        _, plan = dense_macro_layout(circuit)
+    labels = plan["ports"]
 
     def rect(r):
         return (
@@ -77,7 +270,7 @@ def macro_lef(circuit: Any, top: Any, name: str | None = None) -> str:
             f"{_um(r[2] - x0)} {_um(r[3] - y0)} ;"
         )
 
-    drawn = {layer: _rects(top, layer) for layer in EXACT}
+    drawn = _rects_by_layer(top, EXACT)
     pins, pin_shapes = [], set()
     for pin in circuit.pins:
         metal, px, py = labels[pin]
@@ -221,7 +414,11 @@ def macro_verilog(circuit: Any, spec: BromSpec, words: Sequence[int]) -> str:
         (
             "      data[bit] = bl_low[bit];"
             if ways == 1
-            else f"      data[bit] = bl_low[bit * {ways} + addr[{spec.column_bits - 1}:0]];"
+            else (
+                f"      data[bit] = bl_low[bit * {ways} + addr[0]];"
+                if spec.column_bits == 1
+                else f"      data[bit] = bl_low[bit * {ways} + addr[{spec.column_bits - 1}:0]];"
+            )
         ),
         "  end",
         "  // Output latches are transparent while SAMPLE is high.",

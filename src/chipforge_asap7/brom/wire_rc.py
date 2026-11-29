@@ -138,8 +138,26 @@ def size_wire_rc_distribution(c, model=None):
         n
         for n in raw
         if n in gate_sized
-        or n in ("PRECHN", "EVAL", "SAMPLE")
-        or n.startswith(("C<", "LC<", "RC<", "SEL<", "G<", "BLOCK<", "CSEL<"))
+        or n in ("PRECHN", "EVAL", "SAMPLE", "EVAL_BOT", "EVAL_TOP")
+        or n.startswith(
+            (
+                "C<",
+                "LC<",
+                "RC<",
+                "SEL<",
+                "SELB<",
+                "G<",
+                "GB<",
+                "BLK_",
+                "EVH<",
+                "EVH_BOT<",
+                "EVH_TOP<",
+                "BLOCK<",
+                "CSEL<",
+                "CSEL_B<",
+                "CSEL_H<",
+            )
+        )
     }
 
     def wire_load(net, rc):

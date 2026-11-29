@@ -101,13 +101,19 @@ def settling_delay(time, voltage, start, end, target_high, vdd):
     return max(0.0, float(crossing - start))
 
 
-def render_deck(spec, words, conditions, model_card, osdi, addresses=None):
+def render_deck(
+    spec, words, conditions, model_card, osdi, addresses=None, *, klu: bool = False
+):
     c = macro_circuit(spec, words)
     nodes = sorted({n for d in c.devices for n in d.nodes} | set(c.pins))
     names = {n: f"n{i}" for i, n in enumerate(nodes)}
     names.update(VSS="0", VDD="vdd")
     signals = ["PRECHN", "EVAL", "SAMPLE"]
-    signals += [f"BL<{i}>" for i in range(spec.columns)]
+    if spec.banks == 2:
+        signals += [f"BL_BOT<{i}>" for i in range(spec.columns)]
+        signals += [f"BL_TOP<{i}>" for i in range(spec.columns)]
+    else:
+        signals += [f"BL<{i}>" for i in range(spec.columns)]
     signals += [f"DOUT<{i}>" for i in range(spec.columns)]
     signals += [f"Q[{i}]" for i in range(spec.bits)]
     data = {}
@@ -145,11 +151,14 @@ def render_deck(spec, words, conditions, model_card, osdi, addresses=None):
             events[f"A[{bit}]"].append((base + 20 * scale, (address >> bit) & 1))
             # Deliberately disturb the external address after the latch closes.
             events[f"A[{bit}]"].append((base + 200 * scale, 1 - ((address >> bit) & 1)))
+    options = ".options reltol=1e-3 abstol=1e-12 vntol=1e-6 method=gear rshunt=1e15"
+    if klu:
+        options += " klu"
     lines = [
         "* BROM loaded BSIM-CMG timing; ideal wires, no layout RC",
         f".include {_spice_path(model_card)}",
         f".temp {conditions.temperature_c:g}",
-        ".options reltol=1e-3 abstol=1e-12 vntol=1e-6 method=gear rshunt=1e15",
+        options,
         f"Vsupply vdd 0 {conditions.vdd:g}",
     ]
     for i, (net, changes) in enumerate(events.items()):
@@ -180,9 +189,17 @@ def render_deck(spec, words, conditions, model_card, osdi, addresses=None):
                 f"{d.spec.model} L={d.spec.gate_length}n NFIN={d.spec.fins} NF={d.spec.fingers}"
             )
     # Q is a macro pin, so its bits are bracketed; BL is internal.
+    bl_loads = (
+        (
+            ("BLB", "BL_BOT<{}>", spec.columns, conditions.bitline_load_ff),
+            ("BLT", "BL_TOP<{}>", spec.columns, conditions.bitline_load_ff),
+        )
+        if spec.banks == 2
+        else (("BL", "BL<{}>", spec.columns, conditions.bitline_load_ff),)
+    )
     for prefix, net, count, load in (
         ("Q", "Q[{}]", spec.bits, conditions.output_load_ff),
-        ("BL", "BL<{}>", spec.columns, conditions.bitline_load_ff),
+        *bl_loads,
     ):
         if load:
             lines += [
@@ -218,25 +235,33 @@ def analyze(time, traces, spec, words, conditions, addresses):
         sample_start = base + 280 * scale + slew / 2
         record = {"address": address, "word": words[address]}
         pre, discharge, read, capture = [], [], [], []
+        bl_prefixes = ("BL_BOT", "BL_TOP") if spec.banks == 2 else ("BL",)
         for col in range(spec.columns):
-            pre.append(
-                settling_delay(
-                    time,
-                    traces[f"BL<{col}>"],
-                    base + slew / 2,
-                    base + 120 * scale,
-                    True,
-                    vdd,
+            for bl_prefix in bl_prefixes:
+                pre.append(
+                    settling_delay(
+                        time,
+                        traces[f"{bl_prefix}<{col}>"],
+                        base + slew / 2,
+                        base + 120 * scale,
+                        True,
+                        vdd,
+                    )
                 )
-            )
+        block, _offset, way = spec.decode(address)
+        active_bl = (
+            "BL"
+            if spec.banks == 1
+            else ("BL_BOT" if block < spec.bottom_blocks else "BL_TOP")
+        )
         for bit in range(spec.bits):
             high = bool(words[address] >> bit & 1)
-            col = bit * spec.ways + spec.decode(address)[2]
+            col = bit * spec.ways + way
             if high:
                 discharge.append(
                     settling_delay(
                         time,
-                        traces[f"BL<{col}>"],
+                        traces[f"{active_bl}<{col}>"],
                         eval_start,
                         base + 280 * scale,
                         False,
@@ -304,7 +329,16 @@ def analyze(time, traces, spec, words, conditions, addresses):
 
 
 def characterize(
-    spec, words, conditions, *, model_card, osdi, out, ngspice="ngspice", addresses=None
+    spec,
+    words,
+    conditions,
+    *,
+    model_card,
+    osdi,
+    out,
+    ngspice="ngspice",
+    addresses=None,
+    klu: bool = False,
 ):
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -348,7 +382,7 @@ def characterize(
             )
         )
         deck, signals, addresses, names = render_deck(
-            spec, words, conditions, translated, osdi, addresses
+            spec, words, conditions, translated, osdi, addresses, klu=klu
         )
         report["read_sequence"] = addresses
         path = out / "timing.sp"
@@ -411,11 +445,19 @@ def plot_waveform(out: Path) -> Path:
     )
     cycle = 400 * report["conditions"]["phase_scale"]
     which = np.minimum((time / cycle).astype(int), len(sequence) - 1)
-    columns = np.array(
-        [bit * spec.ways + spec.decode(address)[2] for address in sequence]
-    )
+    bl_names = [
+        (
+            f"BL<{bit * spec.ways + spec.decode(address)[2]}>"
+            if spec.banks == 1
+            else (
+                f"{'BL_BOT' if spec.decode(address)[0] < spec.bottom_blocks else 'BL_TOP'}"
+                f"<{bit * spec.ways + spec.decode(address)[2]}>"
+            )
+        )
+        for address in sequence
+    ]
     traces["Selected BL"] = np.array(
-        [traces[f"BL<{columns[index]}>"][i] for i, index in enumerate(which)]
+        [traces[bl_names[index]][i] for i, index in enumerate(which)]
     )
     for ax, names in zip(
         axes,
@@ -456,13 +498,15 @@ def main(argv: list[str] | None = None):
     parser.add_argument("--depth", type=int, default=8)
     parser.add_argument("--word-bits", "--bits", dest="bits", type=int, default=16)
     parser.add_argument(
-        "--column-mux", "--ways", dest="ways", type=int, choices=(1, 4), default=1
+        "--column-mux", "--ways", dest="ways", type=int, choices=(1, 2, 4, 8), default=1
     )
+    parser.add_argument("--banks", type=int, choices=(1, 2), default=1)
     parser.add_argument("--fins", type=int, choices=(1, 2, 3), default=2)
     parser.add_argument("--vt", default="rvt", choices=("rvt", "lvt", "slvt", "sram"))
     parser.add_argument("--model-card", type=Path, default=find_default_model_card())
     parser.add_argument("--osdi", type=Path, required=True)
     parser.add_argument("--output-dir", "--out", dest="out", type=Path, required=True)
+    parser.add_argument("--klu", action="store_true")
     for name, field in TimingConditions.__dataclass_fields__.items():
         parser.add_argument(
             "--" + name.replace("_", "-"), type=float, default=field.default
@@ -477,6 +521,7 @@ def main(argv: list[str] | None = None):
         args.ways,
         args.fins,
         args.vt,
+        banks=args.banks,
     )
     conditions = TimingConditions(
         **{n: getattr(args, n) for n in TimingConditions.__dataclass_fields__}
@@ -489,6 +534,7 @@ def main(argv: list[str] | None = None):
         osdi=args.osdi,
         out=args.out,
         addresses=args.addresses,
+        klu=args.klu,
     )
     print(
         json.dumps({k: report[k] for k in ("status", "worst_ps", "failures")}, indent=2)

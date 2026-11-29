@@ -25,10 +25,8 @@ The bank's depth is a catalog depth (``brom_depth``: 4-word blocks in the
 bank shape and one hardened L-Unit; the images zero-pad their words to it.
 
 A word wider than `BROM_MAX_SLICE_BITS` is split across several macros of equal
-width (`word_slices`); a 148-bit word is one macro. The compiler routes a
-1024x148 4-way bank as a single macro (DRC and LVS clean, hardened into a
-110x80 um L-Unit). All slices share A, CLK and RESETN, and each times its own
-read.
+width (`word_slices`); up to 280-bit words (including single-slice W8A16) fit
+in one macro. All slices share A, CLK and RESETN, and each times its own read.
 
 Interface: ``--self-timed --registered-output`` (``--clocked`` needs four
 external completion acknowledgments). CLK high precharges, CLK falling latches
@@ -48,6 +46,7 @@ import functools
 import json
 import re
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from chipforge.memory.rom_depth_catalog import catalog_depth
 from chipforge.memory.rom_interface import (
@@ -58,13 +57,27 @@ from chipforge.memory.rom_interface import (
 
 from .paths import rom_macros_dir
 
+if TYPE_CHECKING:
+    from ..brom.compiler import BromSpec
+    from ..brom.replica import ReplicaSpec
+
 ASAP7_BROM_BACKEND = "asap7_brom"
 ASAP7_BROM_ROOT = rom_macros_dir() / "asap7_brom"
-BROM_WAYS = (1, 4)
-#: Widest macro a word is split into: the L-Unit's whole 148-bit word.
-BROM_MAX_SLICE_BITS = 148
+#: Supported in-macro bitline column mux ratios.
+BROM_WAYS = (1, 2, 4, 8)
+#: Supported selector array bank counts sharing one central periphery.
+BROM_BANKS = (1, 2)
+#: Default selector fin count, SAMPLE receiver share, banks, and pruned flag (untagged in names).
+BROM_DEFAULT_FINS = 2
+BROM_DEFAULT_REPLICA_SHARE = 1
+BROM_DEFAULT_BANKS = 1
+BROM_DEFAULT_PRUNED = False
 #: Shallowest catalog bank, in 4-word blocks (16 words at column_mux 1).
 BROM_CATALOG_MIN_BLOCKS = 4
+#: Maximum logical words per B-ROM macro (up to 16384 words at column_mux=8, banks=2).
+BROM_MAX_WORDS = 16384
+#: Widest macro a word is split into (supports single-slice 280-bit W8A16 words).
+BROM_MAX_SLICE_BITS = 280
 
 # Liberty corner -> file suffix (matches the NOR ROM_FULL corners).
 CORNERS = {"fast": "ff", "typical": "tt", "slow": "ss"}
@@ -80,7 +93,42 @@ _ESTIMATE_PS = {
 }
 
 
-def brom_depth(depth: int, column_mux: int, exact: bool = False) -> int:
+def _validate_brom_options(
+    column_mux: int,
+    fins: int = BROM_DEFAULT_FINS,
+    replica_share: int = BROM_DEFAULT_REPLICA_SHARE,
+    pruned: bool = BROM_DEFAULT_PRUNED,
+    banks: int = BROM_DEFAULT_BANKS,
+) -> None:
+    if isinstance(column_mux, bool) or column_mux not in BROM_WAYS:
+        raise ValueError(
+            f"B-ROM column mux must be one of {BROM_WAYS}, got {column_mux!r}"
+        )
+    if isinstance(banks, bool) or not isinstance(banks, int) or banks not in BROM_BANKS:
+        raise ValueError(f"B-ROM banks must be one of {BROM_BANKS}, got {banks!r}")
+    if isinstance(fins, bool) or not isinstance(fins, int) or fins not in (1, 2, 3):
+        raise ValueError(f"B-ROM selector fins must be 1, 2, or 3, got {fins!r}")
+    if (
+        isinstance(replica_share, bool)
+        or not isinstance(replica_share, int)
+        or replica_share < 1
+    ):
+        raise ValueError(
+            f"B-ROM replica_share must be a positive integer, got {replica_share!r}"
+        )
+    if not isinstance(pruned, bool):
+        raise TypeError(f"B-ROM pruned must be a bool, got {pruned!r}")
+    if pruned and column_mux not in (1, 4):
+        raise ValueError(
+            f"pruned B-ROM currently supports column mux 1 or 4, got {column_mux!r}"
+        )
+    if pruned and banks != 1:
+        raise ValueError(
+            f"pruned B-ROM currently supports banks 1, got {banks!r}"
+        )
+
+
+def brom_depth(depth: int, column_mux: int = 1, exact: bool = False) -> int:
     """Words in the B-ROM bank holding ``depth`` words.
 
     The catalog depth (``chipforge.memory.rom_depth_catalog``): 4-word blocks
@@ -89,12 +137,26 @@ def brom_depth(depth: int, column_mux: int, exact: bool = False) -> int:
     take the 128-word bank). ``exact`` rounds up to whole blocks only, the
     pre-catalog depth of a bank compiled for exactly these words.
     """
-    if column_mux not in BROM_WAYS:
-        raise ValueError(f"B-ROM column mux must be 1 or 4, got {column_mux}")
+    _validate_brom_options(column_mux)
+    if isinstance(depth, bool) or int(depth) < 1:
+        raise ValueError(f"B-ROM depth must be a positive integer, got {depth!r}")
+    depth_int = int(depth)
+    if depth_int > BROM_MAX_WORDS:
+        raise ValueError(
+            f"{depth} words do not fit one B-ROM macro of at most "
+            f"{BROM_MAX_WORDS} words"
+        )
     block = 4 * column_mux
     if exact:
-        return max(block, -(-int(depth) // block) * block)
-    return catalog_depth(depth, block, BROM_CATALOG_MIN_BLOCKS)
+        words = max(block, -(-depth_int // block) * block)
+    else:
+        words = catalog_depth(depth_int, block, BROM_CATALOG_MIN_BLOCKS)
+    if words > BROM_MAX_WORDS:
+        raise ValueError(
+            f"{depth} words round to {words}, exceeding BROM_MAX_WORDS "
+            f"({BROM_MAX_WORDS})"
+        )
+    return words
 
 
 def word_slices(word_bits: int, max_bits: int = BROM_MAX_SLICE_BITS) -> tuple[int, int]:
@@ -123,14 +185,105 @@ def brom_lunit_name(
     weight_width: int = 4,
     column_mux: int = 1,
     lanes: int = 1,
+    fins: int = BROM_DEFAULT_FINS,
+    replica_share: int = BROM_DEFAULT_REPLICA_SHARE,
+    pruned: bool = BROM_DEFAULT_PRUNED,
+    banks: int = BROM_DEFAULT_BANKS,
 ) -> str:
-    """The B-ROM L-Unit macro's name (``lunit_rom_macro.smk --config rom=brom``)."""
+    """The B-ROM L-Unit macro's name (``lunit_rom_macro.smk --config rom=brom``).
+
+    Default ``fins=2, replica_share=1, banks=1, pruned=False`` keeps the legacy
+    untagged name; non-default options append deterministic suffixes
+    (``_b{banks}``, ``_f{fins}``, ``_rs{replica_share}``, ``_pruned``) before
+    any ``_x{lanes}``.
+    """
+    _validate_brom_options(column_mux, fins, replica_share, pruned, banks)
     name = f"LUnitBROM_asap7_Macro_d{depth}_in{input_size}"
     if weight_width != 4:
         name += f"_w{weight_width}"
     if column_mux > 1:
         name += f"_mux{column_mux}"
+    if banks != BROM_DEFAULT_BANKS:
+        name += f"_b{banks}"
+    if fins != BROM_DEFAULT_FINS:
+        name += f"_f{fins}"
+    if replica_share != BROM_DEFAULT_REPLICA_SHARE:
+        name += f"_rs{replica_share}"
+    if pruned:
+        name += "_pruned"
     return name + (f"_x{lanes}" if lanes > 1 else "")
+
+
+def brom_spec(
+    words: int,
+    bits: int,
+    *,
+    column_mux: int = 1,
+    fins: int = BROM_DEFAULT_FINS,
+    vt: str = "rvt",
+    keeper_fins: int = 0,
+    keeper_stack: int = 2,
+    registered_output: bool | None = None,
+    replica_share: int = BROM_DEFAULT_REPLICA_SHARE,
+    pruned: bool = BROM_DEFAULT_PRUNED,
+    banks: int = BROM_DEFAULT_BANKS,
+) -> BromSpec:
+    """Build a validated `BromSpec` for one ChipForge B-ROM bank slice.
+
+    Defaults to ``registered_output=True`` for the standard self-timed
+    shared-abstract flow, and ``False`` when ``pruned=True``.
+    """
+    _validate_brom_options(column_mux, fins, replica_share, pruned, banks)
+    if isinstance(words, bool) or not isinstance(words, int) or words < 1:
+        raise ValueError(f"B-ROM words must be a positive integer, got {words!r}")
+    if words > BROM_MAX_WORDS:
+        raise ValueError(f"{words} words exceed BROM_MAX_WORDS ({BROM_MAX_WORDS})")
+    if isinstance(bits, bool) or not isinstance(bits, int) or bits < 1:
+        raise ValueError(f"B-ROM bits must be a positive integer, got {bits!r}")
+    if bits > BROM_MAX_SLICE_BITS:
+        raise ValueError(
+            f"{bits} bits exceed BROM_MAX_SLICE_BITS ({BROM_MAX_SLICE_BITS})"
+        )
+    if registered_output is None:
+        reg = not pruned
+    else:
+        if not isinstance(registered_output, bool):
+            raise TypeError(
+                f"B-ROM registered_output must be a bool, got {registered_output!r}"
+            )
+        if pruned and registered_output:
+            raise ValueError("pruned B-ROM slices do not support registered_output=True")
+        reg = registered_output
+    from ..brom.compiler import BromSpec
+
+    return BromSpec(
+        depth=words,
+        bits=bits,
+        ways=column_mux,
+        fins=fins,
+        vt=vt,
+        keeper_fins=keeper_fins,
+        keeper_stack=keeper_stack,
+        registered_output=reg,
+        banks=banks,
+    )
+
+
+def brom_replica_spec(
+    replica_share: int = BROM_DEFAULT_REPLICA_SHARE,
+    *,
+    guard_pairs: int = 4,
+    extra_blocks: int = 1,
+) -> ReplicaSpec:
+    """Build a validated `ReplicaSpec` for a self-timed B-ROM bank slice."""
+    _validate_brom_options(1, BROM_DEFAULT_FINS, replica_share, False)
+    from ..brom.replica import ReplicaSpec
+
+    return ReplicaSpec(
+        guard_pairs=guard_pairs,
+        extra_blocks=extra_blocks,
+        share=replica_share,
+    )
 
 
 def split_words(words: list[int], count: int, width: int) -> list[list[int]]:
@@ -172,7 +325,7 @@ def lef_foreign(lef: Path, cell: str) -> tuple[int, int]:
     match = re.search(
         rf"^MACRO {re.escape(cell)}\s.*?^\s*FOREIGN \S+ (\S+) (\S+)",
         lef.read_text(),
-        re.S | re.M,
+        re.DOTALL | re.MULTILINE,
     )
     if match is None:
         raise ValueError(f"no FOREIGN for {cell} in {lef}")
