@@ -99,6 +99,7 @@ __all__ = [
     "RomControlSpec",
     "assign_levels",
     "auto_done_delay",
+    "auto_prech_delay",
     "build_rom_control_row",
 ]
 
@@ -247,11 +248,160 @@ def _pack_row(gates: tuple[GateSpec, ...], row: int) -> tuple[list[PlacedGate], 
     return placed, placed[-1].end_column + 1
 
 
-def _partition_gates(gates: tuple[GateSpec, ...], rows: int) -> list[tuple[GateSpec, ...]]:
+def _plan_slices(
+    slices: list[tuple[GateSpec, ...]],
+    input_pins: tuple[str, ...],
+    top_m3_outputs: tuple[str, ...],
+    rows: int,
+) -> tuple[dict[str, PlacedGate], dict[str, tuple[int, int, int]], int]:
+    """Pack `slices` onto `rows` and allocate conflict-free vertical M3 risers."""
+    placed: dict[str, PlacedGate] = {}
+    row_widths: list[int] = []
+    for r, row_gates in enumerate(slices):
+        pgs, width = _pack_row(row_gates, r)
+        row_widths.append(width)
+        for pg in pgs:
+            placed[pg.gate.out] = pg
+
+    # Find which rows touch each net and each net's horizontal terminal centers.
+    net_rows: dict[str, set[int]] = {}
+    net_xs: dict[str, list[int]] = {}
+    row0_xs: dict[str, list[int]] = {}
+    for pg in placed.values():
+        net_rows.setdefault(pg.gate.out, set()).add(pg.row)
+        net_xs.setdefault(pg.gate.out, []).append(pg.column + pg.out_column)
+        if pg.row == 0:
+            row0_xs.setdefault(pg.gate.out, []).append(pg.column + pg.out_column)
+        for i, net in enumerate(pg.stripes):
+            net_rows.setdefault(net, set()).add(pg.row)
+            net_xs.setdefault(net, []).append(pg.column + i)
+            if pg.row == 0:
+                row0_xs.setdefault(net, []).append(pg.column + i)
+
+    # Determine which nets need a vertical M3 riser (top pins or cross-row nets).
+    riser_needs: list[tuple[str, int, int, int | None]] = []
+    top_m3 = set(input_pins) | set(top_m3_outputs)
+    for pin in input_pins:
+        rs = net_rows[pin]
+        riser_needs.append((pin, min(rs), rows - 1, None))
+    for out_pin in top_m3_outputs:
+        pg = placed[out_pin]
+        rs = net_rows[out_pin]
+        if rows > 1 or len(rs) > 1:
+            riser_needs.append(
+                (out_pin, min(rs), rows - 1, pg.column + pg.out_column)
+            )
+    for net, rs in net_rows.items():
+        if net in top_m3 or len(rs) <= 1:
+            continue
+        pg = placed[net]
+        riser_needs.append((net, min(rs), max(rs), pg.column + pg.out_column))
+
+    # Track M3 column reservations across rows: (row, col) -> net.
+    taken_m3: dict[tuple[int, int], str] = {}
+    for pg in placed.values():
+        taken_m3[(pg.row, pg.column + pg.out_column)] = pg.gate.out
+
+    max_col = max(row_widths)
+    risers: dict[str, tuple[int, int, int]] = {}
+
+    def can_use(col: int, r_lo: int, r_hi: int, net: str) -> bool:
+        for r in range(r_lo, r_hi + 1):
+            owner = taken_m3.get((r, col))
+            if owner is not None and owner != net:
+                return False
+        return True
+
+    # Allocate drivers that can reuse their own out_column first, then
+    # remaining nets nearest to their mean column (preferring col 0 / gaps).
+    def sort_key(item: tuple[str, int, int, int | None]) -> tuple[int, int, str]:
+        net, r_lo, r_hi, own = item
+        return (0 if own is not None else 1, -(r_hi - r_lo), net)
+
+    for net, r_lo, r_hi, own in sorted(riser_needs, key=sort_key):
+        # When a net driven on a higher row feeds row 0 (where PRECHN takes
+        # level 6 across the left half), drop its riser near its row-0 sink
+        # instead of dragging a long M2 track across row 0.
+        drop_to_row0 = (
+            own is not None
+            and r_lo == 0
+            and placed[net].row > 0
+            and net in row0_xs
+        )
+        if own is not None and not drop_to_row0 and can_use(own, r_lo, r_hi, net):
+            chosen = own
+        else:
+            xs = row0_xs[net] if drop_to_row0 else net_xs[net]
+            target = sum(xs) / len(xs)
+            free = [c for c in range(max_col) if can_use(c, r_lo, r_hi, net)]
+            if free:
+                chosen = min(free, key=lambda c: (abs(c - target), c))
+            else:
+                chosen = max_col
+                max_col += 1
+        for r in range(r_lo, r_hi + 1):
+            taken_m3[(r, chosen)] = net
+        risers[net] = (chosen, r_lo, r_hi)
+
+    return placed, risers, max_col
+
+
+def _plan_fits_m2(
+    placed: dict[str, PlacedGate],
+    risers: dict[str, tuple[int, int, int]],
+    rows: int,
+) -> bool:
+    """Return True iff every row's M2 tracks fit inside `LEVELS`."""
+    rows_nets: list[dict[str, dict[str, list[int]]]] = [{} for _ in range(rows)]
+    for pg in placed.values():
+        nets = rows_nets[pg.row]
+        x_out = (pg.column + pg.out_column + 1) * GATE_PITCH
+        nets.setdefault(pg.gate.out, {"v1": [], "v2": []})["v2"].append(x_out)
+        prev_net: str | None = None
+        for i, net in enumerate(pg.stripes):
+            if net != prev_net:
+                x = (pg.column + i + 1) * GATE_PITCH + GATE_PITCH // 2
+                nets.setdefault(net, {"v1": [], "v2": []})["v1"].append(x)
+                prev_net = net
+    for net, (col, r_lo, r_hi) in risers.items():
+        xr = (col + 1) * GATE_PITCH
+        for r in range(r_lo, r_hi + 1):
+            if net in rows_nets[r] and xr not in rows_nets[r][net]["v2"]:
+                rows_nets[r][net]["v2"].append(xr)
+
+    for r, nets in enumerate(rows_nets):
+        spans: dict[str, tuple[int, int]] = {}
+        for net, t in nets.items():
+            xs = t["v1"] + t["v2"]
+            if not xs:
+                continue
+            if net == "PRECHN" and r == 0:
+                spans[net] = (0, max(xs) + PAD)
+            elif len(set(xs)) > 1:
+                spans[net] = (min(xs) - PAD, max(xs) + PAD)
+        try:
+            assign_levels(
+                spans,
+                LEVELS,
+                fixed={"PRECHN": LEVELS - 1} if r == 0 and "PRECHN" in spans else None,
+            )
+        except ValueError:
+            return False
+    return True
+
+
+def _partition_gates(
+    gates: tuple[GateSpec, ...],
+    rows: int,
+    *,
+    feasible: Any = None,
+) -> list[tuple[GateSpec, ...]]:
     """Split `gates` into `rows` contiguous slices minimizing peak packed width.
 
     ``PRECHN`` always remains in row 0 so its M2 track meets the address
-    latches at the left edge of row 0.
+    latches at the left edge of row 0.  When `feasible` is supplied and the
+    minimum-width DP partition overflows M2 tracks, searches cuts in increasing
+    order of ``(max_width, sum_widths)`` for the narrowest M2-feasible split.
     """
     n = len(gates)
     if rows == 1:
@@ -269,7 +419,7 @@ def _partition_gates(gates: tuple[GateSpec, ...], rows: int) -> list[tuple[GateS
             width_cache[key] = _pack_row(gates[i:j], 0)[1]
         return width_cache[key]
 
-    # Exact DP: dp[r][j] = (max_width, cross_nets_proxy, split_i) for r rows covering gates[:j].
+    # Exact DP: dp[r][j] = (max_width, sum_widths, split_i) for r rows covering gates[:j].
     inf = 10**9
     dp: list[list[tuple[int, int, int]]] = [[(inf, inf, -1)] * (n + 1) for _ in range(rows + 1)]
     for j in range(prechn_idx + 1, n - (rows - 1) + 1):
@@ -294,7 +444,40 @@ def _partition_gates(gates: tuple[GateSpec, ...], rows: int) -> list[tuple[GateS
         cuts.append(cur)
     cuts.append(0)
     cuts.reverse()
-    return [gates[cuts[r] : cuts[r + 1]] for r in range(rows)]
+    dp_slices = [gates[cuts[r] : cuts[r + 1]] for r in range(rows)]
+    if feasible is None or feasible(dp_slices):
+        return dp_slices
+
+    # M2-aware cut search: test cuts in order of (max_width, sum_widths).
+    if rows == 2:
+        cands2 = sorted(
+            (
+                max(slice_width(0, c1), slice_width(c1, n)),
+                slice_width(0, c1) + slice_width(c1, n),
+                c1,
+            )
+            for c1 in range(prechn_idx + 1, n)
+        )
+        for _, _, c1 in cands2:
+            cand_slices = [gates[:c1], gates[c1:]]
+            if feasible(cand_slices):
+                return cand_slices
+    elif rows == 3:
+        cands3 = sorted(
+            (
+                max(slice_width(0, c1), slice_width(c1, c2), slice_width(c2, n)),
+                slice_width(0, c1) + slice_width(c1, c2) + slice_width(c2, n),
+                c1,
+                c2,
+            )
+            for c1 in range(prechn_idx + 1, n - 1)
+            for c2 in range(c1 + 1, n)
+        )
+        for _, _, c1, c2 in cands3:
+            cand_slices = [gates[:c1], gates[c1:c2], gates[c2:]]
+            if feasible(cand_slices):
+                return cand_slices
+    return dp_slices
 
 
 def _mux_gates(fingers: int, mux: int) -> tuple[GateSpec, ...]:
@@ -403,6 +586,76 @@ def auto_done_delay(
     return stages if stages % 2 == 1 else min(15, stages + 1)
 
 
+def auto_prech_delay(
+    spec: Any = None,
+    *,
+    words: int | None = None,
+    bits: int | None = None,
+    mux: int | None = None,
+    banks: int | None = None,
+    fins: int | None = None,
+) -> int:
+    """Calibrated even `prech_delay` inverter count (`>= 4`) for selective precharge.
+
+    Covers the worst-case far-end bitline ``0.55 -> 0.95 VDD`` precharge tail
+    after replica ``READY`` falls, plus dual-bank M5 bridge skew when
+    ``banks == 2``.  Calibrated against BSIM-CMG 107 SS (0.63 V, 125 °C)
+    distributed M2 bitline RC precharge waveforms across ``(words, bits, mux,
+    banks, fins)``.
+
+    Can be called with a `RomDecoderSpec` as `spec` or with explicit keyword
+    arguments ``words``, ``bits``, ``mux``, ``banks``, ``fins``.
+    """
+    if spec is not None:
+        words = spec.array.words if words is None else words
+        bits = spec.array.bits if bits is None else bits
+        mux = spec.mux if mux is None else mux
+        banks = spec.banks if banks is None else banks
+        fins = spec.array.bitcell.fins if fins is None else fins
+    else:
+        words = 64 if words is None else words
+        bits = 16 if bits is None else bits
+        mux = 2 if mux is None else mux
+        banks = 1 if banks is None else banks
+        fins = 1 if fins is None else fins
+
+    if mux not in VALID_MUX:
+        raise ValueError(f"mux must be one of {VALID_MUX}, got {mux}")
+    if banks not in (1, 2):
+        raise ValueError(f"banks must be 1 or 2, got {banks}")
+    if words < 1 or bits < 1 or fins < 1:
+        raise ValueError("words, bits, and fins must be positive integers")
+
+    wl_words = max(1, words // mux)
+    half_words = max(1, wl_words // 2)
+    bot_bits = bits // 2 if banks == 2 else bits
+    bot_phys = bot_bits * mux
+    bank_h_um = bot_phys * (fins + 1) * 0.0285
+
+    # Distributed half-array BL RC tail (0.55 -> 0.95 VDD) at SS 0.63 V, 125 °C:
+    # M2 wire (~58 nm/word, 168.4 Ohm/um, 0.1163 fF/um) + bitcell drain cap
+    # (~0.017 fF/fin/word) charged by a 6-fin PMOS (~2.6 kOhm effective triode).
+    half_um = half_words * 0.058
+    r_bl_kohm = 0.1684 * half_um + 0.35
+    c_bl_ff = 0.1163 * half_um + 0.017 * fins * half_words + 1.5
+    tail_ps = 2.0 * (2.6 + 0.50 * r_bl_kohm) * c_bl_ff
+
+    # Fixed FSM + PRECH_SELN slew + predecoder/WL delay absorbs ~20 ps of short
+    # BL tails; each loaded inverter stage adds ~8 ps at SS 0.63 V, 125 °C.
+    stages = 4.0 + max(0.0, (tail_ps - 20.0) / 8.0)
+    if banks == 2:
+        # Dual-bank M5 bridge + top-lane skew: +2 stages for compact arrays
+        # (half_words <= 64), +4 stages for larger arrays.
+        stages += 4.0 if half_words > 64 else 2.0
+    elif bank_h_um >= 80.0:
+        stages += 2.0
+
+    n = int(stages + 0.999)
+    if n % 2 != 0:
+        n += 1
+    return max(4, min(28, n))
+
+
 def controller_gates(
     fingers: int,
     edge: bool = False,
@@ -410,13 +663,23 @@ def controller_gates(
     mux: int = 1,
     *,
     sample_feedback: bool = False,
+    selective_precharge: bool = False,
+    prech_delay: int = 4,
 ) -> tuple[GateSpec, ...]:
     """The controller's gates in row order; the output drivers have `fingers` stripes.
 
     With `edge`, ``REQ`` is latched from CLK's rising edge and reset by
     ``DONE``, `done_delay` inverters after ``SN`` or the far-row ``SAMPLE_ACKB``.
+    With `selective_precharge`, replaces the 9-gate drain path with the 18-gate
+    selective-precharge FSM + even `prech_delay` tail timer driving
+    ``PRECH_SELN`` while ``PRECHN`` serves strictly as ``AL_HOLD``.
     With `mux > 1`, appends the 1-of-`mux` ``YSEL<0..mux-1>`` decoder from ``AMUX<0..mux_bits-1>``."""
     mux_tail = _mux_gates(fingers, mux)
+    drain = (
+        _selective_drain_gates(fingers, prech_delay)
+        if selective_precharge
+        else _drain_gates(fingers)
+    )
     if edge:
         start = "SAMPLE_ACKB" if sample_feedback else "SN"
         chain = [f"DL{i}" for i in range(done_delay - 1)] + ["DONE"]
@@ -428,7 +691,7 @@ def controller_gates(
             GateSpec("SET", "nor2", ("CLKB", "ARMB")),
             GateSpec("REQB", "nor2", ("SET", "REQ")),
             GateSpec("REQ", "nor3", ("RN", "DONE", "REQB")),
-            *_drain_gates(fingers),
+            *drain,
             *(
                 GateSpec(out, "inv", (src,))
                 for src, out in zip([start, *chain], chain, strict=False)
@@ -438,7 +701,7 @@ def controller_gates(
     return (
         GateSpec("RN", "inv", ("RESETN",)),
         GateSpec("REQ", "nor2", ("CLK", "RN")),
-        *_drain_gates(fingers),
+        *drain,
         *mux_tail,
     )
 
@@ -455,6 +718,40 @@ def _drain_gates(fingers: int) -> tuple[GateSpec, ...]:
         GateSpec("EVAL", "inv", ("EVB",), fingers),
         GateSpec("SN", "nand3", ("REQ", "EVAL", "READY")),
         GateSpec("SAMPLE", "inv", ("SN",), fingers),
+    )
+
+
+def _selective_drain_gates(fingers: int, prech_delay: int) -> tuple[GateSpec, ...]:
+    """Race-free selective precharge + drain FSM from ``REQ`` and ``READY``.
+
+    ``PRECHN`` serves strictly as ``AL_HOLD`` (address-latch hold on row 0's
+    top M2 track), while active-low ``PRECH_SELN`` pulses to precharge only the
+    selected way + sense-amp nodes + replica before break-before-make ``EVAL``.
+    """
+    pchain = [f"PL{i}" for i in range(prech_delay - 1)] + ["PDLY_N"]
+    return (
+        GateSpec("EN", "nor2", ("REQ", "EVAL")),
+        GateSpec("PRECHN", "inv", ("EN",), fingers),
+        GateSpec("PS_EN", "nand2", ("REQ", "PRECHN")),
+        GateSpec("PS0", "nor3", ("PS_EN", "PDONE", "EVAL")),
+        GateSpec("PDONE", "nor2", ("EN", "PDONEN")),
+        GateSpec("PDONEN", "nor2", ("P_SET", "PDONE")),
+        GateSpec("PRECH_SELN", "inv", ("PS0",), fingers),
+        GateSpec("PRECH_SEL", "inv", ("PRECH_SELN",)),
+        GateSpec("EV0", "nor3", ("ERN", "PDONEN", "PRECH_SEL")),
+        GateSpec("EVB", "inv", ("EV0",)),
+        GateSpec("EVAL", "inv", ("EVB",), fingers),
+        GateSpec("ERN", "nor2", ("REQ", "SAMPLE")),
+        GateSpec("SN", "nand3", ("REQ", "EVAL", "READY")),
+        GateSpec("SAMPLE", "inv", ("SN",), fingers),
+        GateSpec("REQN", "inv", ("REQ",)),
+        GateSpec("P_SET", "nor2", ("PDLY_N", "REQN")),
+        GateSpec("READYN", "inv", ("READY",)),
+        GateSpec("P_GO_N", "nand2", ("PRECH_SEL", "READYN")),
+        *(
+            GateSpec(out, "inv", (src,))
+            for src, out in zip(["P_GO_N", *pchain], pchain, strict=False)
+        ),
     )
 
 
@@ -511,6 +808,11 @@ class RomControlSpec:
             ``rows=2`` or ``3`` folds the controller vertically to shrink its
             width by ~2-3x while preserving the exact circuit and top-edge
             pin interface).
+        selective_precharge: replace idle global precharge with on-demand
+            single-way selective precharge driven on active-low ``PRECH_SELN``,
+            leaving ``PRECHN`` strictly as ``AL_HOLD`` for the address latches.
+        prech_delay: even number of inverters (``>= 2``) extending the
+            selective-precharge tail after replica ``READY`` falls.
     """
 
     fingers: int = 4
@@ -523,6 +825,8 @@ class RomControlSpec:
     rows: int = 1
     mux: int = 1
     sample_feedback: bool = False
+    selective_precharge: bool = False
+    prech_delay: int = 4
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "band_height", tuple(self.band_height))
@@ -535,6 +839,17 @@ class RomControlSpec:
         if self.done_delay < 1 or self.done_delay % 2 == 0:
             raise ValueError(
                 f"done_delay must be odd, for DONE to follow SAMPLE: {self.done_delay}"
+            )
+        if isinstance(self.prech_delay, bool) or not isinstance(self.prech_delay, int):
+            raise TypeError(
+                f"prech_delay must be an integer, got {self.prech_delay!r}"
+            )
+        if self.selective_precharge and (
+            self.prech_delay < 2 or self.prech_delay % 2 != 0
+        ):
+            raise ValueError(
+                f"prech_delay must be even and >= 2 when selective_precharge is "
+                f"enabled, got {self.prech_delay}"
             )
         if isinstance(self.fingers, bool) or not isinstance(self.fingers, int):
             raise TypeError(f"fingers must be an integer, got {self.fingers!r}")
@@ -567,7 +882,8 @@ class RomControlSpec:
     @property
     def top_output_pins(self) -> tuple[str, ...]:
         ysel = tuple(f"YSEL<{w}>" for w in range(self.mux)) if self.mux > 1 else ()
-        return ("EVAL", "SAMPLE", *ysel)
+        prech_sel = ("PRECH_SELN",) if self.selective_precharge else ()
+        return (*prech_sel, "EVAL", "SAMPLE", *ysel)
 
     @property
     def _top_m3_outputs(self) -> tuple[str, ...]:
@@ -623,9 +939,10 @@ class RomControlSpec:
         vt_tag = "" if self.vt == "rvt" else f"_{self.vt}"
         row_tag = "" if self.rows == 1 else f"_r{self.rows}"
         mux_tag = "" if self.mux == 1 else f"_m{self.mux}"
+        sp_tag = f"_sp{self.prech_delay}" if self.selective_precharge else ""
         return (
             f"rom_control{f'_edge{self.done_delay}' if self.edge else ''}{mux_tag}"
-            f"{'_ack' if self.sample_feedback else ''}_f{self.fingers}_{self.n_fins}n{self.p_fins}p"
+            f"{'_ack' if self.sample_feedback else ''}{sp_tag}_f{self.fingers}_{self.n_fins}n{self.p_fins}p"
             f"_h{self.band_height[0]}x{self.band_height[1]}{vt_tag}{row_tag}"
         )
 
@@ -638,6 +955,8 @@ class RomControlSpec:
             self.done_delay,
             self.mux,
             sample_feedback=self.sample_feedback,
+            selective_precharge=self.selective_precharge,
+            prech_delay=self.prech_delay,
         )
 
     @cached_property
@@ -654,100 +973,25 @@ class RomControlSpec:
         column joining every row in ``r_lo..r_hi`` where the net has a track,
         and reaching the top edge (``r_hi == rows - 1``) for every top pin.
         """
-        slices = _partition_gates(self.gates, self.rows)
-        placed: dict[str, PlacedGate] = {}
-        row_widths: list[int] = []
-        occupied_m3: list[set[int]] = [set() for _ in range(self.rows)]
-        for r, row_gates in enumerate(slices):
-            pgs, width = _pack_row(row_gates, r)
-            row_widths.append(width)
-            for pg in pgs:
-                placed[pg.gate.out] = pg
-                occupied_m3[r].add(pg.column + pg.out_column)
+        input_pins = self.input_pins
+        top_m3_outputs = self._top_m3_outputs
+        rows = self.rows
+        winning: list[
+            tuple[dict[str, PlacedGate], dict[str, tuple[int, int, int]], int]
+        ] = []
 
-        # Find which rows touch each net and each net's horizontal terminal centers.
-        net_rows: dict[str, set[int]] = {}
-        net_xs: dict[str, list[int]] = {}
-        row0_xs: dict[str, list[int]] = {}
-        for pg in placed.values():
-            net_rows.setdefault(pg.gate.out, set()).add(pg.row)
-            net_xs.setdefault(pg.gate.out, []).append(pg.column + pg.out_column)
-            if pg.row == 0:
-                row0_xs.setdefault(pg.gate.out, []).append(pg.column + pg.out_column)
-            for i, net in enumerate(pg.stripes):
-                net_rows.setdefault(net, set()).add(pg.row)
-                net_xs.setdefault(net, []).append(pg.column + i)
-                if pg.row == 0:
-                    row0_xs.setdefault(net, []).append(pg.column + i)
+        def feasible(cand_slices: list[tuple[GateSpec, ...]]) -> bool:
+            plan = _plan_slices(cand_slices, input_pins, top_m3_outputs, rows)
+            if _plan_fits_m2(plan[0], plan[1], rows):
+                winning.clear()
+                winning.append(plan)
+                return True
+            return False
 
-        # Determine which nets need a vertical M3 riser (top pins or cross-row nets).
-        riser_needs: list[tuple[str, int, int, int | None]] = []
-        top_m3 = set(self.top_pins) | set(self._top_m3_outputs)
-        for pin in self.input_pins:
-            rs = net_rows[pin]
-            riser_needs.append((pin, min(rs), self.rows - 1, None))
-        for out_pin in self._top_m3_outputs:
-            pg = placed[out_pin]
-            rs = net_rows[out_pin]
-            if self.rows > 1 or len(rs) > 1:
-                riser_needs.append(
-                    (out_pin, min(rs), self.rows - 1, pg.column + pg.out_column)
-                )
-        for net, rs in net_rows.items():
-            if net in top_m3 or len(rs) <= 1:
-                continue
-            pg = placed[net]
-            riser_needs.append((net, min(rs), max(rs), pg.column + pg.out_column))
-
-        # Track M3 column reservations across rows: (row, col) -> net.
-        taken_m3: dict[tuple[int, int], str] = {}
-        for pg in placed.values():
-            taken_m3[(pg.row, pg.column + pg.out_column)] = pg.gate.out
-
-        max_col = max(row_widths)
-        risers: dict[str, tuple[int, int, int]] = {}
-
-        def can_use(col: int, r_lo: int, r_hi: int, net: str) -> bool:
-            for r in range(r_lo, r_hi + 1):
-                owner = taken_m3.get((r, col))
-                if owner is not None and owner != net:
-                    return False
-            return True
-
-        # Allocate drivers that can reuse their own out_column first, then
-        # remaining nets nearest to their mean column (preferring col 0 / gaps).
-        def sort_key(item: tuple[str, int, int, int | None]) -> tuple[int, int, str]:
-            net, r_lo, r_hi, own = item
-            return (0 if own is not None else 1, -(r_hi - r_lo), net)
-
-        for net, r_lo, r_hi, own in sorted(riser_needs, key=sort_key):
-            # When a net driven on a higher row feeds row 0 (where PRECHN takes
-            # level 6 across the left half), drop its riser near its row-0 sink
-            # instead of dragging a long M2 track across row 0.
-            drop_to_row0 = (
-                own is not None
-                and r_lo == 0
-                and placed[net].row > 0
-                and net in row0_xs
-            )
-            if own is not None and not drop_to_row0 and can_use(own, r_lo, r_hi, net):
-                chosen = own
-            else:
-                xs = row0_xs[net] if drop_to_row0 else net_xs[net]
-                target = sum(xs) / len(xs)
-                free = [
-                    c for c in range(max_col) if can_use(c, r_lo, r_hi, net)
-                ]
-                if free:
-                    chosen = min(free, key=lambda c: (abs(c - target), c))
-                else:
-                    chosen = max_col
-                    max_col += 1
-            for r in range(r_lo, r_hi + 1):
-                taken_m3[(r, chosen)] = net
-            risers[net] = (chosen, r_lo, r_hi)
-
-        return placed, risers, max_col
+        slices = _partition_gates(self.gates, rows, feasible=feasible)
+        if winning:
+            return winning[0]
+        return _plan_slices(slices, input_pins, top_m3_outputs, rows)
 
     @cached_property
     def placed_gates(self) -> dict[str, PlacedGate]:
