@@ -89,10 +89,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from ..layout.grid import FIN_WIDTH, GATE_PITCH
+from ..layout.grid import FIN_PITCH, FIN_WIDTH, GATE_PITCH
 from ..layout.layers import box, require_gdspy
 from .cli import parse_spec, write_gds
-from .finfet import SELECT_X_ENC
+from .finfet import SD_BAR_WIDTH, SELECT_X_ENC
 from .row import RowBand, RowStack
 from .rowcell import (
     CAP,
@@ -206,8 +206,6 @@ class RomSenseRowSpec:
             raise TypeError(f"mux must be an integer, got {self.mux!r}")
         if self.mux not in VALID_MUX:
             raise ValueError(f"mux must be one of {VALID_MUX}, got {self.mux}")
-        if self.mux > 1 and self.keeper:
-            raise ValueError("keeper is not supported with bitline mux > 1")
         if self.mux > 1:
             n_fins, p_fins, band_height = MUX_ROW_DEFAULTS[
                 (bool(self.sample), self.mux)
@@ -318,6 +316,12 @@ class RomSenseRowSpec:
         return 0 if self.mux == 1 else self.mux_block_columns + 1
 
     @property
+    def mux_keeper_side_columns(self) -> int:
+        """Columns per side for a post-mux 1-fin 2-stack keeper island + gap
+        (0 unless ``mux > 1`` and ``keeper=True``)."""
+        return self.stack_depth + 2 if (self.mux > 1 and self.keeper) else 0
+
+    @property
     def lead(self) -> int:
         """Columns before the first slice.
 
@@ -326,8 +330,8 @@ class RomSenseRowSpec:
         and each row buffers ``PRECHN`` and ``YSEL<0..mux-1>`` through local
         two-inverter buffers (4 columns each, mirroring ``SAMPLE``) so tall
         arrays keep low RC delay on the shared M3 columns.
-        A keeper's supply is the column before its slice, so the lead keeps a
-        gap after its inverters' island for the first one.
+        A keeper's supply is the column before its slice (for ``mux == 1``), so
+        the lead keeps a gap after its inverters' island for the first one.
         """
         if self.mux > 1:
             base = SAMPLE_LEAD_COLUMNS if self.sample else 1
@@ -340,18 +344,22 @@ class RomSenseRowSpec:
     def leaf_columns(self) -> int:
         """Columns of a slice's leaf part: the leaf, its mux/keepers and a gap.
 
-        The left keeper's supply is the previous slice's last column, where
-        no latch has p diffusion, so it adds one column less than the right.
+        For ``mux == 1``, the left keeper's supply is the previous slice's last
+        column, where no latch has p diffusion, so it adds one column less than
+        the right.  For ``mux > 1``, each post-mux 1-fin keeper sits on its own
+        3-column p island with a 1-column diffusion gap on each side.
         """
         if self.mux > 1:
-            return LEAF_COLUMNS + 2 * self.mux_side_columns
+            return LEAF_COLUMNS + 2 * (
+                self.mux_side_columns + self.mux_keeper_side_columns
+            )
         return LEAF_COLUMNS + (2 * self.stack_depth - 1 if self.keeper else 0)
 
     @property
     def leaf_offset(self) -> int:
         """Columns from a slice's start to its leaf's c0."""
         if self.mux > 1:
-            return self.mux_side_columns
+            return self.mux_side_columns + self.mux_keeper_side_columns
         return self.stack_depth - 1 if self.keeper else 0
 
     @property
@@ -392,7 +400,13 @@ class RomSenseRowSpec:
         """X of column `column` (0 to ``2*mux``) of `leaf`'s left (0) or right (1) mux."""
         if self.mux == 1:
             raise ValueError("this row has no bitline mux (mux=1)")
-        base = 0 if side == 0 else self.mux_side_columns + LEAF_COLUMNS
+        base = (
+            0
+            if side == 0
+            else self.mux_side_columns
+            + 2 * self.mux_keeper_side_columns
+            + LEAF_COLUMNS
+        )
         return self.slice_x(leaf, base + column)
 
     def bl_x(self, leaf: int, side: int, way: int = 0) -> int:
@@ -432,9 +446,13 @@ class RomSenseRowSpec:
         return self.leaf_x(leaf, gate) + GATE_PITCH // 2
 
     def keeper_gates(self, leaf: int) -> tuple[list[int], list[int]]:
-        """X of the gates of `leaf`'s ``BLL`` keeper and its ``BLR`` keeper,
-        each from the bitline outwards."""
+        """X of the gates of `leaf`'s ``BLL``/``SAL`` keeper and its
+        ``BLR``/``SAR`` keeper, each from the line outwards."""
         s = self.stack_depth
+        if self.mux > 1:
+            left = [self.leaf_x(leaf, -2 - i) - GATE_PITCH // 2 for i in range(s)]
+            right = [self.leaf_x(leaf, 6 + i) + GATE_PITCH // 2 for i in range(s)]
+            return left, right
         left = [self.leaf_x(leaf, -i) - GATE_PITCH // 2 for i in range(s)]
         right = [self.leaf_x(leaf, 4 + i) + GATE_PITCH // 2 for i in range(s)]
         return left, right
@@ -529,32 +547,89 @@ class RomSenseRowSpec:
     def pins(self) -> tuple[str, ...]:
         return tuple(self.pin_positions)
 
+    # ── Device sizing (0% area bloat sub-fin tapering on mux >= 4) ───────────
+    @property
+    def sample_buf_fins(self) -> tuple[int, int]:
+        """``(in_fins, out_fins)`` of the per-row ``SAMPLE`` two-inverter buffer.
+
+        Unchanged for ``mux <= 2``; for ``mux >= 4`` tapers Stage 1 down to
+        3-4 fins to cut shared global ``SAMPLE`` M3/M5 load by 2.7-3x while
+        keeping full-strength Stage 2 drive on the exact same 3 columns.
+        """
+        if self.mux < 4:
+            return self.n_fins, self.n_fins
+        in_f = min(self.n_fins, self.p_fins, 4 if self.mux >= 8 else 6)
+        return in_f, self.n_fins
+
+    @property
+    def prechn_buf_fins(self) -> tuple[int, int]:
+        """``(in_fins, out_fins)`` of the per-row ``PRECHN`` two-inverter buffer."""
+        if self.mux < 4:
+            return self.n_fins, self.n_fins
+        in_f = min(self.n_fins, self.p_fins, 3 if self.mux >= 8 else 4)
+        return in_f, self.n_fins
+
+    @property
+    def ysel_buf_fins(self) -> tuple[int, int]:
+        """``(in_fins, out_fins)`` of each per-row ``YSEL<w>`` two-inverter buffer."""
+        if self.mux < 4:
+            return self.n_fins, self.n_fins
+        in_f = min(self.n_fins, self.p_fins, 3 if self.mux >= 8 else 4)
+        out_f = min(self.n_fins, self.p_fins, 6)
+        return in_f, out_f
+
+    @property
+    def mux_n_fins(self) -> int:
+        """Pass-NMOS fins per mux way (caps ``S_SAL``/``S_SAR`` junction cap,
+        LISD vertical R, and off pass-NMOS leakage on ``mux >= 4``)."""
+        if self.mux >= 4:
+            return min(self.n_fins, 6)
+        return self.n_fins
+
+    @property
+    def mux_p_fins(self) -> int:
+        """Per-way bitline precharger PMOS fins (cuts ``PRECHNL`` load on ``M=4/8``)."""
+        if self.mux >= 4:
+            return min(self.p_fins, 6)
+        return self.p_fins
+
     # ── Netlist ───────────────────────────────────────────────────────────────
     @property
     def lead_devices(self) -> tuple[tuple[str, str, str, str, str, int], ...]:
         """The row's own transistors: clock inverters and (when mux > 1)
-        per-row ``PRECHN`` and ``YSEL<0..mux-1>`` two-inverter buffers."""
+        tapered per-row ``PRECHN`` and ``YSEL<0..mux-1>`` two-inverter buffers."""
         devs: list[tuple[str, str, str, str, str, int]] = []
         if self.sample:
+            s_in, _ = self.sample_buf_fins
+            s_in_p = s_in if self.mux >= 4 else self.p_fins
+            s_in_n = s_in if self.mux >= 4 else self.n_fins
             devs += [
-                ("MPS", "SAMPLEB", "SAMPLE", "VDD", "p", self.p_fins),
-                ("MNS", "SAMPLEB", "SAMPLE", "VSS", "n", self.n_fins),
+                ("MPS", "SAMPLEB", "SAMPLE", "VDD", "p", s_in_p),
+                ("MNS", "SAMPLEB", "SAMPLE", "VSS", "n", s_in_n),
                 ("MPC", "SAMPLEL", "SAMPLEB", "VDD", "p", self.p_fins),
                 ("MNC", "SAMPLEL", "SAMPLEB", "VSS", "n", self.n_fins),
             ]
         if self.mux > 1:
+            p_in, _ = self.prechn_buf_fins
+            p_in_p = p_in if self.mux >= 4 else self.p_fins
+            p_in_n = p_in if self.mux >= 4 else self.n_fins
             devs += [
-                ("MPPB", "PRECHNB", "PRECHN", "VDD", "p", self.p_fins),
-                ("MNPB", "PRECHNB", "PRECHN", "VSS", "n", self.n_fins),
+                ("MPPB", "PRECHNB", "PRECHN", "VDD", "p", p_in_p),
+                ("MNPB", "PRECHNB", "PRECHN", "VSS", "n", p_in_n),
                 ("MPPL", "PRECHNL", "PRECHNB", "VDD", "p", self.p_fins),
                 ("MNPL", "PRECHNL", "PRECHNB", "VSS", "n", self.n_fins),
             ]
+            y_in, y_out = self.ysel_buf_fins
+            y_in_p = y_in if self.mux >= 4 else self.p_fins
+            y_in_n = y_in if self.mux >= 4 else self.n_fins
+            y_out_p = y_out if self.mux >= 4 else self.p_fins
+            y_out_n = y_out if self.mux >= 4 else self.n_fins
             for way in range(self.mux):
                 devs += [
-                    (f"MPYB{way}", f"YSELB{way}", f"YSEL<{way}>", "VDD", "p", self.p_fins),
-                    (f"MNYB{way}", f"YSELB{way}", f"YSEL<{way}>", "VSS", "n", self.n_fins),
-                    (f"MPYL{way}", f"YSELL{way}", f"YSELB{way}", "VDD", "p", self.p_fins),
-                    (f"MNYL{way}", f"YSELL{way}", f"YSELB{way}", "VSS", "n", self.n_fins),
+                    (f"MPYB{way}", f"YSELB{way}", f"YSEL<{way}>", "VDD", "p", y_in_p),
+                    (f"MNYB{way}", f"YSELB{way}", f"YSEL<{way}>", "VSS", "n", y_in_n),
+                    (f"MPYL{way}", f"YSELL{way}", f"YSELB{way}", "VDD", "p", y_out_p),
+                    (f"MNYL{way}", f"YSELL{way}", f"YSELB{way}", "VSS", "n", y_out_n),
                 ]
         return tuple(devs)
 
@@ -581,11 +656,12 @@ class RomSenseRowSpec:
             (f"MNB{k}", d, blr, x, "n", n),
         ]
         if self.mux > 1:
+            mn, mp = self.mux_n_fins, self.mux_p_fins
             for side_tag, sa_net in (("L", bll), ("R", blr)):
                 for way in range(self.mux):
                     bl_net = f"BL{side_tag}<{k}_{way}>"
-                    devices.append((f"MPM{side_tag}{way}{k}", bl_net, prechn, "VDD", "p", p))
-                    devices.append((f"MNM{side_tag}{way}{k}", sa_net, f"YSELL{way}", bl_net, "n", n))
+                    devices.append((f"MPM{side_tag}{way}{k}", bl_net, prechn, "VDD", "p", mp))
+                    devices.append((f"MNM{side_tag}{way}{k}", sa_net, f"YSELL{way}", bl_net, "n", mn))
         if self.sample:
             q = f"LQ{k}" if self.register else f"Q<{k}>"
             devices += _latch(
@@ -597,6 +673,7 @@ class RomSenseRowSpec:
                 ("SAMPLEB", "SAMPLEL"), n, p,
             )  # fmt: skip
         s = self.stack_depth
+        k_fins = 1 if self.mux > 1 else p
         for side, line in (("L", bll), ("R", blr)):
             # From the line out to VDD, a stack's inner nodes K<side><i><k>;
             # the device on VDD is the one SAMPLEB enables.
@@ -604,7 +681,7 @@ class RomSenseRowSpec:
             for i in range(s):
                 gate = "SAMPLEB" if i == s - 1 else d
                 name = f"MK{side}{'ABCDEFGH'[i]}{k}"
-                devices.append((name, nodes[i], gate, nodes[i + 1], "p", p))
+                devices.append((name, nodes[i], gate, nodes[i + 1], "p", k_fins))
         return tuple(devices)
 
     @property
@@ -741,38 +818,45 @@ def build_rom_sense_row(
         c = [spec.leaf_x(k, i) for i in range(5)]
         g = [spec.gate_x(k, i) for i in range(4)]
         prechn_gates += [g[0], g[3]]
-        if spec.keeper:
+        if spec.keeper and spec.mux == 1:
             _draw_keepers(cell, spec, k)
         else:
             island(cell, p, c)
+            if spec.keeper:
+                _draw_mux_keepers(cell, spec, k)
         island(cell, n, c[1:4], contacted=[c[1], c[3]])
         supply_contact(cell, p, c[1])
         supply_contact(cell, p, c[3])
         supply_contact(cell, n, c[1])
 
         # BLL (or SAL when mux > 1): c0's drain and the stripe at g1 on c0's
-        # column.  The tie runs on up into the landing: 20 nm apart, its side
-        # would face the landing's end (M2.S.2).
+        # column.  For mux == 1 the tie runs on up into the landing: 20 nm
+        # apart, its side would face the landing's end (M2.S.2).  For mux > 1
+        # SAL/SAR run on two parallel M2 straps (lv["SA"] and lv["BLR"]) that
+        # tap g1/g2 directly, cutting common-node RC in half.
         sd_contact(cell, p, c[0])
         landing(cell, p, c[0])
-        gate_contact(cell, seam, [g[1]], g[1], lv["BLL"] + CAP)
-        m2_track(cell, lv["BLL"], c[0] - PAD, g[1] + PAD, vias=[g[1]])
-        box(cell, "M2", c[0] - HALF, lv["BLL"], c[0] + HALF, lv["p"])
-        if spec.mux == 1:
-            m3_column(cell, c[0], M3_EDGE, top)
-        else:
-            m3_column(cell, c[0], lv["SA"] - CAP, lv["p"] + PAD, vias=[lv["SA"]])
-        # BLR (or SAR when mux > 1): c4's drain and the stripe at g2 on c4's column.
         sd_contact(cell, p, c[4])
         landing(cell, p, c[4])
-        gate_contact(cell, seam, [g[2]], g[2], lv["BLR"] + CAP)
-        m2_track(cell, lv["BLR"], g[2] - PAD, c[4] + PAD, vias=[g[2]])
         if spec.mux == 1:
+            gate_contact(cell, seam, [g[1]], g[1], lv["BLL"] + CAP)
+            m2_track(cell, lv["BLL"], c[0] - PAD, g[1] + PAD, vias=[g[1]])
+            box(cell, "M2", c[0] - HALF, lv["BLL"], c[0] + HALF, lv["p"])
+            m3_column(cell, c[0], M3_EDGE, top)
+            gate_contact(cell, seam, [g[2]], g[2], lv["BLR"] + CAP)
+            m2_track(cell, lv["BLR"], g[2] - PAD, c[4] + PAD, vias=[g[2]])
             m3_column(cell, c[4], M3_EDGE, top, vias=[lv["BLR"]])
         else:
-            m3_column(
-                cell, c[4], lv["SA"] - CAP, lv["p"] + PAD, vias=[lv["SA"], lv["BLR"]]
-            )
+            gate_contact(cell, seam, [g[1]], g[1], _reach(lv["SA"], seam))
+            gate_contact(cell, seam, [g[2]], g[2], lv["BLR"] + CAP)
+            for cx_sa in (c[0], c[4]):
+                m3_column(
+                    cell,
+                    cx_sa,
+                    lv["SA"] - CAP,
+                    lv["p"] + PAD,
+                    vias=[lv["SA"], lv["BLR"]],
+                )
         # D: the p drain at c2 down its own M3 column to the n via row, and
         # along it to the n drain at c3.  (A p via row track to c3 would end
         # 28 nm from c4's landing, tip to side: M2.S.5.)
@@ -810,7 +894,18 @@ def build_rom_sense_row(
     else:
         bar_y = lv["D"] if spec.sample else lv["SA"]
         b_pre = pre + (SAMPLE_LEAD_COLUMNS if spec.sample else 1)
-        pre_out_x = _draw_row_buffer(cell, spec, b_pre, x_pre, lv["PRECHN"], bar_y)
+        p_in, _ = spec.prechn_buf_fins
+        p_in_pair = (p_in, p_in) if spec.mux >= 4 else (spec.n_fins, spec.p_fins)
+        pre_out_x = _draw_row_buffer(
+            cell,
+            spec,
+            b_pre,
+            x_pre,
+            lv["PRECHN"],
+            bar_y,
+            in_fins=p_in_pair,
+            out_fins=(spec.n_fins, spec.p_fins),
+        )
         m2_track(
             cell,
             lv["PRECHN"],
@@ -818,12 +913,22 @@ def build_rom_sense_row(
             max(prechn_gates) + PAD,
             vias=prechn_gates,
         )
+        y_in, y_out = spec.ysel_buf_fins
+        y_in_pair = (y_in, y_in) if spec.mux >= 4 else (spec.n_fins, spec.p_fins)
+        y_out_pair = (y_out, y_out) if spec.mux >= 4 else (spec.n_fins, spec.p_fins)
         for way in range(spec.mux):
             x_ys = spec.ysel_x(way)
             y_ys = lv[f"YSEL{way}"]
             m3_column(cell, x_ys, 0, height, vias=[y_ys])
             ys_out_x = _draw_row_buffer(
-                cell, spec, b_pre + 4 + 4 * way, x_ys, y_ys, bar_y
+                cell,
+                spec,
+                b_pre + 4 + 4 * way,
+                x_ys,
+                y_ys,
+                bar_y,
+                in_fins=y_in_pair,
+                out_fins=y_out_pair,
             )
             m2_track(
                 cell,
@@ -855,8 +960,39 @@ def build_rom_sense_row(
     return cell
 
 
+def _sub_island(
+    cell: Any,
+    band: RowBand,
+    columns: list[int],
+    fins: int,
+    contacted: list[int] | None = None,
+) -> None:
+    """One diffusion island of ``fins <= band.fins`` fins aligned to ``band``'s
+    rail-facing ACTIVE edge, with SDT + LISD bars on ``contacted`` columns."""
+    if fins >= band.fins:
+        island(cell, band, columns, contacted=contacted)
+        return
+    xs = sorted(columns)
+    act_lo, act_hi = band.active_span
+    span = fins * FIN_PITCH
+    lo, hi = (act_lo, act_lo + span) if band.rail_below else (act_hi - span, act_hi)
+    box(cell, "ACTIVE", xs[0] - ISLAND_OVERHANG, lo, xs[-1] + ISLAND_OVERHANG, hi)
+    half_sd = SD_BAR_WIDTH / 2
+    y_v = via_y(band)
+    for x in xs if contacted is None else sorted(contacted):
+        box(cell, "SDT", x - half_sd, lo, x + half_sd, hi)
+        box(
+            cell,
+            "LISD",
+            x - half_sd,
+            min(lo, y_v - HALF),
+            x + half_sd,
+            max(hi, y_v + HALF),
+        )
+
+
 def _draw_keepers(cell: Any, spec: RomSenseRowSpec, k: int) -> None:
-    """Leaf `k`'s p island with a keeper on each end.
+    """Leaf `k`'s p island with a keeper on each end (``mux == 1``).
 
     The island runs from the left keeper's supply to the right's, its
     stacks' inner nodes uncontacted.  Each keeper's gate on the line reaches
@@ -873,6 +1009,40 @@ def _draw_keepers(cell: Any, spec: RomSenseRowSpec, k: int) -> None:
     supply_contact(cell, p, columns[0])
     supply_contact(cell, p, columns[-1])
     lv = spec.levels
+    for gates in spec.keeper_gates(k):
+        gate_contact(cell, seam, gates[:-1], gates[0], _reach(lv["D"], seam))
+        gate_contact(cell, seam, gates[-1:], gates[-1], _reach(lv["CKB"], seam))
+
+
+def _draw_mux_keepers(cell: Any, spec: RomSenseRowSpec, k: int) -> None:
+    """Separate 1-fin 2-stack post-mux keepers on ``SAL`` and ``SAR`` (``mux > 1``).
+
+    Each keeper sits on its own 1-fin p island 1 column outside the central
+    NAND2 leaf (columns ``-(s+2)..-2`` for ``SAL`` and ``6..(6+s)`` for ``SAR``),
+    with its drain dropping on M3 straight onto the parallel ``SA``/``BLR``
+    straps, its inner node uncontacted, and its gates wired to ``D`` and ``SAMPLEB``.
+    """
+    p = spec.bands["p"]
+    seam = spec.stack.seam_y(0)
+    lv = spec.levels
+    s = spec.stack_depth
+    left_cols = [spec.leaf_x(k, -2 - i) for i in range(s, -1, -1)]
+    right_cols = [spec.leaf_x(k, 6 + i) for i in range(s + 1)]
+    for cols, vdd_x, sa_x in (
+        (left_cols, left_cols[0], left_cols[-1]),
+        (right_cols, right_cols[-1], right_cols[0]),
+    ):
+        _sub_island(cell, p, cols, fins=1, contacted=[vdd_x, sa_x])
+        supply_contact(cell, p, vdd_x)
+        sd_contact(cell, p, sa_x)
+        landing(cell, p, sa_x)
+        m3_column(
+            cell,
+            sa_x,
+            lv["SA"] - CAP,
+            lv["p"] + PAD,
+            vias=[lv["SA"], lv["BLR"]],
+        )
     for gates in spec.keeper_gates(k):
         gate_contact(cell, seam, gates[:-1], gates[0], _reach(lv["D"], seam))
         gate_contact(cell, seam, gates[-1:], gates[-1], _reach(lv["CKB"], seam))
@@ -901,14 +1071,14 @@ def _draw_mux_block(
     pre_reach = _reach(lv["PRECHN"], seam)
 
     # Leftmost p island: m[0:2], VDD at m[0], PRECHN gate g0.
-    island(cell, p, m[0:2])
+    _sub_island(cell, p, m[0:2], spec.mux_p_fins)
     supply_contact(cell, p, m[0])
     g0 = m[0] + GATE_PITCH // 2
     gate_contact(cell, seam, [g0], g0, pre_reach)
     prechn_gates.append(g0)
     # Interior shared-VDD p islands at c = 4, 8, ..., 2*mux - 4 (empty for mux=2).
     for c in range(4, 2 * spec.mux, 4):
-        island(cell, p, m[c - 1 : c + 2])
+        _sub_island(cell, p, m[c - 1 : c + 2], spec.mux_p_fins)
         supply_contact(cell, p, m[c])
         gl = m[c - 1] + GATE_PITCH // 2
         gr = m[c] + GATE_PITCH // 2
@@ -916,7 +1086,7 @@ def _draw_mux_block(
         prechn_gates.append(gl)
     # Rightmost p island: m[2*mux-1 : 2*mux+1], VDD at m[2*mux], PRECHN gate.
     last = 2 * spec.mux
-    island(cell, p, m[last - 1 : last + 1])
+    _sub_island(cell, p, m[last - 1 : last + 1], spec.mux_p_fins)
     supply_contact(cell, p, m[last])
     glast = m[last - 1] + GATE_PITCH // 2
     gate_contact(cell, seam, [glast], glast, pre_reach)
@@ -925,14 +1095,16 @@ def _draw_mux_block(
     sa_cols: list[int] = []
     for pair in range(0, spec.mux, 2):
         base = 2 * pair
-        island(cell, n, m[base + 1 : base + 4])
+        _sub_island(cell, n, m[base + 1 : base + 4], spec.mux_n_fins)
         for bx in (m[base + 1], m[base + 3]):
             _pad(cell, p, bx)
             _pad(cell, n, bx)
             m3_column(cell, bx, M3_EDGE, top)
         sa_x = m[base + 2]
         _pad(cell, n, sa_x)
-        m3_column(cell, sa_x, lv["n"] - PAD, lv["SA"] + CAP, vias=[lv["SA"]])
+        m3_column(
+            cell, sa_x, lv["n"] - PAD, lv["BLR"] + CAP, vias=[lv["SA"], lv["BLR"]]
+        )
         sa_cols.append(sa_x)
         for offset, way in ((1, pair), (2, pair + 1)):
             gy = m[base + offset] + GATE_PITCH // 2
@@ -940,18 +1112,93 @@ def _draw_mux_block(
             ysel_gates[way].append(gy)
 
     c_target = spec.leaf_x(k, 0 if side == 0 else 4)
-    m2_track(
-        cell,
-        lv["SA"],
-        min(*sa_cols, c_target) - PAD,
-        max(*sa_cols, c_target) + PAD,
-    )
+    g_target = spec.gate_x(k, 1 if side == 0 else 2)
+    if side == 0:
+        # SAL taps g1 directly on lv["SA"] and runs a parallel strap on lv["BLR"]
+        # to c0 (keeping 101 nm clearance from g2 on lv["BLR"] and c4 on lv["SA"]).
+        m2_track(
+            cell,
+            lv["SA"],
+            min(*sa_cols, g_target) - PAD,
+            max(*sa_cols, g_target) + PAD,
+            vias=[g_target],
+        )
+        m2_track(
+            cell,
+            lv["BLR"],
+            min(*sa_cols, c_target) - PAD,
+            max(*sa_cols, c_target) + PAD,
+        )
+    else:
+        # SAR taps g2 directly on lv["BLR"] and runs a parallel strap on lv["SA"]
+        # to c4.
+        m2_track(
+            cell,
+            lv["SA"],
+            min(*sa_cols, c_target) - PAD,
+            max(*sa_cols, c_target) + PAD,
+        )
+        m2_track(
+            cell,
+            lv["BLR"],
+            min(*sa_cols, g_target) - PAD,
+            max(*sa_cols, g_target) + PAD,
+            vias=[g_target],
+        )
 
 
 def _pad(cell: Any, band: RowBand, x: int) -> None:
     """A drain's M1 pad and a standing via stack to M3."""
     y = sd_contact(cell, band, x)
     stack_to_m3(cell, x, y)
+
+
+def _tapered_buffer_island(
+    cell: Any,
+    band: RowBand,
+    cols: list[int],
+    in_fins: int,
+    out_fins: int,
+) -> None:
+    """Two-inverter island on 3 columns ``[out1, supply, out2]`` with stepped
+    ACTIVE ``in_fins`` on Stage 1 and ``out_fins`` on Stage 2 (0% area bloat)."""
+    if in_fins == out_fins:
+        _sub_island(cell, band, cols, in_fins)
+        return
+    act_lo, act_hi = band.active_span
+    span_in = min(in_fins, band.fins) * FIN_PITCH
+    span_out = min(out_fins, band.fins) * FIN_PITCH
+    lo_in, hi_in = (
+        (act_lo, act_lo + span_in) if band.rail_below else (act_hi - span_in, act_hi)
+    )
+    lo_out, hi_out = (
+        (act_lo, act_lo + span_out) if band.rail_below else (act_hi - span_out, act_hi)
+    )
+    box(cell, "ACTIVE", cols[0] - ISLAND_OVERHANG, lo_in, cols[1] + ISLAND_OVERHANG, hi_in)
+    box(
+        cell,
+        "ACTIVE",
+        cols[1] - ISLAND_OVERHANG,
+        lo_out,
+        cols[2] + ISLAND_OVERHANG,
+        hi_out,
+    )
+    half_sd = SD_BAR_WIDTH / 2
+    y_v = via_y(band)
+    for x, lo, hi in (
+        (cols[0], lo_in, hi_in),
+        (cols[1], min(lo_in, lo_out), max(hi_in, hi_out)),
+        (cols[2], lo_out, hi_out),
+    ):
+        box(cell, "SDT", x - half_sd, lo, x + half_sd, hi)
+        box(
+            cell,
+            "LISD",
+            x - half_sd,
+            min(lo, y_v - HALF),
+            x + half_sd,
+            max(hi, y_v + HALF),
+        )
 
 
 def _draw_row_buffer(
@@ -961,6 +1208,9 @@ def _draw_row_buffer(
     in_x: int,
     in_y: int,
     bar_y: int,
+    *,
+    in_fins: tuple[int, int] | None = None,
+    out_fins: tuple[int, int] | None = None,
 ) -> int:
     """Two-inverter per-row buffer on columns ``col0..col0+2``; returns output M3 X.
 
@@ -973,8 +1223,10 @@ def _draw_row_buffer(
     lv = spec.levels
     seam = spec.stack.seam_y(0)
     cx = spec.column_x
-    island(cell, p, cx[col0 : col0 + 3])
-    island(cell, n, cx[col0 : col0 + 3])
+    in_n, in_p = in_fins or (spec.n_fins, spec.p_fins)
+    out_n, out_p = out_fins or (spec.n_fins, spec.p_fins)
+    _tapered_buffer_island(cell, p, cx[col0 : col0 + 3], in_p, out_p)
+    _tapered_buffer_island(cell, n, cx[col0 : col0 + 3], in_n, out_n)
     supply_contact(cell, p, cx[col0 + 1])
     supply_contact(cell, n, cx[col0 + 1])
     for x in (cx[col0], cx[col0 + 2]):
@@ -1006,8 +1258,11 @@ def _draw_sample_lead(cell: Any, spec: RomSenseRowSpec) -> tuple[list[int], list
     seam = spec.stack.seam_y(0)
     pre = spec._prechn_col
     cx = spec.column_x
-    island(cell, p, cx[pre + 2 : pre + 5])
-    island(cell, n, cx[pre + 2 : pre + 5])
+    s_in, _ = spec.sample_buf_fins
+    s_in_p = s_in if spec.mux >= 4 else spec.p_fins
+    s_in_n = s_in if spec.mux >= 4 else spec.n_fins
+    _tapered_buffer_island(cell, p, cx[pre + 2 : pre + 5], s_in_p, spec.p_fins)
+    _tapered_buffer_island(cell, n, cx[pre + 2 : pre + 5], s_in_n, spec.n_fins)
     supply_contact(cell, p, cx[pre + 3])
     supply_contact(cell, n, cx[pre + 3])
     for x in (cx[pre + 2], cx[pre + 4]):

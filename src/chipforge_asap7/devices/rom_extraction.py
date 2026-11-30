@@ -1245,6 +1245,7 @@ def _pex_ladders(
                 top_branch[net] = (0.0, 0.0, ana[0], ana[1])
 
     lines: list[tuple[str, str, str, str]] = []
+    top_start: dict[str, str] = {}
     for i, (net, (ohms, ff)) in enumerate(wired.items()):
         for step in range(LADDER):
             near, far = _node(net, step), _node(net, step + 1)
@@ -1261,6 +1262,7 @@ def _pex_ladders(
                     lines.append((f"CBR{i}_b", start_node, "VSS", f"{br_c / 2:.4f}f"))
             else:
                 start_node = net
+            top_start[net] = start_node
             for step in range(LADDER):
                 near = start_node if step == 0 else f"{net}@T{step}"
                 far = f"{net}@T{step + 1}"
@@ -1295,8 +1297,8 @@ def _pex_ladders(
             if net not in wired:
                 return net
             step = round(_along(spec, d, net) * LADDER)
-            if is_top_dev and net in split_nets and step > 0:
-                return f"{net}@T{step}"
+            if is_top_dev and net in split_nets:
+                return top_start[net] if step == 0 else f"{net}@T{step}"
             return _node(net, step)
 
         return replace(d, drain=at(d.drain), gate=at(d.gate), source=at(d.source))

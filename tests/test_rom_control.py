@@ -18,6 +18,7 @@ from chipforge_asap7.devices import RowSupportSpec, build_row_support
 from chipforge_asap7.devices.rom_control import (
     RomControlSpec,
     assign_levels,
+    auto_done_delay,
     build_rom_control_row,
 )
 from chipforge_asap7.verification.lvs import run_lvs
@@ -269,3 +270,18 @@ def test_invalid_mux_is_refused():
         RomControlSpec(mux=16)
     with pytest.raises(TypeError, match="mux must be an integer"):
         RomControlSpec(mux=False)
+
+
+def test_auto_done_delay_is_odd_and_scales_with_macro_geometry():
+    small_m1 = auto_done_delay(words=64, bits=16, mux=1, banks=1, fins=1)
+    tall_m1 = auto_done_delay(words=1024, bits=148, mux=1, banks=1, fins=2)
+    m2 = auto_done_delay(words=1024, bits=148, mux=2, banks=1, fins=1)
+    m8_b2 = auto_done_delay(words=8192, bits=148, mux=8, banks=2, fins=1)
+    for d in (small_m1, tall_m1, m2, m8_b2):
+        assert d >= 3 and d % 2 == 1 and d <= 15
+    assert small_m1 < tall_m1
+    assert m2 < 15 and m8_b2 < 15
+    with pytest.raises(ValueError, match="mux must be one of"):
+        auto_done_delay(words=64, bits=16, mux=3)
+    with pytest.raises(ValueError, match="banks must be 1 or 2"):
+        auto_done_delay(words=64, bits=16, banks=3)

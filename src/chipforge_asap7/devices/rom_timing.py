@@ -40,7 +40,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..layout.grid import GATE_WIDTH
+from ..layout.grid import GATE_PITCH, GATE_WIDTH
 from .rom_decoder import RomDecoderSpec
 from .rom_netlist import (
     Transistor,
@@ -51,7 +51,7 @@ from .rom_netlist import (
     rom_macro_devices,
 )
 from .rom_views import LIBERTY_LOADS_FF, estimate_timing
-from .rom_wire import OHM_PER_UM, WIRE_FF_PER_UM, wire_rc
+from .rom_wire import OHM_PER_UM, WIRE_FF_PER_UM
 from .spice import (
     _osdi_command_path,
     compile_bsimcmg107,
@@ -272,72 +272,440 @@ def read_path(
 
 
 # ── Wires ─────────────────────────────────────────────────────────────────────
+#: FasterCap 3-D BEM calibrated per-layer wire capacitance (fF/um) on the ASAP7
+#: NOR ROM interconnect stack (see :data:`rom_extraction.DEFAULT_STACK_CAP_FF_PER_UM`).
+STACK_CAP_FF_PER_UM: dict[str, float] = {
+    "M1": 0.1250,
+    "M2": 0.1163,
+    "M3": 0.1048,
+    "M3_dense": 0.1180,
+    "M4": 0.1592,
+    "M5": 0.1350,
+    "M6": 0.1492,
+}
+#: ASAP7 via resistances (ohms) from :data:`verification.stack.STACK_CONDUCTORS`.
+_R_V0 = 19.38
+_R_V1 = 19.53
+_R_V2 = 19.53
+_R_V3 = 19.53
+_R_V4 = 17.00
+_R_V5 = 17.00
+#: Effective WL resistance per micron (M3 || vertical poly strap, ohms/um).
+_WL_OHM_PER_UM = 1.0 / (1.0 / OHM_PER_UM["M3"] + 1.0 / (7.1429 * 1000 / GATE_WIDTH))
+
+
+def _stack_rc(
+    segments: Iterable[tuple[str, float]],
+    *,
+    extra_ohms: float = 0.0,
+    extra_ff: float = 0.0,
+) -> tuple[float, float]:
+    """Resistance (ohms) and FasterCap-calibrated capacitance (fF) along segments."""
+    ohms = extra_ohms
+    ff = extra_ff
+    for layer, um in segments:
+        r_layer = "M3" if layer == "M3_dense" else layer
+        ohms += OHM_PER_UM[r_layer] * um
+        ff += STACK_CAP_FF_PER_UM[layer] * um
+    return ohms, ff
+
+
+def _bridge_rc(spec: RomDecoderSpec) -> dict[str, tuple[float, float, float, float]]:
+    """For ``banks == 2``, return ``{net: (br_r, br_c, top_r, top_c)}`` for each
+    split net (``WL<*>`` and ``spec.bridge_nets``)."""
+    if spec.banks != 2:
+        return {}
+    out: dict[str, tuple[float, float, float, float]] = {}
+    top_um = spec.top_cells.height / 1000
+    dec_span_um = (spec.top_array_y - spec.y0) / 1000
+    # Wordlines launch from the central decoder band upward into the top bank.
+    wl_top_r = top_um * _WL_OHM_PER_UM + 0.55 * dec_span_um * OHM_PER_UM["M3"] + 90.0
+    wl_top_c = (top_um + 0.5 * dec_span_um) * STACK_CAP_FF_PER_UM["M3"]
+    out["WL"] = (0.0, 0.0, wl_top_r, wl_top_c)
+
+    if not spec.sense:
+        return out
+    lane = spec.sense_lane
+    top_lane = spec.top_sense_lane
+    m5_um = max(1.0, (spec.top_array_y - spec.cells.height - 0.65 * spec.effective_gap) / 1000)
+    top_lane_um = top_lane.height / 1000
+    bridge_tracks = getattr(spec, "bridge_m5_tracks", None) or {}
+    bridge_xs = spec.bridge_m5_xs
+    for net in spec.bridge_nets:
+        if net == "PRECHN":
+            lane_x = lane.prechn_x
+        elif net == "SAMPLE":
+            lane_x = lane.sample_x
+        else:
+            way = int(net.split("<")[1].rstrip(">"))
+            lane_x = lane.ysel_x(way)
+        ctrl_x = spec.control_pin_x(net) if spec.control else lane_x
+        tracks = tuple(bridge_tracks.get(net, ()))
+        if not tracks:
+            tracks = (bridge_xs.get(net, lane_x),)
+        n_tracks = len(tracks)
+        horiz_layer = "M2" if net == "PRECHN" else "M4"
+        # Channel launch + vertical M5 bridge(s) + top M4 hop + via staircases.
+        # Each parallel M5 column carries its own bottom/top V4 pair and vertical
+        # M5 strap; with 2+ tracks spanning ctrl_x..lane_x, the bottom bus, M5
+        # straps, and top M4 bar form parallel branches between ctrl_x and lane_x.
+        r_m5_rung = OHM_PER_UM["M5"] * m5_um + 2 * _R_V4
+        if n_tracks == 1:
+            br_x = tracks[0]
+            dx_ctrl = abs(ctrl_x - br_x) / 1000
+            dx_top = abs(br_x - lane_x) / 1000
+            ring_r = (
+                OHM_PER_UM[horiz_layer] * dx_ctrl
+                + r_m5_rung
+                + OHM_PER_UM["M4"] * dx_top
+            )
+            dx_ctrl_c = dx_ctrl
+            dx_top_c = dx_top
+        else:
+            x_lo, x_hi = min(tracks), max(tracks)
+            bot_trunk_um = max(0, x_lo - ctrl_x, ctrl_x - x_hi) / 1000
+            top_trunk_um = max(0, x_lo - lane_x, lane_x - x_hi) / 1000
+            c_in = min(max(ctrl_x, x_lo), x_hi)
+            l_in = min(max(lane_x, x_lo), x_hi)
+            r_rung_eff = r_m5_rung * (2.0 / n_tracks)
+            r_lo = (
+                OHM_PER_UM[horiz_layer] * (c_in - x_lo) / 1000
+                + r_rung_eff
+                + OHM_PER_UM["M4"] * (l_in - x_lo) / 1000
+            )
+            r_hi = (
+                OHM_PER_UM[horiz_layer] * (x_hi - c_in) / 1000
+                + r_rung_eff
+                + OHM_PER_UM["M4"] * (x_hi - l_in) / 1000
+            )
+            ring_r = (
+                OHM_PER_UM[horiz_layer] * bot_trunk_um
+                + OHM_PER_UM["M4"] * top_trunk_um
+                + (r_lo * r_hi) / (r_lo + r_hi)
+            )
+            dx_ctrl_c = (max(x_hi, ctrl_x) - min(x_lo, ctrl_x)) / 1000
+            dx_top_c = (max(x_hi, lane_x) - min(x_lo, lane_x)) / 1000
+        base_r, base_c = _stack_rc(
+            (
+                ("M4", 0.4),
+                ("M3_dense", 1.2),
+            ),
+            extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3) + 180.0,
+            extra_ff=0.25,
+        )
+        br_r = base_r + ring_r
+        br_c = (
+            base_c
+            + STACK_CAP_FF_PER_UM[horiz_layer] * dx_ctrl_c
+            + n_tracks * STACK_CAP_FF_PER_UM["M5"] * m5_um
+            + STACK_CAP_FF_PER_UM["M4"] * dx_top_c
+        )
+        t_extra_ff = 1.10 if net.startswith("YSEL<") else 0.60
+        t_r, t_c = _stack_rc((("M3_dense", top_lane_um),), extra_ff=t_extra_ff)
+        out[net] = (br_r, br_c, max(t_r, 50.0), max(t_c, 0.15))
+    return out
+
+
 def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
     """Ohms and fF of each long net's patterns, by a regular expression on its name.
 
-    Each is the run from the net's driver to its far end, along the layer it
-    is drawn on:
-
-    - a bitline: M2 across a half, then its routed M4 or M6 across half the lane;
-    - a wordline: M3 down the array from the decoder;
-    - a decoder line, PA or PB: across its M4/M6 rails from the lane across a half;
-    - an address line and EVAL: M4/M6 across half the lane to the predecoders;
-    - PRECHN and SAMPLE: M3 down the lane;
-    - a row's SAMPLEB and SAMPLEL: M2 along it;
-    - READY, and the CLK, A and Q pins: an M5 column.
+    Calibrated to Phase 1A KPEX 2.5-D resistance + FasterCap 3-D BEM per-layer
+    capacitance (``M2=0.1163``, ``M3=0.1048``, ``M3_dense=0.1180``,
+    ``M4=0.1592``, ``M5=0.1350``, ``M6=0.1492 fF/um``), explicitly accounting
+    for lift/staircase vias, horizontal ``PRECHN``/``SAMPLE``/``YSEL``/``READY``
+    channel routing, ``PA``/``PB`` dual-half capacitance and drop staircases,
+    wordline gap + strap resistance, and ``mux > 1`` ``S_SAL``/``S_SAR`` RC.
     """
     half_um = spec.half.width / 1000
     lane_um = (spec.right_x - spec.half.width) / 1000
     array_um = spec.cells.height / 1000
-    top_um = spec.top_cells.height / 1000 if spec.banks == 2 else 0.0
-    branch_um = max(array_um, top_um)
+    gap_um = max(spec.effective_gap, 0) / 1000
     macro_um = (
         (spec.top_array_y + spec.top_cells.height) / 1000
         if spec.banks == 2
         else array_um + spec.height / 1000
     )
-    # Keep the reduced ladders' nominal run lengths. Use the routed layer
-    # of each bitline and the metal mix of each decoder net across row pairs.
-    bitlines = {}
-    for layer in ("M4", "M6"):
-        bits = [str(p.bit) for p in spec.sense_lane.plan if p.layer == layer]
-        if bits:
-            bitlines[rf"BL[LR]<({'|'.join(bits)})>"] = wire_rc(
-                (("M2", half_um), (layer, lane_um / 2))
+
+    def _bank_bitlines(
+        bank_lane: object, suffix: str
+    ) -> dict[str, tuple[float, float]]:
+        # Group bitlines by (side, layer, 0.2 um lane-run bucket) using the
+        # exact drawn M4/M6 horizontal run, M2 lift stub, and M3 lift height so
+        # asymmetric left-vs-right runs (e.g. slot-0 replica BLR crossing the
+        # full lane while BLL stays short) match KPEX within a few percent.
+        buckets: dict[
+            tuple[str, str, bool, int], list[tuple[int, float, float]]
+        ] = {}
+        for p in bank_lane.plan:
+            y_lift_um = abs(bank_lane.bitline_y(p.bit) - p.track) / 1000
+            is_rep = (
+                spec.mux > 1
+                and bank_lane.replica
+                and p.bit == bank_lane.replica_bit
             )
-    if spec.banks == 2:
-        for layer in ("M4", "M6"):
-            tbits = [str(p.bit) for p in spec.top_sense_lane.plan if p.layer == layer]
-            if tbits:
-                bitlines[rf"BL[LR]T<({'|'.join(tbits)})>"] = wire_rc(
-                    (("M2", half_um), (layer, lane_um / 2))
+            for side, stag in ((0, "L"), (1, "R")):
+                x_leaf = bank_lane.leaf_bl_x(p.slot, side, p.way)
+                x_lift = bank_lane.placement_lift_x(side, p)
+                x_end = (
+                    bank_lane.m6_ends(side)
+                    if p.layer == "M6"
+                    else bank_lane.m4_ends(side)
                 )
+                r_run_um = abs(x_leaf - x_lift) / 1000
+                c_run_um = max(abs(x_leaf - x_end), abs(x_leaf - x_lift)) / 1000
+                m2_stub_um = (
+                    (x_lift - bank_lane.half.width)
+                    if side == 0
+                    else (bank_lane.x_right - x_lift)
+                ) / 1000
+                m3_um = y_lift_um + 0.35
+                via_r = _R_V0 + _R_V1 + _R_V2 + _R_V3 + _R_V3 + _R_V2 + _R_V1 + _R_V0
+                ohms = (
+                    OHM_PER_UM["M2"] * (half_um + m2_stub_um)
+                    + OHM_PER_UM["M3"] * m3_um
+                    + OHM_PER_UM[p.layer] * r_run_um
+                    + via_r
+                )
+                ff = (
+                    STACK_CAP_FF_PER_UM["M2"] * (half_um + m2_stub_um)
+                    + STACK_CAP_FF_PER_UM["M3"] * m3_um
+                    + STACK_CAP_FF_PER_UM[p.layer] * c_run_um
+                )
+                if is_rep:
+                    # On mux > 1 the replica leaf straps all M way columns in
+                    # parallel across the row height, adding (M-1) M3 columns.
+                    rep_m3_um = (spec.mux - 1) * (bank_lane.row_height / 1000)
+                    ff += rep_m3_um * STACK_CAP_FF_PER_UM["M3"] + (spec.mux - 1) * 0.04
+                    ohms += 60.0
+                if p.layer == "M6":
+                    # Two M4-V4-M5-V5 staircases (at lift and at sense leaf).
+                    ohms += (
+                        OHM_PER_UM["M4"] * 0.70
+                        + OHM_PER_UM["M5"] * 0.70
+                        + 2 * (_R_V4 + _R_V5)
+                    )
+                    ff += (
+                        STACK_CAP_FF_PER_UM["M4"] * 0.70
+                        + STACK_CAP_FF_PER_UM["M5"] * 0.70
+                    )
+                key = (stag, p.layer, is_rep, round(r_run_um * 5))
+                buckets.setdefault(key, []).append((p.bit, ohms, ff))
+        out_bl: dict[str, tuple[float, float]] = {}
+        for (stag, _, _, _), items in buckets.items():
+            bits = [str(b) for b, _, _ in items]
+            avg_r = sum(r for _, r, _ in items) / len(items)
+            avg_c = sum(c for _, _, c in items) / len(items)
+            out_bl[rf"BL{stag}{suffix}<({'|'.join(bits)})>"] = (avg_r, avg_c)
+        return out_bl
+
+    bitlines: dict[str, tuple[float, float]] = _bank_bitlines(spec.sense_lane, "")
+    if spec.banks == 2:
+        bitlines.update(_bank_bitlines(spec.top_sense_lane, "T"))
+
     rails: dict[str, Counter] = {}
     for key, (_, x0, x1) in spec.segments.items():
         _, line = key
-        if line == "EVAL" or line.startswith(("PA<", "PB<", "AL<", "ALN<")):
+        if line == "EVAL" or line.startswith(("PA<", "PB<", "AL<", "ALN<", "D")):
             rails.setdefault(line, Counter())[spec.segment_layers[key]] += x1 - x0
-    decoder = {}
+    decoder: dict[str, tuple[float, float]] = {}
     for line, lengths in rails.items():
-        span = lane_um / 2 + (half_um if line.startswith(("PA<", "PB<")) else 0)
-        decoder[re.escape(line)] = wire_rc(
-            (layer, span * length / lengths.total())
-            for layer, length in lengths.items()
+        is_pa = line.startswith("PA<")
+        is_pb = line.startswith("PB<")
+        is_papb = is_pa or is_pb
+        is_eval = line == "EVAL"
+        is_al = line.startswith(("AL<", "ALN<"))
+        total_len = lengths.total()
+        total_um = total_len / 1000
+        # Use exact drawn wire length for capacitance, and tree-effective span for R.
+        c_span = total_um
+        if is_papb:
+            r_span = min(total_um, lane_um / 2 + half_um) + 0.12 * max(
+                0.0, total_um - (lane_um + 2 * half_um)
+            )
+        elif is_eval:
+            r_span = max(total_um, lane_um * 0.45)
+        else:
+            r_span = min(total_um, lane_um)
+        ohms = 0.0
+        ff = 0.0
+        has_m6 = "M6" in lengths
+        for layer, length in lengths.items():
+            frac = length / total_len
+            ohms += OHM_PER_UM[layer] * r_span * frac
+            ff += STACK_CAP_FF_PER_UM[layer] * c_span * frac
+        if is_papb:
+            # Predecoder + wordline NAND2 M3 drop columns and via staircases.
+            ohms += OHM_PER_UM["M3"] * 1.3 + 2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3) + 120.0
+            ff += 0.90 if is_pb else 0.40
+            if has_m6:
+                ohms += 2 * (_R_V4 + _R_V5) + OHM_PER_UM["M5"] * 0.8 + OHM_PER_UM["M4"] * 0.6
+                ff += 0.90
+        elif is_eval:
+            ohms += OHM_PER_UM["M3"] * 1.2 + 2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3) + 180.0
+            ff += 0.85
+        elif is_al:
+            ohms += OHM_PER_UM["M3"] * 1.1 + (_R_V0 + _R_V1 + _R_V2 + _R_V3) + 120.0
+            ff += 0.35
+        else:
+            ohms += OHM_PER_UM["M3"] * 0.7 + (_R_V0 + _R_V1 + _R_V2 + _R_V3) + 80.0
+            ff += 0.22
+        decoder[re.escape(line)] = (ohms, ff)
+
+    # Mux-select address latch outputs (AL<wl_bits..address_bits-1>) route from
+    # the address latches across the channel to the controller's YSEL decoder.
+    wl_bits = spec.address_bits - spec.mux_bits
+    for b in range(wl_bits, spec.address_bits):
+        key_al = re.escape(f"AL<{b}>")
+        if key_al not in decoder:
+            decoder[key_al] = _stack_rc(
+                (
+                    ("M4", 0.32 * lane_um),
+                    ("M3", 0.22 * lane_um),
+                    ("M2", 0.25 * lane_um),
+                ),
+                extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3),
+                extra_ff=0.18,
+            )
+
+    # Wordline bottom branch: array M3||poly + decoder-gap M3 drop + via stack.
+    wl_r = array_um * _WL_OHM_PER_UM + 0.40 * gap_um * OHM_PER_UM["M3"] + 150.0
+    wl_c = (array_um + gap_um) * STACK_CAP_FF_PER_UM["M3"] + 0.18
+
+    # Sense-lane control nets (PRECHN, SAMPLE, YSEL<*>) including horizontal
+    # channel distribution from controller to the lane M3 columns.
+    lane = spec.sense_lane
+    ctrl_nets: dict[str, tuple[float, float]] = {}
+    dx_pre = abs(spec.control_pin_x("PRECHN") - lane.prechn_x) / 1000 if spec.control else 0.0
+    pre_segs: list[tuple[str, float]] = [("M2", dx_pre), ("M3_dense", array_um)]
+    pre_extra_ff = 0.35
+    if spec.mux == 1:
+        # Unbuffered mux=1 rows distribute PRECHN across every row on M2.
+        row_w_m1 = lane.row_spec(lane.leaves).width / 1000
+        pre_segs.append(("M2", row_w_m1))
+        pre_extra_ff += max(0, lane.rows - 1) * row_w_m1 * STACK_CAP_FF_PER_UM["M2"]
+    ctrl_nets["PRECHN"] = _stack_rc(
+        pre_segs,
+        extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3) + 90.0,
+        extra_ff=pre_extra_ff,
+    )
+    if spec.sample:
+        dx_smp = (
+            abs(spec.control_pin_x("SAMPLE") - lane.sample_x) / 1000
+            if spec.control
+            else 0.0
         )
-    # For banks=2, each wordline drives two parallel H/2 M3 branches from the
-    # central decoder (cutting WL RC by 4x); model the single worst branch RC
-    # here and total capacitance via both banks' device loads.
+        ctrl_nets["SAMPLE"] = _stack_rc(
+            (("M4", dx_smp), ("M3_dense", array_um), ("M2", 1.2)),
+            extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3) + 120.0,
+            extra_ff=0.30,
+        )
+    if spec.mux > 1:
+        for way in range(spec.mux):
+            ys = f"YSEL<{way}>"
+            dx_y = (
+                abs(spec.control_pin_x(ys) - lane.ysel_x(way)) / 1000
+                if spec.control
+                else 0.0
+            )
+            ctrl_nets[re.escape(ys)] = _stack_rc(
+                (("M4", dx_y), ("M3_dense", array_um), ("M2", 1.2)),
+                extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3) + 180.0,
+                extra_ff=0.35,
+            )
+
+    # Row-local clock/control nets across the sense row.
+    row_w_um = lane.row_spec(lane.leaves).width / 1000
+    lead_um = lane.row_spec(1).lead * GATE_PITCH / 1000
+    row_span_um = max(lane_um / 2, row_w_um - 0.5 * lead_um)
+    row_long_rc = _stack_rc(
+        (("M2", row_span_um), ("M3", 0.5)),
+        extra_ohms=_R_V0 + _R_V1 + _R_V2 + 80.0,
+        extra_ff=0.10,
+    )
+    row_short_rc = _stack_rc(
+        (("M2", 0.20), ("M3", 0.60)),
+        extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2),
+    )
+
+    # Feedback SAMPLEB row carries the additional vertical+horizontal riser back
+    # to the controller's SAMPLE_FB input.
+    fb_nets: dict[str, tuple[float, float]] = {}
+    if spec.sample_feedback:
+        m3_fb = max(1.0, (spec.latch_y - lane.feedback_y) / 1000)
+        m4_fb = (
+            abs(spec.control_pin_x("SAMPLE_ACKB") - lane.sample_x) / 1000
+            if spec.control
+            else 0.5 * lane_um
+        )
+        fb_c = (
+            row_long_rc[1]
+            + m3_fb * STACK_CAP_FF_PER_UM["M3"]
+            + m4_fb * STACK_CAP_FF_PER_UM["M4"]
+            + 0.35
+        )
+        fb_nets[re.escape(lane.feedback_net)] = (row_long_rc[0] + 100.0, fb_c)
+
+    # READY: replica D -> M4 pad -> M5 riser -> M4 channel hop -> controller.
+    dx_rdy = (
+        abs(spec.control_pin_x("READY") - lane.ready_x) / 1000
+        if (spec.control and lane.replica)
+        else 0.0
+    )
+    m5_rdy = (
+        max(0.9, (spec.latch_y - lane.ready_track) / 1000)
+        if (spec.control and lane.replica)
+        else array_um
+    )
+    ready_rc = _stack_rc(
+        (("M4", dx_rdy + 0.3), ("M5", m5_rdy), ("M3", 1.1), ("M2", 1.0)),
+        extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3 + _R_V4),
+        extra_ff=0.40,
+    )
+
+    # Mux common sense nodes (S_SAL*/S_SAR*, ST_SAL*/ST_SAR*) when mux > 1.
+    mux_sa: dict[str, tuple[float, float]] = {}
+    if spec.mux > 1:
+        rs1 = lane.row_spec(1)
+        sa_span_um = max(0.0, (2 * spec.mux - 2) * GATE_PITCH / 1000)
+        sa_m3_um = (rs1.levels["BLR"] - rs1.levels["n"]) / 1000
+        sa_r = 0.5 * OHM_PER_UM["M2"] * sa_span_um + OHM_PER_UM["M3"] * sa_m3_um + 160.0
+        sa_c = (
+            2.0 * STACK_CAP_FF_PER_UM["M2"] * sa_span_um
+            + (spec.mux // 2 + 1) * STACK_CAP_FF_PER_UM["M3"] * sa_m3_um
+            + 0.03
+        )
+        mux_sa[r"ST?_(?:SAL|SAR)\d+"] = (sa_r, sa_c)
+
+    q_pins: dict[str, tuple[float, float]] = {}
+    if spec.banks == 2:
+        bot_q = "|".join(str(b) for b in range(spec.bot_bits))
+        top_q = "|".join(str(b) for b in range(spec.bot_bits, spec.array.bits))
+        q_pins[rf"Q\[({bot_q})\]"] = _stack_rc(
+            (("M5", max(0.5, 0.5 * array_um)),),
+            extra_ohms=2 * (_R_V3 + _R_V4) + 120.0,
+        )
+        q_pins[rf"Q\[({top_q})\]"] = _stack_rc(
+            (("M5", 0.85 * macro_um),),
+            extra_ohms=2 * (_R_V3 + _R_V4) + 120.0,
+        )
+    else:
+        q_pins[r"Q\[\d+\]"] = _stack_rc(
+            (("M5", array_um),),
+            extra_ohms=2 * (_R_V3 + _R_V4) + 80.0,
+        )
+
     return {
         **bitlines,
         **decoder,
-        r"WL<\d+>": wire_rc((("M3", branch_um),)),
-        r"PRECHN|SAMPLE|YSEL<\d+>": wire_rc((("M3", branch_um),)),
-        r"S_SAMPLE[BL]_R\d+|S_PRECHN[BL]_R\d+|S_YSEL[BL]\d+_R\d+|ST_SAMPLE[BL]_R\d+|ST_PRECHN[BL]_R\d+|ST_YSEL[BL]\d+_R\d+": wire_rc(
-            (("M2", lane_um / 2),)
-        ),
-        r"READY": wire_rc((("M5", array_um),)),
-        r"CLK|A\[\d+\]": wire_rc((("M5", array_um + spec.height / 1000),)),
-        r"Q\[\d+\]": wire_rc((("M5", macro_um if spec.banks == 2 else array_um),)),
+        r"WL<\d+>": (wl_r, wl_c),
+        **ctrl_nets,
+        **fb_nets,
+        r"S_SAMPLE[BL]_R\d+|S_PRECHNL_R\d+|S_YSELL\d+_R\d+|ST_SAMPLE[BL]_R\d+|ST_PRECHNL_R\d+|ST_YSELL\d+_R\d+": row_long_rc,
+        r"S_PRECHNB_R\d+|S_YSELB\d+_R\d+|ST_PRECHNB_R\d+|ST_YSELB\d+_R\d+": row_short_rc,
+        **mux_sa,
+        r"READY": ready_rc,
+        r"CLK|A\[\d+\]": _stack_rc((("M5", array_um + spec.height / 1000),)),
+        **q_pins,
     }
 
 
@@ -368,6 +736,11 @@ def _along(spec: RomDecoderSpec, d: Transistor, net: str) -> float:
         return (side + 1) / half
     if net in ("PRECHN", "SAMPLE") or net.startswith("YSEL<"):
         return _lane_row(spec, d)
+    if net.startswith(("S_SAL", "S_SAR", "ST_SAL", "ST_SAR")):
+        # Pass-NMOS drives from the mux block end (0.0); NAND2/precharge/keeper sit at the leaf (1.0).
+        if "_MNM" in d.name:
+            return 0.0
+        return 1.0
     if net.startswith(
         (
             "S_SAMPLEB",
@@ -433,22 +806,35 @@ def _ladders(
         if spec.banks == 2
         else set()
     )
+    bridges = _bridge_rc(spec)
+    top_start: dict[str, str] = {}
     for i, (net, (ohms, ff)) in enumerate(wired.items()):
         for step in range(LADDER):
             near, far = _node(net, step), _node(net, step + 1)
             lines.append((f"RW{i}_{step}", near, far, f"{ohms / LADDER:.3f}"))
             lines.append((f"CW{i}_{step}", far, "VSS", f"{ff / LADDER:.4f}f"))
         if net in split_nets:
-            # Parallel top-bank M3 branch driven from the same central driver node.
+            br_key = "WL" if net.startswith("WL<") else net
+            br_r, br_c, t_ohms, t_ff = bridges.get(br_key, (0.0, 0.0, ohms, ff))
+            if br_r > 0.0 or br_c > 0.0:
+                start_node = f"{net}@BR"
+                lines.append((f"RBR{i}", net, start_node, f"{max(br_r, 1e-3):.3f}"))
+                if br_c > 0.0:
+                    lines.append((f"CBR{i}_a", net, "VSS", f"{br_c / 2:.4f}f"))
+                    lines.append((f"CBR{i}_b", start_node, "VSS", f"{br_c / 2:.4f}f"))
+            else:
+                start_node = net
+            top_start[net] = start_node
+            # Parallel top-bank M3 branch driven from the bridge or central driver node.
             for step in range(LADDER):
-                near = net if step == 0 else f"{net}@T{step}"
+                near = start_node if step == 0 else f"{net}@T{step}"
                 far = f"{net}@T{step + 1}"
-                lines.append((f"RWT{i}_{step}", near, far, f"{ohms / LADDER:.3f}"))
-                lines.append((f"CWT{i}_{step}", far, "VSS", f"{ff / LADDER:.4f}f"))
+                lines.append((f"RWT{i}_{step}", near, far, f"{t_ohms / LADDER:.3f}"))
+                lines.append((f"CWT{i}_{step}", far, "VSS", f"{t_ff / LADDER:.4f}f"))
 
     if spec.sample_feedback:
         lane = spec.sense_lane
-        ohms, ff = wire_rc(spec.sample_return_segments)
+        ohms, ff = _stack_rc(spec.sample_return_segments)
         for step in range(LADDER):
             near = _node("SAMPLE_ACKB", step) if step else lane.feedback_net
             far = _node("SAMPLE_ACKB", step + 1)
@@ -468,8 +854,8 @@ def _ladders(
             if net not in wired:
                 return net
             step = round(_along(spec, d, net) * LADDER)
-            if is_top_dev and net in split_nets and step > 0:
-                return f"{net}@T{step}"
+            if is_top_dev and net in split_nets:
+                return top_start[net] if step == 0 else f"{net}@T{step}"
             return _node(net, step)
 
         return replace(d, drain=at(d.drain), gate=at(d.gate), source=at(d.source))

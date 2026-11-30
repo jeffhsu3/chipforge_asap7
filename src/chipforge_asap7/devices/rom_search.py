@@ -377,6 +377,7 @@ def search_rom_shapes(
             )
         ):
             raise ValueError(f"{name} must contain positive integers")
+    auto_df = spec.driver_fingers == spec._default_driver_fingers()
     candidates, rejected = [], []
     for fin in fin_choices:
         for bank in bank_choices:
@@ -396,6 +397,7 @@ def search_rom_shapes(
                                 array=array,
                                 mux=mux,
                                 banks=bank,
+                                driver_fingers=None if auto_df else spec.driver_fingers,
                             )
                         except ValueError as exc:
                             rejected.append(

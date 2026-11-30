@@ -1101,8 +1101,20 @@ def test_mux_spec_validation_and_site_mapping():
         RomDecoderSpec(array=RomArraySpec(64, 16), mux=3)
     with pytest.raises(TypeError, match="mux must be an integer"):
         RomDecoderSpec(array=RomArraySpec(64, 16), mux=True)
-    with pytest.raises(ValueError, match="keeper is not supported"):
-        RomDecoderSpec(array=RomArraySpec(64, 16), mux=2, keeper=True)
+    keeper_spec = RomDecoderSpec(
+        array=RomArraySpec(64, 16),
+        mux=2,
+        sample=True,
+        keeper=True,
+        flow_through=False,
+    )
+    assert keeper_spec.mux == 2
+    assert keeper_spec.keeper is True
+    assert keeper_spec.sample is True
+    with pytest.raises(ValueError, match="no register and no keeper"):
+        RomDecoderSpec(
+            array=RomArraySpec(64, 16), mux=2, flow_through=True, keeper=True
+        )
     with pytest.raises(ValueError, match="wordline count"):
         RomDecoderSpec(array=RomArraySpec(16, 16), mux=4)
 
@@ -1156,3 +1168,130 @@ def test_mux_extracted_rom_reads_every_word_correctly(mux, tmp_path):
         assert q(value) == word(address), (mux, address)
         value = _settle(devices, net, pins(address ^ 7, 0), value)
         assert q(value) == word(address), (mux, address)
+
+
+def test_default_wl_driver_upgrades_inside_slot_at_zero_area_cost():
+    # Small low-load macro keeps 2 fingers.
+    small = RomDecoderSpec(RomArraySpec(64, 16, RomBitcellSpec(1)), flow_through=True)
+    assert small.driver_fingers == 2
+
+    # Tall / dual-bank / mux>=4 macro upgrades to 4 fingers inside existing slot.
+    explicit_2f = RomDecoderSpec(
+        RomArraySpec(64, 16, RomBitcellSpec(1), strap_every=64),
+        mux=2,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        driver_fingers=2,
+    )
+    auto_4f = RomDecoderSpec(
+        RomArraySpec(64, 16, RomBitcellSpec(1), strap_every=64),
+        mux=2,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+    )
+    assert explicit_2f.driver_fingers == 2
+    assert auto_4f.driver_fingers == 4
+    assert auto_4f.rows_span == explicit_2f.rows_span
+    assert auto_4f.pair_height == explicit_2f.pair_height
+
+    # Ultra-deep wl_words=2048 keeps 2 fingers for periodic in-slot well taps
+    # and upgrades driver_fins vertically inside the existing pair height.
+    deep = RomDecoderSpec(
+        RomArraySpec(16384, 148, RomBitcellSpec(1), strap_every=64),
+        mux=8,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+    )
+    assert deep.driver_fingers == 2
+    assert deep.driver_fins == (6, 6)
+    assert deep.slot_tap_words
+
+
+def test_done_delay_none_auto_tunes_while_explicit_int_is_honored():
+    from chipforge_asap7.devices.rom_control import auto_done_delay
+
+    default_spec = RomDecoderSpec(
+        RomArraySpec(64, 16, RomBitcellSpec(1)), mux=2, flow_through=True
+    )
+    auto_spec = RomDecoderSpec(
+        RomArraySpec(64, 16, RomBitcellSpec(1)),
+        mux=2,
+        flow_through=True,
+        done_delay=None,
+    )
+    explicit_spec = RomDecoderSpec(
+        RomArraySpec(64, 16, RomBitcellSpec(1)),
+        mux=2,
+        flow_through=True,
+        done_delay=9,
+    )
+    assert default_spec.done_delay == 15
+    assert auto_spec.done_delay == auto_done_delay(auto_spec)
+    assert auto_spec.done_delay < 15
+    assert explicit_spec.done_delay == 9
+
+
+def test_dual_bank_parallel_m5_bridges_are_drc_clean(asap7_drc):
+    for words, mux in ((64, 2), (128, 8)):
+        spec = RomDecoderSpec(
+            RomArraySpec(words, 16, RomBitcellSpec(1), strap_every=64),
+            mux=mux,
+            banks=2,
+            flow_through=True,
+            edge_pins=True,
+        )
+        all_tracks: list[int] = []
+        for net in spec.bridge_nets:
+            tracks = spec.bridge_m5_tracks[net]
+            assert len(tracks) == 2
+            all_tracks.extend(tracks)
+        all_tracks.sort()
+        assert all(b - a >= 96 for a, b in pairwise(all_tracks))
+        library = _library()
+        top = build_rom(spec, [(0, 0), (words - 1, 15)], lib=library)
+        assert set(asap7_drc(library, top, tag=top.name)) == set()
+
+
+@pytest.mark.parametrize("mux", [2, 4])
+def test_mux_keeper_macro_drc_and_flat_lvs(mux, asap7_drc, require_klayout, tmp_path):
+    """End-to-end macro with mux>1 and post-mux keeper=True passes DRC and flat LVS."""
+    from chipforge_asap7.verification.lvs import run_lvs
+    from chipforge_asap7.verification.lvs_report import summarize_lvsdb
+    from chipforge_asap7.verification.rom_macro_lvs import (
+        label_floating_drains,
+        rom_macro_reference,
+    )
+
+    spec = RomDecoderSpec(
+        array=RomArraySpec(64, 16),
+        mux=mux,
+        sample=True,
+        keeper=True,
+        flow_through=False,
+    )
+    sites = {
+        (w, b) for w in range(64) for b in range(16) if (w * 3 + b * 5) % 7 < 3
+    }
+    library = _library()
+    top = build_rom(spec, sites, lib=library)
+    assert set(asap7_drc(library, top, tag=top.name)) == set()
+
+    label_floating_drains(spec, sites, top)
+    gds = tmp_path / f"rom_mux{mux}_keeper.gds"
+    library.write_gds(str(gds))
+    reference = rom_macro_reference(spec, sites, name_floating=True)
+    ref = tmp_path / f"rom_mux{mux}_keeper.spice"
+    ref.write_text(reference.render(top.name))
+    res = run_lvs(
+        gds,
+        ref,
+        tmp_path / f"lvs_mux{mux}",
+        cell_name=top.name,
+        flat=True,
+    )
+    assert res.matched
+    circuits = summarize_lvsdb(res.report)["circuits"]
+    assert [c.get("renamed_pins", []) for c in circuits] == [[]] * len(circuits)

@@ -98,6 +98,7 @@ __all__ = [
     "PlacedGate",
     "RomControlSpec",
     "assign_levels",
+    "auto_done_delay",
     "build_rom_control_row",
 ]
 
@@ -335,6 +336,73 @@ def _mux_gates(fingers: int, mux: int) -> tuple[GateSpec, ...]:
     raise ValueError(f"mux must be one of {VALID_MUX}, got {mux}")
 
 
+def auto_done_delay(
+    spec: Any = None,
+    *,
+    words: int | None = None,
+    bits: int | None = None,
+    mux: int | None = None,
+    banks: int | None = None,
+    fins: int | None = None,
+    sample_feedback: bool | None = None,
+) -> int:
+    """Calibrated odd `done_delay` inverter count for a flow-through NOR ROM.
+
+    Trims excess read-to-sample hold time while preserving positive TT/FF/SS
+    read-to-sample margin across ``(words, bits, mux, banks, fins)``.
+
+    Can be called with a `RomDecoderSpec` as `spec` or with explicit keyword
+    arguments ``words``, ``bits``, ``mux``, ``banks``, ``fins``.
+    """
+    if spec is not None:
+        words = spec.array.words if words is None else words
+        bits = spec.array.bits if bits is None else bits
+        mux = spec.mux if mux is None else mux
+        banks = spec.banks if banks is None else banks
+        fins = spec.array.bitcell.fins if fins is None else fins
+        if sample_feedback is None:
+            sample_feedback = bool(mux > 1)
+    else:
+        words = 64 if words is None else words
+        bits = 16 if bits is None else bits
+        mux = 1 if mux is None else mux
+        banks = 1 if banks is None else banks
+        fins = 2 if fins is None else fins
+        if sample_feedback is None:
+            sample_feedback = bool(mux > 1)
+
+    if mux not in VALID_MUX:
+        raise ValueError(f"mux must be one of {VALID_MUX}, got {mux}")
+    if banks not in (1, 2):
+        raise ValueError(f"banks must be 1 or 2, got {banks}")
+    if words < 1 or bits < 1 or fins < 1:
+        raise ValueError("words, bits, and fins must be positive integers")
+
+    # Estimate worst-bank vertical height (um) driving SAMPLE M3 & WL M3 skew.
+    bot_bits = bits // 2 if banks == 2 else bits
+    bot_phys = bot_bits * mux
+    # Approx physical bit pitch: (fins + 1) * 27 nm plus ~5% strap overhead.
+    bank_h_um = bot_phys * (fins + 1) * 0.0285
+    wl_words = max(1, words // mux)
+
+    if sample_feedback:
+        # With far-row SAMPLE_ACKB handshake, SAMPLE has already reached the
+        # farthest populated row and returned before the DONE inverter chain
+        # starts. Only a short odd chain is needed to keep positive latch-open
+        # margin across TT/FF/SS as bank height & wordline count grow.
+        delay = 3
+        if bank_h_um >= 22.0 or wl_words >= 2048:
+            delay = 5
+        return delay
+
+    # Without sample_feedback (mux == 1), DONE starts directly from SN inside
+    # the controller, so the inverter chain must outlast SAMPLE M3 column RC +
+    # row M2 RC + latch switching across TT/FF/SS.
+    stages = 5 + int(bank_h_um * 0.85) + (2 if wl_words >= 1024 else 0)
+    stages = max(5, min(15, stages))
+    return stages if stages % 2 == 1 else min(15, stages + 1)
+
+
 def controller_gates(
     fingers: int,
     edge: bool = False,
@@ -502,6 +570,11 @@ class RomControlSpec:
         return ("EVAL", "SAMPLE", *ysel)
 
     @property
+    def _top_m3_outputs(self) -> tuple[str, ...]:
+        """Output nets that rise on M3 to the top edge (includes PRECHN strap)."""
+        return ("PRECHN", *self.top_output_pins)
+
+    @property
     def top_pins(self) -> tuple[str, ...]:
         return (*self.input_pins, *self.top_output_pins)
 
@@ -609,11 +682,11 @@ class RomControlSpec:
 
         # Determine which nets need a vertical M3 riser (top pins or cross-row nets).
         riser_needs: list[tuple[str, int, int, int | None]] = []
-        top_pins = set(self.top_pins)
+        top_m3 = set(self.top_pins) | set(self._top_m3_outputs)
         for pin in self.input_pins:
             rs = net_rows[pin]
             riser_needs.append((pin, min(rs), self.rows - 1, None))
-        for out_pin in self.top_output_pins:
+        for out_pin in self._top_m3_outputs:
             pg = placed[out_pin]
             rs = net_rows[out_pin]
             if self.rows > 1 or len(rs) > 1:
@@ -621,7 +694,7 @@ class RomControlSpec:
                     (out_pin, min(rs), self.rows - 1, pg.column + pg.out_column)
                 )
         for net, rs in net_rows.items():
-            if net in top_pins or len(rs) <= 1:
+            if net in top_m3 or len(rs) <= 1:
                 continue
             pg = placed[net]
             riser_needs.append((net, min(rs), max(rs), pg.column + pg.out_column))
@@ -717,7 +790,7 @@ class RomControlSpec:
 
     def out_x(self, gate: GateSpec) -> int:
         """X of `gate`'s output M3 column (top-edge riser X for top outputs)."""
-        if gate.out in self.top_output_pins and gate.out in self.risers:
+        if gate.out in self._top_m3_outputs and gate.out in self.risers:
             return self.column_x(self.risers[gate.out][0])
         return self._gate_out_x(gate)
 
@@ -1016,7 +1089,7 @@ def _draw_gate_wiring(
         lo_y = min(lv["n"], lv["p"]) - PAD
         hi_y = (
             spec.height - M3_EDGE
-            if pg.gate.out in spec.top_output_pins and pg.gate.out not in spec.risers
+            if pg.gate.out in spec._top_m3_outputs and pg.gate.out not in spec.risers
             else max(lv["n"], lv["p"]) + PAD
         )
         vias = [lv[net_lv[pg.gate.out]]] if pg.gate.out in net_lv else []
@@ -1092,7 +1165,7 @@ def build_rom_control_row(
             g_hi = max(lv_g["n"], lv_g["p"]) + PAD
             y_lo = g_lo if y_lo is None else min(y_lo, g_lo)
             y_hi = g_hi if y_hi is None else max(y_hi, g_hi)
-        if net in spec.top_pins:
+        if net in spec.top_pins or net in spec._top_m3_outputs:
             y_hi = spec.height - M3_EDGE
         assert y_lo is not None and y_hi is not None
         m3_column(cell, x, y_lo, y_hi, vias=vias)

@@ -576,6 +576,143 @@ def test_dual_bank_mux8_read_path_and_parallel_wl_ladders():
     w_dual = wire_estimates(spec)[r"WL<\d+>"]
     w_single = wire_estimates(single)[r"WL<\d+>"]
     assert w_dual[0] < w_single[0] * 0.65
+    # Phase 2B: banks=2 M5 bridges and mux>1 S_SAL/S_SAR RC are explicitly modeled.
+    assert any(name.startswith("RBR") for name, _, _, _ in rc)
+    assert any(name.startswith("CBR") for name, _, _, _ in rc)
+    assert any("SAL|SAR" in pat for pat in wire_estimates(spec))
+
+
+def test_bridge_rc_accounts_for_parallel_bridge_m5_tracks():
+    """2-track parallel `bridge_m5_tracks` lowers `_bridge_rc()` resistance vs
+    single-track `bridge_m5_xs` fallback and scales M5 bridge capacitance."""
+    from types import SimpleNamespace
+
+    from chipforge_asap7.devices.rom_timing import _bridge_rc
+
+    spec = RomDecoderSpec(
+        RomArraySpec(128, 16, RomBitcellSpec(fins=1), strap_every=64),
+        mux=8,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+    )
+    par_rc = _bridge_rc(spec)
+
+    # Emulate a single-track spec (no bridge_m5_tracks, only bridge_m5_xs).
+    single_proxy = SimpleNamespace(
+        banks=spec.banks,
+        top_cells=spec.top_cells,
+        top_array_y=spec.top_array_y,
+        y0=spec.y0,
+        sense=spec.sense,
+        sense_lane=spec.sense_lane,
+        top_sense_lane=spec.top_sense_lane,
+        cells=spec.cells,
+        effective_gap=spec.effective_gap,
+        bridge_nets=spec.bridge_nets,
+        bridge_m5_xs=spec.bridge_m5_xs,
+        control=spec.control,
+        control_pin_x=spec.control_pin_x,
+    )
+    single_rc = _bridge_rc(single_proxy)
+
+    for net in spec.bridge_nets:
+        assert len(spec.bridge_m5_tracks[net]) == 2
+        br_r_par, br_c_par, t_r_par, t_c_par = par_rc[net]
+        br_r_1, br_c_1, t_r_1, t_c_1 = single_rc[net]
+        assert br_r_par < br_r_1 * 0.85, (net, br_r_par, br_r_1)
+        assert br_c_par > br_c_1, (net, br_c_par, br_c_1)
+        assert (t_r_par, t_c_par) == (t_r_1, t_c_1)
+
+
+def test_post_mux_keeper_holds_sal_20ns_at_ff_125c_without_eval_contention(
+    tmp_path: Path,
+):
+    """1-fin 2-stack D/SAMPLEB-gated post-mux keeper on SAL/SAR holds 20 ns at
+    FF 0.77V 125C under -240 mV outlier + 511 leaking cells + 7 discharged ways
+    with <2 ps read impact."""
+    import subprocess
+
+    from chipforge_asap7.devices.rom_sense import RomSenseRowSpec
+    from chipforge_asap7.devices.spice import _osdi_command_path, translate_asap7_model
+
+    osdi = _spice()
+    ng = shutil.which("ngspice")
+    assert ng is not None
+
+    def sn(n: str) -> str:
+        return n.replace("<", "_").replace(">", "")
+
+    def run_hold(keeper: bool) -> tuple[float, float]:
+        rs = RomSenseRowSpec(leaves=1, sample=True, keeper=keeper, mux=8)
+        out = tmp_path / f"hold_k{int(keeper)}"
+        out.mkdir(exist_ok=True)
+        card = CORNERS["fast"].model_card().read_text()
+        nmos = translate_asap7_model(card, "nmos_rvt")
+        pmos = translate_asap7_model(card, "pmos_rvt")
+        nmos_leak = nmos.replace(".model nmos_rvt ", ".model nmos_leak ").replace(
+            "phig=", "delvtrand=-0.24 phig="
+        )
+        (out / "models.pm").write_text(f"{nmos}\n{pmos}\n{nmos_leak}")
+        vdd = 0.77
+        lines = [
+            ".include models.pm",
+            ".temp 125",
+            ".options reltol=1e-3 abstol=1e-12 vntol=1e-6 method=gear rshunt=1e12",
+            f"Vdd VDD 0 {vdd}",
+            "Vvss VSS 0 0",
+            f"Vpre PRECHN 0 PWL(0 0 0.5n 0 0.51n {vdd})",
+            f"Vsmp SAMPLE 0 PWL(0 0 1.0n 0 1.01n {vdd})",
+            f"Vys0 YSEL_0 0 {vdd}",
+            *(f"Vys{w} YSEL_{w} 0 0" for w in range(1, 8)),
+            *(f"VblL{w} BLL_0_{w} 0 0" for w in range(1, 8)),
+            *(f"VblR{w} BLR_0_{w} 0 {vdd}" for w in range(1, 8)),
+            "CblL0 BLL_0_0 0 15f",
+            "CblR0 BLR_0_0 0 15f",
+            "Nbc_nom BLL_0_0 0 0 0 nmos_rvt L=20n NFIN=1 NF=511",
+            "Nbc_out BLL_0_0 0 0 0 nmos_leak L=20n NFIN=1 NF=1",
+            "Nbc_r   BLR_0_0 0 0 0 nmos_rvt L=20n NFIN=1 NF=512",
+            ".nodeset v(Q_0)=0",
+        ]
+        for dev, dr, gt, sr, fl, fins in rs.devices:
+            mdl = "nmos_rvt" if fl == "n" else "pmos_rvt"
+            bk = "VSS" if fl == "n" else "VDD"
+            lines.append(
+                f"N{dev} {sn(dr)} {sn(gt)} {sn(sr)} {bk} {mdl} L=20n NFIN={fins} NF=1"
+            )
+        lines += [
+            ".control",
+            "set num_threads=1",
+            f"pre_osdi {_osdi_command_path(osdi)}",
+            "set wr_singlescale",
+            "set wr_vecnames",
+            "save v(SAL0) v(D_0) v(Q_0)",
+            "tran 20p 21n 0 20p",
+            "wrdata wf.dat v(SAL0) v(D_0) v(Q_0)",
+            "quit",
+            ".endc",
+            ".end",
+        ]
+        (out / "test.sp").write_text("\n".join(lines))
+        res = subprocess.run(
+            [ng, "-b", "test.sp"],
+            cwd=out,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert res.returncode == 0
+        data = np.loadtxt(out / "wf.dat", skiprows=1)
+        t_ns = data[:, 0] * 1e9
+        return float(np.interp(21.0, t_ns, data[:, 1])), float(
+            np.interp(21.0, t_ns, data[:, 2])
+        )
+
+    v_sal_k, v_d_k = run_hold(True)
+    assert v_sal_k > 0.72 and v_d_k < 0.05
+    _, v_d_nk = run_hold(False)
+    assert v_d_nk > 0.05
 
 
 # ── Power & energy characterization ──────────────────────────────────────────

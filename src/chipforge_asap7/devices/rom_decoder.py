@@ -106,7 +106,7 @@ from .rom_bitcell import (
     RomArraySpec,
     build_rom_array,
 )
-from .rom_control import RomControlSpec, build_rom_control_row
+from .rom_control import RomControlSpec, auto_done_delay, build_rom_control_row
 from .rom_lane import M5_WIDTH, TOP_CLEAR, V4_CAP, RomLaneSpec, build_rom_lane
 from .rom_latch import M3_EDGE as M3_EDGE_LATCH
 from .rom_latch import RomAddressLatchRowSpec, build_rom_address_latch_row
@@ -498,7 +498,7 @@ class RomDecoderSpec:
     predecoder_nand_fins: tuple[int, int] | None = None
     predecoder_driver_fins: tuple[int, int] | None = None
     nand_fingers: int = 2
-    driver_fingers: int = 2
+    driver_fingers: int | None = None
     predecoder_nand_fingers: int = 2
     predecoder_driver_fingers: int = 2
     predecoder_placement: tuple[Placement, ...] | None = field(default=None, repr=False)
@@ -511,7 +511,7 @@ class RomDecoderSpec:
     control: bool = False
     control_fingers: int = 4
     flow_through: bool = False
-    done_delay: int = 15
+    done_delay: int | None = 15
     edge_pins: bool = False
     mux: int = 1
     banks: int = 1
@@ -538,8 +538,6 @@ class RomDecoderSpec:
                 raise ValueError(
                     f"banks=2 requires at least 2 logical bits, got {self.array.bits}"
                 )
-        if self.mux > 1 and self.keeper:
-            raise ValueError("keeper is not supported with bitline mux > 1")
         k = self.interleave
         if isinstance(k, bool) or not isinstance(k, int):
             raise TypeError(f"interleave must be an integer, got {k!r}")
@@ -585,6 +583,27 @@ class RomDecoderSpec:
             raise ValueError(
                 "the address latches feed the predecoders: latch needs predecode"
             )
+        if self.done_delay is None:
+            object.__setattr__(
+                self,
+                "done_delay",
+                auto_done_delay(self) if self.flow_through else 15,
+            )
+        if self.driver_fingers is None:
+            default_df = self._default_driver_fingers()
+            object.__setattr__(self, "driver_fingers", default_df)
+            # For ultra-deep tall macros (e.g. wl_words >= 2048 at k=8) where
+            # periodic in-slot well taps require filler_cpp >= 4 so fingers stay
+            # at 2, double WL driver fins vertically inside the already-paid
+            # routing pair height (0% macro area penalty).
+            if (
+                default_df == 2
+                and self.driver_fins is None
+                and self.rows == ((3, 3),)
+                and self._needs_strong_wl_driver()
+                and self.wl_words >= 2048
+            ):
+                object.__setattr__(self, "driver_fins", (6, 6))
         if self.nand.stack.rails != self.inverter.stack.rails:
             raise ValueError(
                 f"rows {self.rows} give the NAND and the driver different rails"
@@ -642,6 +661,29 @@ class RomDecoderSpec:
                     "from a tap (ACTIVE.LUP.1)"
                     + ("" if self.lane else "; the lane would add one")
                 )
+
+    def _needs_strong_wl_driver(self) -> bool:
+        """Whether this macro benefits from stronger WL drivers inside the slot."""
+        return self.banks == 2 or self.mux >= 4 or self.phys_data_bits >= 128
+
+    def _needs_in_slot_taps(self) -> bool:
+        """Whether a half-row exceeds well-tap reach and needs periodic slot taps."""
+        span_words = self.wl_words // 2 if self.lane else self.wl_words
+        span_nm = span_words * self.array.bitcell.word_pitch
+        return span_nm > 2 * WELL_TAP_REACH - 1000
+
+    def _default_driver_fingers(self) -> int:
+        """Default WL driver finger count (4 inside the 5-CPP slot filler for
+        tall/deep macros whenever slot and well-tap budgets permit, else 2)."""
+        if not self._needs_strong_wl_driver():
+            return 2
+        slot_cpp = (self.interleave * self.array.bitcell.word_pitch) // GATE_PITCH
+        nand_cpp = 2 * self.nand_fingers
+        inv4_cpp = 5  # 4 fingers + 1 shared edge gate
+        req_filler = IN_SLOT_TAP_MIN_FILLER_CPP if self._needs_in_slot_taps() else END_CPP
+        if slot_cpp - nand_cpp - inv4_cpp >= req_filler:
+            return 4
+        return 2
 
     # ── Address ───────────────────────────────────────────────────────────────
     @cached_property
@@ -1202,8 +1244,9 @@ class RomDecoderSpec:
         if self.bridge_nets:
             y_res_lo = self.y0 - 200
             y_res_hi = self.y0 + self.pairs * height + 200
-            for x_br in self.bridge_m5_xs.values():
-                m5_taken[x_br].append((y_res_lo, y_res_hi))
+            for tracks in self.bridge_m5_tracks.values():
+                for x_br in tracks:
+                    m5_taken[x_br].append((y_res_lo, y_res_hi))
         # Keep M5/M6 inside slots_span so outer supply straps remain clear.
         x_min, x_max = self.slots_span
         for (pair, line), layer in layers.items():
@@ -1848,30 +1891,63 @@ class RomDecoderSpec:
         return tuple(nets)
 
     @cached_property
-    def bridge_m5_xs(self) -> dict[str, int]:
-        """Reserved M5 column X (96 nm apart) for each net in `bridge_nets`."""
+    def bridge_m5_tracks(self) -> dict[str, tuple[int, ...]]:
+        """Parallel-strapped M5 bridge column Xs (>= 96 nm apart) per bridge net.
+
+        Each bridge net gets two parallel M5 columns with double V4 transitions
+        (at bottom and top M4): one column stands near the sense-lane entry and
+        the second stands near the controller pin (for SAMPLE/YSEL, parallelizing
+        both the horizontal M4 run and the vertical M5 bridge) or straddles the
+        lane column (for PRECHN / bare sense). Keeping >= 2 * M5_PITCH (96 nm)
+        between all bridge columns and READY preserves V4.S.2 and M5.S.3-S.5.
+        """
         nets = self.bridge_nets
         if not nets:
             return {}
         lane = self._lane()
-        x_base = lane.ysel_x(0) if self.mux > 1 else lane.prechn_x
-        x_m5 = (
-            M5_TRACK_OFFSET
-            + round((x_base - M5_TRACK_OFFSET) / M5_PITCH) * M5_PITCH
-        )
-        avoid = (
+        used: set[int] = (
             {lane.ready_x - M5_PITCH, lane.ready_x, lane.ready_x + M5_PITCH}
             if self.control
             else set()
         )
-        out: dict[str, int] = {}
-        cur = x_m5
+        x_lo, x_hi = self.slots_span
+        x_min = x_lo + M5_PITCH
+        x_max = x_hi - M5_PITCH
+
+        def alloc_near(target: int) -> int:
+            m0 = round((target - M5_TRACK_OFFSET) / M5_PITCH)
+            for step in range(256):
+                deltas = (0,) if step == 0 else (step, -step)
+                for dm in deltas:
+                    x = M5_TRACK_OFFSET + (m0 + dm) * M5_PITCH
+                    if x_min <= x <= x_max and x not in used:
+                        used.update((x - M5_PITCH, x, x + M5_PITCH))
+                        return x
+            raise ValueError("no free M5 track for dual-bank bridge")
+
+        def lane_target(net: str) -> int:
+            if net == "PRECHN":
+                return lane.prechn_x
+            if net == "SAMPLE":
+                return lane.sample_x
+            return lane.ysel_x(int(net[5:-1]))
+
+        # Pass 1: primary M5 column near each net's sense-lane entry.
+        first: dict[str, int] = {net: alloc_near(lane_target(net)) for net in nets}
+        # Pass 2: parallel M5 strap near the controller pin (or straddling lane).
+        out: dict[str, tuple[int, ...]] = {}
         for net in nets:
-            while cur in avoid:
-                cur += 2 * M5_PITCH
-            out[net] = cur
-            cur += 2 * M5_PITCH
+            if self.control:
+                second = alloc_near(self.control_pin_x(net))
+            else:
+                second = alloc_near(lane_target(net))
+            out[net] = tuple(sorted((first[net], second)))
         return out
+
+    @cached_property
+    def bridge_m5_xs(self) -> dict[str, int]:
+        """Primary M5 column X for each net in `bridge_nets`."""
+        return {net: tracks[0] for net, tracks in self.bridge_m5_tracks.items()}
 
     @property
     def channel_nets(self) -> tuple[str, ...]:
@@ -1911,9 +1987,13 @@ class RomDecoderSpec:
         elif net == "PRECHN" or (net == "SAMPLE" and not self.control):
             lane = self._lane()
             x_m3 = lane.prechn_x if net == "PRECHN" else lane.sample_x
-            x_m5 = self.bridge_m5_xs[net]
-            x0 = min(x_m3 - SEGMENT_END, x_m5 - V4_M4_CAP)
-            x1 = max(x_m3 + SEGMENT_END, x_m5 + V4_M4_CAP)
+            xs_m5 = self.bridge_m5_tracks[net]
+            x0 = min(x_m3 - SEGMENT_END, min(xs_m5) - V4_M4_CAP)
+            x1 = max(x_m3 + SEGMENT_END, max(xs_m5) + V4_M4_CAP)
+            if net == "PRECHN" and self.control:
+                xc = self.control_pin_x("PRECHN")
+                x0 = min(x0, xc - SEGMENT_END)
+                x1 = max(x1, xc + SEGMENT_END)
         elif net.startswith("YSEL<") or net == "SAMPLE_ACKB":
             lane = self._lane()
             xc = self.control_pin_x(net)
@@ -1930,10 +2010,10 @@ class RomDecoderSpec:
             xq, xj = self.channel_source_x(net), self.joins[net]
             x0 = min(xq, xj) - SEGMENT_END
             x1 = max(xq, xj) + SEGMENT_END
-        if net in self.bridge_m5_xs:
-            x_br = self.bridge_m5_xs[net]
-            x0 = min(x0, x_br - V4_M4_CAP)
-            x1 = max(x1, x_br + V4_M4_CAP)
+        if net in self.bridge_m5_tracks:
+            xs_br = self.bridge_m5_tracks[net]
+            x0 = min(x0, min(xs_br) - V4_M4_CAP)
+            x1 = max(x1, max(xs_br) + V4_M4_CAP)
         x0 -= x0 % SEGMENT_GRID
         x1 += -x1 % SEGMENT_GRID
         return x0, x1
@@ -2021,7 +2101,11 @@ class RomDecoderSpec:
                 if net not in result:
                     t_br = assign(net, 0)
                     x_m3 = lane.prechn_x if net == "PRECHN" else lane.sample_x
-                    under_xs[net] = (x_m3,)
+                    under_xs[net] = (
+                        (x_m3, self.control_pin_x("PRECHN"))
+                        if net == "PRECHN" and self.control
+                        else (x_m3,)
+                    )
                     max_under_t = max(max_under_t, t_br)
         min_line_t = max_under_t + 1
 
@@ -2162,10 +2246,10 @@ class RomDecoderSpec:
         return top_lane.ysel_x(int(net[5:-1]))
 
     def _top_bridge_span(self, net: str) -> tuple[int, int]:
-        x_m5 = self.bridge_m5_xs[net]
+        xs_m5 = self.bridge_m5_tracks[net]
         x_m3 = self._top_bridge_col_x(net)
-        x0 = min(x_m5 - V4_M4_CAP, x_m3 - SEGMENT_END)
-        x1 = max(x_m5 + V4_M4_CAP, x_m3 + SEGMENT_END)
+        x0 = min(min(xs_m5) - V4_M4_CAP, x_m3 - SEGMENT_END)
+        x1 = max(max(xs_m5) + V4_M4_CAP, x_m3 + SEGMENT_END)
         x0 -= x0 % SEGMENT_GRID
         x1 += -x1 % SEGMENT_GRID
         return x0, x1
@@ -3351,6 +3435,11 @@ def _draw_controller(
     box(cell, "M2", x_last, y_pre - HALF, spec.control_x + PAD, y_pre + HALF)
     lane = spec.sense_lane
     tracks = spec.channel_track_y
+    if spec.banks == 2 and "PRECHN" in tracks:
+        track = tracks["PRECHN"]
+        xc = spec.control_pin_x("PRECHN")
+        box(cell, "M3", xc - HALF, top, xc + HALF, track + V3_CAP)
+        box(cell, "V3", xc - HALF, track - _HALF_M4, xc + HALF, track + _HALF_M4)
     for net in ("SAMPLE", "READY"):
         track = tracks[net]
         xc = spec.control_pin_x(net)
@@ -3469,14 +3558,14 @@ def _tie_top_lane_vdd(spec: RomDecoderSpec, cell: Any) -> None:
 
 
 def _draw_bank_bridge(spec: RomDecoderSpec, cell: Any) -> None:
-    """Bridge ``PRECHN``, ``SAMPLE`` and ``YSEL<0..M-1>`` vertically on M5
-    across the central decoder from the bottom gap to the top sense lane."""
+    """Bridge ``PRECHN``, ``SAMPLE`` and ``YSEL<0..M-1>`` vertically on parallel
+    M5 straps across the central decoder from the bottom gap to the top lane."""
     bot_tracks = spec.bot_bridge_tracks
     top_tracks = spec.top_bridge_tracks
     bot_lane = spec.sense_lane
     top_lane_y = spec.top_sense_lane.y_origin
     for net in spec.bridge_nets:
-        x_m5 = spec.bridge_m5_xs[net]
+        xs_m5 = spec.bridge_m5_tracks[net]
         y_bot = bot_tracks[net]
         y_top = top_tracks[net]
         x_top_m3 = spec._top_bridge_col_x(net)
@@ -3485,15 +3574,16 @@ def _draw_bank_bridge(spec: RomDecoderSpec, cell: Any) -> None:
             x_bot_m3 = bot_lane.prechn_x if net == "PRECHN" else bot_lane.sample_x
             box(cell, "M3", x_bot_m3 - HALF, bot_lane.height, x_bot_m3 + HALF, y_bot + V3_CAP)
             box(cell, "V3", x_bot_m3 - HALF, y_bot - _HALF_M4, x_bot_m3 + HALF, y_bot + _HALF_M4)
-            bx0 = min(x_bot_m3 - SEGMENT_END, x_m5 - V4_M4_CAP)
-            bx1 = max(x_bot_m3 + SEGMENT_END, x_m5 + V4_M4_CAP)
+            bx0 = min(x_bot_m3 - SEGMENT_END, min(xs_m5) - V4_M4_CAP)
+            bx1 = max(x_bot_m3 + SEGMENT_END, max(xs_m5) + V4_M4_CAP)
             bx0 -= bx0 % SEGMENT_GRID
             bx1 += -bx1 % SEGMENT_GRID
             box(cell, "M4", bx0, y_bot - _HALF_M4, bx1, y_bot + _HALF_M4)
-        # Bottom V4 -> vertical M5 bridge -> top V4 -> top M4 -> top V3 -> top lane M3.
-        box(cell, "V4", x_m5 - _HALF_M5, y_bot - _HALF_M4, x_m5 + _HALF_M5, y_bot + _HALF_M4)
-        box(cell, "M5", x_m5 - _HALF_M5, y_bot - V4_M5_CAP, x_m5 + _HALF_M5, y_top + V4_M5_CAP)
-        box(cell, "V4", x_m5 - _HALF_M5, y_top - _HALF_M4, x_m5 + _HALF_M5, y_top + _HALF_M4)
+        # Parallel bottom V4 -> vertical M5 bridges -> top V4 -> top M4 -> top V3 -> top lane M3.
+        for x_m5 in xs_m5:
+            box(cell, "V4", x_m5 - _HALF_M5, y_bot - _HALF_M4, x_m5 + _HALF_M5, y_bot + _HALF_M4)
+            box(cell, "M5", x_m5 - _HALF_M5, y_bot - V4_M5_CAP, x_m5 + _HALF_M5, y_top + V4_M5_CAP)
+            box(cell, "V4", x_m5 - _HALF_M5, y_top - _HALF_M4, x_m5 + _HALF_M5, y_top + _HALF_M4)
         tx0, tx1 = spec._top_bridge_span(net)
         box(cell, "M4", tx0, y_top - _HALF_M4, tx1, y_top + _HALF_M4)
         box(cell, "V3", x_top_m3 - HALF, y_top - _HALF_M4, x_top_m3 + HALF, y_top + _HALF_M4)
@@ -3521,7 +3611,13 @@ def main(argv: list[str] | None = None) -> None:
                 "auto_size",
                 bool,
                 False,
-                "Size the four ROM cell roles from their loads.",
+                "Size the four ROM cell roles from their routed RC loads.",
+            ),
+            Option(
+                "auto_done_delay",
+                bool,
+                False,
+                "Auto-tune flow-through done_delay for this macro's geometry.",
             ),
             Option(
                 "wl_load_ff",
@@ -3653,6 +3749,8 @@ def main(argv: list[str] | None = None) -> None:
         ),
     )
     spec: RomDecoderSpec = args.spec
+    if args.auto_done_delay and spec.flow_through:
+        spec = replace(spec, done_delay=None)
     if any(path is not None for path in (args.views, args.package, args.characterize)):
         # A macro that is placed or simulated has its pins at its edge.
         spec = replace(spec, edge_pins=True)

@@ -348,6 +348,23 @@ def test_search_enumerates_mux8_and_dual_bank_shapes():
     )
     assert {c.spec.mux for c in result.candidates} == {1, 2, 4, 8}
     assert {c.spec.banks for c in result.candidates} == {1, 2}
+    # Routed-RC sizing succeeds across all mux/bank shapes without diverging.
+    sized_res = search_rom_shapes(
+        base,
+        interleaves=(8,),
+        muxes=(2, 8),
+        banks=(1, 2),
+        packing_evaluations=1,
+        sizing={},
+    )
+    assert {(c.spec.mux, c.spec.banks) for c in sized_res.candidates} == {
+        (2, 1),
+        (2, 2),
+        (8, 1),
+        (8, 2),
+    }
+    assert not sized_res.rejected
+    assert all(c.sizing is not None for c in sized_res.candidates)
     # Invalid bank count is rejected cleanly.
     bad = search_rom_shapes(
         base, interleaves=(8,), banks=(3,), packing_evaluations=1

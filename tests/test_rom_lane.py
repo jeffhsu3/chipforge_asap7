@@ -486,3 +486,25 @@ def test_mux_lane_drc_and_lvs(
     assert result.matched
     fins_total = sum(d[5] for d in lane.devices())
     assert result.extracted_netlist.read_text().count("M$") == fins_total
+
+
+@pytest.mark.parametrize("mux", [2, 4, 8], ids=["m2_k", "m4_k", "m8_k"])
+def test_mux_keeper_lane_drc_and_lvs(
+    mux: int, asap7_drc, tmp_path: Path, require_klayout
+):
+    """Muxed sense lanes with 1-fin 2-stack post-mux keepers on SAL/SAR pass DRC + LVS."""
+    logical_bits = 8
+    phys_bits = logical_bits * mux + 1
+    half = _half(32, phys_bits, fins=1)
+    lane = RomLaneSpec(half, sample=True, keeper=True, replica=True, mux=mux)
+    library = _library()
+    cell = build_rom_lane(lane, lib=library)
+    assert asap7_drc(library, cell, tag=f"lane_m{mux}_k") == []
+    gds = tmp_path / f"lane_m{mux}_k.gds"
+    library.write_gds(str(gds))
+    ref = tmp_path / f"lane_m{mux}_k.spice"
+    ref.write_text(lane.lvs_reference())
+    result = run_lvs(gds, ref, tmp_path / "lvs", cell_name=cell.name)
+    assert result.matched
+    fins_total = sum(d[5] for d in lane.devices())
+    assert result.extracted_netlist.read_text().count("M$") == fins_total

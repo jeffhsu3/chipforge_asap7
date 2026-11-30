@@ -43,6 +43,11 @@ from chipforge_asap7.verification.rom_macro_lvs import rom_macro_reference
 def _require_spice(external_tool) -> Path:
     osdi = find_default_osdi()
     card = find_default_model_card()
+    if card is None:
+        try:
+            card = CORNERS["typical"].model_card()
+        except FileNotFoundError:
+            card = None
     ok = bool(shutil.which("ngspice") and osdi.is_file() and card is not None)
     external_tool(
         ok, "ngspice, BSIM-CMG 107 OSDI binary, or ASAP7 model card is missing"
@@ -148,6 +153,52 @@ def test_render_pex_deck_injects_banks2_m5_bridge_elements():
     assert any(line.startswith("RWT") for line in deck.splitlines())
 
 
+def test_pex_ladders_routes_top_row_step0_to_bridge_node():
+    """For banks=2 macros with top_lane.rows >= 9 (where round(_along * LADDER) == 0),
+    top-row-0 devices must attach to {net}@BR rather than bypassing the M5 bridge."""
+    from chipforge_asap7.devices.rom_extraction import _pex_ladders
+
+    spec = RomDecoderSpec(
+        RomArraySpec(256, 32, RomBitcellSpec(fins=1)),
+        mux=8,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+    )
+    assert spec.top_sense_lane.rows >= 9
+    # Pick a top-bank bit sitting on top row 0.
+    top_r0_leaf = next(
+        p.leaf for p in spec.top_sense_lane.leaf_plan if p.row == 0
+    )
+    top_bit = spec.bot_bits + top_r0_leaf
+    a, b = read_words(spec)
+    path = read_path(spec, [(a, top_bit)], (a, b), (top_bit,))
+    fake_pex = {
+        net: NetParasitics(
+            schematic_name=net,
+            layout_name=net,
+            net_class="lane_ctrl",
+            r_eff_ohm=1800.0,
+            r_bot_ohm=1200.0,
+            r_top_ohm=1800.0,
+            r_bridge_ohm=1400.0,
+            c_pex_ff=3.0,
+            c_bot_ff=0.8,
+            c_top_ff=0.8,
+            c_bridge_ff=1.4,
+            rext_count=40,
+            layer_length_um={"M3": 4.0, "M5": 3.5},
+        )
+        for net in ("PRECHN", "SAMPLE", "YSEL<0>")
+    }
+    _, devs, _ = _pex_ladders(spec, path, fake_pex)
+    top_r0_devs = [d for d in devs if d.name.startswith("MST_") and d.name.endswith("_R0")]
+    assert top_r0_devs
+    for net in ("PRECHN", "SAMPLE", "YSEL<0>"):
+        gates = {d.gate for d in top_r0_devs if d.gate.startswith(net)}
+        assert gates == {f"{net}@BR"}, f"expected {net}@BR for top row 0, got {gates}"
+
+
 # ── Real KLayout LVS + KPEX + FasterCap + BSIM-CMG 107 SPICE tests ───────────
 def test_extract_macro_parasitics_single_and_dual_bank(tmp_path: Path, require_klayout):
     """Flat KLayout LVS + direct KPEX 2.5-D R + FasterCap-calibrated C on
@@ -193,7 +244,11 @@ def test_extract_macro_parasitics_single_and_dual_bank(tmp_path: Path, require_k
         assert br.m5_length_um > 1.0
         assert br.bridge_r_ohm > 100.0
         assert br.bridge_c_ff > 0.1
-        assert br.top_r_eff_ohm > br.bot_r_eff_ohm
+        assert br.bot_r_eff_ohm > 0.0
+        # Parallel 2-track M5 bridges (straddling controller and lane) can make
+        # top_r_eff_ohm competitive with or below bot_r_eff_ohm, while always
+        # exceeding the bridge resistance alone by the top-lane M3 branch.
+        assert br.top_r_eff_ohm > br.bridge_r_ohm
 
 
 def test_pex_vs_analytical_spice_both_banks_and_corners(
@@ -231,6 +286,10 @@ def test_pex_vs_analytical_spice_both_banks_and_corners(
         assert row.analytical_passed
         assert row.pex_passed, row.pex_errors
         assert row.pex_clk_q_rise_ps > 0 and row.pex_clk_q_fall_ps > 0
+        assert abs(row.clk_q_delta_pct) < 5.0, (
+            f"{row.corner} {row.bank} way={row.mux_way}: "
+            f"clk_q_delta_pct={row.clk_q_delta_pct:+.2f}% exceeds 5%"
+        )
         # Slow corner must be slower than typical under extracted RC as well
     tt_max = max(
         max(r.pex_clk_q_rise_ps, r.pex_clk_q_fall_ps)

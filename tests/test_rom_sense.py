@@ -42,9 +42,13 @@ SPECS = [
     RomSenseRowSpec(leaves=2, sample=True, mux=2),
     RomSenseRowSpec(leaves=2, sample=True, mux=4),
     RomSenseRowSpec(leaves=2, sample=True, mux=8),
+    RomSenseRowSpec(leaves=2, sample=True, keeper=True, mux=2),
+    RomSenseRowSpec(leaves=2, sample=True, keeper=True, mux=4),
+    RomSenseRowSpec(leaves=2, sample=True, keeper=True, mux=8),
     RomSenseRowSpec(leaves=2, sample=True, register=True, mux=2),
     RomSenseRowSpec(leaves=2, sample=True, register=True, mux=4),
     RomSenseRowSpec(leaves=2, sample=True, register=True, mux=8),
+    RomSenseRowSpec(leaves=2, sample=True, register=True, keeper=True, mux=8),
 ]
 
 
@@ -230,8 +234,43 @@ def test_mux_validation():
         RomSenseRowSpec(mux=3)
     with pytest.raises(TypeError, match="mux must be an integer"):
         RomSenseRowSpec(mux=True)
-    with pytest.raises(ValueError, match="keeper is not supported"):
-        RomSenseRowSpec(sample=True, keeper=True, mux=2)
+    with pytest.raises(ValueError, match="keeper needs sample"):
+        RomSenseRowSpec(sample=False, keeper=True, mux=2)
+
+
+@pytest.mark.parametrize("mux", [2, 4, 8])
+def test_post_mux_keeper_is_1fin_2stack_on_sal_and_sar(mux: int):
+    spec = RomSenseRowSpec(leaves=2, sample=True, keeper=True, mux=mux)
+    for k in range(spec.leaves):
+        keepers = [d for d in spec.leaf_devices(k) if d[0].startswith("MK")]
+        assert len(keepers) == 2 * KEEPER_STACK
+        assert {d[4] for d in keepers} == {"p"}
+        assert {d[5] for d in keepers} == {1}
+        for side in ("L", "R"):
+            stack = [d for d in keepers if d[0].startswith(f"MK{side}")]
+            ends = [n for d in stack for n in (d[1], d[3])]
+            assert ends[0] == f"SA{side}{k}" and ends[-1] == "VDD"
+            assert [d[2] for d in stack] == [f"D<{k}>"] * (KEEPER_STACK - 1) + [
+                "SAMPLEB"
+            ]
+
+
+def test_mux_row_buffers_are_tapered_and_mux_fins_capped():
+    m2 = RomSenseRowSpec(leaves=2, sample=True, mux=2)
+    m4 = RomSenseRowSpec(leaves=2, sample=True, mux=4)
+    m8 = RomSenseRowSpec(leaves=2, sample=True, mux=8)
+    assert m2.prechn_buf_fins == (6, 6)
+    assert m2.ysel_buf_fins == (6, 6)
+    assert m2.sample_buf_fins == (6, 6)
+    assert m2.mux_n_fins == 6 and m2.mux_p_fins == 6
+    assert m4.prechn_buf_fins == (4, 8)
+    assert m4.ysel_buf_fins == (4, 6)
+    assert m4.sample_buf_fins == (6, 8)
+    assert m4.mux_n_fins == 6 and m4.mux_p_fins == 6
+    assert m8.prechn_buf_fins == (3, 12)
+    assert m8.ysel_buf_fins == (3, 6)
+    assert m8.sample_buf_fins == (4, 12)
+    assert m8.mux_n_fins == 6 and m8.mux_p_fins == 6
 
 
 def test_swapped_mux_ysel_fails(tmp_path: Path, require_klayout):
