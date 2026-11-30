@@ -138,6 +138,7 @@ def _cached_row_spec(
     register: bool,
     keeper: bool,
     mux: int,
+    selective_precharge: bool = False,
 ) -> RomSenseRowSpec:
     return RomSenseRowSpec(
         leaves=leaves,
@@ -149,6 +150,7 @@ def _cached_row_spec(
         register=register,
         keeper=keeper,
         mux=mux,
+        selective_precharge=selective_precharge,
     )
 
 
@@ -183,6 +185,7 @@ class RomLaneSpec:
     replica: bool = False
     q_labels: bool = True
     mux: int = 1
+    selective_precharge: bool = False
     y_origin: int = 0
     array_y: int | None = None
     flip_bitlines: bool = False
@@ -237,6 +240,7 @@ class RomLaneSpec:
             self.register,
             self.keeper,
             self.mux,
+            self.selective_precharge,
         )
 
     @cached_property
@@ -941,8 +945,23 @@ class RomLaneSpec:
         return {"VSS": f + STRAP_PITCH, "VDD": f + 2 * STRAP_PITCH}
 
     @property
+    def prech_pin(self) -> str:
+        """Name of the lane's precharge input pin."""
+        return self.row_spec(1).prech_pin
+
+    @property
     def prechn_x(self) -> int:
         return self.sense_x + self.row_spec(1).prechn_x
+
+    @property
+    def prech_seln_x(self) -> int:
+        """X of ``PRECH_SELN``'s column, which runs the lane's height (col 0)."""
+        return self.sense_x + self.row_spec(1).prech_seln_x
+
+    @property
+    def latch_align_x(self) -> int:
+        """X of the column aligned directly beneath ``rom_latch`` col 0 (``AL_HOLD``)."""
+        return self.sense_x + self.row_spec(1).latch_align_x
 
     @property
     def sample_x(self) -> int:
@@ -1017,6 +1036,7 @@ class RomLaneSpec:
     def cell_name(self) -> str:
         vt_tag = "" if self.vt == "rvt" else f"_{self.vt}"
         mux_tag = "" if self.mux == 1 else f"_m{self.mux}"
+        sp_tag = "_sp" if self.selective_precharge else ""
         bank_tag = ""
         if self.y_origin:
             bank_tag += f"_y{self.y_origin}"
@@ -1028,7 +1048,7 @@ class RomLaneSpec:
             bank_tag += f"_{self.bitline_names[0]}"
         return (
             f"rom_lane{'_q' if self.sample else ''}{'r' if self.register else ''}"
-            f"{'k' if self.keeper else ''}{mux_tag}"
+            f"{'k' if self.keeper else ''}{mux_tag}{sp_tag}"
             f"_{self.half.cell_name.removeprefix('rom_array_')}"
             f"_x{self.x_right}_{self.n_fins}n{self.p_fins}p"
             f"_h{self.band_height[0]}x{self.band_height[1]}{vt_tag}"
@@ -1071,12 +1091,17 @@ class RomLaneSpec:
             else:
                 rename["SAL0"] = f"SAL{leaf}"
                 rename["SAR0"] = f"SAR{leaf}"
-                rename["PRECHNL"] = f"PRECHNL_R{p.row}"
+                if self.selective_precharge:
+                    rename["PRECHNSA"] = f"PRECHNSA_R{p.row}"
+                else:
+                    rename["PRECHNL"] = f"PRECHNL_R{p.row}"
                 for way in range(self.mux):
                     phys_b = self.replica_bit if is_rep else leaf * self.mux + way
                     rename[f"BLL<0_{way}>"] = f"{bll_name}<{phys_b}>"
                     rename[f"BLR<0_{way}>"] = f"{blr_name}<{phys_b}>"
                     rename[f"YSELL{way}"] = f"YSELL{way}_R{p.row}"
+                    if self.selective_precharge:
+                        rename[f"PRECHNL{way}"] = f"PRECHNL{way}_R{p.row}"
             for device, drain, gate, source, flavor, fins in rs.leaf_devices(0):
                 out.append(
                     (
@@ -1097,11 +1122,21 @@ class RomLaneSpec:
                     "SAMPLEL": f"SAMPLEL_R{r}",
                     "PRECHNB": f"PRECHNB_R{r}",
                     "PRECHNL": f"PRECHNL_R{r}",
+                    "PRECH_SELL": f"PRECH_SELL_R{r}",
+                    "PRECHNSA": f"PRECHNSA_R{r}",
                     **{
                         f"YSEL{tag}{w}": f"YSEL{tag}{w}_R{r}"
                         for w in range(self.mux)
                         for tag in ("B", "L")
                     },
+                    **(
+                        {
+                            **{f"PRECHNL{w}": f"PRECHNL{w}_R{r}" for w in range(self.mux)},
+                            **{f"PN{w}": f"PN{w}_R{r}" for w in range(self.mux)},
+                        }
+                        if self.selective_precharge
+                        else {}
+                    ),
                 }
                 out.append(
                     (
@@ -1142,7 +1177,7 @@ class RomLaneSpec:
                 if self.sample
                 else ()
             ),
-            "PRECHN",
+            self.prech_pin,
             *(("SAMPLE",) if self.sample else ()),
             *(tuple(f"YSEL<{w}>" for w in range(self.mux)) if self.mux > 1 else ()),
             "VDD",
@@ -1159,7 +1194,9 @@ class RomLaneSpec:
             bulk = "VSS" if flavor == "n" else "VDD"
             for fin in range(fins):
                 d, s = (
-                    f"{net}_f{fin}" if net.startswith(("X", "KL", "KR")) else net
+                    f"{net}_f{fin}"
+                    if net.startswith(("X", "KL", "KR", "PN"))
+                    else net
                     for net in (drain, source)
                 )
                 lines.append(
@@ -1387,8 +1424,8 @@ def build_rom_lane(
         box(cell, "V4", x5 - half5, y - half5, x5 + half5, y + half5)
         box(cell, "M5", x5 - half5, y - V4_CAP, x5 + half5, spec.y_origin + spec.height)
 
-    # PRECHN, SAMPLE and (with mux > 1) YSEL<0..mux-1>: full-height M3 columns.
-    columns = {"PRECHN": spec.prechn_x}
+    # PRECHN / PRECH_SELN, SAMPLE and (with mux > 1) YSEL<0..mux-1>: full-height M3 columns.
+    columns = {spec.prech_pin: spec.prechn_x}
     if spec.sample:
         columns["SAMPLE"] = spec.sample_x
     if spec.mux > 1:

@@ -21,6 +21,7 @@ from chipforge_asap7.devices.rom_bitcell import (
 )
 from chipforge_asap7.devices.rom_lane import RomLaneSpec, build_rom_lane
 from chipforge_asap7.devices.rom_pins import _crossing, _m3_at, _rects
+from chipforge_asap7.layout.grid import GATE_PITCH
 from chipforge_asap7.verification.lvs import run_lvs
 
 
@@ -508,3 +509,148 @@ def test_mux_keeper_lane_drc_and_lvs(
     assert result.matched
     fins_total = sum(d[5] for d in lane.devices())
     assert result.extracted_netlist.read_text().count("M$") == fins_total
+
+
+def test_selective_precharge_lane_validation():
+    with pytest.raises(ValueError, match="selective_precharge requires mux > 1"):
+        RomLaneSpec(_half(32, 16), sample=True, mux=1, selective_precharge=True)
+
+
+@pytest.mark.parametrize(
+    ("logical_bits", "fins", "mux", "keeper", "register"),
+    [
+        (16, 2, 2, False, False),
+        (16, 2, 4, False, False),
+        (16, 2, 8, False, False),
+        (16, 2, 2, True, False),
+        (16, 2, 4, True, True),
+        (16, 2, 8, True, True),
+        (16, 1, 2, False, False),
+        (16, 1, 4, False, True),
+        (16, 1, 8, False, False),
+        (16, 1, 2, True, False),
+        (16, 1, 4, True, False),
+        (16, 1, 8, True, True),
+    ],
+    ids=[
+        "f2_m2_sp",
+        "f2_m4_sp",
+        "f2_m8_sp",
+        "f2_m2_sp_k",
+        "f2_m4_sp_rk",
+        "f2_m8_sp_rk",
+        "f1_m2_sp",
+        "f1_m4_sp_r",
+        "f1_m8_sp",
+        "f1_m2_sp_k",
+        "f1_m4_sp_k",
+        "f1_m8_sp_rk",
+    ],
+)
+def test_selective_precharge_lane_drc_and_lvs(
+    logical_bits,
+    fins,
+    mux,
+    keeper,
+    register,
+    asap7_drc,
+    tmp_path: Path,
+    require_klayout,
+):
+    """Selective-precharge sense lanes (M=2/4/8, f1/f2, replica=True, keeper=False/True)
+    expose collision-free lead columns and pass DRC beside halves + KLayout flat LVS."""
+    words = 32
+    phys_bits = logical_bits * mux + 1
+    half = _half(words, phys_bits, fins=fins)
+    lane = RomLaneSpec(
+        half,
+        sample=True,
+        register=register,
+        keeper=keeper,
+        replica=True,
+        mux=mux,
+        selective_precharge=True,
+    )
+    # Pin & exact M3 lead column layout: col 0=PRECH_SELN, cols 1..M=YSEL,
+    # col M+1=M3-empty latch_align_x (AL_HOLD), col M+2=SAMPLE.
+    assert "PRECH_SELN" in lane.pins and "PRECHN" not in lane.pins
+    assert lane.prech_seln_x == lane.prechn_x == lane.sense_x + GATE_PITCH
+    for w in range(mux):
+        assert f"YSEL<{w}>" in lane.pins
+        assert lane.ysel_x(w) == lane.sense_x + (2 + w) * GATE_PITCH
+    assert lane.latch_align_x == lane.sense_x + (2 + mux) * GATE_PITCH
+    assert lane.sample_x == lane.sense_x + (3 + mux) * GATE_PITCH
+    assert lane.latch_align_x == lane.sample_x - GATE_PITCH
+
+    # Replica leaf ties all M ways to BLL<rep>/BLR<rep>, with distinct per-way
+    # PRECHNL<0..M-1> gates so 1-hot YSEL enables exactly 1 precharge PMOS.
+    rep_leaf = lane.replica_leaf
+    rep_row = lane.leaf_plan[rep_leaf].row
+    rep_pre = [
+        d
+        for d in lane.devices()
+        if d[0].startswith(("MPML", "MPMR")) and d[0].endswith(f"_B{rep_leaf}")
+    ]
+    assert len(rep_pre) == 2 * mux
+    assert {d[2] for d in rep_pre} == {f"PRECHNL{w}_R{rep_row}" for w in range(mux)}
+
+    # DRC beside programmed half arrays
+    library = _library()
+    rng = random.Random(words * phys_bits + mux + int(keeper))
+    sites = {
+        (w, b) for w in range(words) for b in range(phys_bits) if rng.random() < 0.5
+    }
+    n = half.words
+    top = library.new_cell(f"lane_sp_m{mux}_f{fins}_k{int(keeper)}")
+    for side, (x, lbl, edge) in enumerate(
+        ((0, "BLL", "right"), (lane.x_right, "BLR", "left"))
+    ):
+        arr = build_rom_array(
+            half,
+            [(w - side * n, b) for w, b in sites if (w >= n) == side],
+            name=f"half_sp_m{mux}_{side}",
+            lib=library,
+            bitline=lbl,
+            bitline_side=edge,  # type: ignore[arg-type]
+            first_word=side * n,
+        )
+        top.add(gdspy.CellReference(arr, (x, 0)))
+    lane_cell = build_rom_lane(lane, lib=library)
+    top.add(gdspy.CellReference(lane_cell))
+    assert asap7_drc(library, top, tag=top.name) == []
+
+    # Verify col M+1 (latch_align_x) carries zero M3 inside the lane.
+    m3_rects = _rects(lane_cell, "M3")
+    assert not any(
+        x0 < lane.latch_align_x < x1 for x0, _y0, x1, _y1 in m3_rects
+    )
+
+    # KLayout flat LVS on the lane itself
+    l_lib = _library()
+    cell = build_rom_lane(lane, lib=l_lib)
+    gds = tmp_path / "lane_sp.gds"
+    l_lib.write_gds(str(gds))
+    ref = tmp_path / "lane_sp.spice"
+    ref.write_text(lane.lvs_reference())
+    result = run_lvs(gds, ref, tmp_path / "lvs", cell_name=cell.name)
+    assert result.matched
+    fins_total = sum(d[5] for d in lane.devices())
+    assert result.extracted_netlist.read_text().count("M$") == fins_total
+
+
+def test_selective_precharge_lane_swapped_way_fails(tmp_path: Path, require_klayout):
+    """Swapping PRECHNL0 and PRECHNL1 on a lane bitline precharger must fail LVS."""
+    half = _half(32, 8 * 4 + 1, fins=2)
+    lane = RomLaneSpec(half, sample=True, replica=True, mux=4, selective_precharge=True)
+    library = _library()
+    cell = build_rom_lane(lane, lib=library)
+    gds = tmp_path / "lane_sp.gds"
+    library.write_gds(str(gds))
+    ref = tmp_path / "lane_sp.spice"
+    text = lane.lvs_reference()
+    r0 = lane.leaf_plan[0].row
+    old = f"MPML0_B0_f0 BLL<0> PRECHNL0_R{r0} VDD"
+    new = f"MPML0_B0_f0 BLL<0> PRECHNL1_R{r0} VDD"
+    assert old in text
+    ref.write_text(text.replace(old, new, 1))
+    assert not run_lvs(gds, ref, tmp_path / "lvs", cell_name=cell.name).matched
