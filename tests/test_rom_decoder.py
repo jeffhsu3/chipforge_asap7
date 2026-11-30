@@ -1295,3 +1295,200 @@ def test_mux_keeper_macro_drc_and_flat_lvs(mux, asap7_drc, require_klayout, tmp_
     assert res.matched
     circuits = summarize_lvsdb(res.report)["circuits"]
     assert [c.get("renamed_pins", []) for c in circuits] == [[]] * len(circuits)
+
+
+def test_selective_precharge_spec_validation_alignment_and_sizing(tmp_path):
+    from chipforge_asap7.devices.rom_control import auto_prech_delay
+
+    with pytest.raises(ValueError, match="mux > 1"):
+        RomDecoderSpec(RomArraySpec(64, 16), mux=1, selective_precharge=True)
+    with pytest.raises(ValueError, match="even integer >= 2"):
+        RomDecoderSpec(
+            RomArraySpec(64, 16), mux=2, selective_precharge=True, prech_delay=3
+        )
+    with pytest.raises(ValueError, match="even integer >= 2"):
+        RomDecoderSpec(
+            RomArraySpec(64, 16), mux=2, selective_precharge=True, prech_delay=0
+        )
+    with pytest.raises(TypeError, match="prech_delay must be an integer"):
+        RomDecoderSpec(
+            RomArraySpec(64, 16), mux=2, selective_precharge=True, prech_delay=True
+        )
+    with pytest.raises(TypeError, match="selective_precharge must be a bool"):
+        RomDecoderSpec(RomArraySpec(64, 16), mux=2, selective_precharge=1)  # type: ignore[arg-type]
+
+    # Auto-resolved prech_delay, cell_name tag, alignment, bridge, and controller rows.
+    sp_m2 = RomDecoderSpec(
+        RomArraySpec(64, 16), mux=2, banks=2, flow_through=True, selective_precharge=True
+    )
+    assert sp_m2.prech_delay == auto_prech_delay(sp_m2)
+    assert f"_sp{sp_m2.prech_delay}" in sp_m2.cell_name
+    assert sp_m2.control_row.rows == 2
+    assert sp_m2.latch_x == sp_m2.sense_lane.latch_align_x - sp_m2.latch_row.prechn_x
+    assert sp_m2.bridge_nets == ("PRECH_SELN", "SAMPLE", "YSEL<0>", "YSEL<1>")
+    assert "PRECH_SELN" in sp_m2.channel_nets
+    assert "PRECHN" not in sp_m2.channel_nets
+    for net in sp_m2.bridge_nets:
+        assert len(sp_m2.bridge_m5_tracks[net]) == 2
+
+    # Tall prech_delay on M=8 automatically selects rows=3 controller packing.
+    sp_m8_r3 = RomDecoderSpec(
+        RomArraySpec(128, 16),
+        mux=8,
+        banks=2,
+        flow_through=True,
+        selective_precharge=True,
+        prech_delay=20,
+    )
+    assert sp_m8_r3.control_row.rows == 3
+    assert "_sp20" in sp_m8_r3.cell_name
+
+    # size_rom_decoder preserves selective_precharge and prech_delay.
+    sized = size_rom_decoder(sp_m2)
+    assert sized.spec.selective_precharge is True
+    assert sized.spec.prech_delay == sp_m2.prech_delay
+
+    # CLI exposes --selective-precharge and --prech-delay.
+    out = tmp_path / "rom_sp.gds"
+    main(
+        [
+            "--array.words",
+            "64",
+            "--array.bits",
+            "16",
+            "--mux",
+            "2",
+            "--flow-through",
+            "--selective-precharge",
+            "--prech-delay",
+            "6",
+            "--out",
+            str(out),
+        ]
+    )
+    assert out.stat().st_size > 0
+
+
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "banks", "kwargs"),
+    [
+        (64, 16, 2, 1, {"flow_through": True}),
+        (64, 16, 2, 1, {"flow_through": False, "register": True}),
+        (64, 16, 2, 1, {"flow_through": False, "keeper": True}),
+        (64, 16, 2, 2, {"flow_through": True}),
+        (64, 16, 4, 1, {"flow_through": True}),
+        (64, 16, 4, 1, {"flow_through": False, "keeper": True}),
+        (128, 16, 8, 2, {"flow_through": True}),
+        (128, 16, 8, 2, {"flow_through": False, "register": True}),
+        (128, 16, 8, 2, {"flow_through": True, "prech_delay": 20}),
+    ],
+)
+def test_selective_precharge_macro_drc_and_openroad_lef(
+    words, bits, mux, banks, kwargs, asap7_drc, tmp_path, external_tool
+):
+    import shutil
+    import subprocess
+
+    from test_rom_views import TECH_LEF
+
+    from chipforge_asap7.devices.rom_netlist import rom_macro_ports
+    from chipforge_asap7.devices.rom_views import rom_macro_views
+
+    spec = RomDecoderSpec(
+        RomArraySpec(words, bits),
+        mux=mux,
+        banks=banks,
+        edge_pins=True,
+        selective_precharge=True,
+        **kwargs,
+    )
+    sites = [(w, b) for w in range(words) for b in range(bits) if (w * 5 + b * 3) % 7 < 3]
+    library = _library()
+    top = build_rom(spec, sites, lib=library)
+    assert set(asap7_drc(library, top, tag=top.name)) == set()
+
+    openroad = shutil.which("openroad")
+    external_tool(openroad is not None, "openroad is not installed")
+    external_tool(TECH_LEF.exists(), f"no ASAP7 tech LEF at {TECH_LEF}")
+    views = rom_macro_views(spec, sites, top)
+    lef_path = tmp_path / f"{top.name}.lef"
+    lef_path.write_text(views["macro.lef"])
+    script = tmp_path / "read.tcl"
+    script.write_text(
+        f"read_lef {TECH_LEF}\nread_lef {lef_path}\n"
+        "foreach lib [[ord::get_db] getLibs] { foreach m [$lib getMasters] {\n"
+        '  puts "MASTER [$m getType] [llength [$m getMTerms]]" } }\nexit\n'
+    )
+    out = subprocess.run(
+        [openroad, "-no_init", "-no_splash", "-exit", str(script)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert f"MASTER BLOCK {len(rom_macro_ports(spec))}" in out
+    assert "ERROR" not in out
+
+
+@pytest.mark.parametrize("fins", [1, 2])
+def test_selective_precharge_4096x148_hero_lef(fins, tmp_path, external_tool):
+    import shutil
+    import subprocess
+
+    from test_rom_views import TECH_LEF
+
+    from chipforge_asap7.devices.rom_netlist import rom_macro_ports
+    from chipforge_asap7.devices.rom_views import rom_macro_views
+
+    arr = RomArraySpec(4096, 148, RomBitcellSpec(fins=fins), strap_every=64)
+    spec = RomDecoderSpec(
+        arr,
+        mux=8,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        done_delay=None,
+        selective_precharge=True,
+    )
+    sites = [(0, 0), (4095, 147)]
+    library = _library()
+    top = build_rom(spec, sites, lib=library)
+
+    openroad = shutil.which("openroad")
+    external_tool(openroad is not None, "openroad is not installed")
+    external_tool(TECH_LEF.exists(), f"no ASAP7 tech LEF at {TECH_LEF}")
+    views = rom_macro_views(spec, sites, top)
+    lef_path = tmp_path / f"hero_f{fins}.lef"
+    lef_path.write_text(views["macro.lef"])
+    script = tmp_path / f"read_f{fins}.tcl"
+    script.write_text(
+        f"read_lef {TECH_LEF}\nread_lef {lef_path}\n"
+        "foreach lib [[ord::get_db] getLibs] { foreach m [$lib getMasters] {\n"
+        '  puts "MASTER [$m getType] [llength [$m getMTerms]]" } }\nexit\n'
+    )
+    out = subprocess.run(
+        [openroad, "-no_init", "-no_splash", "-exit", str(script)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert f"MASTER BLOCK {len(rom_macro_ports(spec))}" in out
+    assert "ERROR" not in out
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("fins", [1, 2])
+def test_selective_precharge_4096x148_hero_drc(fins, asap7_drc):
+    arr = RomArraySpec(4096, 148, RomBitcellSpec(fins=fins), strap_every=64)
+    spec = RomDecoderSpec(
+        arr,
+        mux=8,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        done_delay=None,
+        selective_precharge=True,
+    )
+    sites = [(0, 0), (4095, 147)]
+    library = _library()
+    top = build_rom(spec, sites, lib=library)
+    assert set(asap7_drc(library, top, tag=top.name)) == set()

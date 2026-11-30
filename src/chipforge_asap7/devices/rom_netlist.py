@@ -274,13 +274,15 @@ def _decoder(spec: RomDecoderSpec) -> list[Transistor]:
 def _lane_block(lane: Any, prefix: str) -> list[Transistor]:
     devices = lane.devices()
     nets = {n for d in devices for n in d[1:4]}
-    series = {n for n in nets if re.fullmatch(r"X\d+|K[LR]\d+_\d+", n)}
+    series = {n for n in nets if re.fullmatch(r"X\d+|K[LR]\d+_\d+|PN\d+_R\d+", n)}
     local = {
         n
         for n in nets
         if n == "Q_REPLICA"
         or re.fullmatch(
-            r"(LX|LY|LQ|RX|RY|SAL|SAR)\d+|(SAMPLE|PRECHN)[BL]_R\d+|YSEL[BL]\d+_R\d+", n
+            r"(LX|LY|LQ|RX|RY|SAL|SAR)\d+|(SAMPLE|PRECHN)[BL]_R\d+"
+            r"|PRECH_SELL_R\d+|PRECHNSA_R\d+|PRECHNL\d+_R\d+|YSEL[BL]\d+_R\d+",
+            n,
         )
     }
     return _rows(devices, lane.row_spec(1).bands, prefix, {}, local, series)
@@ -307,6 +309,8 @@ def _latches(spec: RomDecoderSpec) -> list[Transistor]:
 def _controller(spec: RomDecoderSpec) -> list[Transistor]:
     cs = spec.control_row
     ports = {"CLK", "RESETN", "READY", "PRECHN", "EVAL", "SAMPLE", "VDD", "VSS"}
+    if spec.selective_precharge:
+        ports.add("PRECH_SELN")
     if spec.mux > 1:
         ports |= {f"YSEL<{w}>" for w in range(spec.mux)}
     rename = {

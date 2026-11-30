@@ -54,6 +54,44 @@ CONFIGS: dict[str, dict[str, Any]] = {
     },
     "64x16_mux2": {"words": 64, "bits": 16, "flow_through": True, "mux": 2},
     "64x16_mux4": {"words": 64, "bits": 16, "flow_through": True, "mux": 4},
+    "64x16_mux2_sp": {
+        "words": 64,
+        "bits": 16,
+        "flow_through": True,
+        "mux": 2,
+        "selective_precharge": True,
+    },
+    "64x16_mux2_banks2_sp": {
+        "words": 64,
+        "bits": 16,
+        "flow_through": True,
+        "mux": 2,
+        "banks": 2,
+        "selective_precharge": True,
+    },
+    "64x16_mux4_sp": {
+        "words": 64,
+        "bits": 16,
+        "flow_through": True,
+        "mux": 4,
+        "selective_precharge": True,
+    },
+    "64x16_mux4_keeper_sp": {
+        "words": 64,
+        "bits": 16,
+        "flow_through": False,
+        "keeper": True,
+        "mux": 4,
+        "selective_precharge": True,
+    },
+    "128x16_mux8_banks2_sp": {
+        "words": 128,
+        "bits": 16,
+        "flow_through": True,
+        "mux": 8,
+        "banks": 2,
+        "selective_precharge": True,
+    },
 }
 
 
@@ -168,3 +206,44 @@ def test_a_bit_the_cdl_does_not_program_fails(tmp_path: Path, require_klayout):
     gds, name = _build(spec, sites, tmp_path)
     cdl = rom_macro_cdl(spec, sites - {min(sites)}, name=name)
     assert not _lvs(gds, cdl, tmp_path, name).matched
+
+
+def test_selective_precharge_preserves_external_ports_and_scopes_internal_nets():
+    base = _spec(128, 16, flow_through=True, mux=8, banks=2)
+    sp = _spec(
+        128,
+        16,
+        flow_through=True,
+        mux=8,
+        banks=2,
+        selective_precharge=True,
+    )
+    assert rom_macro_ports(sp) == rom_macro_ports(base)
+    devices = rom_macro_devices(sp)
+    ctrl_nets = {
+        n for d in devices if d.name.startswith("MC_") for n in (d.drain, d.gate, d.source)
+    }
+    latch_nets = {
+        n for d in devices if d.name.startswith("MLA_") for n in (d.drain, d.gate, d.source)
+    }
+    bot_lane_nets = {
+        n for d in devices if d.name.startswith("MS_") for n in (d.drain, d.gate, d.source)
+    }
+    top_lane_nets = {
+        n for d in devices if d.name.startswith("MST_") for n in (d.drain, d.gate, d.source)
+    }
+    # PRECH_SELN links controller to both sense lanes; PRECHN stays strictly
+    # between controller and address latches (AL_HOLD).
+    assert "PRECH_SELN" in ctrl_nets
+    assert "PRECH_SELN" in bot_lane_nets and "PRECH_SELN" in top_lane_nets
+    assert "PRECH_SELN" not in latch_nets
+    assert "PRECHN" in ctrl_nets and "PRECHN" in latch_nets
+    assert "PRECHN" not in bot_lane_nets and "PRECHN" not in top_lane_nets
+    # Selective-precharge lane-local and series nets are prefixed per bank.
+    assert any(n.startswith("S_PRECH_SELL_R") for n in bot_lane_nets)
+    assert any(n.startswith("S_PRECHNSA_R") for n in bot_lane_nets)
+    assert any(n.startswith("S_PRECHNL0_R") for n in bot_lane_nets)
+    assert any(n.startswith("ST_PRECHNL0_R") for n in top_lane_nets)
+    split_nets = {n for d in devices for n in d.split}
+    assert any(n.startswith("S_PN0_R") for n in split_nets)
+    assert any(n.startswith("ST_PN0_R") for n in split_nets)

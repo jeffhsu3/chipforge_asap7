@@ -106,7 +106,12 @@ from .rom_bitcell import (
     RomArraySpec,
     build_rom_array,
 )
-from .rom_control import RomControlSpec, auto_done_delay, build_rom_control_row
+from .rom_control import (
+    RomControlSpec,
+    auto_done_delay,
+    auto_prech_delay,
+    build_rom_control_row,
+)
 from .rom_lane import M5_WIDTH, TOP_CLEAR, V4_CAP, RomLaneSpec, build_rom_lane
 from .rom_latch import M3_EDGE as M3_EDGE_LATCH
 from .rom_latch import RomAddressLatchRowSpec, build_rom_address_latch_row
@@ -484,6 +489,14 @@ class RomDecoderSpec:
             decoder (``1`` = bottom array only; ``2`` = bottom + x-reflected top
             array splitting ``bits`` into ``bot_bits`` and ``top_bits``, cutting
             wordline M3 RC by 4x).
+        selective_precharge: replace idle global bitline precharge with
+            on-demand single-way selective precharge (requires ``mux > 1``),
+            precharging only the addressed column way, sense-amp nodes, and
+            replica bitline on each read request.
+        prech_delay: even number of inverters (``>= 2``) extending the
+            selective-precharge tail after replica ``READY`` falls; ``None``
+            selects a calibrated value via ``auto_prech_delay`` when
+            ``selective_precharge=True``.
     """
 
     array: RomArraySpec = field(default_factory=RomArraySpec)
@@ -515,6 +528,8 @@ class RomDecoderSpec:
     edge_pins: bool = False
     mux: int = 1
     banks: int = 1
+    selective_precharge: bool = False
+    prech_delay: int | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.mux, bool) or not isinstance(self.mux, int):
@@ -525,12 +540,31 @@ class RomDecoderSpec:
             raise TypeError(f"banks must be an integer, got {self.banks!r}")
         if self.banks not in VALID_BANKS:
             raise ValueError(f"banks must be one of {VALID_BANKS}, got {self.banks}")
+        if not isinstance(self.selective_precharge, bool):
+            raise TypeError(
+                f"selective_precharge must be a bool, got {self.selective_precharge!r}"
+            )
+        if self.selective_precharge and self.mux == 1:
+            raise ValueError("selective_precharge requires column muxing (mux > 1)")
+        if self.prech_delay is not None:
+            if isinstance(self.prech_delay, bool) or not isinstance(
+                self.prech_delay, int
+            ):
+                raise TypeError(
+                    f"prech_delay must be an integer, got {self.prech_delay!r}"
+                )
+            if self.prech_delay < 2 or self.prech_delay % 2 != 0:
+                raise ValueError(
+                    f"prech_delay must be an even integer >= 2, got {self.prech_delay}"
+                )
         if self.mux > 1:
             object.__setattr__(self, "control", True)
         for part, needs in _NEEDS:
             if getattr(self, part):
                 for need in needs:
                     object.__setattr__(self, need, True)
+        if self.selective_precharge and self.prech_delay is None:
+            object.__setattr__(self, "prech_delay", auto_prech_delay(self))
         if self.banks == 2:
             if not self.lane:
                 raise ValueError("dual-bank top+bottom layout requires lane=True")
@@ -1878,12 +1912,17 @@ class RomDecoderSpec:
         return (*lines, "EVAL") if self.control else lines
 
     @property
+    def lane_prech_net(self) -> str:
+        """Control net feeding the sense lane's precharge column."""
+        return "PRECH_SELN" if self.selective_precharge else "PRECHN"
+
+    @property
     def bridge_nets(self) -> tuple[str, ...]:
         """Sense-lane control signals bridged vertically on M5 across the
         central decoder from the bottom gap to the top lane (``banks == 2``)."""
         if self.banks != 2 or not self.sense:
             return ()
-        nets: list[str] = ["PRECHN"]
+        nets: list[str] = [self.lane_prech_net]
         if self.sample:
             nets.append("SAMPLE")
         if self.mux > 1:
@@ -1928,6 +1967,8 @@ class RomDecoderSpec:
         def lane_target(net: str) -> int:
             if net == "PRECHN":
                 return lane.prechn_x
+            if net == "PRECH_SELN":
+                return lane.prech_seln_x
             if net == "SAMPLE":
                 return lane.sample_x
             return lane.ysel_x(int(net[5:-1]))
@@ -1953,6 +1994,8 @@ class RomDecoderSpec:
     def channel_nets(self) -> tuple[str, ...]:
         """Every net on the channel: the controller/mux nets, and the decoder lines."""
         under: tuple[str, ...] = ("SAMPLE", "READY") if self.control else ()
+        if self.selective_precharge:
+            under = (*under, "PRECH_SELN")
         if self.banks == 2 and self.sense:
             extra = tuple(n for n in self.bridge_nets if n not in under)
             under = (*under, *extra)
@@ -1984,6 +2027,12 @@ class RomDecoderSpec:
             cap = SEGMENT_END if net == "SAMPLE" else V4_CAP
             x0 = min(xc - SEGMENT_END, x_far - cap)
             x1 = max(xc + SEGMENT_END, x_far + cap)
+        elif net == "PRECH_SELN":
+            lane = self._lane()
+            xc = self.control_pin_x("PRECH_SELN")
+            x_far = lane.prech_seln_x
+            x0 = min(xc, x_far) - SEGMENT_END
+            x1 = max(xc, x_far) + SEGMENT_END
         elif net == "PRECHN" or (net == "SAMPLE" and not self.control):
             lane = self._lane()
             x_m3 = lane.prechn_x if net == "PRECHN" else lane.sample_x
@@ -2077,6 +2126,11 @@ class RomDecoderSpec:
             under_xs["SAMPLE"] = (self.control_pin_x("SAMPLE"), lane.sample_x)
             under_xs["READY"] = (self.control_pin_x("READY"),)
             max_under_t = t_ready
+            if self.selective_precharge:
+                net = "PRECH_SELN"
+                t_ps = assign(net, 0)
+                under_xs[net] = (self.control_pin_x(net), lane.prech_seln_x)
+                max_under_t = max(max_under_t, t_ps)
             if self.sample_feedback:
                 net = "SAMPLE_ACKB"
                 max_under_t = max(max_under_t, assign(net, 0))
@@ -2241,6 +2295,8 @@ class RomDecoderSpec:
         top_lane = self.top_sense_lane
         if net == "PRECHN":
             return top_lane.prechn_x
+        if net == "PRECH_SELN":
+            return top_lane.prech_seln_x
         if net == "SAMPLE":
             return top_lane.sample_x
         return top_lane.ysel_x(int(net[5:-1]))
@@ -2300,7 +2356,10 @@ class RomDecoderSpec:
 
     @property
     def latch_x(self) -> int:
-        """X of the latch row's cell: its PRECHN column on the lane's."""
+        """X of the latch row's cell: its PRECHN column on the lane's (or over
+        the lane's M3-empty ``latch_align_x`` with ``selective_precharge``)."""
+        if self.selective_precharge:
+            return self._lane().latch_align_x - self.latch_row.prechn_x
         return self._lane().prechn_x - self.latch_row.prechn_x
 
     @property
@@ -2323,18 +2382,44 @@ class RomDecoderSpec:
     @cached_property
     def control_row(self) -> RomControlSpec:
         rs = self.latch_row
-        return RomControlSpec(
-            fingers=self.control_fingers,
-            edge=self.flow_through,
-            sample_feedback=self.sample_feedback,
-            done_delay=self.done_delay,
-            n_fins=rs.n_fins,
-            p_fins=rs.p_fins,
-            band_height=rs.band_height,
-            vt=rs.vt,
-            rows=2 if self.mux >= 4 else 1,
-            mux=self.mux,
+        if not self.selective_precharge:
+            return RomControlSpec(
+                fingers=self.control_fingers,
+                edge=self.flow_through,
+                sample_feedback=self.sample_feedback,
+                done_delay=self.done_delay,
+                n_fins=rs.n_fins,
+                p_fins=rs.p_fins,
+                band_height=rs.band_height,
+                vt=rs.vt,
+                rows=2 if self.mux >= 4 else 1,
+                mux=self.mux,
+            )
+        assert self.prech_delay is not None
+        row_choices = (
+            (3,) if self.mux == 8 and self.prech_delay > 14 else (2, 3)
         )
+        last_err: ValueError | None = None
+        for ctrl_rows in row_choices:
+            try:
+                return RomControlSpec(
+                    fingers=self.control_fingers,
+                    edge=self.flow_through,
+                    sample_feedback=self.sample_feedback,
+                    done_delay=self.done_delay,
+                    n_fins=rs.n_fins,
+                    p_fins=rs.p_fins,
+                    band_height=rs.band_height,
+                    vt=rs.vt,
+                    rows=ctrl_rows,
+                    mux=self.mux,
+                    selective_precharge=True,
+                    prech_delay=self.prech_delay,
+                )
+            except ValueError as exc:
+                last_err = exc
+        assert last_err is not None
+        raise last_err
 
     @property
     def control_x(self) -> int:
@@ -2462,6 +2547,7 @@ class RomDecoderSpec:
             replica=self.control,
             q_labels=not self.edge_pins,
             mux=self.mux,
+            selective_precharge=self.selective_precharge,
         )
 
     def _top_lane_of(
@@ -2481,6 +2567,7 @@ class RomDecoderSpec:
             replica=False,
             q_labels=not self.edge_pins,
             mux=self.mux,
+            selective_precharge=self.selective_precharge,
             y_origin=y_origin,
             array_y=array_y,
             flip_bitlines=True,
@@ -2676,6 +2763,7 @@ class RomDecoderSpec:
             f"{'r' if self.register else ''}{'k' if self.keeper else ''}"
             f"{f'_c{self.control_fingers}' if self.control else ''}"
             f"{f'_ft{self.done_delay}' if self.flow_through else ''}{'_ack' if self.sample_feedback else ''}"
+            f"{f'_sp{self.prech_delay}' if self.selective_precharge else ''}"
             f"{'_pins' if self.edge_pins else ''}{tag}"
         )
 
@@ -3363,7 +3451,8 @@ def _draw_address_latches(spec: RomDecoderSpec, cell: Any, lib: Any) -> None:
             box(cell, "V3", xs - HALF, y_s - _HALF_M4, xs + HALF, y_s + _HALF_M4)
 
     x_pre = spec.sense_lane.prechn_x
-    box(cell, "M3", x_pre - HALF, spec.sense_lane.height, x_pre + HALF, y)
+    if not spec.selective_precharge:
+        box(cell, "M3", x_pre - HALF, spec.sense_lane.height, x_pre + HALF, y)
 
     q_top = y + rs.height - M3_EDGE_LATCH
     ctrl_top = (
@@ -3371,7 +3460,7 @@ def _draw_address_latches(spec: RomDecoderSpec, cell: Any, lib: Any) -> None:
     )
     if spec.control:
         _draw_controller(spec, cell, lib, ctrl_top, q_top)
-    if spec.banks == 2 and spec.sense:
+    if spec.banks == 2 and spec.sense and not spec.selective_precharge:
         # Bring PRECHN (and SAMPLE when control=False) up from the latch/lane
         # to their bottom-gap M4 channel tracks for the vertical M5 bridge.
         for net, x_m3, y_bot_m3 in (
@@ -3460,6 +3549,8 @@ def _draw_controller(
         columns = [
             (f"YSEL<{way}>", lane.ysel_x(way), lane.height) for way in range(spec.mux)
         ]
+        if spec.selective_precharge:
+            columns.insert(0, ("PRECH_SELN", lane.prech_seln_x, lane.height))
         if spec.sample_feedback:
             # Tap the far row's inverted SAMPLE at its receiver. The empty M3
             # column immediately left of the mux controls returns it to DONE.
