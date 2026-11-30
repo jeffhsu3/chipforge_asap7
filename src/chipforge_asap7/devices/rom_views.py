@@ -66,6 +66,17 @@ EXACT = ("M4", "M5", "M6")
 #: Liberty corner -> (file suffix, delay scale), the ratios the NOR ROM_FULL
 #: libraries use.
 CORNERS = {"typical": ("tt", 1.0), "fast": ("ff", 0.75), "slow": ("ss", 1.44)}
+#: Per-corner PVT and analytical power scaling: (vdd_v, temp_c, energy_scale,
+#: leakage_scale_vs_tt).  Matches ``rom_timing.CORNERS`` (TT 0.70V 25C,
+#: FF 0.77V -40C, SS 0.63V 125C).
+_CORNER_PVT: dict[str, tuple[float, float, float, float]] = {
+    "typical": (0.70, 25.0, 1.0, 1.0),
+    "fast": (0.77, -40.0, (0.77 / 0.70) ** 2, 0.33),
+    "slow": (0.63, 125.0, (0.63 / 0.70) ** 2, 33.0),
+}
+#: Analytical TT (0.70V, 25C) BSIM-CMG RVT off-leakage per fin, in uW/fin.
+_ARRAY_LEAK_UW_PER_FIN = 17.75e-6
+_PERIPH_LEAK_UW_PER_FIN = 8.5e-6
 #: Multiplies every estimated delay: nothing here has been simulated.
 MARGIN = 1.5
 #: The loads a measured ``Q`` table is indexed by, in fF, as
@@ -457,7 +468,8 @@ def _flow_through_verilog(spec: RomDecoderSpec, memory: list[int], name: str) ->
 # ── Liberty ───────────────────────────────────────────────────────────────────
 @dataclass(frozen=True)
 class RomTimingEstimate:
-    """Typical-corner numbers in ps, margin included, and input pins' fF."""
+    """Typical-corner numbers in ps, margin included, input pins' fF, and
+    analytical dynamic energy / static leakage estimates."""
 
     clk_q: float
     slew: float
@@ -469,17 +481,28 @@ class RomTimingEstimate:
     clk_cap: float
     resetn_cap: float
     address_cap: float
+    read_energy_pj: float = 0.0
+    clk_energy_pj: float = 0.0
+    q_toggle_energy_fj: float = 0.0
+    leakage_uw: float = 0.0
+    power_source: str = "estimated"
 
     def at(self, corner: str) -> RomTimingEstimate:
-        """The delays at `corner`; a capacitance doesn't scale."""
+        """The delays and power at `corner`; a capacitance doesn't scale."""
         _, scale = CORNERS[corner]
-        return RomTimingEstimate(
-            **{
-                f.name: getattr(self, f.name)
-                * (1 if f.name.endswith("_cap") else scale)
-                for f in fields(self)
-            }
-        )
+        _, _, energy_scale, leakage_scale = _CORNER_PVT[corner]
+        values: dict[str, Any] = {}
+        for f in fields(self):
+            val = getattr(self, f.name)
+            if f.name == "power_source" or f.name.endswith("_cap"):
+                values[f.name] = val
+            elif f.name.endswith(("_pj", "_fj")):
+                values[f.name] = val * energy_scale
+            elif f.name == "leakage_uw":
+                values[f.name] = val * leakage_scale
+            else:
+                values[f.name] = val * scale
+        return RomTimingEstimate(**values)
 
 
 def estimate_timing(
@@ -643,6 +666,72 @@ def estimate_timing(
         min_low = stage("C_CLKB") + stage("C_ARMB") + stage("C_ARMED")
         min_high = edge
 
+    # Analytical dynamic read energy (50%-ones typical weight pattern) and
+    # idle static leakage at TT (0.70V, 25C).  Explicitly flagged "estimated".
+    vdd_tt = _CORNER_PVT["typical"][0]
+    vdd2 = vdd_tt * vdd_tt
+    total_rows = len({p.row for p in lane.leaf_plan}) + (
+        len({p.row for p in spec.top_sense_lane.leaf_plan}) if spec.banks == 2 else 0
+    )
+    bl_50_fF = (
+        0.5 * half * fins * DIFFUSION_RATIO * c_fin + row_um * model.wire_cap_fF_per_um
+    )
+    leaf_cap_fF = (
+        load("D<0>")
+        + load("S_LX0")
+        + load("S_LY0")
+        + (load("S_LQ0") + load("S_RX0") + load("S_RY0") if spec.register else 0.0)
+    )
+    q_int_fF = load("Q[0]", q_um, 0.0)
+    q_load_fF = q_int_fF + OUTPUT_LOAD_FF
+    bit_energy_fj = (
+        0.5 * spec.mux * bl_50_fF * vdd2
+        + 0.5 * leaf_cap_fF * vdd2
+        + 0.25 * q_load_fF * vdd2
+    )
+    wl_energy_fj = load("WL<0>", wl_cap_um) * vdd2
+    replica_energy_fj = (bitline_fF + load("READY", across_um)) * vdd2
+    row_cap_fF = (
+        load("S_SAMPLEB_R0", row_um)
+        + load("S_SAMPLEL_R0", row_um)
+        + (
+            load("S_PRECHNB_R0", row_um)
+            + load("S_PRECHNL_R0", row_um)
+            + 2.0 * (load("S_YSELB0_R0", row_um) + load("S_YSELL0_R0", row_um))
+            if spec.mux > 1
+            else 0.0
+        )
+    )
+    trunk_cap_fF = (
+        load("PRECHN", across_um)
+        + load("SAMPLE", across_um)
+        + load("EVAL", across_um)
+        + load("DW0_N")
+        + 0.5
+        * spec.address_bits
+        * (load("A[0]") + load("AL<0>", across_um) + load("LA_X0") + load("LA_Y0"))
+        + 2.0 * load("PA<0>", across_um)
+        + 2.0 * load("PB<0>", across_um)
+        + load("CLK")
+        + 2.0 * load("C_REQ")
+    )
+    shared_energy_fj = 1.2 * (
+        wl_energy_fj + replica_energy_fj + (total_rows * row_cap_fF + trunk_cap_fF) * vdd2
+    )
+    read_energy_pj = (shared_energy_fj + spec.array.bits * bit_energy_fj) / 1000.0
+    q_toggle_energy_fj = 0.5 * (load("S_LX0") + load("S_LY0") + q_int_fF) * vdd2
+    clk_energy_pj = max(
+        0.0,
+        read_energy_pj
+        - spec.array.bits * (0.25 * OUTPUT_LOAD_FF * vdd2 + 0.5 * q_toggle_energy_fj) / 1000.0,
+    )
+    prog_array_fins = (0.5 * spec.array.words * spec.array.bits + spec.wl_words) * fins
+    periph_fins = sum(d.fins for d in periphery if not d.gate.endswith("_EDGE_G"))
+    leakage_uw = (
+        prog_array_fins * _ARRAY_LEAK_UW_PER_FIN
+        + periph_fins * _PERIPH_LEAK_UW_PER_FIN
+    )
+
     return RomTimingEstimate(
         clk_q=MARGIN * clk_q,
         slew=MARGIN * slew,
@@ -656,6 +745,11 @@ def estimate_timing(
         address_cap=max(
             pin_cap(f"A[{i}]", f"A[{i}]") for i in range(spec.address_bits)
         ),
+        read_energy_pj=read_energy_pj,
+        clk_energy_pj=clk_energy_pj,
+        q_toggle_energy_fj=q_toggle_energy_fj,
+        leakage_uw=leakage_uw,
+        power_source="estimated",
     )
 
 
@@ -671,9 +765,18 @@ def _scalar(kind: str, value: float) -> str:
     return f'          {kind} (scalar) {{ values ("{value:.2f}"); }}\n'
 
 
+def _power_scalar(kind: str, value: float, indent: str = "          ") -> str:
+    return f'{indent}{kind} (scalar) {{ values ("{value:.4f}"); }}\n'
+
+
 def _table(kind: str, values: Iterable[float]) -> str:
     row = ", ".join(f"{value:.2f}" for value in values)
     return f'          {kind} (rom_q_load) {{ values ("{row}"); }}\n'
+
+
+def _power_table(kind: str, values: Iterable[float]) -> str:
+    row = ", ".join(f"{value:.4f}" for value in values)
+    return f'          {kind} (rom_q_power) {{ values ("{row}"); }}\n'
 
 
 def _guarded(value: float) -> float:
@@ -716,8 +819,12 @@ def rom_macro_liberty(
             "the Liberty's Q arc launches at CLK rising: needs register or flow_through"
         )
     suffix, _ = CORNERS[corner]
+    vdd_v, temp_c, _, _ = _CORNER_PVT[corner]
     t = (estimate or estimate_timing(spec)).at(corner)
     ab, bits = spec.address_bits, spec.array.bits
+    cell_leakage_line = ""
+    clk_power_block = ""
+    q_power_block = ""
     if measured is None:
         setup, hold = t.setup, t.hold
         min_low, min_high, min_period = t.min_low, t.min_high, t.min_period
@@ -728,7 +835,28 @@ def rom_macro_liberty(
             + _scalar("fall_transition", t.slew)
         )
         templates = ""
-        status = "ESTIMATED, NOT CHARACTERIZED\n * (chipforge_asap7.devices.rom_views)."
+        if t.leakage_uw > 0:
+            cell_leakage_line = f"    cell_leakage_power : {t.leakage_uw * 1000.0:.3f};\n"
+        if t.clk_energy_pj > 0:
+            clk_fj = t.clk_energy_pj * 1000.0
+            rise_frac = 0.9 if spec.flow_through else 0.5
+            clk_power_block = (
+                "      internal_power() {\n"
+                + _power_scalar("rise_power", clk_fj * rise_frac, indent="        ")
+                + _power_scalar("fall_power", clk_fj * (1.0 - rise_frac), indent="        ")
+                + "      }\n"
+            )
+        if t.q_toggle_energy_fj > 0:
+            q_power_block = (
+                '        internal_power() {\n          related_pin : "CLK";\n'
+                + _power_scalar("rise_power", t.q_toggle_energy_fj)
+                + _power_scalar("fall_power", t.q_toggle_energy_fj)
+                + "        }\n"
+            )
+        status = (
+            "ESTIMATED, NOT CHARACTERIZED\n"
+            " * (chipforge_asap7.devices.rom_views).  Power/energy are analytical estimates."
+        )
     else:
         setup, hold = _guarded(measured.setup), _guarded(measured.hold)
         min_low = MEASURED_MARGIN * measured.min_low
@@ -745,22 +873,59 @@ def rom_macro_liberty(
             + _table("rise_transition", scaled(measured.q_rise_slew))
             + _table("fall_transition", scaled(measured.q_fall_slew))
         )
+        load_index = ", ".join(f"{load:g}" for load in LIBERTY_LOADS_FF)
         templates = (
             "  lu_table_template (rom_q_load) {\n"
             "    variable_1 : total_output_net_capacitance;\n"
-            f'    index_1 ("{", ".join(f"{load:g}" for load in LIBERTY_LOADS_FF)}");\n'
+            f'    index_1 ("{load_index}");\n'
             "  }\n"
         )
+        has_q_pwr_table = (
+            measured.q_rise_energy_fj is not None
+            and measured.q_fall_energy_fj is not None
+        )
+        if has_q_pwr_table:
+            templates += (
+                "  power_lut_template (rom_q_power) {\n"
+                "    variable_1 : total_output_net_capacitance;\n"
+                f'    index_1 ("{load_index}");\n'
+                "  }\n"
+            )
+            q_power_block = (
+                '        internal_power() {\n          related_pin : "CLK";\n'
+                + _power_table("rise_power", measured.q_rise_energy_fj)
+                + _power_table("fall_power", measured.q_fall_energy_fj)
+                + "        }\n"
+            )
+        if measured.leakage_uw is not None:
+            cell_leakage_line = (
+                f"    cell_leakage_power : {measured.leakage_uw * 1000.0:.3f};\n"
+            )
+        if measured.clk_energy_pj is not None:
+            clk_fj = measured.clk_energy_pj * 1000.0
+            rise_frac = 0.9 if spec.flow_through else 0.5
+            clk_power_block = (
+                "      internal_power() {\n"
+                + _power_scalar("rise_power", clk_fj * rise_frac, indent="        ")
+                + _power_scalar("fall_power", clk_fj * (1.0 - rise_frac), indent="        ")
+                + "      }\n"
+            )
         limit = (
             "no limit found"
             if measured.max_low is None
             else f"about {measured.max_low:g} ps"
         )
+        power_note = ""
+        if measured.read_energy_pj is not None and measured.leakage_uw is not None:
+            power_note = (
+                f"\n * Power/energy measured in BSIM-CMG SPICE: "
+                f"{measured.read_energy_pj:.4f} pJ/read, {measured.leakage_uw:.4f} uW leakage."
+            )
         status = (
             f"SIMULATED, NOT SIGN-OFF: ngspice on a reduced netlist with\n"
             f" * estimated wire RC, margin {MEASURED_MARGIN:g}, nothing extracted\n"
             " * (chipforge_asap7.devices.rom_timing).  Pin capacitances are estimates.\n"
-            f" * CLK may stay low for {limit} before a bitline droops too far."
+            f" * CLK may stay low for {limit} before a bitline droops too far.{power_note}"
         )
     edge = "rising" if spec.flow_through else "falling"
     a_pins = "".join(
@@ -774,7 +939,11 @@ def rom_macro_liberty(
     q_pins = "".join(
         f"      pin(Q[{b}]) {{\n        direction : output;\n"
         '        timing() {\n          related_pin : "CLK";\n'
-        "          timing_type : rising_edge;\n" + q_arcs + "        }\n      }\n"
+        "          timing_type : rising_edge;\n"
+        + q_arcs
+        + "        }\n"
+        + q_power_block
+        + "      }\n"
         for b in range(bits)
     )
     return (
@@ -782,7 +951,9 @@ def rom_macro_liberty(
         f"library({name}_{suffix}) {{\n"
         "  technology (cmos);\n  delay_model : table_lookup;\n"
         '  time_unit : "1ps";\n  voltage_unit : "1V";\n  current_unit : "1mA";\n'
-        '  pulling_resistance_unit : "1kohm";\n  capacitive_load_unit (1, ff);\n'
+        '  pulling_resistance_unit : "1kohm";\n  leakage_power_unit : "1nW";\n'
+        "  capacitive_load_unit (1, ff);\n"
+        f"  nom_process : 1;\n  nom_temperature : {temp_c:g};\n  nom_voltage : {vdd_v:g};\n"
         "  slew_upper_threshold_pct_fall : 80;\n"
         "  slew_lower_threshold_pct_fall : 20;\n"
         "  slew_upper_threshold_pct_rise : 80;\n"
@@ -794,11 +965,14 @@ def rom_macro_liberty(
         + _bus_type(f"ROM_Q_{bits}", bits)
         + f"  cell({name}) {{\n    area : {area_um2:.4f};\n    dont_touch : true;\n"
         "    dont_use : true;\n    interface_timing : true;\n"
-        "    pin(CLK) {\n      direction : input;\n      clock : true;\n"
+        + cell_leakage_line
+        + "    pin(CLK) {\n      direction : input;\n      clock : true;\n"
         f"      capacitance : {t.clk_cap:.3f};\n"
         f"      min_pulse_width_low : {min_low:.2f};\n"
         f"      min_pulse_width_high : {min_high:.2f};\n"
-        f"      min_period : {min_period:.2f};\n    }}\n"
+        f"      min_period : {min_period:.2f};\n"
+        + clk_power_block
+        + "    }\n"
         "    pin(RESETN) {\n      direction : input;\n"
         f"      capacitance : {t.resetn_cap:.3f};\n    }}\n"
         f"    bus(A) {{\n      bus_type : ROM_A_{ab};\n"

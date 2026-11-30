@@ -755,3 +755,93 @@ def test_dual_bank_reduces_tall_macro_timing_estimate():
     e1, e2 = estimate_timing(single), estimate_timing(dual)
     assert e2.clk_q < e1.clk_q
     assert e2.min_period < e1.min_period
+
+
+def test_estimate_timing_power_grows_and_scales_by_corner():
+    small = estimate_timing(_spec(16, 6, flow_through=True))
+    large = estimate_timing(_spec(256, 64, flow_through=True))
+    assert small.power_source == large.power_source == "estimated"
+    assert large.read_energy_pj > small.read_energy_pj > 0
+    assert large.clk_energy_pj > small.clk_energy_pj > 0
+    assert large.leakage_uw > small.leakage_uw > 0
+    tt, ff, ss = small.at("typical"), small.at("fast"), small.at("slow")
+    # Dynamic energy scales with Vdd^2 (SS 0.63V < TT 0.70V < FF 0.77V).
+    assert ss.read_energy_pj < tt.read_energy_pj < ff.read_energy_pj
+    # Static leakage grows exponentially with temperature (FF -40C < TT 25C < SS 125C).
+    assert ff.leakage_uw < tt.leakage_uw < ss.leakage_uw
+
+
+def test_opensta_reads_estimated_and_measured_liberty_power_tables(
+    tmp_path, external_tool
+):
+    from chipforge_asap7.devices.rom_timing import CornerTiming
+
+    sta = shutil.which("sta")
+    external_tool(sta is not None, "OpenSTA is not installed")
+    spec = _spec(16, 6, flow_through=True)
+    est = estimate_timing(spec)
+    measured = CornerTiming(
+        clk_q_rise=(160.0, 175.0, 210.0),
+        clk_q_fall=(155.0, 170.0, 205.0),
+        q_rise_slew=(12.0, 22.0, 52.0),
+        q_fall_slew=(11.0, 21.0, 51.0),
+        setup=20.0,
+        hold=40.0,
+        min_low=60.0,
+        min_high=60.0,
+        droop=0.5,
+        max_low=None,
+        min_period=300.0,
+        read_energy_pj=0.050,
+        read_energy_0_pj=0.044,
+        read_energy_1_pj=0.056,
+        fj_per_bit=8.333,
+        clk_energy_pj=0.047,
+        q_rise_energy_fj=(0.40, 0.42, 0.46),
+        q_fall_energy_fj=(0.50, 0.52, 0.54),
+        leakage_uw=0.020,
+        active_power_mw=0.1667,
+        power_source="measured",
+    )
+    (tmp_path / "top.v").write_text(
+        "module top(input clk, input rn, input [3:0] a, output [5:0] q);\n"
+        "  rom_pwr u (.A(a), .CLK(clk), .RESETN(rn), .Q(q));\nendmodule\n"
+    )
+    for tag, corner_data in (("estimated", None), ("measured", measured)):
+        lib_text = rom_macro_liberty(spec, "rom_pwr", "typical", 25.0, est, corner_data)
+        assert 'leakage_power_unit : "1nW";' in lib_text
+        assert "cell_leakage_power :" in lib_text
+        assert "internal_power()" in lib_text
+        if corner_data is not None:
+            assert "power_lut_template (rom_q_power)" in lib_text
+        lib_path = tmp_path / f"{tag}.lib"
+        lib_path.write_text(lib_text)
+        script = tmp_path / f"{tag}.tcl"
+        script.write_text(
+            f"read_liberty {lib_path}\n"
+            f"read_verilog {tmp_path / 'top.v'}\n"
+            "link_design top\n"
+            "create_clock -name c -period 1000 [get_ports clk]\n"
+            "set_input_delay 20 -clock c [get_ports a]\n"
+            "set_output_delay 20 -clock c [get_ports q]\n"
+            "report_checks -to [get_ports q[0]] -format short\n"
+            "set_power_activity -input -activity 0.5\n"
+            "report_power\n"
+        )
+        out = subprocess.run(
+            [sta, "-no_init", "-exit", str(script)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert "Warning" not in out and "Error" not in out, out
+        macro_line = next(
+            line for line in out.splitlines() if line.startswith("Macro")
+        )
+        parts = macro_line.split()
+        internal_w, leakage_w = float(parts[1]), float(parts[3])
+        assert internal_w > 0 and leakage_w > 0
+        if corner_data is not None:
+            # 0.047 pJ at 1 GHz = 4.70e-5 W; 20 nW leakage = 2.00e-8 W.
+            assert internal_w == pytest.approx(4.70e-5, rel=0.05)
+            assert leakage_w == pytest.approx(2.00e-8, rel=0.02)

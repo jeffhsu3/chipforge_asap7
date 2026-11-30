@@ -826,3 +826,71 @@ def test_mux_package_has_frozen_abstract_and_cli_flag(
     assert ma["abstract"]["frozen_geometry_sha256"] == mb["abstract"]["frozen_geometry_sha256"]
     assert ma["abstract"]["lef_sha256"] == mb["abstract"]["lef_sha256"]
     assert (out_a / "abstract.gds").read_bytes() == (out_b / "abstract.gds").read_bytes()
+
+
+def test_package_forwards_estimated_and_measured_power_into_manifest(tmp_path: Path):
+    spec = _small()
+    # Without a timing report, all corners carry estimated power metrics.
+    est_out = tmp_path / "est_pkg"
+    assert not write_rom_package(spec, [], est_out)
+    est_m = json.loads((est_out / "manifest.json").read_text())
+    for corner in ("typical", "fast", "slow"):
+        p = est_m["power"]["corners"][corner]
+        assert p["source"] == "estimated"
+        assert p["read_energy_pj"] > 0 and p["fj_per_bit"] > 0
+        assert p["leakage_uw"] > 0 and p["active_power_mw"] > 0
+
+    # With a measured report containing power data, measured metrics forward cleanly.
+    corner_data = {
+        "clk_q_rise": [90.0, 100.0, 130.0],
+        "clk_q_fall": [80.0, 90.0, 120.0],
+        "q_rise_slew": [10.0, 20.0, 50.0],
+        "q_fall_slew": [9.0, 19.0, 49.0],
+        "setup": -20.0,
+        "hold": 30.0,
+        "min_low": 150.0,
+        "min_high": 60.0,
+        "droop": 1.0,
+        "max_low": 200000,
+        "aborted": 0,
+        "read_energy_pj": 0.042,
+        "read_energy_0_pj": 0.038,
+        "read_energy_1_pj": 0.046,
+        "fj_per_bit": 7.0,
+        "clk_energy_pj": 0.040,
+        "q_rise_energy_fj": [0.35, 0.37, 0.40],
+        "q_fall_energy_fj": [0.45, 0.47, 0.48],
+        "leakage_uw": 0.015,
+        "active_power_mw": 0.200,
+        "power_source": "measured",
+    }
+    report_path = tmp_path / "powered_timing.json"
+    report_path.write_text(
+        json.dumps(
+            {
+                "format": REPORT_FORMAT,
+                "macro": spec.macro_name,
+                "circuit_sha256": circuit_digest(spec),
+                "corners": {"typical": corner_data},
+                "failed": {},
+            }
+        )
+    )
+    meas_out = tmp_path / "meas_pkg"
+    assert not write_rom_package(spec, [], meas_out, timing=report_path)
+    meas_m = json.loads((meas_out / "manifest.json").read_text())
+    assert meas_m["power"]["corners"]["typical"] == {
+        "source": "measured",
+        "read_energy_pj": 0.042,
+        "read_energy_0_pj": 0.038,
+        "read_energy_1_pj": 0.046,
+        "fj_per_bit": 7.0,
+        "leakage_uw": 0.015,
+        "active_power_mw": 0.2,
+    }
+    assert meas_m["power"]["corners"]["fast"]["source"] == "estimated"
+    assert meas_m["timing"]["corners"]["typical"]["read_energy_pj"] == 0.042
+    assert meas_m["timing"]["corners"]["typical"]["leakage_uw"] == 0.015
+    tt_lib = (meas_out / "macro_tt.lib").read_text()
+    assert "power_lut_template (rom_q_power)" in tt_lib
+    assert "cell_leakage_power : 15.000;" in tt_lib

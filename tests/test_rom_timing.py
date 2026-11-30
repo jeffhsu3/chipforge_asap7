@@ -21,10 +21,14 @@ from chipforge_asap7.devices.rom_timing import (
     ReadPath,
     Stimulus,
     Waveforms,
+    _cycle_energies_pj,
     _droop,
     _ladders,
+    _op_block_nw,
     circuit_digest,
     load_report,
+    measure_energy,
+    measure_leakage,
     read_errors,
     read_path,
     read_sites,
@@ -97,8 +101,11 @@ def _measured(max_low: float | None = 18000.0) -> CornerTiming:
 def _spice() -> Path:
     if shutil.which("ngspice") is None or not OSDI.is_file():
         pytest.skip("needs ngspice and a compiled BSIM-CMG OSDI library")
-    if find_default_model_card() is None:
-        pytest.skip("needs the ASAP7 model cards: set ASAP7_MODEL_CARD")
+    try:
+        CORNERS["typical"].model_card()
+    except FileNotFoundError:
+        if find_default_model_card() is None:
+            pytest.skip("needs the ASAP7 model cards: set ASAP7_MODEL_CARD")
     return OSDI.resolve()
 
 
@@ -569,3 +576,199 @@ def test_dual_bank_mux8_read_path_and_parallel_wl_ladders():
     w_dual = wire_estimates(spec)[r"WL<\d+>"]
     w_single = wire_estimates(single)[r"WL<\d+>"]
     assert w_dual[0] < w_single[0] * 0.65
+
+
+# ── Power & energy characterization ──────────────────────────────────────────
+def test_render_deck_watches_supply_current():
+    spec = _macro()
+    path = read_path(spec, read_sites(spec), read_words(spec), (0,))
+    deck, nodes = render_deck(
+        spec,
+        path,
+        Stimulus(read_words(spec)),
+        CORNERS["typical"],
+        Path("x.osdi"),
+        ["Q[0]", "i(vsupply)"],
+    )
+    assert nodes[1] == "i(vsupply)"
+    save_line = next(line for line in deck.splitlines() if line.startswith("save "))
+    wr_line = next(line for line in deck.splitlines() if line.startswith("wrdata "))
+    assert " i(vsupply)" in save_line and " i(vsupply)" in wr_line
+
+
+def test_power_report_round_trips_and_emits_liberty_power_tables(tmp_path: Path):
+    spec = _macro()
+    powered = CornerTiming(
+        clk_q_rise=(90.0, 100.0, 130.0),
+        clk_q_fall=(80.0, 90.0, 120.0),
+        q_rise_slew=(10.0, 20.0, 50.0),
+        q_fall_slew=(9.0, 19.0, 49.0),
+        setup=-40.0,
+        hold=60.0,
+        min_low=800.0,
+        min_high=200.0,
+        droop=1.5,
+        max_low=18000.0,
+        read_energy_pj=0.125,
+        read_energy_0_pj=0.100,
+        read_energy_1_pj=0.150,
+        fj_per_bit=20.833,
+        clk_energy_pj=0.118,
+        q_rise_energy_fj=(0.40, 0.42, 0.45),
+        q_fall_energy_fj=(0.50, 0.52, 0.53),
+        leakage_uw=0.045,
+        active_power_mw=0.125,
+        power_source="measured",
+    )
+    from dataclasses import asdict
+
+    path = _report(tmp_path, spec, corners={"typical": asdict(powered)})
+    loaded = load_report(path, spec)["typical"]
+    assert loaded == powered
+    lib = rom_macro_liberty(spec, "m", "typical", 1.0, None, loaded)
+    assert 'leakage_power_unit : "1nW";' in lib
+    assert "cell_leakage_power : 45.000;" in lib
+    assert "power_lut_template (rom_q_power)" in lib
+    assert "internal_power()" in lib
+    assert "0.4000, 0.4200, 0.4500" in lib
+    assert "Power/energy measured in BSIM-CMG SPICE" in lib
+
+
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "flow_through"),
+    [
+        (16, 4, 1, False),
+        (16, 4, 1, True),
+        (64, 16, 2, True),
+    ],
+    ids=["16x4_reg", "16x4_ft", "64x16_ft_m2"],
+)
+def test_reduced_dynamic_energy_matches_flat_macro(
+    words: int, bits: int, mux: int, flow_through: bool, tmp_path: Path
+):
+    """Scaled reduced-netlist SPICE dynamic energy matches a full flat-macro
+    50%-random transient within 10%."""
+    import random
+
+    osdi = _spice()
+    spec = RomDecoderSpec(
+        array=RomArraySpec(words, bits),
+        control=True,
+        register=not flow_through,
+        flow_through=flow_through,
+        edge_pins=True,
+        mux=mux,
+    )
+    corner = CORNERS["typical"]
+    low = high = 800.0 if mux > 1 else 600.0
+    measured = measure_energy(
+        spec, corner, osdi, tmp_path / "reduced", low=low, high=high, jobs=4
+    )
+    assert measured.read_energy_0_pj < measured.read_energy_pj < measured.read_energy_1_pj
+    assert measured.fj_per_bit == pytest.approx(measured.read_energy_pj * 1000.0 / bits)
+    assert measured.clk_energy_pj > 0
+    assert len(measured.q_rise_energy_fj) == len(LOADS_FF)
+    assert len(measured.q_fall_energy_fj) == len(LOADS_FF)
+
+    # Compare against a full flat-macro SPICE run with a 50%-ones random image.
+    rng = random.Random(42)
+    rand_sites = [
+        (w, b) for w in range(words) for b in range(bits) if rng.random() < 0.5
+    ]
+    flat_devs = tuple(
+        d
+        for d in rom_macro_devices(spec, rand_sites)
+        if not d.name.startswith(("MAL_ISO", "MAR_ISO", "MATL_ISO", "MATR_ISO"))
+        and not d.gate.endswith("_EDGE_G")
+    )
+    flat_reads = (0, 1, words - 1, words // 2, 3)
+    stim = Stimulus(flat_reads, low=low, high=high, tail=high, edge=flow_through)
+    w_flat = simulate(
+        spec,
+        ReadPath(flat_devs, (), 0),
+        stim,
+        corner,
+        osdi,
+        ("Q[0]", "i(vsupply)"),
+        tmp_path / "flat",
+    )
+    flat_avg = float(np.mean(_cycle_energies_pj(w_flat, stim)[1:5]))
+    rel_err = abs(measured.read_energy_pj - flat_avg) / flat_avg
+    assert rel_err < 0.10, (
+        f"scaled={measured.read_energy_pj:.4f} pJ vs flat={flat_avg:.4f} pJ "
+        f"({rel_err * 100:.2f}%)"
+    )
+
+
+def test_block_static_leakage_matches_flat_macro_and_scales_across_corners(
+    tmp_path: Path,
+):
+    """Kirchhoff block-additive leakage matches flat DC OP within 10% at TT and
+    SS, converges at FF -40C, and obeys FF < TT < SS."""
+    osdi = _spice()
+    spec = RomDecoderSpec(
+        array=RomArraySpec(16, 4), flow_through=True, edge_pins=True
+    )
+    leaks = {
+        cname: measure_leakage(spec, CORNERS[cname], osdi, tmp_path / cname, jobs=4)
+        for cname in ("typical", "fast", "slow")
+    }
+    assert 0 < leaks["fast"] < leaks["typical"] < leaks["slow"]
+
+    sites = [(w, b) for w in range(16) for b in range(4) if (w + b) % 2 == 0]
+    flat_devs = [
+        d
+        for d in rom_macro_devices(spec, sites)
+        if not d.name.startswith(("MAL_ISO", "MAR_ISO", "MATL_ISO", "MATR_ISO"))
+        and not d.gate.endswith("_EDGE_G")
+    ]
+    fixed = {
+        "CLK": 0.0,
+        "RESETN": 1.0,
+        **{f"A[{i}]": 0.0 for i in range(spec.address_bits)},
+    }
+    ns: dict[str, float] = {
+        "PRECHN": 0.0,
+        "EVAL": 0.0,
+        "SAMPLE": 0.0,
+        "READY": 0.0,
+        "C_REQ": 0.0,
+        "C_REQB": 1.0,
+        "C_SET": 0.0,
+        "C_ARMED": 1.0,
+    }
+    for b in range(4):
+        v = float(b % 2)
+        ns.update(
+            {
+                f"S_LX{b}": v,
+                f"S_LY{b}": 1.0 - v,
+                f"S_LQ{b}": v,
+                f"Q[{b}]": v,
+                f"D<{b}>": 0.0,
+                f"BLL<{b}>": 1.0,
+                f"BLR<{b}>": 1.0,
+            }
+        )
+    rep = spec.sense_lane.replica_leaf
+    ns.update(
+        {
+            f"S_LX{rep}": 0.0,
+            f"S_LY{rep}": 1.0,
+            "S_Q_REPLICA": 0.0,
+            f"BLL<{spec.replica_bit}>": 1.0,
+            f"BLR<{spec.replica_bit}>": 1.0,
+        }
+    )
+    for cname in ("typical", "slow"):
+        flat_uw = (
+            _op_block_nw(
+                flat_devs, fixed, CORNERS[cname], osdi, tmp_path / f"flat_{cname}", nodesets=ns
+            )
+            / 1000.0
+        )
+        rel_err = abs(leaks[cname] - flat_uw) / flat_uw
+        assert rel_err < 0.10, (
+            f"{cname}: block={leaks[cname]:.5f} uW vs flat={flat_uw:.5f} uW "
+            f"({rel_err * 100:.2f}%)"
+        )

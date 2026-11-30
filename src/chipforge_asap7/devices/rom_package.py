@@ -506,7 +506,7 @@ def write_rom_package(
     """
     from .rom_netlist import rom_macro_cdl, rom_macro_devices, rom_macro_ports
     from .rom_timing import load_report
-    from .rom_views import CORNERS, rom_macro_views
+    from .rom_views import CORNERS, estimate_timing, rom_macro_views
 
     sites = sorted(set(programmed))
     measured = load_report(timing, spec) if timing is not None else {}
@@ -572,6 +572,47 @@ def write_rom_package(
         macro_lef=views.get("macro.lef"),
         write_files=write_abstract,
     )
+    est = estimate_timing(spec)
+
+    def _timing_corner(corner: str) -> dict[str, Any]:
+        if corner not in measured:
+            return {"source": "estimate"}
+        m = measured[corner]
+        entry: dict[str, Any] = {"source": "spice", "max_low_ps": m.max_low}
+        if m.read_energy_pj is not None:
+            entry["read_energy_pj"] = m.read_energy_pj
+            entry["fj_per_bit"] = m.fj_per_bit
+        if m.leakage_uw is not None:
+            entry["leakage_uw"] = m.leakage_uw
+        if m.active_power_mw is not None:
+            entry["active_power_mw"] = m.active_power_mw
+        return entry
+
+    def _power_corner(corner: str) -> dict[str, Any]:
+        m = measured.get(corner)
+        if m is not None and m.read_energy_pj is not None:
+            return {
+                "source": "measured",
+                "read_energy_pj": m.read_energy_pj,
+                "read_energy_0_pj": m.read_energy_0_pj,
+                "read_energy_1_pj": m.read_energy_1_pj,
+                "fj_per_bit": m.fj_per_bit,
+                "leakage_uw": m.leakage_uw,
+                "active_power_mw": m.active_power_mw,
+            }
+        c_est = est.at(corner)
+        return {
+            "source": "estimated",
+            "read_energy_pj": round(c_est.read_energy_pj, 4),
+            "fj_per_bit": round(c_est.read_energy_pj * 1000.0 / spec.array.bits, 4),
+            "leakage_uw": round(c_est.leakage_uw, 6),
+            "active_power_mw": round(
+                c_est.read_energy_pj / c_est.min_period * 1000.0
+                + c_est.leakage_uw * 1e-3,
+                4,
+            ),
+        }
+
     report = {
         "spec": asdict(spec),
         "top_cell": name,
@@ -594,14 +635,10 @@ def write_rom_package(
                 sha256(timing.read_bytes()).hexdigest() if timing else None
             ),
             "wires": "estimated" if measured else None,
-            "corners": {
-                corner: (
-                    {"source": "spice", "max_low_ps": measured[corner].max_low}
-                    if corner in measured
-                    else {"source": "estimate"}
-                )
-                for corner in CORNERS
-            },
+            "corners": {corner: _timing_corner(corner) for corner in CORNERS},
+        },
+        "power": {
+            "corners": {corner: _power_corner(corner) for corner in CORNERS},
         },
         "artifacts": {"macro": record},
         "abstract": abstract,
