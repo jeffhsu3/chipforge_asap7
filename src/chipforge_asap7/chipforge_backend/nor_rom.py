@@ -30,10 +30,11 @@ given a timing report (``asap7-rom --characterize``). Neither is sign-off.
 from __future__ import annotations
 
 import functools
+import inspect
 import json
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from chipforge.memory.rom_interface import (
     ROMCollateral,
@@ -57,6 +58,9 @@ NOR_ROM_BANKS = (1, 2)
 NOR_ROM_DEFAULT_FINS = 2
 NOR_ROM_DEFAULT_STRAP_EVERY = 16
 NOR_ROM_DEFAULT_BANKS = 1
+NOR_ROM_DEFAULT_CHIP_ENABLE = False
+NOR_ROM_DEFAULT_SELECTIVE_PRECHARGE = False
+NOR_ROM_DEFAULT_M5_MESH = False
 #: The depths the compiler builds a clocked macro at (up to 16384 words at mux=8).
 NOR_ROM_MIN_WORDS = 16
 NOR_ROM_MAX_WORDS = 16384
@@ -64,15 +68,44 @@ NOR_ROM_MAX_WORDS = 16384
 NOR_ROM_MAX_SLICE_BITS = 280
 
 
+def _validate_nor_rom_bools(
+    *,
+    chip_enable: bool = NOR_ROM_DEFAULT_CHIP_ENABLE,
+    selective_precharge: bool = NOR_ROM_DEFAULT_SELECTIVE_PRECHARGE,
+    m5_mesh: bool = NOR_ROM_DEFAULT_M5_MESH,
+) -> None:
+    if not isinstance(chip_enable, bool):
+        raise TypeError(f"NOR ROM chip_enable must be a bool, got {chip_enable!r}")
+    if not isinstance(selective_precharge, bool):
+        raise TypeError(
+            f"NOR ROM selective_precharge must be a bool, got {selective_precharge!r}"
+        )
+    if not isinstance(m5_mesh, bool):
+        raise TypeError(f"NOR ROM m5_mesh must be a bool, got {m5_mesh!r}")
+
+
 def _validate_nor_rom_options(
     column_mux: int,
     fins: int,
     strap_every: int,
     banks: int = NOR_ROM_DEFAULT_BANKS,
+    *,
+    chip_enable: bool = NOR_ROM_DEFAULT_CHIP_ENABLE,
+    selective_precharge: bool = NOR_ROM_DEFAULT_SELECTIVE_PRECHARGE,
+    m5_mesh: bool = NOR_ROM_DEFAULT_M5_MESH,
 ) -> None:
+    _validate_nor_rom_bools(
+        chip_enable=chip_enable,
+        selective_precharge=selective_precharge,
+        m5_mesh=m5_mesh,
+    )
     if isinstance(column_mux, bool) or column_mux not in NOR_ROM_WAYS:
         raise ValueError(
             f"NOR ROM column mux must be one of {NOR_ROM_WAYS}, got {column_mux!r}"
+        )
+    if selective_precharge and column_mux < 2:
+        raise ValueError(
+            f"NOR ROM selective_precharge requires column_mux > 1, got {column_mux!r}"
         )
     if isinstance(fins, bool) or not isinstance(fins, int) or fins < 1:
         raise ValueError(f"NOR ROM bitcell fins must be a positive integer, got {fins!r}")
@@ -114,15 +147,27 @@ def nor_rom_lunit_name(
     fins: int = NOR_ROM_DEFAULT_FINS,
     strap_every: int = NOR_ROM_DEFAULT_STRAP_EVERY,
     banks: int = NOR_ROM_DEFAULT_BANKS,
+    *,
+    chip_enable: bool = NOR_ROM_DEFAULT_CHIP_ENABLE,
+    selective_precharge: bool = NOR_ROM_DEFAULT_SELECTIVE_PRECHARGE,
+    m5_mesh: bool = NOR_ROM_DEFAULT_M5_MESH,
 ) -> str:
     """The name of the L-Unit macro hardened on a NOR ROM bank.
 
     Default ``column_mux=1, fins=2, strap_every=16, banks=1`` keeps the legacy
     untagged name; non-default high-density options (e.g. ``column_mux=2|4|8,
-    fins=1, strap_every=64, banks=2``) append deterministic suffixes before any
-    ``_x{lanes}``.
+    fins=1, strap_every=64, banks=2, selective_precharge=True, chip_enable=True,
+    m5_mesh=True``) append deterministic suffixes before any ``_x{lanes}``.
     """
-    _validate_nor_rom_options(column_mux, fins, strap_every, banks)
+    _validate_nor_rom_options(
+        column_mux,
+        fins,
+        strap_every,
+        banks,
+        chip_enable=chip_enable,
+        selective_precharge=selective_precharge,
+        m5_mesh=m5_mesh,
+    )
     name = f"LUnitNORROM_asap7_Macro_d{depth}_in{input_size}"
     if weight_width != 4:
         name += f"_w{weight_width}"
@@ -134,6 +179,12 @@ def nor_rom_lunit_name(
         name += f"_s{strap_every}"
     if banks != NOR_ROM_DEFAULT_BANKS:
         name += f"_b{banks}"
+    if selective_precharge:
+        name += "_sp"
+    if chip_enable:
+        name += "_ce"
+    if m5_mesh:
+        name += "_mesh"
     return name + (f"_x{lanes}" if lanes > 1 else "")
 
 
@@ -146,9 +197,20 @@ def nor_rom_spec(
     strap_every: int = NOR_ROM_DEFAULT_STRAP_EVERY,
     banks: int = NOR_ROM_DEFAULT_BANKS,
     interleave: int = 8,
+    chip_enable: bool = NOR_ROM_DEFAULT_CHIP_ENABLE,
+    selective_precharge: bool = NOR_ROM_DEFAULT_SELECTIVE_PRECHARGE,
+    m5_mesh: bool = NOR_ROM_DEFAULT_M5_MESH,
 ) -> RomDecoderSpec:
     """Build the flow-through, edge-pinned `RomDecoderSpec` for one bank slice."""
-    _validate_nor_rom_options(column_mux, fins, strap_every, banks)
+    _validate_nor_rom_options(
+        column_mux,
+        fins,
+        strap_every,
+        banks,
+        chip_enable=chip_enable,
+        selective_precharge=selective_precharge,
+        m5_mesh=m5_mesh,
+    )
     if words > NOR_ROM_MAX_WORDS:
         raise ValueError(
             f"{words} words exceed NOR_ROM_MAX_WORDS ({NOR_ROM_MAX_WORDS})"
@@ -172,6 +234,9 @@ def nor_rom_spec(
         edge_pins=True,
         mux=column_mux,
         banks=banks,
+        chip_enable=chip_enable,
+        selective_precharge=selective_precharge,
+        m5_mesh=m5_mesh,
     )
 
 
@@ -192,21 +257,46 @@ def nor_rom_collateral(
     )
 
 
+def _interface_supports_chip_enable() -> bool:
+    try:
+        return "chip_enable" in inspect.signature(ROMMacroInterface).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def asap7_nor_rom_interface(
-    rows_per_bank: int, root: Path | None = None, lanes: int = 1
+    rows_per_bank: int,
+    root: Path | None = None,
+    lanes: int = 1,
+    *,
+    chip_enable: bool = NOR_ROM_DEFAULT_CHIP_ENABLE,
+    selective_precharge: bool = NOR_ROM_DEFAULT_SELECTIVE_PRECHARGE,
+    m5_mesh: bool = NOR_ROM_DEFAULT_M5_MESH,
 ) -> ROMMacroInterface:
     """Interface for one NOR ROM bank of ``rows_per_bank`` words (one bank per lane
     of a ``lanes``-lane L-Unit, each with its own cells)."""
-    return ROMMacroInterface(
-        # CLK rising latches A and starts the read.
-        read="edge_flow_through",
-        addr_hold_edge="rise",
-        reset=True,
-        in_macro_mux=True,
-        rows_per_bank=rows_per_bank,
-        collateral=functools.partial(nor_rom_collateral, root=root, lanes=lanes),
-        lane_cells=lanes > 1,
+    _validate_nor_rom_bools(
+        chip_enable=chip_enable,
+        selective_precharge=selective_precharge,
+        m5_mesh=m5_mesh,
     )
+    kwargs: dict[str, Any] = {
+        # CLK rising latches A and starts the read.
+        "read": "edge_flow_through",
+        "addr_hold_edge": "rise",
+        "reset": True,
+        "in_macro_mux": True,
+        "rows_per_bank": rows_per_bank,
+        "collateral": functools.partial(nor_rom_collateral, root=root, lanes=lanes),
+        "lane_cells": lanes > 1,
+    }
+    if _interface_supports_chip_enable():
+        kwargs["chip_enable"] = chip_enable
+    elif chip_enable:
+        raise ValueError(
+            "installed chipforge ROMMacroInterface does not support chip_enable=True"
+        )
+    return ROMMacroInterface(**kwargs)
 
 
 def bank_liberty(text: str, image_cell: str, cells: tuple[str, ...]) -> str:
@@ -228,12 +318,25 @@ def bank_liberty(text: str, image_cell: str, cells: tuple[str, ...]) -> str:
 
 
 def register_asap7_nor_rom_backend(
-    rows_per_bank: int = 256, root: Path | None = None, lanes: int = 1
+    rows_per_bank: int = 256,
+    root: Path | None = None,
+    lanes: int = 1,
+    *,
+    chip_enable: bool = NOR_ROM_DEFAULT_CHIP_ENABLE,
+    selective_precharge: bool = NOR_ROM_DEFAULT_SELECTIVE_PRECHARGE,
+    m5_mesh: bool = NOR_ROM_DEFAULT_M5_MESH,
 ) -> ROMMacroInterface:
     """Register (or re-register) ``rom_macro_backend="asap7_nor_rom"``.
 
     The default is one 256-word bank; a flow that builds another passes its own.
     """
-    interface = asap7_nor_rom_interface(rows_per_bank, root, lanes)
+    interface = asap7_nor_rom_interface(
+        rows_per_bank,
+        root,
+        lanes,
+        chip_enable=chip_enable,
+        selective_precharge=selective_precharge,
+        m5_mesh=m5_mesh,
+    )
     register_rom_macro_interface(ASAP7_NOR_ROM_BACKEND, interface)
     return interface

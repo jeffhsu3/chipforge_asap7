@@ -15,22 +15,25 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-from collections.abc import Iterable
+import sys
+from collections.abc import Iterable, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ..layout.layers import LAYERS, require_gdspy
-from .cli import write_gds
+from .cli import Option, parse_spec, write_gds
 from .rom_decoder import RomDecoderSpec, build_rom
 
 __all__ = [
     "PROGRAMMING_LAYERS",
     "frozen_geometry_sha256",
+    "main",
     "programming_digest",
     "programming_sites",
+    "read_contract",
     "rom_image_name",
     "sites_from_words",
     "write_rom_package",
@@ -88,12 +91,15 @@ def read_contract(spec: RomDecoderSpec) -> dict[str, Any] | None:
         contract, hold = "two_phase", "fall"
     else:
         return None
-    return {
+    out: dict[str, Any] = {
         "contract": contract,
         "latency": 1,
         "addr_hold_edge": hold,
         "reset": {"pin": "RESETN", "active": "low"},
     }
+    if spec.chip_enable:
+        out["chip_enable"] = {"pin": "CE", "active": "high"}
+    return out
 
 
 def sites_from_words(words: Any, spec: RomDecoderSpec) -> list[tuple[int, int]]:
@@ -586,6 +592,13 @@ def write_rom_package(
             if spec.flow_through
             else _INTERFACE.format(output=output)
         )
+    if spec.chip_enable:
+        ce_edge = "rising" if spec.flow_through else "falling"
+        ce_clause = (
+            f"CE active high (sampled on CLK {ce_edge}; "
+            "CE=0 inhibits read and holds Q); RESETN active low"
+        )
+        interface = interface.replace("RESETN active low", ce_clause, 1)
     abstract = _write_abstract(
         spec,
         top,
@@ -608,6 +621,16 @@ def write_rom_package(
             entry["leakage_uw"] = m.leakage_uw
         if m.active_power_mw is not None:
             entry["active_power_mw"] = m.active_power_mw
+        if spec.chip_enable:
+            ce_cap = getattr(m, "ce_cap", getattr(m, "ce_cap_ff", None))
+            ce_setup = getattr(m, "ce_setup", getattr(m, "ce_setup_ps", None))
+            ce_hold = getattr(m, "ce_hold", getattr(m, "ce_hold_ps", None))
+            if ce_cap is not None:
+                entry["ce_cap_ff"] = ce_cap
+            if ce_setup is not None:
+                entry["ce_setup_ps"] = ce_setup
+            if ce_hold is not None:
+                entry["ce_hold_ps"] = ce_hold
         return entry
 
     def _power_corner(corner: str) -> dict[str, Any]:
@@ -679,3 +702,76 @@ def write_rom_package(
         failed |= _run_lvs(spec, sites, name, out, record)
         save()
     return failed
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Package a placeable NOR ROM macro directory from the command line."""
+    from dataclasses import replace as dc_replace
+
+    args = parse_spec(
+        RomDecoderSpec,
+        argv,
+        description=__doc__.partition("\n")[0],
+        hide=("predecoder_placement",),
+        options=(
+            Option(
+                "package",
+                Path | None,
+                None,
+                "Output package directory (alias for --out).",
+            ),
+            Option(
+                "words",
+                Path | None,
+                None,
+                "JSON array of one integer per word to program.",
+            ),
+            Option(
+                "pattern",
+                Literal["none", "all", "checker"],
+                "checker",
+                "Test programming pattern when --words is omitted.",
+            ),
+            Option("drc", bool, False, "Run gdscheck DRC on macro.gds."),
+            Option("lvs", bool, False, "Run KLayout flat LVS against macro.cdl."),
+            Option(
+                "timing",
+                Path | None,
+                None,
+                "Characterization timing report JSON for Liberty views.",
+            ),
+        ),
+    )
+    out_dir = args.package or args.out
+    if out_dir is None:
+        print(
+            "error: specify an output directory with --package or --out",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    spec = dc_replace(args.spec, edge_pins=True)
+    if args.words is not None:
+        try:
+            sites = sites_from_words(json.loads(args.words.read_text()), spec)
+        except (OSError, TypeError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            raise SystemExit(2) from None
+    else:
+        every = [
+            (w, b) for w in range(spec.array.words) for b in range(spec.array.bits)
+        ]
+        sites = {
+            "none": [],
+            "all": every,
+            "checker": [(w, b) for w, b in every if (w + b) % 2],
+        }[args.pattern]
+    failed = write_rom_package(
+        spec, sites, out_dir, drc=args.drc, lvs=args.lvs, timing=args.timing
+    )
+    if failed:
+        raise SystemExit("ROM physical checks failed; see manifest.json and reports")
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

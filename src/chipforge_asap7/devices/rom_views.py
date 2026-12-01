@@ -1,9 +1,11 @@
 """LEF, Verilog and Liberty views of a placeable NOR ROM macro.
 
 The macro is ``build_rom(spec, ...)`` with ``spec.edge_pins``: its interface is
-``A[i]``, ``CLK``, ``RESETN``, ``Q[b]``, ``VDD`` and ``VSS``, on M5 columns
-reaching the bottom edge, so GDS labels, CDL, LEF, Verilog and Liberty all name
-the same pins, the way the B-ROM's do.
+``A[i]``, ``CLK``, ``RESETN`` (plus ``CE`` when ``spec.chip_enable`` is set),
+``Q[b]``, ``VDD`` and ``VSS``, on M5 columns reaching the bottom edge (with
+multi-port full-height M5 ``VDD``/``VSS`` straps when ``spec.m5_mesh`` is set),
+so GDS labels, CDL, LEF, Verilog and Liberty all name the same pins, the way the
+B-ROM's do.
 
 Its read takes one cycle, in one of two ways.  With ``register`` it is
 two-phase: ``CLK`` high precharges, ``CLK`` falling closes the address latches
@@ -380,22 +382,25 @@ def rom_macro_verilog(
         memory[word] |= 1 << bit
     if spec.flow_through:
         return _flow_through_verilog(spec, memory, name)
+    ce_note = "chip-enabled, " if spec.chip_enable else ""
     sp_note = (
         f"selective-precharge (mux={spec.mux}, prech_delay={spec.prech_delay}), "
         if spec.selective_precharge
         else ""
     )
+    port_list = "A, CLK, RESETN, CE, Q" if spec.chip_enable else "A, CLK, RESETN, Q"
     lines = [
         (
             f"// Behavioral model of {name}: {words} x {bits} NOR ROM, self-timed, "
-            f"{sp_note}"
+            f"{ce_note}{sp_note}"
             f"{'registered' if spec.register else 'latched'} output. "
             "Zero delay; no timing."
         ),
-        f"module {name} (A, CLK, RESETN, Q);",
+        f"module {name} ({port_list});",
         f"  input [{ab - 1}:0] A;",
         "  input CLK;",
         "  input RESETN;",
+        *(("  input CE;",) if spec.chip_enable else ()),
         f"  output [{bits - 1}:0] Q;",
         "`ifndef SYNTHESIS",
         f"  reg [{bits - 1}:0] mem [0:{words - 1}];",
@@ -404,7 +409,22 @@ def rom_macro_verilog(
         "  end",
         "  wire PRECHN, EVAL, SAMPLE;",
         "  reg READY;",
-        "  wire REQ = RESETN & ~CLK;",
+    ]
+    if spec.chip_enable:
+        lines += [
+            "  reg cel;",
+            "  // The CE latch is transparent while CLK is high, and cleared by RESETN.",
+            "  always @* begin",
+            "    if (!RESETN)",
+            "      cel = 1'b0;",
+            "    else if (CLK)",
+            "      cel = CE;",
+            "  end",
+            "  wire REQ = RESETN & ~CLK & cel;",
+        ]
+    else:
+        lines.append("  wire REQ = RESETN & ~CLK;")
+    lines += [
         "  assign PRECHN = REQ | EVAL;",
         "  assign EVAL = (REQ | SAMPLE) & PRECHN;",
         "  assign SAMPLE = REQ & EVAL & READY;",
@@ -441,24 +461,29 @@ def rom_macro_verilog(
 def _flow_through_verilog(spec: RomDecoderSpec, memory: list[int], name: str) -> str:
     """A flow-through macro's model, at the clock edge rather than the switch
     level: the controller's read ends itself, which a zero-delay model of its
-    gates would turn into a race.  ``CLK`` rising with ``RESETN`` high latches
-    ``A``, and ``Q`` holds that word until the next read's."""
+    gates would turn into a race.  ``CLK`` rising with ``RESETN`` high (and
+    ``CE`` high when ``spec.chip_enable`` is set) latches ``A``, and ``Q`` holds
+    that word until the next enabled read's."""
     words, bits, ab = spec.array.words, spec.array.bits, spec.address_bits
+    ce_note = "chip-enabled, " if spec.chip_enable else ""
     sp_note = (
         f"selective-precharge (mux={spec.mux}, prech_delay={spec.prech_delay}), "
         if spec.selective_precharge
         else ""
     )
+    port_list = "A, CLK, RESETN, CE, Q" if spec.chip_enable else "A, CLK, RESETN, Q"
+    read_guard = "RESETN && CE" if spec.chip_enable else "RESETN"
     lines = [
         (
             f"// Behavioral model of {name}: {words} x {bits} NOR ROM, self-timed, "
-            f"{sp_note}"
+            f"{ce_note}{sp_note}"
             "flow-through output. Zero delay; no timing."
         ),
-        f"module {name} (A, CLK, RESETN, Q);",
+        f"module {name} ({port_list});",
         f"  input [{ab - 1}:0] A;",
         "  input CLK;",
         "  input RESETN;",
+        *(("  input CE;",) if spec.chip_enable else ()),
         f"  output [{bits - 1}:0] Q;",
         "`ifndef SYNTHESIS",
         f"  reg [{bits - 1}:0] mem [0:{words - 1}];",
@@ -468,7 +493,7 @@ def _flow_through_verilog(spec: RomDecoderSpec, memory: list[int], name: str) ->
         "  // CLK rising starts a read of A; the sample latches hold its word",
         "  // until the next read's arrives. Q is unknown until the first read.",
         f"  reg [{bits - 1}:0] sampled;",
-        "  always @(posedge CLK) if (RESETN) sampled <= mem[A];",
+        f"  always @(posedge CLK) if ({read_guard}) sampled <= mem[A];",
         "  assign Q = sampled;",
         "`endif",
         "endmodule",
@@ -498,6 +523,9 @@ class RomTimingEstimate:
     q_toggle_energy_fj: float = 0.0
     leakage_uw: float = 0.0
     power_source: str = "estimated"
+    ce_cap: float | None = None
+    ce_setup: float | None = None
+    ce_hold: float | None = None
 
     def at(self, corner: str) -> RomTimingEstimate:
         """The delays and power at `corner`; a capacitance doesn't scale."""
@@ -506,7 +534,7 @@ class RomTimingEstimate:
         values: dict[str, Any] = {}
         for f in fields(self):
             val = getattr(self, f.name)
-            if f.name == "power_source" or f.name.endswith("_cap"):
+            if val is None or f.name == "power_source" or f.name.endswith("_cap"):
                 values[f.name] = val
             elif f.name.endswith(("_pj", "_fj")):
                 values[f.name] = val * energy_scale
@@ -775,6 +803,7 @@ def estimate_timing(
         + 2.0 * load("PB<0>", across_um)
         + load("CLK")
         + 2.0 * load("C_REQ")
+        + (load("C_CLKB") + load("C_CS") + load("C_CR") if spec.chip_enable else 0.0)
     )
     shared_energy_fj = 1.2 * (
         wl_energy_fj + replica_energy_fj + (total_rows * row_cap_fF + trunk_cap_fF) * vdd2
@@ -796,6 +825,22 @@ def estimate_timing(
         + periph_fins * _PERIPH_LEAK_UW_PER_FIN
     )
 
+    ce_cap: float | None = None
+    ce_setup: float | None = None
+    ce_hold: float | None = None
+    if spec.chip_enable:
+        ce_cap = pin_cap("CE", "CE")
+        ce_set = stage("C_CEB") + stage("C_CS") + stage("C_CELB") + stage("C_CEL")
+        ce_clr = stage("C_CR") + stage("C_CEL") + stage("C_CELB")
+        if spec.flow_through:
+            ce_setup_raw = max(ce_set, ce_clr)
+            ce_hold_raw = 0.0
+        else:
+            ce_setup_raw = max(ce_set - stage("C_CLKB"), ce_clr)
+            ce_hold_raw = stage("C_CLKB")
+        ce_setup = max(MARGIN * ce_setup_raw, MIN_CONSTRAINT_PS)
+        ce_hold = max(MARGIN * ce_hold_raw, MIN_CONSTRAINT_PS)
+
     return RomTimingEstimate(
         clk_q=MARGIN * clk_q,
         slew=MARGIN * slew,
@@ -814,6 +859,9 @@ def estimate_timing(
         q_toggle_energy_fj=q_toggle_energy_fj,
         leakage_uw=leakage_uw,
         power_source="estimated",
+        ce_cap=ce_cap,
+        ce_setup=ce_setup,
+        ce_hold=ce_hold,
     )
 
 
@@ -848,13 +896,22 @@ def _guarded(value: float) -> float:
     return max(value + abs(value) * (MEASURED_MARGIN - 1), MIN_CONSTRAINT_PS)
 
 
-def _constraint(kind: str, value: float) -> str:
+def _measured_attr(measured: Any, *names: str) -> float | None:
+    """Read an optional numeric field from a SPICE `CornerTiming` object/record."""
+    for attr in names:
+        val = getattr(measured, attr, None)
+        if val is not None:
+            return float(val)
+    return None
+
+
+def _constraint(kind: str, value: float, indent: str = "        ") -> str:
     return (
-        '        timing() {\n          related_pin : "CLK";\n'
-        f"          timing_type : {kind};\n"
-        + _scalar("rise_constraint", value)
-        + _scalar("fall_constraint", value)
-        + "        }\n"
+        f'{indent}timing() {{\n{indent}  related_pin : "CLK";\n'
+        f"{indent}  timing_type : {kind};\n"
+        + f'{indent}  rise_constraint (scalar) {{ values ("{value:.2f}"); }}\n'
+        + f'{indent}  fall_constraint (scalar) {{ values ("{value:.2f}"); }}\n'
+        + f"{indent}}}\n"
     )
 
 
@@ -1000,6 +1057,33 @@ def rom_macro_liberty(
             f" * CLK may stay low for {limit} before a bitline droops too far.{power_note}"
         )
     edge = "rising" if spec.flow_through else "falling"
+    ce_pin = ""
+    if spec.chip_enable:
+        fallback = (
+            estimate_timing(spec).at(corner)
+            if t.ce_cap is None or t.ce_setup is None or t.ce_hold is None
+            else t
+        )
+        est_ce_cap = t.ce_cap if t.ce_cap is not None else fallback.ce_cap
+        est_ce_setup = t.ce_setup if t.ce_setup is not None else fallback.ce_setup
+        est_ce_hold = t.ce_hold if t.ce_hold is not None else fallback.ce_hold
+        assert est_ce_cap is not None and est_ce_setup is not None and est_ce_hold is not None
+        if measured is None:
+            ce_cap, ce_setup, ce_hold = est_ce_cap, est_ce_setup, est_ce_hold
+        else:
+            meas_cap = _measured_attr(measured, "ce_cap", "ce_cap_ff")
+            meas_setup = _measured_attr(measured, "ce_setup", "ce_setup_ps")
+            meas_hold = _measured_attr(measured, "ce_hold", "ce_hold_ps")
+            ce_cap = meas_cap if meas_cap is not None else est_ce_cap
+            ce_setup = _guarded(meas_setup) if meas_setup is not None else est_ce_setup
+            ce_hold = _guarded(meas_hold) if meas_hold is not None else est_ce_hold
+        ce_pin = (
+            "    pin(CE) {\n      direction : input;\n"
+            f"      capacitance : {ce_cap:.3f};\n"
+            + _constraint(f"setup_{edge}", ce_setup, indent="      ")
+            + _constraint(f"hold_{edge}", ce_hold, indent="      ")
+            + "    }\n"
+        )
     a_pins = "".join(
         f"      pin(A[{i}]) {{\n        direction : input;\n"
         f"        capacitance : {t.address_cap:.3f};\n"
@@ -1047,7 +1131,8 @@ def rom_macro_liberty(
         + "    }\n"
         "    pin(RESETN) {\n      direction : input;\n"
         f"      capacitance : {t.resetn_cap:.3f};\n    }}\n"
-        f"    bus(A) {{\n      bus_type : ROM_A_{ab};\n"
+        + ce_pin
+        + f"    bus(A) {{\n      bus_type : ROM_A_{ab};\n"
         f"      direction : input;\n{a_pins}    }}\n"
         f"    bus(Q) {{\n      bus_type : ROM_Q_{bits};\n"
         f"      direction : output;\n{q_pins}    }}\n"

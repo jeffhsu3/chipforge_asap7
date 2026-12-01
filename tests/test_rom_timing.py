@@ -21,10 +21,12 @@ from chipforge_asap7.devices.rom_timing import (
     ReadPath,
     Stimulus,
     Waveforms,
+    _chip_enable,
     _cycle_energies_pj,
     _droop,
     _ladders,
     _op_block_nw,
+    characterize_corner,
     circuit_digest,
     load_report,
     measure_energy,
@@ -1231,3 +1233,368 @@ def test_selective_precharge_steady_state_energy_leakage_and_droop(tmp_path: Pat
     slope, limit = _droop(spec_reg, path_reg, corner, osdi, tmp_path / "droop_sp", 600)
     assert slope >= 0.0
     assert limit is None or limit > 6000.0
+
+
+# ── Phase 4: Synchronous CE SPICE timing, setup/hold & disabled-read energy ──
+def test_chip_enable_wire_rc_stimulus_deck_and_invariance(tmp_path: Path):
+    """chip_enable=False stays 100% unchanged; chip_enable=True models CE wire RC
+    for both edge_pins=False and edge_pins=True, aligns VCE to the sampling edge,
+    and round-trips CornerTiming.{ce_cap,ce_setup,ce_hold}."""
+    from dataclasses import asdict
+
+    no_ce = RomDecoderSpec(
+        RomArraySpec(64, 16, RomBitcellSpec(fins=1), strap_every=64),
+        mux=2,
+        banks=2,
+        flow_through=True,
+        selective_precharge=True,
+        edge_pins=True,
+        chip_enable=False,
+    )
+    ce_internal = RomDecoderSpec(
+        RomArraySpec(64, 16, RomBitcellSpec(fins=1), strap_every=64),
+        mux=2,
+        banks=2,
+        flow_through=True,
+        selective_precharge=True,
+        edge_pins=False,
+        chip_enable=True,
+    )
+    ce_edge = RomDecoderSpec(
+        RomArraySpec(64, 16, RomBitcellSpec(fins=1), strap_every=64),
+        mux=2,
+        banks=2,
+        flow_through=True,
+        selective_precharge=True,
+        edge_pins=True,
+        chip_enable=True,
+        m5_mesh=True,
+    )
+    ce_reg = RomDecoderSpec(
+        RomArraySpec(64, 16, RomBitcellSpec(fins=1), strap_every=64),
+        mux=2,
+        banks=2,
+        flow_through=False,
+        register=True,
+        selective_precharge=True,
+        edge_pins=True,
+        chip_enable=True,
+        m5_mesh=True,
+    )
+
+    w_no_ce = wire_estimates(no_ce)
+    w_ce_int = wire_estimates(ce_internal)
+    w_ce_edge = wire_estimates(ce_edge)
+    assert "CE" not in w_no_ce
+    assert "CE" in w_ce_int and w_ce_int["CE"][0] > 0 and w_ce_int["CE"][1] > 0
+    assert "CE" in w_ce_edge
+    assert w_ce_edge["CE"][0] > w_ce_int["CE"][0]
+    assert w_ce_edge["CE"][1] > w_ce_int["CE"][1]
+
+    # Non-CE entries in wire_estimates remain identical on same-footprint geometry.
+    for spec_c in (ce_internal, ce_edge):
+        path_c = read_path(spec_c, [(0, 0)], (0, 63), (0,))
+        rc_c, devs_c, _ = _ladders(spec_c, path_c)
+        rc_nodes = {n for _, a, b, _ in rc_c for n in (a, b)}
+        assert "CE@4" in rc_nodes
+        assert any(
+            d.name.startswith("MC_") and d.gate == "CE@4" for d in devs_c
+        )
+
+    # chip_enable=False deck omits VCE; chip_enable=True emits VCE defaulting to VDD.
+    path_no = read_path(no_ce, [(0, 0)], (0, 63), (0,))
+    deck_no, _ = render_deck(
+        no_ce, path_no, Stimulus((0, 63)), CORNERS["typical"], Path("x.osdi"), ["Q[0]"]
+    )
+    assert not any(line.startswith("VCE ") for line in deck_no.splitlines())
+
+    path_ft = read_path(ce_edge, [(0, 0)], (0, 63), (0,))
+    deck_def, nodes_def = render_deck(
+        ce_edge,
+        path_ft,
+        Stimulus((0, 63)),
+        CORNERS["typical"],
+        Path("x.osdi"),
+        ["Q[0]", "i(vce)"],
+    )
+    vce_def = next(line for line in deck_def.splitlines() if line.startswith("VCE "))
+    assert "PWL(0 0.7)" in vce_def
+    assert nodes_def[1] == "i(vce)"
+
+    # Sampling-edge alignment: CLK rising when flow_through=True, CLK falling when False.
+    stim_ce = Stimulus(
+        (0, 63), ce_reads=(1, 0), ce_setup=40.0, ce_hold=25.0, slew=4.0, edge=True
+    )
+    pts_ft = _chip_enable(stim_ce, edge=True)
+    c_rise1 = stim_ce.rise(1) + stim_ce.slew / 2
+    assert (c_rise1 - 40.0 - stim_ce.slew / 2, 0) in pts_ft
+    assert (c_rise1 + 25.0 - stim_ce.slew / 2, 1) in pts_ft
+
+    pts_reg = _chip_enable(stim_ce, edge=False)
+    c_fall1 = stim_ce.fall(1) + stim_ce.slew / 2
+    assert (c_fall1 - 40.0 - stim_ce.slew / 2, 0) in pts_reg
+    assert (c_fall1 + 25.0 - stim_ce.slew / 2, 1) in pts_reg
+
+    path_reg = read_path(ce_reg, [(0, 0)], (0, 63), (0,))
+    deck_reg, _ = render_deck(
+        ce_reg,
+        path_reg,
+        Stimulus((0, 63), ce_reads=(1, 0), ce_setup=40.0, slew=4.0),
+        CORNERS["typical"],
+        Path("x.osdi"),
+        ["Q[0]"],
+    )
+    vce_reg = next(line for line in deck_reg.splitlines() if line.startswith("VCE "))
+    assert f"{c_fall1 - 40.0 - stim_ce.slew / 2:.3f}p" in vce_reg
+
+    with pytest.raises(ValueError, match="ce_reads length"):
+        Stimulus((0, 1), ce_reads=(1, 0, 1))
+    with pytest.raises(ValueError, match="chip_enable"):
+        measure_energy(no_ce, CORNERS["typical"], Path("x.osdi"), tmp_path, enabled=False)
+
+    assert _measured().ce_cap is None
+    assert _measured().ce_setup is None
+    assert _measured().ce_hold is None
+    ce_measured = CornerTiming(
+        clk_q_rise=(90.0, 100.0, 130.0),
+        clk_q_fall=(80.0, 90.0, 120.0),
+        q_rise_slew=(10.0, 20.0, 50.0),
+        q_fall_slew=(9.0, 19.0, 49.0),
+        setup=-40.0,
+        hold=60.0,
+        min_low=800.0,
+        min_high=200.0,
+        droop=1.5,
+        max_low=18000.0,
+        ce_cap=1.368,
+        ce_setup=18.52,
+        ce_hold=-9.72,
+    )
+    rep_path = _report(tmp_path, ce_reg, corners={"typical": asdict(ce_measured)})
+    assert load_report(rep_path, ce_reg)["typical"] == ce_measured
+
+
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "flow_through"),
+    [
+        (64, 16, 2, True),
+        (64, 16, 2, False),
+        (128, 16, 8, True),
+        (128, 16, 8, False),
+    ],
+    ids=["64x16_m2_ft", "64x16_m2_reg", "128x16_m8_ft", "128x16_m8_reg"],
+)
+def test_chip_enable_three_cycle_read_inhibit_and_mid_phase_immunity(
+    words: int, bits: int, mux: int, flow_through: bool, tmp_path: Path
+):
+    """BSIM-CMG 107 ngspice verification of CE: (1, 0, 1) across TT/FF/SS:
+    - Cycle 0 (CE=1): reads word `a` (1), ignoring mid-phase CE falling after hold.
+    - Cycle 1 (CE=0 with changing A + mid-phase CE 0->1 toggle after hold):
+      inhibits PRECH_SELN/EVAL/SAMPLE and holds Q steady on both banks.
+    - Cycle 2 (CE=1): reads word `b` (0) cleanly across TT/FF/SS."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    osdi = _spice()
+    spec = RomDecoderSpec(
+        RomArraySpec(words, bits, RomBitcellSpec(fins=1), strap_every=64),
+        mux=mux,
+        banks=2,
+        flow_through=flow_through,
+        register=not flow_through,
+        edge_pins=True,
+        selective_precharge=True,
+        chip_enable=True,
+        m5_mesh=True,
+    )
+    wl_bits = spec.wl_address_bits
+    a = 0
+    x = (1 << wl_bits) | max(0, spec.wl_words - 2)
+    b = words - 1
+    reads = (a, x, b)
+    ce_reads = (1, 0, 1)
+    expected = (1, 1, 0)
+    top_bit = spec.bot_bits
+
+    # Program bit 0 and top_bit to 1 in word `a`, and 0 in both `x` and `b`
+    # so an uninhibited Cycle 1 would flip Q from 1 to 0!
+    sites = [
+        (w, bit)
+        for w in range(words)
+        for bit in range(bits)
+        if not (bit in (0, top_bit) and w in (x, b))
+    ]
+    path = read_path(spec, sites, reads, (0, top_bit))
+    watch = ["Q[0]", f"Q[{top_bit}]", "PRECH_SELN", "EVAL", "SAMPLE"]
+
+    def _check_corner(cname: str) -> None:
+        corner = CORNERS[cname]
+        half_p = 1200.0 if cname == "slow" else 900.0
+        # ce_hold=100 ps flips CE mid-phase in every cycle (including 0->1 during
+        # Cycle 1 while CLK=1 in flow_through or CLK=0 in two-phase register mode).
+        stim = Stimulus(
+            reads,
+            low=half_p,
+            high=half_p,
+            edge=flow_through,
+            ce_reads=ce_reads,
+            ce_hold=100.0,
+        )
+        w = simulate(spec, path, stim, corner, osdi, watch, tmp_path / cname)
+
+        for q_net in ("Q[0]", f"Q[{top_bit}]"):
+            assert read_errors(w, stim, expected, net=q_net) == [], (cname, q_net)
+            for k, want in enumerate(expected):
+                when = stim.stop if k + 1 == len(expected) else stim.rise(k + 1)
+                vq = w.at(q_net, when) / w.vdd
+                if want:
+                    assert vq >= 0.90, (cname, q_net, k, vq)
+                else:
+                    assert vq <= 0.10, (cname, q_net, k, vq)
+
+        # Cycle 0 and Cycle 2 fire PRECH_SELN↓, EVAL↑, SAMPLE↑; Cycle 1 is 100% quiet.
+        edge_fn = stim.rise if flow_through else stim.fall
+        for cyc in (0, 2):
+            t0, t1 = edge_fn(cyc), edge_fn(cyc + 1)
+            assert w.crossing("PRECH_SELN", t0, t1, rising=False) is not None, (cname, cyc)
+            assert w.crossing("EVAL", t0, t1, rising=True) is not None, (cname, cyc)
+            assert w.crossing("SAMPLE", t0, t1, rising=True) is not None, (cname, cyc)
+
+        inh_t0 = edge_fn(1) - 40.0
+        inh_t1 = edge_fn(2) - 40.0
+        inh_mask = (w.time >= inh_t0) & (w.time <= inh_t1)
+        assert float(np.min(w.traces["PRECH_SELN"][inh_mask])) > 0.90 * w.vdd, cname
+        assert float(np.max(w.traces["EVAL"][inh_mask])) < 0.08 * w.vdd, cname
+        assert float(np.max(w.traces["SAMPLE"][inh_mask])) < 0.08 * w.vdd, cname
+        for q_net in ("Q[0]", f"Q[{top_bit}]"):
+            assert float(np.min(w.traces[q_net][inh_mask])) >= 0.90 * w.vdd, (cname, q_net)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [pool.submit(_check_corner, c) for c in ("typical", "fast", "slow")]
+        for f in futs:
+            f.result()
+
+
+def test_chip_enable_characterize_corner_and_disabled_read_energy(tmp_path: Path):
+    """characterize_corner extracts finite ce_setup, ce_hold, and ce_cap;
+    measure_leakage biases CE=0 across TT/FF/SS; and disabled-read (CE=0) dynamic
+    energy on selective_precharge=True is < 5% of an active (CE=1) read."""
+    import math
+
+    osdi = _spice()
+    corner = CORNERS["typical"]
+
+    for ft in (True, False):
+        spec64 = RomDecoderSpec(
+            RomArraySpec(64, 16, RomBitcellSpec(fins=1), strap_every=64),
+            mux=2,
+            banks=2,
+            flow_through=ft,
+            register=not ft,
+            edge_pins=True,
+            selective_precharge=True,
+            chip_enable=True,
+            m5_mesh=True,
+        )
+        ct = characterize_corner(
+            spec64,
+            corner,
+            osdi,
+            tmp_path / f"char64_ft{int(ft)}",
+            jobs=12,
+            resolution=40.0,
+        )
+        assert ct.ce_cap is not None and math.isfinite(ct.ce_cap) and 0.2 < ct.ce_cap < 5.0
+        assert ct.ce_setup is not None and math.isfinite(ct.ce_setup)
+        assert ct.ce_hold is not None and math.isfinite(ct.ce_hold)
+        assert -100.0 < ct.ce_setup < 150.0
+        assert -80.0 < ct.ce_hold < 150.0
+        assert ct.read_energy_pj is not None and ct.read_energy_pj > 0.05
+
+        e_dis64 = measure_energy(
+            spec64,
+            corner,
+            osdi,
+            tmp_path / f"dis64_ft{int(ft)}",
+            low=800.0,
+            high=800.0,
+            loads_ff=(1.0,),
+            jobs=4,
+            enabled=False,
+        )
+        ratio64 = e_dis64.read_energy_pj / ct.read_energy_pj
+        assert ratio64 < 0.05, (
+            f"64x16 ft={ft}: disabled={e_dis64.read_energy_pj:.5f} pJ vs "
+            f"active={ct.read_energy_pj:.5f} pJ ({ratio64 * 100:.2f}%)"
+        )
+
+    # Verify 128x16 M=8 b=2 disabled-read (< 5% of active) and TT/FF/SS CE=0 leakage.
+    for ft in (True, False):
+        spec128 = RomDecoderSpec(
+            RomArraySpec(128, 16, RomBitcellSpec(fins=1), strap_every=64),
+            mux=8,
+            banks=2,
+            flow_through=ft,
+            register=not ft,
+            edge_pins=True,
+            selective_precharge=True,
+            chip_enable=True,
+            m5_mesh=True,
+        )
+        low_p = 1100.0 if not ft else 900.0
+        e_act128 = measure_energy(
+            spec128,
+            corner,
+            osdi,
+            tmp_path / f"act128_ft{int(ft)}",
+            low=low_p,
+            high=900.0,
+            loads_ff=(1.0,),
+            jobs=4,
+            enabled=True,
+        )
+        e_dis128 = measure_energy(
+            spec128,
+            corner,
+            osdi,
+            tmp_path / f"dis128_ft{int(ft)}",
+            low=low_p,
+            high=900.0,
+            loads_ff=(1.0,),
+            jobs=4,
+            enabled=False,
+        )
+        ratio128 = e_dis128.read_energy_pj / e_act128.read_energy_pj
+        assert ratio128 < 0.05, (
+            f"128x16 M=8 ft={ft}: disabled={e_dis128.read_energy_pj:.5f} pJ vs "
+            f"active={e_act128.read_energy_pj:.5f} pJ ({ratio128 * 100:.2f}%)"
+        )
+
+    spec128_ft = RomDecoderSpec(
+        RomArraySpec(128, 16, RomBitcellSpec(fins=1), strap_every=64),
+        mux=8,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        selective_precharge=True,
+        chip_enable=True,
+        m5_mesh=True,
+    )
+    leaks_ce = {
+        c: measure_leakage(spec128_ft, CORNERS[c], osdi, tmp_path / f"lk_ce_{c}", jobs=4)
+        for c in ("typical", "fast", "slow")
+    }
+    assert 0 < leaks_ce["fast"] < leaks_ce["typical"] < leaks_ce["slow"]
+
+    # Confirm chip_enable=False leaves CornerTiming CE fields None.
+    spec_no_ce = RomDecoderSpec(
+        RomArraySpec(16, 4),
+        flow_through=True,
+        edge_pins=True,
+        chip_enable=False,
+    )
+    ct_no_ce = characterize_corner(
+        spec_no_ce, corner, osdi, tmp_path / "char_no_ce", jobs=12, resolution=50.0
+    )
+    assert ct_no_ce.ce_cap is None
+    assert ct_no_ce.ce_setup is None
+    assert ct_no_ce.ce_hold is None

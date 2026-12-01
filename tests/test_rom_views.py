@@ -67,6 +67,26 @@ def _find_tech_lef() -> Path:
     return sibling
 
 
+def _find_osdi() -> Path:
+    rel = Path("build/brom_timing/model/BSIMCMG107.osdi")
+    local = Path(__file__).resolve().parents[1] / rel
+    if local.is_file():
+        return local
+    try:
+        common = subprocess.check_output(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=Path(__file__).resolve().parent,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        shared = Path(common).resolve().parent / rel
+        if shared.is_file():
+            return shared
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return local
+
+
 TECH_LEF = _find_tech_lef()
 SIZES = [(16, 6), (64, 32), (128, 33)]
 
@@ -1097,23 +1117,28 @@ def test_selective_precharge_spice_measured_liberty_opensta(tmp_path, external_t
     """SPICE-measured ``characterize`` + ``rom_macro_liberty`` + OpenSTA on
     ``64x16 M=2 b=2 selective_precharge=True`` produces 0 warnings/errors."""
     import json
-    from pathlib import Path
 
     from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
+    from chipforge_asap7.devices.rom_timing import (
+        CORNERS as TIMING_CORNERS,
+    )
     from chipforge_asap7.devices.rom_timing import (
         characterize,
         load_report,
         read_sites,
     )
-    from chipforge_asap7.devices.spice import find_default_model_card
 
     sta = shutil.which("sta")
     ngspice = shutil.which("ngspice")
-    osdi = Path("build/brom_timing/model/BSIMCMG107.osdi")
+    osdi = _find_osdi()
+    try:
+        has_model = TIMING_CORNERS["typical"].model_card().is_file()
+    except FileNotFoundError:
+        has_model = False
     external_tool(sta is not None, "OpenSTA is not installed")
     external_tool(ngspice is not None, "ngspice is not installed")
     external_tool(osdi.is_file(), "BSIMCMG107.osdi is not built")
-    external_tool(find_default_model_card() is not None, "ASAP7 model card not found")
+    external_tool(has_model, "ASAP7 model card not found")
 
     spec = RomDecoderSpec(
         RomArraySpec(64, 16, RomBitcellSpec(fins=1)),
@@ -1183,3 +1208,428 @@ def test_selective_precharge_spice_measured_liberty_opensta(tmp_path, external_t
     )
     parts = macro_line.split()
     assert float(parts[1]) > 0 and float(parts[3]) > 0
+
+
+# ── Phase 4: Synchronous CE & m5_mesh Views ──────────────────────────────────
+def _simulate_ce(tmp_path: Path, model: str, name: str, steps, spec) -> list[str]:
+    """Run ``(address, clk, resetn, ce)`` steps through a CE-enabled Verilog model."""
+    iverilog, vvp = shutil.which("iverilog"), shutil.which("vvp")
+    ab, bits = spec.address_bits, spec.array.bits
+    stimulus = "\n".join(
+        f"    A = {ab}'d{a}; CLK = {clk}; RESETN = {rn}; CE = {ce}; #10;\n"
+        '    $display("Q=%b", Q);'
+        for a, clk, rn, ce in steps
+    )
+    (tmp_path / "tb_ce.v").write_text(
+        "`timescale 1ps/1ps\nmodule tb_ce;\n"
+        f"  reg [{ab - 1}:0] A; reg CLK; reg RESETN; reg CE; wire [{bits - 1}:0] Q;\n"
+        f"  {name} dut (.A(A), .CLK(CLK), .RESETN(RESETN), .CE(CE), .Q(Q));\n"
+        f"  initial begin\n{stimulus}\n    $finish;\n  end\nendmodule\n"
+    )
+    (tmp_path / "model_ce.v").write_text(model)
+    run = tmp_path / "tb_ce.vvp"
+    subprocess.run(
+        [
+            iverilog,
+            "-g2005",
+            "-o",
+            str(run),
+            str(tmp_path / "tb_ce.v"),
+            str(tmp_path / "model_ce.v"),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    out = subprocess.run([vvp, str(run)], check=True, capture_output=True, text=True)
+    return re.findall(r"Q=([01xz]+)", out.stdout)
+
+
+def test_chip_enable_timing_estimate_and_corner_scaling():
+    from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
+
+    plain = _spec(64, 16, flow_through=True)
+    plain_est = estimate_timing(plain)
+    assert plain_est.ce_cap is None
+    assert plain_est.ce_setup is None
+    assert plain_est.ce_hold is None
+    assert plain_est.at("slow").ce_cap is None
+
+    arr = RomArraySpec(64, 16, RomBitcellSpec(fins=1))
+    for flow_through in (True, False):
+        spec = RomDecoderSpec(
+            arr,
+            mux=2,
+            banks=2,
+            flow_through=flow_through,
+            register=not flow_through,
+            edge_pins=True,
+            selective_precharge=True,
+            chip_enable=True,
+        )
+        bare = estimate_timing(spec)
+        loaded = estimate_timing(spec, {"CE": 10.0})
+        assert bare.ce_cap is not None and bare.ce_cap > 0
+        assert bare.ce_setup is not None and bare.ce_setup >= 10.0
+        assert bare.ce_hold is not None and bare.ce_hold >= 10.0
+        assert loaded.ce_cap == pytest.approx(bare.ce_cap + 2.0)
+        fast, slow = bare.at("fast"), bare.at("slow")
+        assert fast.ce_cap == bare.ce_cap == slow.ce_cap
+        assert fast.ce_setup < bare.ce_setup < slow.ce_setup
+        assert fast.ce_hold <= bare.ce_hold <= slow.ce_hold
+
+
+@pytest.mark.parametrize("flow_through", [True, False], ids=["flow_through", "register"])
+def test_chip_enable_verilog_holds_on_ce0_and_mid_phase_toggles(
+    flow_through: bool, tmp_path: Path, external_tool
+):
+    from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
+
+    external_tool(shutil.which("iverilog") is not None, "iverilog is not installed")
+    arr = RomArraySpec(64, 16, RomBitcellSpec(fins=1))
+    pin_spec = RomDecoderSpec(
+        arr,
+        mux=2,
+        banks=2,
+        flow_through=flow_through,
+        register=not flow_through,
+        edge_pins=True,
+        selective_precharge=True,
+        chip_enable=True,
+    )
+    sites = _sites(pin_spec)
+    assert len({_word(sites, w, 16) for w in (3, 18, 27)}) == 3
+
+    v_text = rom_macro_verilog(pin_spec, sites, "m_ce")
+    head, _ = v_text.split("`ifndef SYNTHESIS")
+    assert "module m_ce (A, CLK, RESETN, CE, Q);" in head
+    assert "  input CE;" in head
+    assert "chip-enabled" in head
+
+    if flow_through:
+        steps = [
+            (0, 0, 0, 0),
+            (3, 0, 1, 1),
+            (3, 1, 1, 1),  # Read word 3 on CLK↑ (CE=1)
+            (18, 0, 1, 0),
+            (18, 1, 1, 0),  # Inhibited CLK↑ (CE=0): holds word 3
+            (18, 1, 1, 1),  # Mid-high toggle CE: 0->1 while CLK=1: still holds word 3!
+            (27, 0, 1, 1),
+            (27, 1, 1, 1),  # Next enabled CLK↑ (CE=1): reads word 27
+            (5, 0, 0, 1),
+            (5, 1, 0, 1),  # RESETN=0 blocks read even with CE=1: holds word 27
+        ]
+    else:
+        steps = [
+            (0, 1, 0, 0),
+            (3, 1, 1, 1),
+            (3, 0, 1, 1),  # Read word 3 on CLK↓ (CE=1)
+            (3, 0, 1, 0),  # Mid-low CE: 1->0 while CLK=0 does not abort active read!
+            (18, 1, 1, 0),  # CLK↑ captures word 3 onto Q; sets up CE=0
+            (18, 0, 1, 0),  # Inhibited CLK↓ (CE=0): Q holds word 3
+            (18, 0, 1, 1),  # Mid-low CE: 0->1 while CLK=0 does not trigger word 18!
+            (27, 1, 1, 1),  # Subsequent CLK↑ still holds word 3 on Q!
+            (27, 0, 1, 1),  # Enabled CLK↓ (CE=1) on word 27
+            (0, 1, 1, 0),  # CLK↑ captures word 27 onto Q
+        ]
+
+    q_sim = _simulate_ce(tmp_path, v_text, "m_ce", steps, pin_spec)
+    if flow_through:
+        assert q_sim[0] == "x" * 16 and q_sim[1] == "x" * 16
+        assert q_sim[2:7] == [_word(sites, 3, 16)] * 5
+        assert q_sim[7:] == [_word(sites, 27, 16)] * 3
+    else:
+        assert q_sim[4:8] == [_word(sites, 3, 16)] * 4
+        assert q_sim[9] == _word(sites, 27, 16)
+
+
+@pytest.mark.parametrize("flow_through", [True, False], ids=["flow_through", "register"])
+def test_chip_enable_verilog_matches_extracted_layout(
+    flow_through: bool, tmp_path: Path, external_tool
+):
+    import importlib.util
+
+    external_tool(shutil.which("iverilog") is not None, "iverilog is not installed")
+    arr = RomArraySpec(16, 6)
+    raw_spec = RomDecoderSpec(
+        arr,
+        flow_through=flow_through,
+        register=not flow_through,
+        edge_pins=False,
+        chip_enable=True,
+    )
+    pin_spec = RomDecoderSpec(
+        arr,
+        flow_through=flow_through,
+        register=not flow_through,
+        edge_pins=True,
+        chip_enable=True,
+    )
+    sites = {(w, b) for w in range(16) for b in range(6) if (w * 5 + b * 3) % 7 < 3}
+    steps = (
+        [
+            (0, 0, 0, 0),
+            (3, 0, 1, 1),
+            (3, 1, 1, 1),
+            (10, 0, 1, 0),
+            (10, 1, 1, 0),
+            (10, 1, 1, 1),
+            (13, 0, 1, 1),
+            (13, 1, 1, 1),
+        ]
+        if flow_through
+        else [
+            (0, 1, 0, 0),
+            (3, 1, 1, 1),
+            (3, 0, 1, 1),
+            (10, 1, 1, 0),
+            (10, 0, 1, 0),
+            (10, 0, 1, 1),
+            (13, 1, 1, 1),
+            (13, 0, 1, 1),
+            (0, 1, 1, 0),
+        ]
+    )
+    if importlib.util.find_spec("gdstk") is not None:
+        devices, net = _extract(tmp_path, raw_spec, sites)
+    else:
+        raw_devs = rom_macro_devices(raw_spec, sites)
+        devices = [
+            {
+                "terminals": (d.drain, d.source),
+                "gate": d.gate,
+                "pmos": d.model.startswith("p"),
+            }
+            for d in raw_devs
+            if not d.gate.endswith("_EDGE_G")
+        ]
+        all_nets = {n for d in devices for n in (*d["terminals"], d["gate"])}
+        net = {n: n for n in all_nets}
+    supplies = {net["VDD"]: 1, net["VSS"]: 0}
+    val: dict = {}
+    switch_q = []
+    for addr, clk, rn, ce in steps:
+        pins = {
+            **supplies,
+            **{net[f"A<{i}>"]: (addr >> i) & 1 for i in range(raw_spec.address_bits)},
+            net["CLK"]: clk,
+            net["RESETN"]: rn,
+            net["CE"]: ce,
+        }
+        val = _settle(devices, net, pins, val)
+        switch_q.append(
+            "".join(
+                "x" if val[net[f"Q<{b}>"]] is None else str(val[net[f"Q<{b}>"]])
+                for b in reversed(range(6))
+            )
+        )
+    v_text = rom_macro_verilog(pin_spec, sites, "m_ce")
+    q_sim = _simulate_ce(tmp_path, v_text, "m_ce", steps, pin_spec)
+    known = [(s, m) for s, m in zip(switch_q, q_sim, strict=True) if "x" not in s + m]
+    assert len(known) >= 5
+    assert [m for _, m in known] == [s for s, _ in known]
+
+
+@pytest.mark.parametrize("flow_through", [True, False], ids=["flow_through", "register"])
+def test_chip_enable_liberty_estimated_and_measured_pass_opensta(
+    flow_through: bool, tmp_path: Path, external_tool
+):
+    from dataclasses import dataclass
+
+    from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
+    from chipforge_asap7.devices.rom_timing import CornerTiming
+
+    sta = shutil.which("sta")
+    external_tool(sta is not None, "OpenSTA is not installed")
+    spec = RomDecoderSpec(
+        RomArraySpec(64, 16, RomBitcellSpec(fins=1)),
+        mux=2,
+        banks=2,
+        flow_through=flow_through,
+        register=not flow_through,
+        edge_pins=True,
+        selective_precharge=True,
+        chip_enable=True,
+        m5_mesh=True,
+    )
+    sites = [(w, b) for w in range(64) for b in range(16) if (w + b) % 3 == 0]
+    _, top = _build(spec, sites)
+    views = rom_macro_views(spec, sites, top)
+    edge_kind = "rising" if flow_through else "falling"
+    other_kind = "falling" if flow_through else "rising"
+
+    # Estimated Liberty has pin(CE) + A[0..5] setup/hold arcs on the sampling edge.
+    tt_est = views["macro_tt.lib"]
+    assert "    pin(CE) {\n      direction : input;\n" in tt_est
+    assert tt_est.count(f"setup_{edge_kind}") == spec.address_bits + 1
+    assert tt_est.count(f"hold_{edge_kind}") == spec.address_bits + 1
+    assert f"setup_{other_kind}" not in tt_est
+    assert f"hold_{other_kind}" not in tt_est
+
+    # Dynamic getattr supports both CornerTiming without ce_* and measured ce_* fields.
+    base_measured = CornerTiming(
+        clk_q_rise=(160.0, 175.0, 210.0),
+        clk_q_fall=(155.0, 170.0, 205.0),
+        q_rise_slew=(12.0, 22.0, 52.0),
+        q_fall_slew=(11.0, 21.0, 51.0),
+        setup=20.0,
+        hold=30.0,
+        min_low=180.0,
+        min_high=90.0,
+        droop=0.5,
+        max_low=None,
+        min_period=320.0,
+    )
+
+    @dataclass(frozen=True)
+    class _MeasuredWithCE:
+        clk_q_rise: tuple[float, ...] = (160.0, 175.0, 210.0)
+        clk_q_fall: tuple[float, ...] = (155.0, 170.0, 205.0)
+        q_rise_slew: tuple[float, ...] = (12.0, 22.0, 52.0)
+        q_fall_slew: tuple[float, ...] = (11.0, 21.0, 51.0)
+        setup: float = 20.0
+        hold: float = 30.0
+        min_low: float = 180.0
+        min_high: float = 90.0
+        droop: float = 0.5
+        max_low: float | None = None
+        min_period: float | None = 320.0
+        read_energy_pj: float | None = 0.06
+        clk_energy_pj: float | None = 0.055
+        q_rise_energy_fj: tuple[float, ...] | None = (0.4, 0.42, 0.45)
+        q_fall_energy_fj: tuple[float, ...] | None = (0.5, 0.52, 0.55)
+        leakage_uw: float | None = 0.03
+        ce_cap_ff: float = 1.750
+        ce_setup_ps: float = 40.0
+        ce_hold_ps: float = 24.0
+
+    meas_fallback_lib = rom_macro_liberty(
+        spec, top.name, "typical", 20.0, measured=base_measured
+    )
+    meas_ce_lib = rom_macro_liberty(
+        spec, top.name, "typical", 20.0, measured=_MeasuredWithCE()  # type: ignore[arg-type]
+    )
+    assert "      capacitance : 1.750;\n" in meas_ce_lib
+    assert '        rise_constraint (scalar) { values ("50.00"); }\n' in meas_ce_lib
+    assert '        rise_constraint (scalar) { values ("30.00"); }\n' in meas_ce_lib
+
+    ab = spec.address_bits
+    (tmp_path / "top.v").write_text(
+        f"module top(input clk, input rn, input ce, input [{ab - 1}:0] a, output [15:0] q);\n"
+        f"  {top.name} u (.A(a), .CLK(clk), .RESETN(rn), .CE(ce), .Q(q));\nendmodule\n"
+    )
+    in_edge = "" if flow_through else " -clock_fall"
+    check_cmd = (
+        "report_check_types -min_period -verbose"
+        if flow_through
+        else "report_check_types -min_pulse_width -verbose"
+    )
+    for tag, lib_text in (
+        ("tt_est", views["macro_tt.lib"]),
+        ("ff_est", views["macro_ff.lib"]),
+        ("ss_est", views["macro_ss.lib"]),
+        ("tt_meas_fb", meas_fallback_lib),
+        ("tt_meas_ce", meas_ce_lib),
+    ):
+        lib_path = tmp_path / f"{tag}.lib"
+        lib_path.write_text(lib_text)
+        sta_script = tmp_path / f"{tag}.tcl"
+        sta_script.write_text(
+            f"read_liberty {lib_path}\n"
+            f"read_verilog {tmp_path / 'top.v'}\n"
+            "link_design top\n"
+            "create_clock -name c -period 2000 [get_ports clk]\n"
+            f"set_input_delay 20 -clock c{in_edge} [get_ports a]\n"
+            f"set_input_delay 20 -clock c{in_edge} [get_ports ce]\n"
+            "set_output_delay 20 -clock c [get_ports q]\n"
+            "report_checks -to [get_ports q[0]] -format short\n"
+            "report_checks -from [get_ports a[0]] -format short\n"
+            "report_checks -from [get_ports ce] -format short\n"
+            f"{check_cmd}\n"
+        )
+        res = subprocess.run(
+            [sta, "-no_init", "-exit", str(sta_script)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        sta_out = res.stdout + res.stderr
+        assert "Warning" not in sta_out and "Error" not in sta_out, sta_out
+        assert "Endpoint: q[0]" in sta_out
+        assert "Startpoint: a[0]" in sta_out
+        assert "Startpoint: ce" in sta_out
+
+
+@pytest.mark.parametrize("banks", [1, 2], ids=["banks1", "banks2"])
+def test_m5_mesh_lef_emits_multi_port_supply_straps_and_passes_openroad(
+    banks: int, tmp_path: Path, external_tool
+):
+    from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
+
+    spec = RomDecoderSpec(
+        RomArraySpec(256, 32, RomBitcellSpec(fins=1)),
+        mux=2,
+        banks=banks,
+        flow_through=True,
+        edge_pins=True,
+        selective_precharge=True,
+        chip_enable=True,
+        m5_mesh=True,
+        m5_mesh_pitch_um=4.0,
+    )
+    assert len(spec.vss_mesh_columns) >= 2
+    _, top = _build(spec)
+    lef = rom_macro_lef(spec, top)
+    (_, y0), (_, y1) = top.get_bounding_box()
+    height_um = round((y1 - y0) / 1000, 3)
+
+    assert "  PIN VDD\n    DIRECTION INOUT ;\n    USE POWER ;\n" in lef
+    assert "  PIN VSS\n    DIRECTION INOUT ;\n    USE GROUND ;\n" in lef
+    assert "  PIN CE\n    DIRECTION INPUT ;\n    USE SIGNAL ;\n" in lef
+
+    pins = _lef_pins(lef)
+    # Both VDD and VSS have multiple M5 PORTs, including full-height [0, height_um] mesh straps.
+    for rail in ("VDD", "VSS"):
+        assert len(pins[rail]) >= len(spec.vss_mesh_columns) + 1
+        full_height = [
+            r for r in pins[rail] if r[1] == 0.0 and r[3] == pytest.approx(height_um)
+        ]
+        assert len(full_height) >= len(spec.vss_mesh_columns)
+
+    # None of the M5 pin PORTs (including full-height mesh straps) appear in OBS LAYER M5.
+    obs = lef[lef.index("  OBS") :]
+    m5_obs = re.findall(
+        r"RECT (\S+) (\S+) (\S+) (\S+) ;",
+        obs.split("    LAYER M5 ;\n", 1)[1].split("    LAYER ", 1)[0],
+    )
+    pin_rects = {r for rects in pins.values() for r in rects}
+    for rect_tuple in m5_obs:
+        assert tuple(float(v) for v in rect_tuple) not in pin_rects
+
+    openroad = shutil.which("openroad")
+    external_tool(openroad is not None, "openroad is not installed")
+    external_tool(TECH_LEF.exists(), f"no ASAP7 tech LEF at {TECH_LEF}")
+    lef_path = tmp_path / f"macro_mesh_b{banks}.lef"
+    lef_path.write_text(lef)
+    script = tmp_path / "read.tcl"
+    script.write_text(
+        f"read_lef {TECH_LEF}\nread_lef {lef_path}\n"
+        "foreach lib [[ord::get_db] getLibs] { foreach m [$lib getMasters] {\n"
+        '  puts "MASTER [$m getType] [llength [$m getMTerms]]"\n'
+        "  foreach term {VDD VSS CE} {\n"
+        "    set mt [$m findMTerm $term]\n"
+        '    puts "TERM $term [$mt getSigType] [llength [$mt getMPins]]"\n'
+        "  }\n"
+        "} }\nexit\n"
+    )
+    out = subprocess.run(
+        [openroad, "-no_init", "-no_splash", "-exit", str(script)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert f"MASTER BLOCK {len(rom_macro_ports(spec))}" in out
+    assert "TERM VDD POWER" in out
+    assert "TERM VSS GROUND" in out
+    assert "TERM CE SIGNAL 1" in out
+    assert "ERROR" not in out

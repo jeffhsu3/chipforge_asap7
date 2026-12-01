@@ -31,6 +31,9 @@ from chipforge_asap7.devices.rom_signoff import (
     run_weak_drive_point,
     sigma_vt_mv,
 )
+from chipforge_asap7.devices.rom_signoff import (
+    main as signoff_main,
+)
 
 
 def _require_spice() -> Path:
@@ -441,3 +444,168 @@ def test_spice_ir_drop_selective_precharge_hero_4096x148(tmp_path: Path) -> None
     assert r_glob.delay_degradation_ps is not None
     assert r_sel.delay_degradation_ps is not None
     assert r_sel.delay_degradation_ps < r_glob.delay_degradation_ps
+
+
+def test_hero_spec_and_auto_pdn_tier_ce_m5_mesh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``build_hero_spec(..., chip_enable=True, selective_precharge=True, m5_mesh=True)``
+    auto-defaults ``pdn_tier`` to ``'m5_mesh'`` (with ``spec.m5_mesh_pitch_um``) when
+    unspecified while preserving explicit ``pdn_tier`` and pitch overrides."""
+    sp_default = build_hero_spec(4096, 148, 8, 2, fins=1, strap_every=16)
+    assert sp_default.chip_enable is False
+    assert sp_default.m5_mesh is False
+    m_default = build_power_grid_mesh(sp_default, geometry_name="4096x148_m8_b2")
+    assert m_default.pdn_tier == "m3_ring"
+
+    sp_ce_mesh = build_hero_spec(
+        4096,
+        148,
+        8,
+        2,
+        fins=1,
+        strap_every=16,
+        chip_enable=True,
+        selective_precharge=True,
+        m5_mesh=True,
+    )
+    assert sp_ce_mesh.chip_enable is True
+    assert sp_ce_mesh.selective_precharge is True
+    assert sp_ce_mesh.m5_mesh is True
+    assert sp_ce_mesh.edge_pins is True
+    assert sp_ce_mesh.m5_mesh_pitch_um == pytest.approx(10.0)
+    assert "_ce" in sp_ce_mesh.macro_name and "_mesh" in sp_ce_mesh.macro_name
+
+    # Auto-defaults to m5_mesh when pdn_tier is unspecified
+    m_auto = build_power_grid_mesh(sp_ce_mesh, geometry_name="4096x148_m8_b2")
+    assert m_auto.pdn_tier == "m5_mesh"
+    assert m_auto.unselected_density == pytest.approx(0.0)
+    assert m_auto.simultaneous_physical_bits == 148
+
+    # Preserves explicit pdn_tier overrides even when spec.m5_mesh=True
+    m_ring_override = build_power_grid_mesh(
+        sp_ce_mesh, geometry_name="4096x148_m8_b2", pdn_tier="m3_ring"
+    )
+    m_edge_override = build_power_grid_mesh(
+        sp_ce_mesh, geometry_name="4096x148_m8_b2", pdn_tier="edge_pins"
+    )
+    assert m_ring_override.pdn_tier == "m3_ring"
+    assert m_edge_override.pdn_tier == "edge_pins"
+    assert (
+        m_edge_override.r_vss_pin_equiv_ohm
+        > m_ring_override.r_vss_pin_equiv_ohm
+        > m_auto.r_vss_pin_equiv_ohm
+    )
+
+    # Uses spec.m5_mesh_pitch_um when m5_strap_pitch_um is unspecified, and honors override
+    sp_dense = build_hero_spec(
+        16384,
+        148,
+        8,
+        2,
+        fins=1,
+        strap_every=16,
+        chip_enable=True,
+        selective_precharge=True,
+        m5_mesh=True,
+        m5_mesh_pitch_um=5.0,
+    )
+    sp_sparse = build_hero_spec(
+        16384,
+        148,
+        8,
+        2,
+        fins=1,
+        strap_every=16,
+        chip_enable=True,
+        selective_precharge=True,
+        m5_mesh=True,
+        m5_mesh_pitch_um=25.0,
+    )
+    m_dense = build_power_grid_mesh(sp_dense, geometry_name="16384x148_m8_b2")
+    m_sparse = build_power_grid_mesh(sp_sparse, geometry_name="16384x148_m8_b2")
+    m_sparse_override = build_power_grid_mesh(
+        sp_sparse, geometry_name="16384x148_m8_b2", m5_strap_pitch_um=5.0
+    )
+    assert m_dense.r_vss_pin_equiv_ohm < m_sparse.r_vss_pin_equiv_ohm
+    assert m_sparse_override.r_vss_pin_equiv_ohm == pytest.approx(
+        m_dense.r_vss_pin_equiv_ohm
+    )
+
+    # Verify CLI --chip-enable and --m5-mesh flags and auto vs explicit --pdn-tiers
+    calls: list[dict[str, object]] = []
+    monkeypatch.setattr("chipforge_asap7.devices.rom_signoff.find_osdi", lambda: Path("x.osdi"))
+
+    def _fake_matrix(*_args: object, **kwargs: object) -> list[object]:
+        calls.append(kwargs)
+        return []
+
+    monkeypatch.setattr("chipforge_asap7.devices.rom_signoff.run_ir_drop_matrix", _fake_matrix)
+    out_json = tmp_path / "ir_cli.json"
+    assert (
+        signoff_main(
+            [
+                "--analysis",
+                "ir-drop",
+                "--fins",
+                "1",
+                "--strap-every",
+                "16",
+                "--selective-precharge",
+                "--chip-enable",
+                "--m5-mesh",
+                "--out",
+                str(out_json),
+            ]
+        )
+        == 0
+    )
+    assert len(calls) == 1
+    assert calls[0]["chip_enable"] is True
+    assert calls[0]["m5_mesh"] is True
+    assert calls[0]["selective_precharge"] is True
+    assert calls[0]["pdn_tiers"] is None
+
+
+def test_spice_ir_drop_ce_selective_precharge_m5_mesh_hero(tmp_path: Path) -> None:
+    """BSIM-CMG 107 IR-drop verification on ``build_hero_spec(..., chip_enable=True,
+    selective_precharge=True, m5_mesh=True)`` with auto-defaulted ``m5_mesh`` PDN tier
+    vs explicit ``m3_ring`` override."""
+    osdi = _require_spice()
+    corner = SIGNOFF_CORNERS["TT_0.70V_25C"]
+    sp_hero = build_hero_spec(
+        4096,
+        148,
+        8,
+        2,
+        fins=1,
+        strap_every=16,
+        chip_enable=True,
+        selective_precharge=True,
+        m5_mesh=True,
+    )
+
+    r_auto_mesh = run_ir_drop_analysis(
+        sp_hero,
+        corner,
+        geometry_name="4096x148_m8_b2",
+        osdi=osdi,
+        work_dir=tmp_path / "hero_ce_sp_mesh",
+    )
+    r_ring_override = run_ir_drop_analysis(
+        sp_hero,
+        corner,
+        geometry_name="4096x148_m8_b2",
+        pdn_tier="m3_ring",
+        osdi=osdi,
+        work_dir=tmp_path / "hero_ce_sp_ring",
+    )
+
+    assert r_auto_mesh.pdn_tier == "m5_mesh"
+    assert r_ring_override.pdn_tier == "m3_ring"
+    assert r_auto_mesh.unselected_density == pytest.approx(0.0)
+    assert r_auto_mesh.simultaneous_physical_bits == 148
+    assert r_auto_mesh.passed_5pct_ir
+    assert r_auto_mesh.peak_vss_bounce_mv < r_ring_override.peak_vss_bounce_mv
+    assert r_auto_mesh.peak_vdd_droop_mv < r_ring_override.peak_vdd_droop_mv
+

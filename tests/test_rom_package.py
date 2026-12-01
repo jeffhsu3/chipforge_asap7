@@ -1027,3 +1027,265 @@ def test_selective_precharge_cli_validation(
         )  # fmt: skip
     assert caught.value.code == 2
     assert error in capsys.readouterr().err
+
+
+# ── Phase 4: Synchronous CE & m5_mesh Packaging ──────────────────────────────
+@pytest.mark.parametrize("flow_through", [True, False], ids=["flow_through", "register"])
+def test_chip_enable_and_m5_mesh_package_cli_manifest_and_abstract(
+    flow_through: bool, tmp_path: Path
+):
+    from chipforge_asap7.devices.rom_package import main as pkg_main
+    from chipforge_asap7.devices.rom_package import read_contract
+
+    words, bits = 64, 16
+    img_a = [((w * 37 + 11) & ((1 << bits) - 1)) for w in range(words)]
+    img_b = [((w * 53 + 3) & ((1 << bits) - 1)) for w in range(words)]
+    p_a, p_b = tmp_path / "a.json", tmp_path / "b.json"
+    p_a.write_text(json.dumps(img_a))
+    p_b.write_text(json.dumps(img_b))
+    mode_flag = "--flow-through" if flow_through else "--register"
+    out_a, out_b = tmp_path / "ce_mesh_a", tmp_path / "ce_mesh_b"
+
+    # Compile image A via asap7-rom CLI (`rom_decoder.main`) and image B via `rom_package.main`.
+    main(
+        [
+            "--array.words", str(words), "--array.bits", str(bits),
+            "--mux", "2", "--banks", "2", mode_flag,
+            "--selective-precharge", "--chip-enable", "--m5-mesh",
+            "--m5-mesh-pitch-um", "8.0",
+            "--words", str(p_a), "--package", str(out_a),
+        ]
+    )  # fmt: skip
+    rc = pkg_main(
+        [
+            "--array.words", str(words), "--array.bits", str(bits),
+            "--mux", "2", "--banks", "2", mode_flag,
+            "--selective-precharge", "--chip-enable", "--m5-mesh",
+            "--m5-mesh-pitch-um", "8.0",
+            "--words", str(p_b), "--package", str(out_b),
+        ]
+    )  # fmt: skip
+    assert rc == 0
+
+    ma = json.loads((out_a / "manifest.json").read_text())
+    mb = json.loads((out_b / "manifest.json").read_text())
+    expected_edge = "rise" if flow_through else "fall"
+    expected_contract = "edge_flow_through" if flow_through else "two_phase"
+    assert ma["read"] == {
+        "contract": expected_contract,
+        "latency": 1,
+        "addr_hold_edge": expected_edge,
+        "reset": {"pin": "RESETN", "active": "low"},
+        "chip_enable": {"pin": "CE", "active": "high"},
+    }
+    assert ma["spec"]["chip_enable"] is True
+    assert ma["spec"]["m5_mesh"] is True
+    assert ma["spec"]["m5_mesh_pitch_um"] == 8.0
+    assert "CE" in ma["pins"]
+    assert "_ce" in ma["abstract"]["cell"] and "_mesh" in ma["abstract"]["cell"]
+    assert "CE active high" in ma["interface"]
+    assert (
+        "sampled on CLK rising" if flow_through else "sampled on CLK falling"
+    ) in ma["interface"]
+
+    # Without chip_enable, read_contract omits "chip_enable".
+    plain_spec = _spec()
+    plain_read = read_contract(plain_spec)
+    assert plain_read is not None and "chip_enable" not in plain_read
+
+    # Two distinct programmed images share identical frozen geometry and abstract views.
+    assert ma["top_cell"] != mb["top_cell"]
+    assert ma["abstract"] == mb["abstract"]
+    assert (out_a / "abstract.gds").read_bytes() == (out_b / "abstract.gds").read_bytes()
+    assert (out_a / "abstract.lef").read_bytes() == (out_b / "abstract.lef").read_bytes()
+
+
+def test_chip_enable_m5_mesh_package_drc_lvs_and_derived_abstract(
+    tmp_path: Path, require_klayout, external_tool
+):
+    from chipforge_asap7.devices.cli import write_gds
+    from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
+    from chipforge_asap7.devices.rom_package import _TIMESTAMP
+    from chipforge_asap7.verification.drc import find_gdscheck, run_gdscheck
+
+    try:
+        find_gdscheck()
+        found = True
+    except FileNotFoundError:
+        found = False
+    external_tool(found, "gdscheck is not installed (set GDSCHECK)")
+
+    spec = RomDecoderSpec(
+        array=RomArraySpec(64, 16, RomBitcellSpec(fins=1)),
+        mux=2,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        selective_precharge=True,
+        chip_enable=True,
+        m5_mesh=True,
+    )
+    sites = [(w, b) for w in range(64) for b in range(16) if (w * 3 + b) % 5 == 0]
+    pkg_dir = tmp_path / "ce_mesh_pkg"
+    assert not write_rom_package(spec, sites, pkg_dir, drc=True, lvs=True)
+    manifest = json.loads((pkg_dir / "manifest.json").read_text())
+    macro = manifest["artifacts"]["macro"]
+    assert macro["drc"] == {}
+    assert macro["lvs"] == "passed"
+    assert macro["renamed_pins"] == macro["missing_pins"] == macro["extra_pins"] == []
+    assert manifest["read"]["chip_enable"] == {"pin": "CE", "active": "high"}
+    assert manifest["spec"]["chip_enable"] is True
+    assert manifest["spec"]["m5_mesh"] is True
+
+    _, fresh = write_gds(
+        lambda lib: build_rom(spec, (), name=spec.macro_name, lib=lib),
+        tmp_path / "fresh_abstract.gds",
+        timestamp=_TIMESTAMP,
+    )
+    assert (pkg_dir / "abstract.gds").read_bytes() == fresh.read_bytes()
+    assert not run_gdscheck(
+        pkg_dir / "abstract.gds",
+        tmp_path / "abstract_drc",
+        cell_name=manifest["abstract"]["cell"],
+    )
+
+
+def test_spice_measured_chip_enable_package_liberty_and_opensta(
+    tmp_path: Path, external_tool
+):
+    """End-to-end BSIM-CMG SPICE ``characterize`` (``ce_cap``, ``ce_setup``, ``ce_hold``,
+    ``measure_energy``, ``measure_leakage``) -> ``write_rom_package(..., timing=...)``
+    on ``64x16 f1 M=2 b=2`` (``chip_enable=True, selective_precharge=True, m5_mesh=True``)
+    emits SPICE-measured ``setup_rising``/``hold_rising`` on ``pin(CE)`` and passes OpenSTA."""
+    import math
+    import shutil
+
+    from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
+    from chipforge_asap7.devices.rom_timing import (
+        CORNERS as TIMING_CORNERS,
+    )
+    from chipforge_asap7.devices.rom_timing import (
+        characterize,
+        load_report,
+        measure_energy,
+    )
+    from chipforge_asap7.devices.rom_views import _guarded
+
+    sta = shutil.which("sta")
+    ngspice = shutil.which("ngspice")
+    osdi = Path(__file__).resolve().parents[1] / "build/brom_timing/model/BSIMCMG107.osdi"
+    try:
+        has_model = TIMING_CORNERS["typical"].model_card().is_file()
+    except FileNotFoundError:
+        has_model = False
+    external_tool(sta is not None, "OpenSTA is not installed")
+    external_tool(ngspice is not None, "ngspice is not installed")
+    external_tool(osdi.is_file(), "BSIMCMG107.osdi is not built")
+    external_tool(has_model, "ASAP7 model card not found")
+
+    spec = RomDecoderSpec(
+        array=RomArraySpec(64, 16, RomBitcellSpec(fins=1)),
+        mux=2,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        selective_precharge=True,
+        chip_enable=True,
+        m5_mesh=True,
+    )
+    rep = characterize(
+        spec,
+        ("typical",),
+        osdi,
+        tmp_path / "char",
+        jobs=16,
+        resolution=60.0,
+    )
+    assert not rep["failed"], rep["failed"]
+    rep_path = tmp_path / "timing_ce.json"
+    rep_path.write_text(json.dumps(rep, indent=2))
+    mc = load_report(rep_path, spec)["typical"]
+    assert mc.ce_cap is not None and math.isfinite(mc.ce_cap) and mc.ce_cap > 0
+    assert mc.ce_setup is not None and math.isfinite(mc.ce_setup)
+    assert mc.ce_hold is not None and math.isfinite(mc.ce_hold)
+    assert mc.read_energy_pj is not None and mc.read_energy_pj > 0
+    assert mc.leakage_uw is not None and mc.leakage_uw > 0
+
+    e_dis = measure_energy(
+        spec,
+        TIMING_CORNERS["typical"],
+        osdi,
+        tmp_path / "dis_energy",
+        low=800.0,
+        high=800.0,
+        loads_ff=(1.0,),
+        jobs=4,
+        enabled=False,
+    )
+    assert e_dis.read_energy_pj < 0.05 * mc.read_energy_pj
+
+    words = [((w * 257 + 43) & 0xFFFF) for w in range(64)]
+    pkg_dir = tmp_path / "pkg_ce_spice"
+    assert not write_rom_package(
+        spec, sites_from_words(words, spec), pkg_dir, timing=rep_path
+    )
+    manifest = json.loads((pkg_dir / "manifest.json").read_text())
+    assert manifest["read"]["chip_enable"] == {"pin": "CE", "active": "high"}
+    tc = manifest["timing"]["corners"]["typical"]
+    assert tc["source"] == "spice"
+    assert tc["ce_cap_ff"] == mc.ce_cap
+    assert tc["ce_setup_ps"] == mc.ce_setup
+    assert tc["ce_hold_ps"] == mc.ce_hold
+
+    tt_lib = (pkg_dir / "macro_tt.lib").read_text()
+    expected_ce_block = (
+        "    pin(CE) {\n      direction : input;\n"
+        f"      capacitance : {mc.ce_cap:.3f};\n"
+        '      timing() {\n        related_pin : "CLK";\n'
+        "        timing_type : setup_rising;\n"
+        f'        rise_constraint (scalar) {{ values ("{_guarded(mc.ce_setup):.2f}"); }}\n'
+        f'        fall_constraint (scalar) {{ values ("{_guarded(mc.ce_setup):.2f}"); }}\n'
+        "      }\n"
+        '      timing() {\n        related_pin : "CLK";\n'
+        "        timing_type : hold_rising;\n"
+        f'        rise_constraint (scalar) {{ values ("{_guarded(mc.ce_hold):.2f}"); }}\n'
+        f'        fall_constraint (scalar) {{ values ("{_guarded(mc.ce_hold):.2f}"); }}\n'
+        "      }\n"
+        "    }\n"
+    )
+    assert expected_ce_block in tt_lib
+    assert "Power/energy measured in BSIM-CMG SPICE" in tt_lib
+
+    top_cell = manifest["top_cell"]
+    (tmp_path / "top.v").write_text(
+        "module top(input clk, input rn, input ce, input [5:0] a, output [15:0] q);\n"
+        f"  {top_cell} u (.A(a), .CLK(clk), .RESETN(rn), .CE(ce), .Q(q));\nendmodule\n"
+    )
+    sta_script = tmp_path / "sta_ce.tcl"
+    sta_script.write_text(
+        f"read_liberty {pkg_dir / 'macro_tt.lib'}\n"
+        f"read_verilog {tmp_path / 'top.v'}\n"
+        "link_design top\n"
+        "create_clock -name c -period 2000 [get_ports clk]\n"
+        "set_input_delay 20 -clock c [get_ports a]\n"
+        "set_input_delay 20 -clock c [get_ports ce]\n"
+        "set_output_delay 20 -clock c [get_ports q]\n"
+        "report_checks -to [get_ports q[0]] -format short\n"
+        "report_checks -from [get_ports a[0]] -format short\n"
+        "report_checks -from [get_ports ce] -format short\n"
+        "report_check_types -min_period -verbose\n"
+        "set_power_activity -input -activity 0.5\n"
+        "report_power\n"
+    )
+    sta_res = subprocess.run(
+        [sta, "-no_init", "-exit", str(sta_script)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    sta_out = sta_res.stdout + sta_res.stderr
+    assert "Warning" not in sta_out and "Error" not in sta_out, sta_out
+    assert "Endpoint: q[0]" in sta_out
+    assert "Startpoint: a[0]" in sta_out
+    assert "Startpoint: ce" in sta_out
+

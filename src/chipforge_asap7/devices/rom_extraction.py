@@ -83,6 +83,7 @@ from .rom_timing import (
     read_errors,
     read_path,
     read_sites,
+    render_deck,
     search_limit,
     simulate,
     wire_estimates,
@@ -158,7 +159,7 @@ _BEOL_CAP_METALS = frozenset({"M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M
 _DENSE_M3_RE = re.compile(r"^(?:PRECHN|PRECH_SELN|SAMPLE|SAMPLE_ACKB|YSEL<\d+>)$")
 _ROUTED_NET_RE = re.compile(
     r"^(?:WL<\d+>|BL[LR]T?<\d+>|PA<\d+>|PB<\d+>|ALN?<\d+>|A<\d+>|AN<\d+>|"
-    r"EVAL|PRECHN|PRECH_SELN|SAMPLE|SAMPLE_ACKB|YSEL<\d+>|READY|CLK|RESETN|A\[\d+\]|Q\[\d+\]|"
+    r"EVAL|PRECHN|PRECH_SELN|SAMPLE|SAMPLE_ACKB|YSEL<\d+>|READY|CLK|RESETN|CE|A\[\d+\]|Q\[\d+\]|"
     r"ST?_(?:SAMPLE[BL]|PRECHN[BL]|PRECH_SELL|PRECHNSA|PRECHNL\d+|YSEL[BL]\d+)_R\d+|"
     r"ST?_(?:SAL|SAR)\d+|ST?_(?:SAL|SAR|D|DB)_B\d+|D\d+_\d+<\d+>)$"
 )
@@ -623,7 +624,7 @@ def _classify_net(name: str, spec: RomDecoderSpec) -> str:
         return "sense_internal"
     if name == "READY":
         return "ready"
-    if name == "CLK" or name.startswith("A["):
+    if name in ("CLK", "CE") or name.startswith("A["):
         return "input_pin"
     if name.startswith("Q["):
         return "output_pin"
@@ -634,8 +635,13 @@ def _analytical_net_rc(
     spec: RomDecoderSpec,
 ) -> tuple[list[tuple[re.Pattern[str], tuple[float, float]]], dict[str, tuple[float, float]]]:
     """Compiled regex patterns from ``rom_timing.wire_estimates(spec)``."""
-    raw = wire_estimates(spec)
+    raw = dict(wire_estimates(spec))
     patterns = [(re.compile(rf"^(?:{k})$"), v) for k, v in raw.items()]
+    if spec.chip_enable and spec.edge_pins and _match_analytical("CE", patterns) is None:
+        clk_rc = _match_analytical("CLK", patterns)
+        if clk_rc is not None:
+            raw["CE"] = clk_rc
+            patterns.append((re.compile(r"^CE$"), clk_rc))
     return patterns, raw
 
 
@@ -852,12 +858,28 @@ def _net_driver_and_sinks(
         dst = [max(port_nodes, key=lambda p: p[2])[0]]
         return src, dst, dst, []
 
-    if sch_name == "CLK" or sch_name.startswith(("A[", "Q[")):
-        # Anchor edge pins on their M5 port against internal device terminals.
-        m5_ports = [p[0] for p in port_nodes if p[3] == "M5"]
+    if sch_name in ("CLK", "CE") or sch_name.startswith(("A[", "Q[")):
+        # Anchor edge pins on their bottom-edge M5 port (or internal M3 pin when
+        # edge_pins=False) against internal device terminals.
+        m5_ports = [
+            p[0]
+            for p in sorted(
+                (p for p in port_nodes if p[3] == "M5"),
+                key=lambda p: (p[2], p[1]),
+            )
+        ]
         dev_ports = [p[0] for p in port_nodes if p[3] in ("Gate", "nSD", "pSD")]
         if m5_ports and dev_ports:
             return m5_ports[:1], dev_ports, dev_ports, []
+        m3_ports = [
+            p[0]
+            for p in sorted(
+                (p for p in port_nodes if p[3] == "M3"),
+                key=lambda p: (-p[2], p[1]),
+            )
+        ]
+        if m3_ports and dev_ports:
+            return m3_ports[:1], dev_ports, dev_ports, []
         xs = [p[1] for p in port_nodes]
         ys = [p[2] for p in port_nodes]
         if max(xs) - min(xs) >= max(ys) - min(ys):
@@ -1366,6 +1388,33 @@ def _pex_ladders(
     return lines, tuple(moved(d) for d in path.devices), loads
 
 
+def _ce_pwl(
+    rt_mod: Any, stimulus: Stimulus, vdd: float, *, edge: bool | None = None
+) -> str:
+    """Render PWL stimulus string for ``CE`` (defaulting to active-high ``VDD``)."""
+    pwl_fn = rt_mod._pwl
+    ce_fn = getattr(rt_mod, "_ce", None)
+    if callable(ce_fn):
+        pts = ce_fn(stimulus) if edge is None else ce_fn(stimulus, edge=edge)
+        return pwl_fn(pts, vdd, stimulus.slew)
+    ce_reads = getattr(stimulus, "ce_reads", None)
+    ce_hold = getattr(stimulus, "ce_hold", None)
+    if ce_reads is not None or ce_hold is not None:
+        use_edge = stimulus.edge if edge is None else edge
+        ce_setup = getattr(stimulus, "ce_setup", None)
+        if ce_setup is None:
+            ce_setup = stimulus.setup
+        val = (lambda r: int(bool(ce_reads[r]))) if ce_reads is not None else (lambda _r: 1)
+        points = [(0.0, val(0))]
+        for read in range(len(stimulus.reads)):
+            centre = (stimulus.rise(read) if use_edge else stimulus.fall(read)) + stimulus.slew / 2
+            points.append((centre - ce_setup - stimulus.slew / 2, val(read)))
+            if ce_hold is not None:
+                points.append((centre + ce_hold - stimulus.slew / 2, 1 - val(read)))
+        return pwl_fn(points, vdd, stimulus.slew)
+    return pwl_fn([(0.0, 1)], vdd, stimulus.slew)
+
+
 def render_pex_deck(
     spec: RomDecoderSpec,
     path: ReadPath,
@@ -1401,6 +1450,7 @@ def render_pex_deck(
     if klu:
         options += " klu"
 
+    from . import rom_timing as _rt
     from .rom_timing import _address, _clock, _pwl
 
     lines = [
@@ -1429,6 +1479,10 @@ def render_pex_deck(
         f"VRESETN {names['RESETN']} 0 "
         + _pwl([(0.0, 0), (stimulus.high, 1)], vdd, stimulus.slew),
     ]
+    if spec.chip_enable and "CE" in names:
+        lines.append(
+            f"VCE {names['CE']} 0 {_ce_pwl(_rt, stimulus, vdd, edge=spec.flow_through)}"
+        )
     for bit in range(spec.address_bits):
         points = _address(stimulus, bit)
         lines.append(
@@ -1556,6 +1610,103 @@ def simulate_pex(
     return Waveforms(data[:, 0] * 1e12, traces, corner.vdd)
 
 
+def _simulate_analytical(
+    spec: RomDecoderSpec,
+    path: ReadPath,
+    stimulus: Stimulus,
+    corner: RomCorner,
+    osdi: Path,
+    watch: Sequence[str],
+    out: Path,
+    *,
+    timeout_s: float = 600.0,
+) -> Waveforms:
+    """Run the analytical wire-RC deck, injecting ``VCE`` only if absent upstream."""
+    if not spec.chip_enable:
+        return simulate(
+            spec, path, stimulus, corner, osdi, watch, out, timeout_s=timeout_s
+        )
+    probe_deck, _ = render_deck(spec, path, stimulus, corner, osdi, watch)
+    if "\nVCE " in probe_deck:
+        return simulate(
+            spec, path, stimulus, corner, osdi, watch, out, timeout_s=timeout_s
+        )
+    from . import rom_timing as _rt
+    from .rom_timing import OPERATING_POINT_FAILED, Q_NODESETS
+
+    _, (ce_node,) = render_deck(spec, path, stimulus, corner, osdi, ("CE",))
+    vce_line = f"VCE {ce_node} 0 {_ce_pwl(_rt, stimulus, corner.vdd)}"
+    out.mkdir(parents=True, exist_ok=True)
+    card = corner.model_card().read_text()
+    models = sorted({d.model for d in path.devices} | {x.model for x in path.loads})
+    (out / "models.pm").write_text(
+        "\n".join(translate_asap7_model(card, model) for model in models)
+    )
+    waveform = out / "waveform.dat"
+    simulator = shutil.which("ngspice")
+    if simulator is None:
+        raise FileNotFoundError("ngspice was not found")
+    fast_solver = spec.sample_feedback or spec.selective_precharge
+    guesses = (0.0, 1.0) if fast_solver else (None, *Q_NODESETS)
+    klu_ok = fast_solver and _supports_klu(simulator)
+    attempts = [
+        *((q_nodeset, "1e10", klu_ok) for q_nodeset in guesses),
+        (guesses[0], "1e9", klu_ok),
+    ]
+    done = None
+    data: np.ndarray | None = None
+    for q_nodeset, rshunt, klu in attempts:
+        deck, _ = render_deck(
+            spec,
+            path,
+            stimulus,
+            corner,
+            osdi,
+            watch,
+            q_nodeset=q_nodeset,
+            klu=klu,
+            rshunt=rshunt,
+        )
+        deck_lines = deck.splitlines()
+        insert_at = next(
+            (i + 1 for i, ln in enumerate(deck_lines) if ln.startswith("VRESETN ")),
+            len(deck_lines),
+        )
+        deck_lines.insert(insert_at, vce_line)
+        (out / "read.sp").write_text("\n".join(deck_lines) + "\n")
+        waveform.unlink(missing_ok=True)
+        done = subprocess.run(
+            [simulator, "-b", "read.sp"],
+            cwd=out,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        combined = done.stdout + done.stderr
+        (out / "read.log").write_text(combined)
+        if OPERATING_POINT_FAILED.search(combined):
+            continue
+        if not fast_solver:
+            break
+        if not done.returncode and waveform.is_file():
+            cand = np.loadtxt(waveform, skiprows=1)
+            if cand.ndim == 2 and cand[-1, 0] * 1e12 >= stimulus.stop - STOP_TOLERANCE_PS:
+                data = cand
+                break
+    assert done is not None
+    if done.returncode or not waveform.is_file():
+        raise RuntimeError(
+            f"ngspice analytical run failed (exit {done.returncode}); see {out}/read.log"
+        )
+    if data is None:
+        data = np.loadtxt(waveform, skiprows=1)
+    if data.ndim != 2 or data[-1, 0] * 1e12 < stimulus.stop - STOP_TOLERANCE_PS:
+        raise RuntimeError(f"incomplete analytical transient; see {out}/read.log")
+    traces = {name: data[:, i + 1] for i, name in enumerate(watch)}
+    return Waveforms(data[:, 0] * 1e12, traces, corner.vdd)
+
+
 # ── Stage 4: End-to-end PEX-vs-analytical comparison & discrepancy report ────
 def _measure_clk_q(
     w: Waveforms, stimulus: Stimulus, net: str
@@ -1613,7 +1764,7 @@ def _search_min_periods(
         run_dir = spice_dir / f"{tag}_{mode}_p{idx}"
         try:
             if mode == "ana":
-                wf = simulate(
+                wf = _simulate_analytical(
                     spec, path, st, corner, osdi_path, (q_net,), run_dir,
                     timeout_s=timeout_s,
                 )
@@ -1795,6 +1946,9 @@ def compare_macro_pex(
 
     # Run BSIM-CMG 107 SPICE comparisons across corners, banks, and mux ways
     edge = spec.flow_through
+    probe_specs: list[
+        tuple[int, str, int, str, ReadPath, tuple[int, int, int], str, RomCorner, float, Stimulus, str]
+    ] = []
     for bit, bank in bits_to_check:
         lane = spec.top_sense_lane if bank == "top" else spec.sense_lane
         leaf = bit - spec.bot_bits if bank == "top" else bit
@@ -1804,7 +1958,6 @@ def compare_macro_pex(
             sites, reads, expected = _sites_for_bit_way(spec, bit, way)
             path = read_path(spec, sites, (reads[0], reads[1]), (bit,))
             q_net = f"Q[{bit}]"
-
             for corner_name in corners:
                 corner = CORNERS[corner_name]
                 base_half = 800.0 if corner_name == "slow" else 600.0
@@ -1817,124 +1970,173 @@ def compare_macro_pex(
                     edge=edge,
                 )
                 tag = f"{corner_name}_{bank}_b{bit}_w{way}"
-                w_ana = simulate(
-                    spec,
-                    path,
-                    base_stim,
-                    corner,
-                    osdi_path,
-                    (q_net,),
-                    out / "spice" / f"{tag}_ana",
-                    timeout_s=timeout_s,
-                )
-                ana_errs = read_errors(w_ana, base_stim, expected, net=q_net)
-                ana_rise, ana_fall = _measure_clk_q(w_ana, base_stim, q_net)
-
-                w_pex = simulate_pex(
-                    spec,
-                    path,
-                    parasitics,
-                    base_stim,
-                    corner,
-                    osdi_path,
-                    (q_net,),
-                    out / "spice" / f"{tag}_pex",
-                    timeout_s=timeout_s,
-                )
-                pex_errs = read_errors(w_pex, base_stim, expected, net=q_net)
-                pex_rise, pex_fall = _measure_clk_q(w_pex, base_stim, q_net)
-
-                ana_max = max(ana_rise, ana_fall)
-                pex_max = max(pex_rise, pex_fall)
-                cq_delta = 100.0 * (pex_max - ana_max) / ana_max if ana_max > 0 else 0.0
-
-                ana_per: float | None = None
-                pex_per: float | None = None
-                per_delta: float | None = None
-                if measure_min_period and edge and way == ways[0]:
-                    ana_per, pex_per, per_delta = _search_min_periods(
-                        spec=spec,
-                        path=path,
-                        parasitics=parasitics,
-                        base_stim=base_stim,
-                        base_half=base_half,
-                        expected=expected,
-                        corner=corner,
-                        osdi_path=osdi_path,
-                        q_net=q_net,
-                        spice_dir=out / "spice",
-                        tag=tag,
-                        resolution_ps=period_resolution_ps,
-                        jobs=jobs,
-                        timeout_s=timeout_s,
-                    )
-
-                timing_rows.append(
-                    CornerPexComparison(
-                        corner=corner_name,
-                        bit=bit,
-                        bank=bank,
-                        mux_way=way,
-                        bitline_layer=bl_layer,
-                        analytical_clk_q_rise_ps=round(ana_rise, 2),
-                        analytical_clk_q_fall_ps=round(ana_fall, 2),
-                        pex_clk_q_rise_ps=round(pex_rise, 2),
-                        pex_clk_q_fall_ps=round(pex_fall, 2),
-                        clk_q_delta_pct=round(cq_delta, 1),
-                        analytical_min_period_ps=ana_per,
-                        pex_min_period_ps=pex_per,
-                        min_period_delta_pct=per_delta,
-                        analytical_passed=not ana_errs,
-                        pex_passed=not pex_errs,
-                        pex_errors=tuple(pex_errs),
+                probe_specs.append(
+                    (
+                        bit,
+                        bank,
+                        way,
+                        bl_layer,
+                        path,
+                        expected,
+                        q_net,
+                        corner,
+                        base_half,
+                        base_stim,
+                        tag,
                     )
                 )
 
-                if pex_errs:
-                    discrepancies.append(
-                        Discrepancy(
-                            category="functional",
-                            metric=f"{tag}.read",
-                            analytical=ana_max,
-                            pex=pex_max,
-                            delta_pct=cq_delta,
-                            severity="error",
-                            detail=f"PEX read error on {tag}: {pex_errs[0]}",
-                        )
-                    )
-                elif abs(cq_delta) > DISCREPANCY_THRESHOLD * 100:
-                    discrepancies.append(
-                        Discrepancy(
-                            category="timing_clk_q",
-                            metric=f"{tag}.clk_q",
-                            analytical=round(ana_max, 2),
-                            pex=round(pex_max, 2),
-                            delta_pct=round(cq_delta, 1),
-                            severity="warning" if cq_delta > 0 else "info",
-                            detail=(
-                                f"{tag} PEX clk_q={pex_max:.1f} ps vs analytical "
-                                f"{ana_max:.1f} ps ({cq_delta:+.1f}%)"
-                            ),
-                        )
-                    )
-                if (
-                    per_delta is not None
-                    and abs(per_delta) > DISCREPANCY_THRESHOLD * 100
-                ):
-                    discrepancies.append(
-                        Discrepancy(
-                            category="timing_min_period",
-                            metric=f"{tag}.min_period",
-                            analytical=ana_per,
-                            pex=pex_per,
-                            delta_pct=per_delta,
-                            severity="warning" if per_delta > 0 else "info",
-                            detail=(
-                                f"{tag} PEX min_period={pex_per:.1f} ps vs analytical "
-                                f"{ana_per:.1f} ps ({per_delta:+.1f}%)"
-                            ),
-                        )
-                    )
+    def _run_sim_task(
+        task: tuple[str, ReadPath, Stimulus, RomCorner, str]
+    ) -> Waveforms:
+        mode, path, stim, corner, tag = task
+        if mode == "ana":
+            return _simulate_analytical(
+                spec,
+                path,
+                stim,
+                corner,
+                osdi_path,
+                (q_net_for_tag[tag],),
+                out / "spice" / f"{tag}_ana",
+                timeout_s=timeout_s,
+            )
+        return simulate_pex(
+            spec,
+            path,
+            parasitics,
+            stim,
+            corner,
+            osdi_path,
+            (q_net_for_tag[tag],),
+            out / "spice" / f"{tag}_pex",
+            timeout_s=timeout_s,
+        )
+
+    q_net_for_tag = {p[10]: p[6] for p in probe_specs}
+    sim_tasks = [
+        (mode, p[4], p[9], p[7], p[10])
+        for p in probe_specs
+        for mode in ("ana", "pex")
+    ]
+    if jobs <= 1 or len(sim_tasks) <= 1:
+        sim_results = [_run_sim_task(t) for t in sim_tasks]
+    else:
+        with ThreadPoolExecutor(max_workers=min(jobs, len(sim_tasks))) as pool:
+            sim_results = list(pool.map(_run_sim_task, sim_tasks))
+
+    for idx, (
+        bit,
+        bank,
+        way,
+        bl_layer,
+        path,
+        expected,
+        q_net,
+        corner,
+        base_half,
+        base_stim,
+        tag,
+    ) in enumerate(probe_specs):
+        corner_name = corner.name
+        w_ana = sim_results[2 * idx]
+        w_pex = sim_results[2 * idx + 1]
+        ana_errs = read_errors(w_ana, base_stim, expected, net=q_net)
+        ana_rise, ana_fall = _measure_clk_q(w_ana, base_stim, q_net)
+        pex_errs = read_errors(w_pex, base_stim, expected, net=q_net)
+        pex_rise, pex_fall = _measure_clk_q(w_pex, base_stim, q_net)
+
+        ana_max = max(ana_rise, ana_fall)
+        pex_max = max(pex_rise, pex_fall)
+        cq_delta = 100.0 * (pex_max - ana_max) / ana_max if ana_max > 0 else 0.0
+
+        ana_per: float | None = None
+        pex_per: float | None = None
+        per_delta: float | None = None
+        if measure_min_period and edge and way == ways[0]:
+            ana_per, pex_per, per_delta = _search_min_periods(
+                spec=spec,
+                path=path,
+                parasitics=parasitics,
+                base_stim=base_stim,
+                base_half=base_half,
+                expected=expected,
+                corner=corner,
+                osdi_path=osdi_path,
+                q_net=q_net,
+                spice_dir=out / "spice",
+                tag=tag,
+                resolution_ps=period_resolution_ps,
+                jobs=jobs,
+                timeout_s=timeout_s,
+            )
+
+        timing_rows.append(
+            CornerPexComparison(
+                corner=corner_name,
+                bit=bit,
+                bank=bank,
+                mux_way=way,
+                bitline_layer=bl_layer,
+                analytical_clk_q_rise_ps=round(ana_rise, 2),
+                analytical_clk_q_fall_ps=round(ana_fall, 2),
+                pex_clk_q_rise_ps=round(pex_rise, 2),
+                pex_clk_q_fall_ps=round(pex_fall, 2),
+                clk_q_delta_pct=round(cq_delta, 1),
+                analytical_min_period_ps=ana_per,
+                pex_min_period_ps=pex_per,
+                min_period_delta_pct=per_delta,
+                analytical_passed=not ana_errs,
+                pex_passed=not pex_errs,
+                pex_errors=tuple(pex_errs),
+            )
+        )
+
+        if pex_errs:
+            discrepancies.append(
+                Discrepancy(
+                    category="functional",
+                    metric=f"{tag}.read",
+                    analytical=ana_max,
+                    pex=pex_max,
+                    delta_pct=cq_delta,
+                    severity="error",
+                    detail=f"PEX read error on {tag}: {pex_errs[0]}",
+                )
+            )
+        elif abs(cq_delta) > DISCREPANCY_THRESHOLD * 100:
+            discrepancies.append(
+                Discrepancy(
+                    category="timing_clk_q",
+                    metric=f"{tag}.clk_q",
+                    analytical=round(ana_max, 2),
+                    pex=round(pex_max, 2),
+                    delta_pct=round(cq_delta, 1),
+                    severity="warning" if cq_delta > 0 else "info",
+                    detail=(
+                        f"{tag} PEX clk_q={pex_max:.1f} ps vs analytical "
+                        f"{ana_max:.1f} ps ({cq_delta:+.1f}%)"
+                    ),
+                )
+            )
+        if (
+            per_delta is not None
+            and abs(per_delta) > DISCREPANCY_THRESHOLD * 100
+        ):
+            discrepancies.append(
+                Discrepancy(
+                    category="timing_min_period",
+                    metric=f"{tag}.min_period",
+                    analytical=ana_per,
+                    pex=pex_per,
+                    delta_pct=per_delta,
+                    severity="warning" if per_delta > 0 else "info",
+                    detail=(
+                        f"{tag} PEX min_period={pex_per:.1f} ps vs analytical "
+                        f"{ana_per:.1f} ps ({per_delta:+.1f}%)"
+                    ),
+                )
+            )
 
     report = MacroPexReport(
         macro=spec.macro_name,
@@ -1970,6 +2172,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--banks", type=int, default=1)
     parser.add_argument("--selective-precharge", action="store_true")
     parser.add_argument("--prech-delay", type=int, default=None)
+    parser.add_argument("--chip-enable", action="store_true")
+    parser.add_argument("--m5-mesh", action="store_true")
+    parser.add_argument("--m5-mesh-pitch-um", type=float, default=10.0)
     parser.add_argument("--out", type=Path, default=Path("/tmp/nor_rom_pex"))
     parser.add_argument("--corners", nargs="+", default=["typical", "slow"])
     parser.add_argument("--no-min-period", action="store_true")
@@ -1983,6 +2188,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         edge_pins=True,
         selective_precharge=args.selective_precharge,
         prech_delay=args.prech_delay,
+        chip_enable=args.chip_enable,
+        m5_mesh=args.m5_mesh,
+        m5_mesh_pitch_um=args.m5_mesh_pitch_um,
     )
     report = compare_macro_pex(
         spec,

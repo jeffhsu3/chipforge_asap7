@@ -56,6 +56,7 @@ def _install_chipforge_stubs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
         rows_per_bank: int
         collateral: Any
         lane_cells: bool = False
+        chip_enable: bool = False
 
     registry: dict[str, Any] = {}
     cf = types.ModuleType("chipforge")
@@ -476,4 +477,590 @@ def test_brom_spec_replica_and_collateral_helpers(monkeypatch, tmp_path):
     assert "(* blackbox *)" in bb and "output [279:0] Q" in bb
     lib_text = brom.liberty_text(("c0",), 10, 280, "typical", 5691.3)
     assert "library(c0_tt)" in lib_text and "BROM_Q_280" in lib_text
+
+
+# ── Phase 4: Synchronous CE, Selective Precharge & m5_mesh Backend + Conformance ──
+def test_nor_rom_backend_ce_selective_precharge_and_m5_mesh_options(
+    monkeypatch, tmp_path
+):
+    nor_rom = _load_nor_rom(monkeypatch, tmp_path)
+
+    # Defaults stay False and untagged.
+    spec_def = nor_rom.nor_rom_spec(64, 16, column_mux=2, fins=1)
+    assert not spec_def.chip_enable
+    assert not spec_def.selective_precharge
+    assert not spec_def.m5_mesh
+
+    spec_p4 = nor_rom.nor_rom_spec(
+        4096,
+        148,
+        column_mux=8,
+        fins=1,
+        strap_every=64,
+        banks=2,
+        chip_enable=True,
+        selective_precharge=True,
+        m5_mesh=True,
+    )
+    assert spec_p4.chip_enable is True
+    assert spec_p4.selective_precharge is True
+    assert spec_p4.m5_mesh is True
+
+    assert (
+        nor_rom.nor_rom_lunit_name(
+            4096,
+            32,
+            lanes=2,
+            column_mux=8,
+            fins=1,
+            strap_every=64,
+            banks=2,
+            chip_enable=True,
+            selective_precharge=True,
+            m5_mesh=True,
+        )
+        == "LUnitNORROM_asap7_Macro_d4096_in32_mux8_f1_s64_b2_sp_ce_mesh_x2"
+    )
+
+    iface_plain = nor_rom.asap7_nor_rom_interface(256, tmp_path)
+    assert iface_plain.chip_enable is False
+    iface_ce = nor_rom.asap7_nor_rom_interface(
+        4096,
+        tmp_path,
+        lanes=2,
+        chip_enable=True,
+        selective_precharge=True,
+        m5_mesh=True,
+    )
+    assert iface_ce.chip_enable is True and iface_ce.lane_cells is True
+    try:
+        reg_iface = nor_rom.register_asap7_nor_rom_backend(
+            1024,
+            tmp_path,
+            lanes=2,
+            chip_enable=True,
+            selective_precharge=True,
+            m5_mesh=True,
+        )
+        assert reg_iface.chip_enable is True
+    finally:
+        nor_rom.register_asap7_nor_rom_backend()
+
+    with pytest.raises(ValueError, match="selective_precharge"):
+        nor_rom.nor_rom_spec(64, 16, column_mux=1, selective_precharge=True)
+    for bad_kw in (
+        {"chip_enable": 1},
+        {"selective_precharge": "yes"},
+        {"m5_mesh": None},
+    ):
+        with pytest.raises(TypeError):
+            nor_rom.nor_rom_spec(64, 16, column_mux=2, **bad_kw)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            nor_rom.asap7_nor_rom_interface(64, **bad_kw)  # type: ignore[arg-type]
+
+
+def test_nor_rom_interface_gracefully_handles_legacy_rom_macro_interface(
+    monkeypatch, tmp_path
+):
+    _install_chipforge_stubs(monkeypatch, tmp_path)
+
+    @dataclass(frozen=True)
+    class _LegacyROMMacroInterface:
+        read: str
+        addr_hold_edge: str
+        reset: bool
+        in_macro_mux: bool
+        rows_per_bank: int
+        collateral: Any
+        lane_cells: bool = False
+
+    monkeypatch.setattr(
+        sys.modules["chipforge.memory.rom_interface"],
+        "ROMMacroInterface",
+        _LegacyROMMacroInterface,
+    )
+    nor_rom = importlib.import_module("chipforge_asap7.chipforge_backend.nor_rom")
+    legacy_iface = nor_rom.asap7_nor_rom_interface(256, tmp_path)
+    assert legacy_iface.rows_per_bank == 256
+    with pytest.raises(ValueError, match="chip_enable"):
+        nor_rom.asap7_nor_rom_interface(256, tmp_path, chip_enable=True)
+
+
+@requires_chipforge
+@pytest.mark.parametrize("flow_through", [True, False], ids=["flow_through", "register"])
+def test_packaged_chip_enable_macros_pass_chipforge_liberty_and_conformance(
+    flow_through: bool, tmp_path: Path
+):
+    import json
+    import shutil
+
+    from chipforge.memory.rom_contract import (
+        MacroPins,
+        check_rom_liberty,
+        run_conformance,
+    )
+    from chipforge.memory.rom_interface import ROMMacroInterface
+
+    from chipforge_asap7.chipforge_backend.nor_rom import asap7_nor_rom_interface
+    from chipforge_asap7.devices.rom_bitcell import RomArraySpec, RomBitcellSpec
+    from chipforge_asap7.devices.rom_decoder import RomDecoderSpec
+    from chipforge_asap7.devices.rom_package import sites_from_words, write_rom_package
+
+    if shutil.which("iverilog") is None or shutil.which("vvp") is None:
+        pytest.skip("needs iverilog and vvp")
+
+    words_n, bits = 64, 16
+    spec = RomDecoderSpec(
+        RomArraySpec(words_n, bits, RomBitcellSpec(fins=1)),
+        mux=2,
+        banks=2,
+        flow_through=flow_through,
+        register=not flow_through,
+        edge_pins=True,
+        selective_precharge=True,
+        chip_enable=True,
+        m5_mesh=True,
+    )
+    words = [((w * 257 + 43) & ((1 << bits) - 1)) for w in range(words_n)]
+    pkg = tmp_path / ("ft_pkg" if flow_through else "reg_pkg")
+    assert not write_rom_package(spec, sites_from_words(words, spec), pkg)
+    manifest = json.loads((pkg / "manifest.json").read_text())
+    assert manifest["read"]["chip_enable"] == {"pin": "CE", "active": "high"}
+
+    if flow_through:
+        iface = asap7_nor_rom_interface(
+            words_n,
+            tmp_path,
+            chip_enable=True,
+            selective_precharge=True,
+            m5_mesh=True,
+        )
+    else:
+        iface = ROMMacroInterface(
+            read="two_phase",
+            addr_hold_edge="fall",
+            reset=True,
+            in_macro_mux=True,
+            rows_per_bank=words_n,
+            chip_enable=True,
+        )
+
+    for suffix in ("tt", "ff", "ss"):
+        lib_text = (pkg / f"macro_{suffix}.lib").read_text()
+        assert (
+            check_rom_liberty(
+                iface, lib_text, clock="CLK", addr="A", data="Q", chip_enable="CE"
+            )
+            == []
+        )
+
+    pins = MacroPins(
+        module=manifest["top_cell"],
+        addr="A",
+        data="Q",
+        clock="CLK",
+        reset="RESETN",
+        reset_active_low=True,
+        chip_enable="CE",
+    )
+    reads = [0, 63, 1, 32, 31, 31, 17, 48]
+    model = [pkg / "macro.v"]
+    assert run_conformance(iface, pins, model, words, 6, bits, reads) == []
+    # Negative sanity check: corrupted word table fails conformance.
+    wrong_words = [w ^ 1 for w in words]
+    assert run_conformance(iface, pins, model, wrong_words, 6, bits, reads)
+
+
+@requires_chipforge
+def test_asap7_nor_rom_bank_script_end_to_end_chip_enable_selective_precharge(
+    tmp_path: Path,
+):
+    import json
+    import os
+    import shutil
+    import subprocess
+
+    import chipforge
+    from chipforge.memory.rom_contract import (
+        MacroPins,
+        check_rom_liberty,
+        run_conformance,
+    )
+
+    from chipforge_asap7.chipforge_backend.nor_rom import asap7_nor_rom_interface
+    from chipforge_asap7.devices.rom_bitcell import RomArraySpec, RomBitcellSpec
+    from chipforge_asap7.devices.rom_decoder import RomDecoderSpec
+    from chipforge_asap7.devices.rom_views import rom_macro_verilog
+
+    chipforge_root = Path(chipforge.__file__).resolve().parents[2]
+    bank_script = chipforge_root / "scripts" / "asap7_nor_rom_bank.py"
+    if not bank_script.is_file():
+        pytest.skip(f"needs {bank_script}")
+
+    asap7_repo = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    py_paths = [str(asap7_repo / "src"), str(chipforge_root / "src")]
+    if env.get("PYTHONPATH"):
+        py_paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(py_paths)
+    rom_cmd = f"{sys.executable} -m chipforge_asap7.devices.rom_decoder"
+
+    # 1. Single-bank compile with --chip-enable --selective-precharge --mux 2 --banks 2 --fins 1
+    out_single = tmp_path / "single_banks"
+    subprocess.run(
+        [
+            sys.executable,
+            str(bank_script),
+            "--depth",
+            "64",
+            "--input-size",
+            "2",
+            "--weight-width",
+            "4",
+            "--zp-width",
+            "4",
+            "--scale-bits",
+            "4",
+            "--mux",
+            "2",
+            "--banks",
+            "2",
+            "--fins",
+            "1",
+            "--selective-precharge",
+            "--chip-enable",
+            "--no-checks",
+            "--asap7-repo",
+            str(asap7_repo),
+            "--rom-cmd",
+            rom_cmd,
+            "--out-root",
+            str(out_single),
+        ],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    bank_dir = out_single / "rom_full_64x16"
+    meta = json.loads((bank_dir / "bank.json").read_text())
+    manifest = json.loads((bank_dir / "manifest.json").read_text())
+    assert meta["chip_enable"] is True
+    assert manifest["read"]["chip_enable"] == {"pin": "CE", "active": "high"}
+    assert manifest["precharge"] == "selective"
+    wrapper_text = (bank_dir / "wrapper.v").read_text()
+    bb_text = (bank_dir / "blackbox.v").read_text()
+    assert "input ce," in wrapper_text and ".CE(ce)" in wrapper_text
+    assert "input CE," in bb_text
+
+    iface_64 = asap7_nor_rom_interface(64, out_single, chip_enable=True)
+    for suffix in ("tt", "ff", "ss"):
+        assert (
+            check_rom_liberty(
+                iface_64,
+                (bank_dir / f"macro_{suffix}.lib").read_text(),
+                clock="CLK",
+                addr="A",
+                data="Q",
+                chip_enable="CE",
+            )
+            == []
+        )
+
+    if shutil.which("iverilog") is not None and shutil.which("vvp") is not None:
+        # Verify ROM_FULL_64x16 wrapper + behavioral slice model passes conformance_bench!
+        spec_64 = RomDecoderSpec(
+            RomArraySpec(64, 16, RomBitcellSpec(fins=1)),
+            mux=2,
+            banks=2,
+            flow_through=True,
+            edge_pins=True,
+            selective_precharge=True,
+            chip_enable=True,
+        )
+        words_64 = [((w * 131 + 7) & 0xFFFF) for w in range(64)]
+        sites_64 = [
+            (w, b) for w, word in enumerate(words_64) for b in range(16) if (word >> b) & 1
+        ]
+        slice_v = tmp_path / "slice_64.v"
+        slice_v.write_text(rom_macro_verilog(spec_64, sites_64, meta["cells"][0]))
+        wpins_64 = MacroPins(
+            module="ROM_FULL_64x16",
+            addr="addr",
+            data="read_data",
+            clock="clk",
+            reset="rst",
+            reset_active_low=False,
+            chip_enable="ce",
+        )
+        assert (
+            run_conformance(
+                iface_64,
+                wpins_64,
+                [bank_dir / "wrapper.v", slice_v],
+                words_64,
+                6,
+                16,
+                [0, 63, 12, 45, 32, 32, 7],
+            )
+            == []
+        )
+
+    # 2. Multi-sub-bank NorDepthPlan compile (--lane-depths 1280 --depth-bank-words 1024)
+    #    1280 -> 1024 (mux=2, selective-precharge, chip-enable) + 256 (mux=1, chip-enable).
+    out_dp = tmp_path / "depth_plan_banks"
+    subprocess.run(
+        [
+            sys.executable,
+            str(bank_script),
+            "--depth",
+            "1280",
+            "--lane-depths",
+            "1280",
+            "--depth-bank-words",
+            "1024",
+            "--input-size",
+            "2",
+            "--weight-width",
+            "4",
+            "--zp-width",
+            "4",
+            "--scale-bits",
+            "4",
+            "--selective-precharge",
+            "--chip-enable",
+            "--no-checks",
+            "--asap7-repo",
+            str(asap7_repo),
+            "--rom-cmd",
+            rom_cmd,
+            "--out-root",
+            str(out_dp),
+        ],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    dp_dir = out_dp / "rom_full_16b_db1024_1280"
+    dp_meta = json.loads((dp_dir / "bank.json").read_text())
+    assert dp_meta["chip_enable"] is True
+    assert [b["depth"] for b in dp_meta["lanes"][0]["banks"]] == [1024, 256]
+    dp_wrapper = (dp_dir / "wrapper.v").read_text()
+    assert "wire ce0 = !rst && ce && hit0;" in dp_wrapper
+    assert "wire ce1 = !rst && ce && hit1;" in dp_wrapper
+    assert "else if (ce) select0 <= hit0;" in dp_wrapper
+
+    if shutil.which("iverilog") is not None and shutil.which("vvp") is not None:
+        words_1280 = [((w * 521 + 19) & 0xFFFF) for w in range(1280)]
+        model_files: list[Path] = [dp_dir / "wrapper.v"]
+        for bank_entry in dp_meta["lanes"][0]["banks"]:
+            offset, bdepth = bank_entry["offset"], bank_entry["depth"]
+            shape_dir = dp_dir / bank_entry["shape"]
+            shape_manifest = json.loads((shape_dir / "manifest.json").read_text())
+            bspec_dict = shape_manifest["spec"]
+            bspec = RomDecoderSpec(
+                RomArraySpec(
+                    bdepth,
+                    16,
+                    RomBitcellSpec(fins=bspec_dict["array"]["bitcell"]["fins"]),
+                    strap_every=bspec_dict["array"]["strap_every"],
+                ),
+                mux=bspec_dict["mux"],
+                banks=bspec_dict["banks"],
+                flow_through=True,
+                edge_pins=True,
+                selective_precharge=bspec_dict["selective_precharge"],
+                chip_enable=True,
+            )
+            sub_words = words_1280[offset : offset + bdepth]
+            sub_sites = [
+                (w, b)
+                for w, word in enumerate(sub_words)
+                for b in range(16)
+                if (word >> b) & 1
+            ]
+            sv = tmp_path / f"dp_slice_{offset}.v"
+            sv.write_text(rom_macro_verilog(bspec, sub_sites, bank_entry["cells"][0]))
+            model_files.append(sv)
+        iface_1280 = asap7_nor_rom_interface(1280, out_dp, chip_enable=True)
+        dp_pins = MacroPins(
+            module="ROM_FULL_1280x16",
+            addr="addr",
+            data="read_data",
+            clock="clk",
+            reset="rst",
+            reset_active_low=False,
+            chip_enable="ce",
+        )
+        assert (
+            run_conformance(
+                iface_1280,
+                dp_pins,
+                model_files,
+                words_1280,
+                11,
+                16,
+                [0, 1023, 1024, 1279, 511, 1100, 1100, 42],
+            )
+            == []
+        )
+
+
+@requires_chipforge
+def test_spice_measured_chip_enable_package_passes_opensta_liberty_and_conformance(
+    tmp_path: Path,
+):
+    """End-to-end BSIM-CMG SPICE ``characterize`` -> ``write_rom_package(..., timing=...)``
+    on ``64x16 f1 M=2 b=2`` (``chip_enable=True, selective_precharge=True, m5_mesh=True``)
+    passes OpenSTA, ``check_rom_liberty(..., chip_enable='CE')``, and ``run_conformance``."""
+    import json
+    import shutil
+    import subprocess
+
+    from chipforge.memory.rom_contract import (
+        MacroPins,
+        check_rom_liberty,
+        run_conformance,
+    )
+
+    from chipforge_asap7.chipforge_backend.nor_rom import asap7_nor_rom_interface
+    from chipforge_asap7.devices.rom_bitcell import RomArraySpec, RomBitcellSpec
+    from chipforge_asap7.devices.rom_decoder import RomDecoderSpec
+    from chipforge_asap7.devices.rom_package import sites_from_words, write_rom_package
+    from chipforge_asap7.devices.rom_timing import (
+        CORNERS as TIMING_CORNERS,
+    )
+    from chipforge_asap7.devices.rom_timing import (
+        characterize,
+        load_report,
+    )
+    from chipforge_asap7.devices.rom_views import _guarded
+
+    sta = shutil.which("sta")
+    ngspice = shutil.which("ngspice")
+    iverilog = shutil.which("iverilog")
+    vvp = shutil.which("vvp")
+    osdi = Path(__file__).resolve().parents[1] / "build/brom_timing/model/BSIMCMG107.osdi"
+    if (
+        sta is None
+        or ngspice is None
+        or iverilog is None
+        or vvp is None
+        or not osdi.is_file()
+    ):
+        pytest.skip("needs OpenSTA, ngspice, iverilog, vvp, and BSIMCMG107.osdi")
+    try:
+        if not TIMING_CORNERS["typical"].model_card().is_file():
+            pytest.skip("needs ASAP7 model card")
+    except FileNotFoundError:
+        pytest.skip("needs ASAP7 model card")
+
+    words_n, bits = 64, 16
+    spec = RomDecoderSpec(
+        RomArraySpec(words_n, bits, RomBitcellSpec(fins=1)),
+        mux=2,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        selective_precharge=True,
+        chip_enable=True,
+        m5_mesh=True,
+    )
+    rep = characterize(
+        spec,
+        ("typical",),
+        osdi,
+        tmp_path / "char",
+        jobs=16,
+        resolution=60.0,
+    )
+    assert not rep["failed"], rep["failed"]
+    rep_path = tmp_path / "timing_ce.json"
+    rep_path.write_text(json.dumps(rep, indent=2))
+    mc = load_report(rep_path, spec)["typical"]
+    assert mc.ce_cap is not None and mc.ce_setup is not None and mc.ce_hold is not None
+    assert mc.read_energy_pj is not None and mc.leakage_uw is not None
+
+    words = [((w * 257 + 43) & 0xFFFF) for w in range(words_n)]
+    pkg = tmp_path / "spice_ce_pkg"
+    assert not write_rom_package(
+        spec, sites_from_words(words, spec), pkg, timing=rep_path
+    )
+    manifest = json.loads((pkg / "manifest.json").read_text())
+    assert manifest["timing"]["corners"]["typical"]["source"] == "spice"
+    assert manifest["timing"]["corners"]["typical"]["ce_setup_ps"] == mc.ce_setup
+    assert manifest["timing"]["corners"]["typical"]["ce_hold_ps"] == mc.ce_hold
+
+    tt_lib = (pkg / "macro_tt.lib").read_text()
+    assert f"      capacitance : {mc.ce_cap:.3f};\n" in tt_lib
+    assert f'values ("{_guarded(mc.ce_setup):.2f}");' in tt_lib
+    assert f'values ("{_guarded(mc.ce_hold):.2f}");' in tt_lib
+
+    iface = asap7_nor_rom_interface(
+        words_n,
+        tmp_path,
+        chip_enable=True,
+        selective_precharge=True,
+        m5_mesh=True,
+    )
+    for suffix in ("tt", "ff", "ss"):
+        lib_text = (pkg / f"macro_{suffix}.lib").read_text()
+        assert (
+            check_rom_liberty(
+                iface, lib_text, clock="CLK", addr="A", data="Q", chip_enable="CE"
+            )
+            == []
+        )
+
+    top_cell = manifest["top_cell"]
+    (tmp_path / "top.v").write_text(
+        "module top(input clk, input rn, input ce, input [5:0] a, output [15:0] q);\n"
+        f"  {top_cell} u (.A(a), .CLK(clk), .RESETN(rn), .CE(ce), .Q(q));\nendmodule\n"
+    )
+    sta_script = tmp_path / "sta.tcl"
+    sta_script.write_text(
+        f"read_liberty {pkg / 'macro_tt.lib'}\n"
+        f"read_verilog {tmp_path / 'top.v'}\n"
+        "link_design top\n"
+        "create_clock -name c -period 2000 [get_ports clk]\n"
+        "set_input_delay 20 -clock c [get_ports a]\n"
+        "set_input_delay 20 -clock c [get_ports ce]\n"
+        "set_output_delay 20 -clock c [get_ports q]\n"
+        "report_checks -to [get_ports q[0]] -format short\n"
+        "report_checks -from [get_ports ce] -format short\n"
+        "report_check_types -min_period -verbose\n"
+    )
+    sta_res = subprocess.run(
+        [sta, "-no_init", "-exit", str(sta_script)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    sta_out = sta_res.stdout + sta_res.stderr
+    assert "Warning" not in sta_out and "Error" not in sta_out, sta_out
+    assert "Startpoint: ce" in sta_out
+
+    pins = MacroPins(
+        module=top_cell,
+        addr="A",
+        data="Q",
+        clock="CLK",
+        reset="RESETN",
+        reset_active_low=True,
+        chip_enable="CE",
+    )
+    assert (
+        run_conformance(
+            iface,
+            pins,
+            [pkg / "macro.v"],
+            words,
+            6,
+            bits,
+            [0, 63, 1, 32, 31, 31, 17, 48],
+        )
+        == []
+    )
+
 

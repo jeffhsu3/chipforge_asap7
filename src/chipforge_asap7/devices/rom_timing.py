@@ -734,6 +734,38 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
         row_long_pat += r"|ST?_PRECHNSA_R\d+|ST?_PRECHNL\d+_R\d+"
         row_short_pat += r"|ST?_PRECH_SELL_R\d+"
 
+    ce_nets: dict[str, tuple[float, float]] = {}
+    if spec.chip_enable:
+        cs = spec.control_row
+        ce_m3_um = cs.height / 1000
+        ce_m2_um = (
+            sum(
+                hi - lo
+                for spans in cs.row_spans
+                if "CE" in spans
+                for lo, hi in (spans["CE"],)
+            )
+            / 1000
+        )
+        if spec.edge_pins:
+            ce_nets[r"CE"] = _stack_rc(
+                (
+                    ("M5", (spec.latch_y + cs.height) / 1000),
+                    ("M4", 0.25),
+                    ("M3", ce_m3_um),
+                    ("M2", max(0.15, ce_m2_um)),
+                ),
+                extra_ohms=_R_V4 + _R_V3 + _R_V2 + _R_V1 + _R_V0,
+            )
+        else:
+            ce_nets[r"CE"] = _stack_rc(
+                (
+                    ("M3", ce_m3_um),
+                    ("M2", max(0.15, ce_m2_um)),
+                ),
+                extra_ohms=_R_V2 + _R_V1 + _R_V0,
+            )
+
     return {
         **bitlines,
         **decoder,
@@ -745,6 +777,7 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
         **mux_sa,
         r"READY": ready_rc,
         r"CLK|A\[\d+\]": _stack_rc((("M5", array_um + spec.height / 1000),)),
+        **ce_nets,
         **q_pins,
     }
 
@@ -802,7 +835,7 @@ def _along(spec: RomDecoderSpec, d: Transistor, net: str) -> float:
         )
     ):
         return 1.0 if _LEAF.match(d.name) else 0.0
-    if net == "CLK" or net.startswith(("A[", "READY")):
+    if net in ("CLK", "CE") or net.startswith(("A[", "READY")):
         return 1.0
     if net.startswith("Q["):
         return 0.0
@@ -956,11 +989,28 @@ class Stimulus:
     max_step: float = 1.0
     tail: float = 0.0
     edge: bool = False
+    ce_reads: tuple[int, ...] | None = None
+    ce_setup: float | None = None
+    ce_hold: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.ce_reads is not None:
+            normalized = tuple(int(bool(x)) for x in self.ce_reads)
+            object.__setattr__(self, "ce_reads", normalized)
+            if len(normalized) != len(self.reads):
+                raise ValueError(
+                    f"ce_reads length ({len(normalized)}) must match reads length ({len(self.reads)})"
+                )
 
     @property
     def first_fall(self) -> float:
         """Reset, released while CLK is high, leaves one high phase to recover."""
-        return 2 * self.high + 2 * max(self.setup, 0) + 100.0
+        eff_setup = max(
+            self.setup,
+            0.0 if self.ce_setup is None else self.ce_setup,
+            0.0,
+        )
+        return 2 * self.high + 2 * eff_setup + 100.0
 
     def fall(self, read: int) -> float:
         return self.first_fall + read * (self.low + self.high)
@@ -998,6 +1048,25 @@ def _address(s: Stimulus, bit: int) -> list[tuple[float, int]]:
         if s.hold is not None:
             points.append((centre + s.hold - s.slew / 2, 1 - value(read)))
     return points
+
+
+def _chip_enable(s: Stimulus, *, edge: bool | None = None) -> list[tuple[float, int]]:
+    if s.ce_reads is None and s.ce_setup is None and s.ce_hold is None:
+        return [(0.0, 1)]
+    use_edge = s.edge if edge is None else edge
+    c_setup = s.setup if s.ce_setup is None else s.ce_setup
+    value = lambda read: 1 if s.ce_reads is None else s.ce_reads[read]
+    init = (1 - value(0)) if (s.ce_reads is None and s.ce_setup is not None) else value(0)
+    points = [(0.0, init)]
+    for read in range(len(s.reads)):
+        centre = (s.rise(read) if use_edge else s.fall(read)) + s.slew / 2
+        points.append((centre - c_setup - s.slew / 2, value(read)))
+        if s.ce_hold is not None:
+            points.append((centre + s.ce_hold - s.slew / 2, 1 - value(read)))
+    return points
+
+
+_ce = _chip_enable
 
 
 def render_deck(
@@ -1065,6 +1134,11 @@ def render_deck(
         f"VRESETN {names['RESETN']} 0 "
         + _pwl([(0.0, 0), (stimulus.high, 1)], vdd, stimulus.slew),
     ]
+    if spec.chip_enable and "CE" in names:
+        ce_points = _chip_enable(stimulus, edge=spec.flow_through)
+        lines.append(
+            f"VCE {names['CE']} 0 {_pwl(ce_points, vdd, stimulus.slew)}"
+        )
     for bit in range(spec.address_bits):
         points = _address(stimulus, bit)
         lines.append(
@@ -1091,10 +1165,12 @@ def render_deck(
             f"NLOAD{i} {terminals[0]} {terminals[1]} {terminals[2]} {rail} "
             f"{load.model} L={load.length}n NFIN={load.fins} NF=1"
         )
-    nodes = [w if w.lower() == "i(vsupply)" else pins.get(w, names[w]) for w in watch]
-    vectors = [
-        node if node.lower() == "i(vsupply)" else f"v({node})" for node in nodes
-    ]
+    def _is_current(w: str) -> bool:
+        wl = w.lower()
+        return wl.startswith("i(") and wl.endswith(")")
+
+    nodes = [w if _is_current(w) else pins.get(w, names[w]) for w in watch]
+    vectors = [node if _is_current(node) else f"v({node})" for node in nodes]
     lines += [
         ".control",
         "set num_threads=1",
@@ -1318,6 +1394,9 @@ class CornerTiming:
     leakage_uw: float | None = None
     active_power_mw: float | None = None
     power_source: str | None = None
+    ce_cap: float | None = None
+    ce_setup: float | None = None
+    ce_hold: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1540,6 +1619,8 @@ def measure_energy(
     jobs: int = 6,
     wires: bool = True,
     timeout_s: float = 3600,
+    enabled: bool = True,
+    hold_address: bool | None = None,
     energy_paths: _EnergyPaths | None = None,
     _pool: ThreadPoolExecutor | None = None,
 ) -> EnergyMeasurement:
@@ -1578,15 +1659,32 @@ def measure_energy(
         else:
             low = max(400.0, round(guess.min_low)) if low is None else low
             high = max(400.0, round(guess.min_high)) if high is None else high
+    if not enabled and not spec.chip_enable:
+        raise ValueError("enabled=False requires spec.chip_enable=True")
+    if hold_address is None:
+        hold_address = not enabled
+    ce_reads: tuple[int, ...] | None = None
     if spec.selective_precharge:
         # Prepend a warm-up all-1 read so unselected ways discharge to
         # steady-state 0V before integrating cycles 2..5.
-        reads: tuple[int, ...] = (b, a, a, b, b, a)
-        expected_q: tuple[int, ...] = (1, 0, 0, 1, 1, 0)
+        reads: tuple[int, ...] = (
+            (b, b, b, b, b, b) if hold_address else (b, a, a, b, b, a)
+        )
+        if enabled:
+            expected_q: tuple[int, ...] = (
+                (1, 1, 1, 1, 1, 1) if hold_address else (1, 0, 0, 1, 1, 0)
+            )
+        else:
+            ce_reads = (1, 0, 0, 0, 0, 0)
+            expected_q = (1, 1, 1, 1, 1, 1)
         k0 = 2
     else:
-        reads = (a, a, b, b, a)
-        expected_q = (0, 0, 1, 1, 0)
+        reads = (a, a, a, a, a) if hold_address else (a, a, b, b, a)
+        if enabled:
+            expected_q = (0, 0, 0, 0, 0) if hold_address else (0, 0, 1, 1, 0)
+        else:
+            ce_reads = (1, 0, 0, 0, 0)
+            expected_q = (0, 0, 0, 0, 0)
         k0 = 1
     base_stim = Stimulus(
         reads,
@@ -1595,6 +1693,7 @@ def measure_energy(
         load_ff=load_ff,
         tail=max(low, high),
         edge=spec.flow_through,
+        ce_reads=ce_reads,
     )
     all_loads = list(dict.fromkeys([*loads_ff, load_ff]))
     q_net = f"Q[{ep.bit_same}]"
@@ -1883,6 +1982,8 @@ def measure_leakage(
         "READY": 0.0,
         **{f"AL<{spec.wl_address_bits + i}>": 0.0 for i in range(spec.mux_bits)},
     }
+    if spec.chip_enable:
+        fixed_ctrl["CE"] = 0.0
     if spec.sample_feedback:
         fixed_ctrl[spec.sense_lane.feedback_net] = 1.0
     ctrl_ns = {
@@ -1900,6 +2001,16 @@ def measure_leakage(
         "C_EN": 1.0,
         "C_SN": 1.0,
     }
+    if spec.chip_enable:
+        ctrl_ns.update(
+            {
+                "C_CEB": 1.0,
+                "C_CS": 0.0,
+                "C_CR": 1.0,
+                "C_CEL": 0.0,
+                "C_CELB": 1.0,
+            }
+        )
     if spec.selective_precharge:
         ctrl_ns.update(
             {
@@ -2259,7 +2370,105 @@ def characterize_corner(
                 _pool=sim_pool,
             )
 
-        with ThreadPoolExecutor(max_workers=9) as orch:
+        ce_base = (
+            Stimulus(
+                (b, a, b, b),
+                low=low,
+                high=high,
+                edge=edge,
+                ce_reads=(1, 1, 0, 1),
+            )
+            if spec.chip_enable
+            else None
+        )
+        ce_expected = (0, 1, 1, 0)
+
+        def good_ce(stimulus: Stimulus) -> bool:
+            try:
+                return not read_errors(run(stimulus), stimulus, ce_expected)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                aborted.append(stimulus)
+                return False
+
+        def many_ce(make: Callable[[float], Stimulus]) -> Callable[..., list[bool]]:
+            def passes(values: Sequence[float]) -> list[bool]:
+                futs = [sim_pool.submit(good_ce, make(v)) for v in values]
+                return [f.result() for f in futs]
+
+            return passes
+
+        def find_ce_cap() -> float | None:
+            if ce_base is None:
+                return None
+
+            def _measure_ce() -> float:
+                w = simulate(
+                    spec,
+                    path,
+                    ce_base,
+                    corner,
+                    osdi,
+                    ("Q[0]", "i(vce)"),
+                    out / f"run{next(numbers):03d}",
+                    timeout_s=timeout_s,
+                )
+                errs = read_errors(w, ce_base, ce_expected)
+                if errs:
+                    raise RuntimeError(f"CE read failed: {errs[0]}")
+                t_clk = ce_base.rise(3) if edge else ce_base.fall(3)
+                t0 = t_clk - ce_base.setup - 5.0
+                t1 = t_clk - 5.0
+                t = w.time
+                i_in = -w.traces["i(vce)"]
+                inside = (t > t0) & (t < t1)
+                ts = np.concatenate(([t0], t[inside], [t1]))
+                is_ = np.concatenate(
+                    (
+                        [float(np.interp(t0, t, i_in))],
+                        i_in[inside],
+                        [float(np.interp(t1, t, i_in))],
+                    )
+                )
+                q_pc = float(np.trapezoid(is_, ts))
+                return max(0.0, q_pc / corner.vdd * 1000.0)
+
+            return sim_pool.submit(_measure_ce).result()
+
+        def find_ce_setup() -> float | None:
+            if ce_base is None:
+                return None
+            setup_floor = -window / 2
+            if many_ce(lambda s: replace(ce_base, ce_setup=s))([setup_floor])[0]:
+                return setup_floor
+            return search_limit(
+                many_ce(lambda s: replace(ce_base, ce_setup=s)),
+                setup_floor,
+                ce_base.setup,
+                points=search_points,
+                resolution=resolution,
+            )
+
+        def find_ce_hold() -> float | None:
+            if ce_base is None:
+                return None
+            hold_floor = -min(100.0, ce_base.setup / 2)
+            ok_floor, ok_half = many_ce(lambda h: replace(ce_base, ce_hold=h))(
+                [hold_floor, window / 2]
+            )
+            if ok_floor:
+                return hold_floor
+            if not ok_half:
+                raise RuntimeError(f"CE hold of {window / 2:g} ps does not read")
+            return search_limit(
+                many_ce(lambda h: replace(ce_base, ce_hold=h)),
+                hold_floor,
+                window / 2,
+                points=search_points,
+                resolution=resolution,
+            )
+
+        max_orch = 12 if spec.chip_enable else 9
+        with ThreadPoolExecutor(max_workers=max_orch) as orch:
             f_edges = orch.submit(find_edges)
             f_setup = orch.submit(find_setup)
             f_hold = orch.submit(find_hold)
@@ -2269,6 +2478,9 @@ def characterize_corner(
             f_droop = orch.submit(find_droop)
             f_energy = orch.submit(find_energy)
             f_leakage = orch.submit(find_leakage)
+            f_ce_cap = orch.submit(find_ce_cap) if spec.chip_enable else None
+            f_ce_setup = orch.submit(find_ce_setup) if spec.chip_enable else None
+            f_ce_hold = orch.submit(find_ce_hold) if spec.chip_enable else None
 
             edges = f_edges.result()
             setup = f_setup.result()
@@ -2279,6 +2491,9 @@ def characterize_corner(
             droop, max_low = f_droop.result()
             energy = f_energy.result()
             leakage_uw = f_leakage.result()
+            ce_cap = f_ce_cap.result() if f_ce_cap is not None else None
+            ce_setup = f_ce_setup.result() if f_ce_setup is not None else None
+            ce_hold = f_ce_hold.result() if f_ce_hold is not None else None
 
     eff_period = min_period if min_period is not None else (min_low + min_high)
     active_power_mw = energy.read_energy_pj / eff_period * 1000.0 + leakage_uw * 1e-3
@@ -2305,6 +2520,9 @@ def characterize_corner(
         leakage_uw=round(leakage_uw, 6),
         active_power_mw=round(active_power_mw, 4),
         power_source="measured",
+        ce_cap=None if ce_cap is None else round(ce_cap, 3),
+        ce_setup=None if ce_setup is None else round(ce_setup, 2),
+        ce_hold=None if ce_hold is None else round(ce_hold, 2),
     )
 
 

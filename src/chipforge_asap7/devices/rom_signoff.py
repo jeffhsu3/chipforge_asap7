@@ -244,6 +244,9 @@ def build_hero_spec(
     vt: Literal["rvt", "lvt", "slvt", "sram"] = "rvt",
     selective_precharge: bool = False,
     prech_delay: int | None = None,
+    chip_enable: bool = False,
+    m5_mesh: bool = False,
+    m5_mesh_pitch_um: float = 10.0,
 ) -> RomDecoderSpec:
     """Build the drawn ``RomDecoderSpec`` for a hero NOR ROM geometry."""
     array = RomArraySpec(
@@ -260,6 +263,9 @@ def build_hero_spec(
         edge_pins=True,
         selective_precharge=selective_precharge,
         prech_delay=prech_delay,
+        chip_enable=chip_enable,
+        m5_mesh=m5_mesh,
+        m5_mesh_pitch_um=m5_mesh_pitch_um,
     )
 
 
@@ -1408,15 +1414,36 @@ def _resolve_unselected_density(
     return float(unselected_density)
 
 
+def _resolve_pdn_tier_and_pitch(
+    spec: RomDecoderSpec,
+    pdn_tier: PdnTier | None,
+    m5_strap_pitch_um: float | None,
+) -> tuple[PdnTier, float]:
+    """Resolve ``pdn_tier`` and ``m5_strap_pitch_um`` from ``spec.m5_mesh`` when omitted."""
+    resolved_tier: PdnTier = (
+        ("m5_mesh" if spec.m5_mesh else "m3_ring") if pdn_tier is None else pdn_tier
+    )
+    resolved_pitch = (
+        (float(spec.m5_mesh_pitch_um) if spec.m5_mesh else 10.0)
+        if m5_strap_pitch_um is None
+        else float(m5_strap_pitch_um)
+    )
+    if not math.isfinite(resolved_pitch) or resolved_pitch <= 0.0:
+        raise ValueError(
+            f"m5_strap_pitch_um must be a finite positive float, got {resolved_pitch}"
+        )
+    return resolved_tier, resolved_pitch
+
+
 def build_power_grid_mesh(
     spec: RomDecoderSpec,
     *,
     geometry_name: str,
-    pdn_tier: PdnTier = "m3_ring",
+    pdn_tier: PdnTier | None = None,
     active_tile: int | None = None,
     simultaneous_bits: int = 148,
     unselected_density: float | None = None,
-    m5_strap_pitch_um: float = 10.0,
+    m5_strap_pitch_um: float | None = None,
     m5_strap_width_nm: float = 192.0,
 ) -> PowerGridMesh:
     """Build the distributed VSS + VDD R-C mesh directly from drawn ``RomDecoderSpec``.
@@ -1441,6 +1468,9 @@ def build_power_grid_mesh(
     selected logical leaves (unselected ways are isolated by off pass-NMOS).
     """
     resolved_density = _resolve_unselected_density(spec, unselected_density)
+    resolved_tier, resolved_pitch = _resolve_pdn_tier_and_pitch(
+        spec, pdn_tier, m5_strap_pitch_um
+    )
     half = spec.half
     tiles = half.tiles
     t_sel = tiles // 2 if active_tile is None else active_tile
@@ -1541,18 +1571,18 @@ def build_power_grid_mesh(
         / 2.0
     )
 
-    if pdn_tier == "edge_pins":
+    if resolved_tier == "edge_pins":
         # Exact as-drawn macro bottom-edge M5 VSS pins
         add_r("RM5_VSS_OUTER", "vss_m3_outer", "vss_ext_ret", r_m5_vss_outer)
         add_r("RM5_VSS_LANE", "vss_m3_lane", "vss_ext_ret", r_m5_vss_lane)
         r_vss_pin_eq = 1.0 / (1.0 / r_m5_vss_outer + 1.0 / r_m5_vss_lane)
-    elif pdn_tier == "m3_ring":
+    elif resolved_tier == "m3_ring":
         # Ideal external PDN tied directly to the macro's M3 VSS straps (top bar V2 already included)
         add_r("RPDN_VSS_OUTER", "vss_m3_outer", "vss_ext_ret", 0.5)
         add_r("RPDN_VSS_LANE", "vss_m3_lane", "vss_ext_ret", 0.5)
         r_vss_pin_eq = 0.25
-    elif pdn_tier == "m5_mesh":
-        # Phase-2 reinforced over-array vertical M5/M6 VSS straps every m5_strap_pitch_um,
+    elif resolved_tier == "m5_mesh":
+        # Phase-2 reinforced over-array vertical M5/M6 VSS straps every resolved_pitch,
         # landing via V4+V3+V2 stacks onto every M2 VSS strap row (or every other strap row).
         add_r("RPDN_VSS_OUTER", "vss_m3_outer", "vss_ext_ret", 0.5)
         add_r("RPDN_VSS_LANE", "vss_m3_lane", "vss_ext_ret", 0.5)
@@ -1561,7 +1591,7 @@ def build_power_grid_mesh(
         # Drop vertical M5 straps with an even count so x = 0 and x = half_w_um
         # are strapped while x = half_w_um / 2 (default active tile) sits at
         # true worst-case mid-pitch between adjacent M5 straps (no odd/even aliasing).
-        n_straps_x = max(2, round(half_w_um / m5_strap_pitch_um) + 1)
+        n_straps_x = max(2, round(half_w_um / resolved_pitch) + 1)
         if n_straps_x % 2 == 1:
             n_straps_x += 1
         strap_xs = [i * half_w_um / (n_straps_x - 1) for i in range(n_straps_x)]
@@ -1585,7 +1615,7 @@ def build_power_grid_mesh(
             add_r(f"RPDN_M5BOT_c{j}", f"vss_m5_c{j}_r0", "vss_ext_ret", 0.5)
         r_vss_pin_eq = 0.5 / max(len(chosen_js), 1)
     else:
-        raise ValueError(f"unknown pdn_tier: {pdn_tier!r}")
+        raise ValueError(f"unknown pdn_tier: {resolved_tier!r}")
 
     # ── 3. VDD grid: M5 pins -> M4 VDD stripe -> M3 outer/lane straps -> M1 decoder/lane rails ──
     # Distance from active WL driver (at active_x_um) along decoder M1 VDD rail to nearest M3 VDD strap
@@ -1611,11 +1641,11 @@ def build_power_grid_mesh(
     add_r("RM4_VDD_STRIPE", "vdd_stripe_outer", "vdd_stripe_lane", r_m4_stripe)
     add_r("RLANE_M3_VDD", vdd_lane, "vdd_stripe_lane", r_lane_m3)
 
-    if pdn_tier == "edge_pins":
+    if resolved_tier == "edge_pins":
         add_r("RM5_VDD_OUTER", "vdd_stripe_outer", "VDD_EXT", r_m5_vdd_pin)
         add_r("RM5_VDD_LANE", "vdd_stripe_lane", "VDD_EXT", r_m5_vdd_pin / 2.0)
         r_vdd_pin_eq = 1.0 / (1.0 / r_m5_vdd_pin + 2.0 / r_m5_vdd_pin)
-    elif pdn_tier == "m3_ring":
+    elif resolved_tier == "m3_ring":
         add_r("RPDN_VDD_OUTER", "vdd_stripe_outer", "VDD_EXT", 0.5)
         add_r("RPDN_VDD_LANE", "vdd_stripe_lane", "VDD_EXT", 0.5)
         r_vdd_pin_eq = 0.25
@@ -1686,7 +1716,7 @@ def build_power_grid_mesh(
         banks=spec.banks,
         cell_fins=half.bitcell.fins,
         strap_every=half.strap_every,
-        pdn_tier=pdn_tier,
+        pdn_tier=resolved_tier,
         simultaneous_logical_bits=simultaneous_bits,
         simultaneous_physical_bits=total_phys_bits,
         unselected_density=resolved_density,
@@ -1919,11 +1949,11 @@ def run_ir_drop_analysis(
     corner: SignoffCorner,
     *,
     geometry_name: str,
-    pdn_tier: PdnTier = "m3_ring",
+    pdn_tier: PdnTier | None = None,
     simultaneous_bits: int = 148,
     unselected_density: float | None = None,
     active_tile: int | None = None,
-    m5_strap_pitch_um: float = 10.0,
+    m5_strap_pitch_um: float | None = None,
     m5_strap_width_nm: float = 192.0,
     osdi: Path | None = None,
     work_dir: Path | None = None,
@@ -1952,7 +1982,7 @@ def run_ir_drop_analysis(
         ir_deck = render_ir_drop_deck(
             spec, mesh, corner, models=models, osdi=osdi_path, ideal_supply=False
         )
-        tag = f"ir_{geometry_name}_f{mesh.cell_fins}_s{mesh.strap_every}_{pdn_tier}"
+        tag = f"ir_{geometry_name}_f{mesh.cell_fins}_s{mesh.strap_every}_{mesh.pdn_tier}"
         m_ideal = _run_ngspice_measures(td / f"{tag}_ideal.sp", ideal_deck, ngspice=ngspice)
         m_ir = _run_ngspice_measures(td / f"{tag}_mesh.sp", ir_deck, ngspice=ngspice)
 
@@ -2036,7 +2066,7 @@ def run_ir_drop_analysis(
             vdd=corner.vdd,
             cell_fins=mesh.cell_fins,
             strap_every=mesh.strap_every,
-            pdn_tier=pdn_tier,
+            pdn_tier=mesh.pdn_tier,
             simultaneous_bits=simultaneous_bits,
             simultaneous_physical_bits=mesh.simultaneous_physical_bits,
             unselected_density=mesh.unselected_density,
@@ -2071,23 +2101,31 @@ def run_ir_drop_matrix(
     corner: SignoffCorner = SIGNOFF_CORNERS["TT_0.70V_25C"],
     cell_fins: int = 2,
     strap_everys: Sequence[int] = (16, 32, 64),
-    pdn_tiers: Sequence[PdnTier] = ("edge_pins", "m3_ring", "m5_mesh"),
+    pdn_tiers: Sequence[PdnTier] | None = None,
     simultaneous_bits: int = 148,
     unselected_density: float | None = None,
-    m5_strap_pitch_um: float = 10.0,
+    m5_strap_pitch_um: float | None = None,
     selective_precharge: bool = False,
     prech_delay: int | None = None,
+    chip_enable: bool = False,
+    m5_mesh: bool = False,
     osdi: Path | None = None,
     jobs: int = 4,
     ngspice: str = "ngspice",
 ) -> list[IrDropResult]:
     """Run the IR-drop sweep across geometries, ``strap_every``, and PDN tiers."""
     osdi_path = osdi or find_osdi()
+    resolved_tiers: Sequence[PdnTier] = (
+        (("m5_mesh",) if m5_mesh else ("edge_pins", "m3_ring", "m5_mesh"))
+        if pdn_tiers is None
+        else pdn_tiers
+    )
+    spec_pitch = float(m5_strap_pitch_um) if m5_strap_pitch_um is not None else 10.0
     tasks = [
         (g, s, tier)
         for g in geometries
         for s in strap_everys
-        for tier in pdn_tiers
+        for tier in resolved_tiers
     ]
 
     with tempfile.TemporaryDirectory(prefix="rom_ir_mat_") as tmp:
@@ -2104,6 +2142,9 @@ def run_ir_drop_matrix(
                 strap_every=s,
                 selective_precharge=selective_precharge,
                 prech_delay=prech_delay,
+                chip_enable=chip_enable,
+                m5_mesh=m5_mesh,
+                m5_mesh_pitch_um=spec_pitch,
             )
             return run_ir_drop_analysis(
                 spec,
@@ -2144,19 +2185,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--pdn-tiers",
         nargs="+",
-        default=["edge_pins", "m3_ring", "m5_mesh"],
+        default=None,
         choices=("edge_pins", "m3_ring", "m5_mesh"),
     )
     parser.add_argument("--simultaneous-bits", type=int, default=148)
     parser.add_argument("--unselected-density", type=float, default=None)
     parser.add_argument("--selective-precharge", action="store_true")
     parser.add_argument("--prech-delay", type=int, default=None)
-    parser.add_argument("--m5-strap-pitch-um", type=float, default=10.0)
+    parser.add_argument("--chip-enable", action="store_true")
+    parser.add_argument("--m5-mesh", action="store_true")
+    parser.add_argument("--m5-strap-pitch-um", type=float, default=None)
     parser.add_argument("--jobs", type=int, default=6)
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args(argv)
 
     osdi = find_osdi()
+    spec_pitch = (
+        float(args.m5_strap_pitch_um) if args.m5_strap_pitch_um is not None else 10.0
+    )
     report: dict[str, Any] = {
         "osdi": str(osdi),
         "sigma_vt_1fin_mv": SIGMA_VT_1FIN_MV,
@@ -2167,7 +2213,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         wd_results = []
         for g in HERO_GEOMETRIES:
             for f in args.fins:
-                spec = build_hero_spec(g.words, g.bits, g.mux, g.banks, fins=f)
+                spec = build_hero_spec(
+                    g.words,
+                    g.bits,
+                    g.mux,
+                    g.banks,
+                    fins=f,
+                    selective_precharge=args.selective_precharge,
+                    prech_delay=args.prech_delay,
+                    chip_enable=args.chip_enable,
+                    m5_mesh=args.m5_mesh,
+                    m5_mesh_pitch_um=spec_pitch,
+                )
                 for cname in args.corners:
                     wd_results.append(
                         asdict(
@@ -2186,7 +2243,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         ld_results = []
         for g in HERO_GEOMETRIES:
             for f in args.fins:
-                spec = build_hero_spec(g.words, g.bits, g.mux, g.banks, fins=f)
+                spec = build_hero_spec(
+                    g.words,
+                    g.bits,
+                    g.mux,
+                    g.banks,
+                    fins=f,
+                    selective_precharge=args.selective_precharge,
+                    prech_delay=args.prech_delay,
+                    chip_enable=args.chip_enable,
+                    m5_mesh=args.m5_mesh,
+                    m5_mesh_pitch_um=spec_pitch,
+                )
                 for cname in args.corners:
                     for mode in ("uniform", "statistical"):
                         for keeper in (False, True):
@@ -2219,6 +2287,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 m5_strap_pitch_um=args.m5_strap_pitch_um,
                 selective_precharge=args.selective_precharge,
                 prech_delay=args.prech_delay,
+                chip_enable=args.chip_enable,
+                m5_mesh=args.m5_mesh,
                 osdi=osdi,
                 jobs=args.jobs,
             )
