@@ -64,12 +64,14 @@ same text comes from `macro_lef(circuit, top)` and
 
 The macro's bus pins are named `A[3]` and `Q[3]` everywhere (GDS labels,
 CDL, LEF, Verilog), as a gate netlist and DEF name them, so chip-level LVS
-needs no pin map; nets inside the macro keep `<>`. Neither view carries timing: there is no Liberty file yet,
-since it needs characterized, extracted timing (`timing_qualified` is still
-false). Tests check the LEF pins against the GDS labels and read it with
-KLayout, and run the Verilog under Icarus against the transistor switch-level
-model on random reads, comparing Q and, where the macro generates them,
-PRECHN, EVAL and SAMPLE at every step.
+needs no pin map; nets inside the macro keep `<>`. Neither LEF nor Verilog
+carries timing; an experimental, research-grade [Liberty view](brom_liberty.md)
+now exists for two configurations (4x2 and 64x16, registered self-timed,
+TT/SS) as characterized estimates from ideal-wire transients — not extracted,
+not qualified, `timing_qualified: false`. Tests check the LEF pins against
+the GDS labels and read it with KLayout, and run the Verilog under Icarus against
+the transistor switch-level model on random reads, comparing Q and, where the
+macro generates them, PRECHN, EVAL and SAMPLE at every step.
 
 Every cell a macro carries is named by its contents, so macros merged into one
 chip GDS cannot clash: the macro and selector array by a hash of their
@@ -112,14 +114,14 @@ and read/standby energy:
   active column span in each block, and trims vertical `M3` bitlines right above
   each column's highest programmed block.
 - **Active-block 2-stack `EVAL -> SELB<b>` path, merged `ways = 4` readout &
-  multi-Vt co-design:** pre-combines `PRECHN` with active-low block decode during
-  precharge and emits `SELB<b>` drivers and left-channel risers only for
-  non-zero blocks (leaving `NAND2(EVAL, BPRE<b>)` + `NOR2(GB<k>, SELB<b>)` on
-  the `EVAL` edge), merges 1-fin precharge, hi-skewed sense, and 4:1 column
-  selection into a 5T gated-tristate way receiver beside an isolated-keeper Q
-  latch, and supports heterogeneous threshold mixes such as a 1-fin `sram`
-  selector array + off-critical logic paired with `rvt` or `lvt` on the critical
-  `EVAL -> Q` read path.
+  multi-Vt co-design:** folds `PRECHN` into the low block predecoder (`BPRE<b> =
+  NOR2(BLK_HB, ~(PRECHN & BLK_L))`), emits `SELB<b>` drivers and left-channel
+  risers only for non-zero blocks (leaving `NAND2(EVAL, BPRE<b>)` + `NOR2(GB<k>,
+  SELB<b>)` on the `EVAL` edge), merges 1-fin precharge, hi-skewed sense, and
+  4:1 column selection into a 5T gated-tristate way receiver beside an
+  isolated-keeper Q latch, and supports heterogeneous threshold mixes such as a
+  1-fin `sram` selector array + off-critical logic paired with `rvt` or `lvt` on
+  the critical `EVAL -> Q` read path.
 
 `build_macro(circuit)`, `macro_lef(circuit, top)`, and
 `macro_verilog(circuit, spec, words)` accept `pruned_macro_circuit` directly;

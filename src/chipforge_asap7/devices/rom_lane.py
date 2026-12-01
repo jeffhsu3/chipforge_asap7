@@ -47,7 +47,7 @@ from __future__ import annotations
 
 from collections.abc import Container, Iterable
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, lru_cache
 from typing import Any, Literal
 
 from ..layout.grid import FIN_WIDTH, GATE_PITCH
@@ -65,15 +65,36 @@ M4_TRACK_OFFSET = M4_WIDTH // 2  # M4.AUX.2: tracks at 12 + 48k
 M5_WIDTH = 24
 M5_PITCH = 2 * M5_WIDTH
 M5_TRACK_OFFSET = M5_WIDTH // 2
+#: M6 runs horizontally, 32 nm wide, on tracks at 16 + 64k (M6.AUX.1-2).
+M6_WIDTH = 32
+M6_PITCH = 2 * M6_WIDTH
+M6_TRACK_OFFSET = M6_WIDTH // 2
+M6_HALF = M6_WIDTH // 2
+M6_X_GRID = 48
 #: M4 and M5 past a 24 nm V4, across the other metal (V4.M4.EN.1, V4.M5.EN.2).
 V4_CAP = M5_WIDTH // 2 + 11
+#: M5 past a 24 x 32 nm V5 along Y (V5.M5.EN.1) and M6 past V5 along X (V5.M6.EN.2).
+V5_M5_CAP = M6_HALF + 11
+V5_M6_CAP = M5_WIDTH // 2 + 11
+#: Vertical clearance inside a sense row for M6 staircase vias/stubs so M5
+#: stubs in consecutive rows keep >= 42 nm apart (M5.S.2 asks 40).
+M6_ROW_PAD_MARGIN = V4_CAP + 21
+M6_ROW_TRACK_MARGIN = V5_M5_CAP + 21
 #: Two lift segments on one M3 column, end to end (two short edges).
 LIFT_END_SPACE = 32
+#: Two M5 staircase stubs on one M6 lift column, end to end (M5.S.2 asks 40).
+M5_STUB_END_SPACE = 40
 #: Lift column 0 stands where the half's bitline pin is, a gate pitch past it.
 LIFT_INSET = GATE_PITCH
 #: Lift columns a gate pitch apart: at 36 nm, two segments' ends that pass
 #: each other by less than 20 nm meet corner to corner (M3.S.6).
 LIFT_PITCH = GATE_PITCH
+#: M6 lift columns keep 3 gate pitches apart so their M4 pads and M5 stubs
+#: stay clear of neighbours (M4.S.2/S.3, M5.S.3/S.4/S.5, V4.S.2, V5.S.2).
+M6_LIFT_PITCH = 3 * GATE_PITCH
+#: Clearance from the last M6 lift column to the first M4 lift column so M4
+#: pads on M6 lifts clear `m4_ends` by > 48 nm.
+M6_TO_M4_LIFT_GAP = 4 * GATE_PITCH
 #: The supply straps, a track apart on the outer filler.
 STRAP_PITCH = 36
 #: Gate pitches of filler on each side of the leaves, and of the tap.
@@ -85,13 +106,18 @@ TOP_CLEAR = 36
 
 @dataclass(frozen=True)
 class LanePlacement:
-    """Where bit `bit`'s leaf is: lane row, slot in the row, M4 track y and lift column."""
+    """Where physical bit `bit` lands: lane row, slot, track y, lift column, metal layer,
+    logical leaf index, and mux way."""
 
     bit: int
     row: int
     slot: int
     track: int
     lift: int
+    layer: Literal["M4", "M6"] = "M4"
+    pad_track: int | None = None
+    leaf: int = 0
+    way: int = 0
 
 
 def _open_tracks(free: Iterable[int], keep: Container[int]) -> list[int]:
@@ -99,6 +125,33 @@ def _open_tracks(free: Iterable[int], keep: Container[int]) -> list[int]:
     tracks = list(free)
     kept = [t for t in tracks if t in keep]
     return [t for t in tracks if t not in kept] if len(kept) == 1 else tracks
+
+
+@lru_cache(maxsize=256)
+def _cached_row_spec(
+    leaves: int,
+    n_fins: int,
+    p_fins: int,
+    band_height: tuple[int, int] | None,
+    vt: str,
+    sample: bool,
+    register: bool,
+    keeper: bool,
+    mux: int,
+    selective_precharge: bool = False,
+) -> RomSenseRowSpec:
+    return RomSenseRowSpec(
+        leaves=leaves,
+        n_fins=n_fins,
+        p_fins=p_fins,
+        band_height=band_height,
+        vt=vt,
+        sample=sample,
+        register=register,
+        keeper=keeper,
+        mux=mux,
+        selective_precharge=selective_precharge,
+    )
 
 
 @dataclass(frozen=True)
@@ -110,9 +163,9 @@ class RomLaneSpec:
             `right_x`.
         right_x: x of the right half.  ``None`` is the narrowest lane,
             `min_right_x`.
-        n_fins, p_fins, band_height, vt, sample, register, keeper: the
-            leaves' devices and rows, their sample latches, register latches
-            and bitline keepers (see `RomSenseRowSpec`).
+        n_fins, p_fins, band_height, vt, sample, register, keeper, mux: the
+            leaves' devices and rows, their sample latches, register latches,
+            bitline keepers and column-mux ratio (see `RomSenseRowSpec`).
         replica: the half's last bit is the replica bit; its leaf's ``D`` is
             ``READY``.
         q_labels: label each ``Q<b>``.  A macro with its own pins does not, and
@@ -131,12 +184,24 @@ class RomLaneSpec:
     keeper: bool = False
     replica: bool = False
     q_labels: bool = True
+    mux: int = 1
+    selective_precharge: bool = False
+    y_origin: int = 0
+    array_y: int | None = None
+    flip_bitlines: bool = False
+    bit_offset: int = 0
+    bitline_names: tuple[str, str] = ("BLL", "BLR")
 
     def __post_init__(self) -> None:
         rs = self.row_spec(1)
         object.__setattr__(self, "n_fins", rs.n_fins)
         object.__setattr__(self, "p_fins", rs.p_fins)
         object.__setattr__(self, "band_height", rs.band_height)
+        if self.phys_data_bits < self.mux or self.phys_data_bits % self.mux != 0:
+            raise ValueError(
+                f"physical data bitlines ({self.phys_data_bits}) must be a positive "
+                f"multiple of mux ({self.mux})"
+            )
         if self.rows < 1:
             raise ValueError(
                 f"a {self.half.height} nm array has no room for a {self.row_height} nm "
@@ -148,17 +213,34 @@ class RomLaneSpec:
                 f"got {self.right_x}"
             )
 
+    @property
+    def phys_data_bits(self) -> int:
+        """Physical data bitlines in `half` (excluding the replica bit)."""
+        return self.half.bits - (1 if self.replica else 0)
+
+    @property
+    def logical_data_bits(self) -> int:
+        """Logical data bits (sense leaves, excluding the replica)."""
+        return self.phys_data_bits // self.mux
+
+    @property
+    def logical_leaves(self) -> int:
+        """Total sense leaves (data leaves + optional replica leaf)."""
+        return self.logical_data_bits + (1 if self.replica else 0)
+
     # ── Rows ──────────────────────────────────────────────────────────────────
     def row_spec(self, leaves: int) -> RomSenseRowSpec:
-        return RomSenseRowSpec(
-            leaves=leaves,
-            n_fins=self.n_fins,
-            p_fins=self.p_fins,
-            band_height=self.band_height,
-            vt=self.vt,
-            sample=self.sample,
-            register=self.register,
-            keeper=self.keeper,
+        return _cached_row_spec(
+            leaves,
+            self.n_fins,
+            self.p_fins,
+            self.band_height,
+            self.vt,
+            self.sample,
+            self.register,
+            self.keeper,
+            self.mux,
+            self.selective_precharge,
         )
 
     @cached_property
@@ -167,12 +249,19 @@ class RomLaneSpec:
 
     @cached_property
     def rows(self) -> int:
-        """Rows that fit under the array's top edge, where the VSS bar runs.
+        """Rows that fit inside the array height.
 
-        The top rail's strap pad is M2 too: a VSS rail may meet the bar, a
-        VDD rail has to stand `TOP_CLEAR` under it.
+        When the array's VSS bar runs along the top edge (``flip_bitlines=False``),
+        the top rail's strap pad is M2 too: a VSS rail may meet the bar, a VDD
+        rail has to stand `TOP_CLEAR` under it.  When ``flip_bitlines=True``
+        (top bank of a dual-bank macro), the lane starts ``y_origin - array_y``
+        above the VSS bar at ``array_y`` so row 0's M2 pads stay clear of the bar.
         """
         top, h = self.half.height, self.row_height
+        if self.flip_bitlines:
+            base = self.y_origin if self.array_y is None else self.array_y
+            avail = top - (self.y_origin - base)
+            return avail // h
         rows = top // h
         while rows and not (
             top - rows * h >= TOP_CLEAR or (top == rows * h and rows % 2 == 0)
@@ -185,10 +274,14 @@ class RomLaneSpec:
         return self.rows * self.row_height
 
     def row_y(self, row: int) -> int:
-        return row * self.row_height
+        return self.y_origin + row * self.row_height
 
     def bitline_y(self, bit: int) -> int:
-        return self.half.row_y(bit) + self.half.bitcell.contact_y
+        y_local = self.half.row_y(bit) + self.half.bitcell.contact_y
+        base = self.y_origin if self.array_y is None else self.array_y
+        if self.flip_bitlines:
+            return base + self.half.height - y_local
+        return base + y_local
 
     def tracks(self, row: int) -> list[int]:
         """M4 track centres a bitline column in `row` can take a V3 at."""
@@ -196,6 +289,14 @@ class RomLaneSpec:
         y0 = self.row_y(row)
         first = y0 + lo + (M4_TRACK_OFFSET - y0 - lo) % M4_PITCH
         return list(range(first, y0 + hi + 1, M4_PITCH))
+
+    def m6_tracks(self, row: int) -> list[int]:
+        """M6 track centres inside `row`, clear of adjacent rows' M5 stubs."""
+        y0 = self.row_y(row)
+        lo = y0 + M6_ROW_TRACK_MARGIN
+        hi = y0 + self.row_height - M6_ROW_TRACK_MARGIN
+        first = lo + (M6_TRACK_OFFSET - lo) % M6_PITCH
+        return list(range(first, hi + 1, M6_PITCH))
 
     def q_tracks(self, row: int) -> set[int]:
         """The tracks of `row` that its ``Q`` columns can take a V3 at."""
@@ -214,26 +315,417 @@ class RomLaneSpec:
             max(y_bitline + CAP, y_track + V3_M3_CAP),
         )
 
-    @cached_property
-    def plan(self) -> tuple[LanePlacement, ...]:
-        """Row, slot, track and lift column of every bit, in bit order."""
+    @staticmethod
+    def _nearest_m4(y: int) -> int:
+        return M4_TRACK_OFFSET + round((y - M4_TRACK_OFFSET) / M4_PITCH) * M4_PITCH
+
+    @staticmethod
+    def _nearest_m5(x: int) -> int:
+        return M5_TRACK_OFFSET + round((x - M5_TRACK_OFFSET) / M5_PITCH) * M5_PITCH
+
+    @staticmethod
+    def _m5_stub_span(y4: int, y6: int) -> tuple[int, int]:
+        """Vertical M5 extent joining an M4 V4 at `y4` to an M6 V5 at `y6`."""
+        return (
+            min(y4 - V4_CAP, y6 - V5_M5_CAP),
+            max(y4 + V4_CAP, y6 + V5_M5_CAP),
+        )
+
+    def _pack_lifts(
+        self,
+        placed: list[
+            tuple[int, int, int, int, int, int, Literal["M4", "M6"], int | None]
+        ],
+    ) -> tuple[LanePlacement, ...]:
+        """Pack M4 lifts and M6 lifts separately onto their own column groups."""
+        m4_ends: list[int] = []
+        m6_col_ends: list[tuple[int, int]] = []  # (m3_hi, m5_hi) per M6 lift column
+        plan = []
+        for bit, leaf, way, r, slot, t, layer, pt in sorted(
+            placed, key=lambda p: self.bitline_y(p[0])
+        ):
+            y_bl = self.bitline_y(bit)
+            if layer == "M4":
+                lo, hi = self.lift_span(y_bl, t)
+                column = next(
+                    (c for c, end in enumerate(m4_ends) if lo - end >= LIFT_END_SPACE),
+                    len(m4_ends),
+                )
+                if column == len(m4_ends):
+                    m4_ends.append(hi)
+                else:
+                    m4_ends[column] = hi
+            else:
+                y4_lift = self._nearest_m4(t)
+                m3_lo, m3_hi = self.lift_span(y_bl, y4_lift)
+                m5_lo, m5_hi = self._m5_stub_span(y4_lift, t)
+                column = next(
+                    (
+                        c
+                        for c, (e3, e5) in enumerate(m6_col_ends)
+                        if m3_lo - e3 >= LIFT_END_SPACE
+                        and m5_lo - e5 >= M5_STUB_END_SPACE
+                    ),
+                    len(m6_col_ends),
+                )
+                if column == len(m6_col_ends):
+                    m6_col_ends.append((m3_hi, m5_hi))
+                else:
+                    m6_col_ends[column] = (m3_hi, m5_hi)
+            plan.append(LanePlacement(bit, r, slot, t, column, layer, pt, leaf, way))
+        return tuple(sorted(plan, key=lambda p: p.bit))
+
+    def _plan_mux_routes(self, *, allow_m6: bool) -> tuple[LanePlacement, ...]:
+        """Assign each logical leaf a (row, slot) and route all ``mux`` ways on M4/M6."""
         free = {r: self.tracks(r) for r in range(self.rows)}
+        m6_free = {r: self.m6_tracks(r) if allow_m6 else [] for r in range(self.rows)}
         used: dict[int, int] = {r: 0 for r in range(self.rows)}
         keep = {
             r: self.q_tracks(r) if self.sample and not self.q_labels else set()
             for r in range(self.rows)
         }
-        placed = []
+        # Per-row M4 pad tracks used by M6 staircases: list of (y4, [rel_m3_xs]).
+        pad_tracks: dict[int, list[tuple[int, list[int]]]] = {
+            r: [] for r in range(self.rows)
+        }
+        placed: list[
+            tuple[int, int, int, int, int, int, Literal["M4", "M6"], int | None]
+        ] = []
+        ready_track: int | None = None
+
+        def pick_new_pad(
+            r: int, fr: list[int], existing_pads: list[tuple[int, list[int]]]
+        ) -> int | None:
+            y0 = self.row_y(r)
+            lo = y0 + M6_ROW_PAD_MARGIN
+            hi = y0 + self.row_height - M6_ROW_PAD_MARGIN
+            used_ys = [oy for oy, _ in existing_pads]
+            candidates = [
+                t
+                for t in _open_tracks(fr, keep[r])
+                if lo <= t <= hi
+                and all(abs(t - oy) >= 2 * M4_PITCH for oy in used_ys)
+                and (ready_track is None or abs(t - ready_track) >= 2 * M4_PITCH)
+            ]
+            if not candidates:
+                candidates = [
+                    t
+                    for t in _open_tracks(fr, keep[r])
+                    if lo <= t <= hi
+                    and all(abs(t - oy) >= 2 * M4_PITCH for oy in used_ys)
+                ]
+            if not candidates:
+                return None
+            non_q = [t for t in candidates if t not in keep[r]]
+            return (non_q or candidates)[0]
+
+        def m4_budget(r: int, fr: list[int]) -> int:
+            if keep[r] and any(t in keep[r] for t in fr):
+                return len(fr) - 1
+            return len(fr)
+
+        def try_place_leaf(
+            r: int, slot: int, phys_bits: list[int]
+        ) -> (
+            tuple[
+                int,
+                list[tuple[int, int, Literal["M4", "M6"], int | None]],
+                list[int],
+                list[int],
+                list[tuple[int, list[int]]],
+            ]
+            | None
+        ):
+            rs_probe = self.row_spec(slot + 1)
+            m6_way_order = (*range(0, self.mux, 2), *range(1, self.mux, 2))
+            max_m6 = self.mux if allow_m6 else 0
+            for n_m6 in range(max_m6 + 1):
+                if len(m6_free[r]) < n_m6:
+                    break
+                m6_ways = list(m6_way_order[:n_m6])
+                m4_ways = [w for w in range(self.mux) if w not in m6_ways]
+                fr = list(free[r])
+                mr = list(m6_free[r])
+                pr = [(y4, list(xs)) for y4, xs in pad_tracks[r]]
+                way_pt: dict[int, int] = {}
+                ok = True
+                for w in m6_ways:
+                    rel_xs = [rs_probe.bl_x(slot, 0, w), rs_probe.bl_x(slot, 1, w)]
+                    chosen_pt: int | None = None
+                    for y4, xs in pr:
+                        if all(
+                            abs(x - ox) >= 4 * GATE_PITCH
+                            for x in rel_xs
+                            for ox in xs
+                        ):
+                            xs.extend(rel_xs)
+                            chosen_pt = y4
+                            break
+                    if chosen_pt is None:
+                        chosen_pt = pick_new_pad(r, fr, pr)
+                        if chosen_pt is None:
+                            ok = False
+                            break
+                        fr.remove(chosen_pt)
+                        pr.append((chosen_pt, list(rel_xs)))
+                    way_pt[w] = chosen_pt
+                if not ok or m4_budget(r, fr) < len(m4_ways):
+                    continue
+                assigns: list[tuple[int, int, Literal["M4", "M6"], int | None]] = []
+                for w in m4_ways:
+                    y = self.bitline_y(phys_bits[w])
+                    # Keep adjacent ways' M4 tips >= 2 tracks off an M6 pad
+                    # track so their ends cannot meet corner-to-corner (M4.S.3).
+                    adj_pads = [
+                        way_pt[mw] for mw in m6_ways if abs(w - mw) == 1
+                    ]
+                    avail = [
+                        t
+                        for t in _open_tracks(fr, keep[r])
+                        if all(abs(t - pt) >= 2 * M4_PITCH for pt in adj_pads)
+                    ]
+                    if not avail:
+                        ok = False
+                        break
+                    t = min(avail, key=lambda t: (abs(t - y), t))
+                    fr.remove(t)
+                    assigns.append((w, t, "M4", None))
+                if not ok:
+                    continue
+                for w in m6_ways:
+                    y = self.bitline_y(phys_bits[w])
+                    t = min(mr, key=lambda t: (abs(t - y), t))
+                    mr.remove(t)
+                    assigns.append((w, t, "M6", way_pt[w]))
+                return n_m6, assigns, fr, mr, pr
+            return None
+
+        # Place the replica leaf first so its row keeps an M4 track for READY.
+        replica_home = -1
+        if self.replica:
+            bit = self.replica_bit
+            y = self.bitline_y(bit)
+            replica_home = min(
+                max((y - self.y_origin) // self.row_height, 0), self.rows - 1
+            )
+            best_rep = None
+            for r in (
+                replica_home,
+                replica_home - 1,
+                replica_home + 1,
+                replica_home - 2,
+                replica_home + 2,
+            ):
+                if r not in free:
+                    continue
+                if open_m4 := _open_tracks(free[r], keep[r]):
+                    t = min(open_m4, key=lambda t: (abs(t - y), t))
+                    key = (abs(t - y), used[r])
+                    if best_rep is None or key < best_rep[0]:
+                        best_rep = (key, r, t)
+            if best_rep is None:
+                raise ValueError(
+                    f"replica bit {bit} at y = {y} finds no free M4 track"
+                )
+            _, r, t = best_rep
+            free[r].remove(t)
+            lv = self.row_spec(1).levels
+            lo, hi = lv["n"] + 3, lv["p"] - 3
+            y0 = self.row_y(r)
+            ok = [
+                ty
+                for ty in free[r]
+                if abs(ty - t) >= 2 * M4_PITCH
+                and lo <= (self.row_height - (ty - y0) if r % 2 else ty - y0) <= hi
+            ]
+            if not ok:
+                raise ValueError(f"row {r} has no M4 track left for READY")
+            ready_track = min(ok, key=lambda ty: (abs(ty - t), ty))
+            free[r].remove(ready_track)
+            if ready_track in keep[r]:
+                keep[r] = set()
+            placed.append((bit, self.replica_leaf, 0, r, used[r], t, "M4", None))
+            used[r] += 1
+            object.__setattr__(self, "_ready_track", ready_track)
+
+        # When M6 is enabled, reserve two M4 pad tracks per row up front (one
+        # for even ways, one for odd ways, >= 2 tracks apart) so earlier M4
+        # leaves cannot starve a row of full-width M6 access.
+        if allow_m6:
+            for r in range(self.rows):
+                for _ in range(2):
+                    pt = pick_new_pad(r, free[r], pad_tracks[r])
+                    if pt is not None:
+                        free[r].remove(pt)
+                        pad_tracks[r].append((pt, []))
+
+        row_cap = -(-self.logical_leaves // self.rows)
+        for leaf in range(self.logical_data_bits):
+            phys_bits = [leaf * self.mux + w for w in range(self.mux)]
+            y_mid = (
+                self.bitline_y(phys_bits[0]) + self.bitline_y(phys_bits[-1])
+            ) // 2
+            if allow_m6:
+                home = min(
+                    leaf * self.rows // max(self.logical_leaves, 1), self.rows - 1
+                )
+                if self.flip_bitlines:
+                    home = self.rows - 1 - home
+            else:
+                home = min(
+                    max((y_mid - self.y_origin) // self.row_height, 0), self.rows - 1
+                )
+            nearby = [
+                r
+                for r in (
+                    home,
+                    home - 1,
+                    home + 1,
+                    home - 2,
+                    home + 2,
+                    home - 3,
+                    home + 3,
+                )
+                if r in free
+            ]
+            best = None
+            for r in nearby:
+                trial = try_place_leaf(r, used[r], phys_bits)
+                if trial is None:
+                    continue
+                n_m6, assigns, fr, mr, pr = trial
+                over = max(0, used[r] - row_cap + 1) if allow_m6 else 0
+                dist = abs((self.row_y(r) + self.row_height // 2) - y_mid)
+                if allow_m6:
+                    key = (over, 0 if r == home else abs(r - home), n_m6, dist, used[r])
+                else:
+                    key = (0, 0, n_m6, dist, used[r])
+                if best is None or key < best[0]:
+                    best = (key, r, assigns, fr, mr, pr)
+            if best is None:
+                raise ValueError(
+                    f"leaf {leaf} (bits {phys_bits[0]}..{phys_bits[-1]}) at "
+                    f"y = {y_mid} finds no free tracks in rows "
+                    f"{home - 3}..{home + 3}"
+                )
+            _, r, assigns, fr, mr, pr = best
+            free[r] = fr
+            m6_free[r] = mr
+            pad_tracks[r] = pr
+            slot = used[r]
+            used[r] += 1
+            for w, t, layer, pt in assigns:
+                placed.append((phys_bits[w], leaf, w, r, slot, t, layer, pt))
+
+        return self._pack_lifts(placed)
+
+    def _plan_routes(self, *, allow_m6: bool) -> tuple[LanePlacement, ...]:
+        """Assign each bit a row, slot, track, layer and lift column."""
+        if self.mux > 1:
+            return self._plan_mux_routes(allow_m6=allow_m6)
+        free = {r: self.tracks(r) for r in range(self.rows)}
+        m6_free = {r: self.m6_tracks(r) if allow_m6 else [] for r in range(self.rows)}
+        used: dict[int, int] = {r: 0 for r in range(self.rows)}
+        keep = {
+            r: self.q_tracks(r) if self.sample and not self.q_labels else set()
+            for r in range(self.rows)
+        }
+        # Reserve one M4 pad track per row only when M6 routing is needed.
+        pad_track_of: dict[int, int] = {}
+        placed: list[tuple[int, int, int, int, Literal["M4", "M6"], int | None]] = []
+        ready_track: int | None = None
+
+        def pick_pad_track(r: int) -> int | None:
+            if r in pad_track_of:
+                return pad_track_of[r]
+            y0 = self.row_y(r)
+            lo = y0 + M6_ROW_PAD_MARGIN
+            hi = y0 + self.row_height - M6_ROW_PAD_MARGIN
+            candidates = [
+                t
+                for t in _open_tracks(free[r], keep[r])
+                if lo <= t <= hi
+                and (ready_track is None or abs(t - ready_track) >= 2 * M4_PITCH)
+            ]
+            if not candidates:
+                candidates = [
+                    t for t in _open_tracks(free[r], keep[r]) if lo <= t <= hi
+                ]
+            if not candidates:
+                return None
+            # Prefer a track outside q_tracks so Q escapes stay maximally open.
+            non_q = [t for t in candidates if t not in keep[r]]
+            chosen = (non_q or candidates)[0]
+            free[r].remove(chosen)
+            pad_track_of[r] = chosen
+            return chosen
+
+        # When M6 is enabled, reserve each non-replica row's M4 staircase pad
+        # track up front so M4 bitlines cannot starve a row of M6 access.
+        replica_home = (
+            min(
+                max(
+                    (self.bitline_y(self.replica_bit) - self.y_origin)
+                    // self.row_height,
+                    0,
+                ),
+                self.rows - 1,
+            )
+            if self.replica
+            else -1
+        )
+        if allow_m6:
+            for r in range(self.rows):
+                if r != replica_home:
+                    pick_pad_track(r)
+
+        # Target leaves per row to keep row width balanced when M6 is active.
+        row_cap = -(-self.half.bits // self.rows)
         for bit in self._plan_order:
             y = self.bitline_y(bit)
-            home = min(max(y // self.row_height, 0), self.rows - 1)
+            is_replica = self.replica and bit == self.replica_bit
+            if allow_m6 and not is_replica:
+                # Spread bits evenly across the lane's rows so bits above
+                # `rows * row_height` do not pile into the top row and create
+                # long overlapping M6 lifts.
+                home = min(bit * self.rows // self.half.bits, self.rows - 1)
+                if self.flip_bitlines:
+                    home = self.rows - 1 - home
+            else:
+                home = min(
+                    max((y - self.y_origin) // self.row_height, 0), self.rows - 1
+                )
             best = None
             for r in (home, home - 1, home + 1, home - 2, home + 2):
-                if open_tracks := _open_tracks(free.get(r, ()), keep.get(r, ())):
-                    t = min(open_tracks, key=lambda t: (abs(t - y), t))
-                    key = (abs(t - y), used[r])
+                if r not in free:
+                    continue
+                over = max(0, used[r] - row_cap + 1) if allow_m6 else 0
+                if open_m4 := _open_tracks(free[r], keep[r]):
+                    t = min(open_m4, key=lambda t: (abs(t - y), t))
+                    if allow_m6:
+                        key = (over, 0 if r == home else 1, 0, abs(t - y), used[r])
+                    else:
+                        key = (0, 0, 0, abs(t - y), used[r])
                     if best is None or key < best[0]:
-                        best = (key, r, t)
+                        best = (key, r, t, "M4")
+                if allow_m6 and not is_replica and m6_free[r]:
+                    # For compact `sample=False` rows, keep at most as many M6
+                    # bits as M4 bits so M4/M6 interleaving separates every pair
+                    # of M6 landing pads by at least one leaf.
+                    m6_in_row = sum(1 for p in placed if p[1] == r and p[4] == "M6")
+                    m4_in_row = used[r] - m6_in_row
+                    if not self.sample and m6_in_row >= max(m4_in_row, 1):
+                        continue
+                    if r in pad_track_of or any(
+                        self.row_y(r) + M6_ROW_PAD_MARGIN
+                        <= mt
+                        <= self.row_y(r) + self.row_height - M6_ROW_PAD_MARGIN
+                        for mt in _open_tracks(free[r], keep[r])
+                    ):
+                        t = min(m6_free[r], key=lambda t: (abs(t - y), t))
+                        key = (over, 0 if r == home else 1, 1, abs(t - y), used[r])
+                        if best is None or key < best[0]:
+                            best = (key, r, t, "M6")
             if best is None:
                 raise ValueError(
                     f"bit {bit} at y = {y} finds no free M4 track in rows "
@@ -241,53 +733,99 @@ class RomLaneSpec:
                     f"pitch is denser than the lane's tracks ({M4_PITCH} nm, less "
                     "each row's ends)"
                 )
-            _, r, t = best
-            free[r].remove(t)
-            if self.replica and bit == self.replica_bit:
+            _, r, t, layer = best
+            if layer == "M4":
+                free[r].remove(t)
+                pt = None
+            else:
+                pt = pick_pad_track(r)
+                assert pt is not None
+                m6_free[r].remove(t)
+            if is_replica:
                 # READY's own track: a free one that its D column reaches, not
                 # beside the replica's own (their tips would meet, M4.S.3).
                 lv = self.row_spec(1).levels
                 lo, hi = lv["n"] + 3, lv["p"] - 3  # V3_M3_CAP inside the column
                 y0 = self.row_y(r)
                 ok = [
-                    y
-                    for y in free[r]
-                    if abs(y - t) >= 2 * M4_PITCH
-                    and lo <= (self.row_height - (y - y0) if r % 2 else y - y0) <= hi
+                    ty
+                    for ty in free[r]
+                    if abs(ty - t) >= 2 * M4_PITCH
+                    and lo <= (self.row_height - (ty - y0) if r % 2 else ty - y0) <= hi
                 ]
                 if not ok:
                     raise ValueError(f"row {r} has no M4 track left for READY")
-                ready = min(ok, key=lambda y: (abs(y - t), y))
-                free[r].remove(ready)
-                object.__setattr__(self, "_ready_track", ready)
+                ready_track = min(ok, key=lambda ty: (abs(ty - t), ty))
+                free[r].remove(ready_track)
                 # READY's wire stops at the replica's own leaf, so a Q column
                 # further along can still use its track.
-                if ready in keep[r]:
+                if ready_track in keep[r]:
                     keep[r] = set()
-            placed.append((bit, r, used[r], t))
+                if allow_m6 and r not in pad_track_of:
+                    pick_pad_track(r)
+            placed.append((bit, r, used[r], t, layer, pt))
             used[r] += 1
-        # Pack each lift onto the first column whose last segment it clears.
-        ends: list[int] = []
-        plan = []
-        for bit, r, slot, t in sorted(placed, key=lambda p: self.bitline_y(p[0])):
-            lo, hi = self.lift_span(self.bitline_y(bit), t)
-            column = next(
-                (c for c, end in enumerate(ends) if lo - end >= LIFT_END_SPACE),
-                len(ends),
-            )
-            if column == len(ends):
-                ends.append(hi)
-            else:
-                ends[column] = hi
-            plan.append(LanePlacement(bit, r, slot, t, column))
-        return tuple(sorted(plan, key=lambda p: p.bit))
+
+        if self.replica:
+            assert ready_track is not None
+            object.__setattr__(self, "_ready_track", ready_track)
+
+        # When M6 is used, interleave M4 and M6 bits across slots in each row
+        # (keeping the replica bit at slot 0) so M6 landing pads on `pad_track`
+        # stay separated by at least one leaf even in compact `sample=False` rows.
+        if allow_m6 and any(p[4] == "M6" for p in placed):
+            by_row: dict[int, list[tuple[int, int, int, int, Literal["M4", "M6"], int | None]]] = {}
+            for item in placed:
+                by_row.setdefault(item[1], []).append(item)
+            reassigned = []
+            for r, items in by_row.items():
+                m4_items = [x for x in items if x[4] == "M4"]
+                m6_items = [x for x in items if x[4] == "M6"]
+                ordered: list[tuple[int, int, int, int, Literal["M4", "M6"], int | None]] = []
+                # Keep replica bit first if present (always in m4_items[0]).
+                while m4_items or m6_items:
+                    if m4_items:
+                        ordered.append(m4_items.pop(0))
+                    if m6_items:
+                        ordered.append(m6_items.pop(0))
+                for slot, (bit, row, _, t, layer, pt) in enumerate(ordered):
+                    reassigned.append((bit, row, slot, t, layer, pt))
+            placed = reassigned
+
+        return self._pack_lifts(
+            [(bit, bit, 0, r, slot, t, layer, pt) for bit, r, slot, t, layer, pt in placed]
+        )
+
+    @cached_property
+    def plan(self) -> tuple[LanePlacement, ...]:
+        """Row, slot, track, layer and lift column of every bit, in bit order."""
+        try:
+            return self._plan_routes(allow_m6=False)
+        except ValueError:
+            return self._plan_routes(allow_m6=True)
+
+    @cached_property
+    def leaf_plan(self) -> tuple[LanePlacement, ...]:
+        """One representative placement per logical leaf (indexed by leaf 0..logical_leaves-1)."""
+        by_leaf: dict[int, LanePlacement] = {}
+        for p in self.plan:
+            if p.leaf not in by_leaf:
+                by_leaf[p.leaf] = p
+        return tuple(by_leaf[leaf] for leaf in range(self.logical_leaves))
 
     @property
     def replica_bit(self) -> int:
-        """The replica's bit: the half's last."""
+        """The replica's physical bit in `half`: the half's last."""
         if not self.replica:
             raise ValueError("this lane has no replica bit (replica=False)")
         return self.half.bits - 1
+
+    @property
+    def replica_leaf(self) -> int:
+        """The replica's logical leaf index."""
+        if not self.replica:
+            raise ValueError("this lane has no replica bit (replica=False)")
+        return self.logical_data_bits
 
     @property
     def _plan_order(self) -> list[int]:
@@ -308,36 +846,72 @@ class RomLaneSpec:
     @property
     def ready_x(self) -> int:
         """X of READY's M5 riser: the M5 track nearest the replica's D column."""
-        x = self.leaf_x(self.plan[self.replica_bit].slot, 2)
+        x = self.leaf_x(self.leaf_plan[self.replica_leaf].slot, 2)
         return M5_TRACK_OFFSET + round((x - M5_TRACK_OFFSET) / M5_PITCH) * M5_PITCH
 
     @cached_property
     def leaves(self) -> int:
         """Leaves on the fullest row: every row is padded to it."""
-        return max(p.slot for p in self.plan) + 1
+        return max(p.slot for p in self.leaf_plan) + 1
 
     @cached_property
     def lifts(self) -> int:
-        return max(p.lift for p in self.plan) + 1
+        """Number of M4 lift columns per side."""
+        return max((p.lift for p in self.plan if p.layer == "M4"), default=-1) + 1
+
+    @cached_property
+    def m6_lifts(self) -> int:
+        """Number of M6 lift columns per side (0 when all bits fit on M4)."""
+        return max((p.lift for p in self.plan if p.layer == "M6"), default=-1) + 1
 
     def row_leaves(self, row: int) -> int:
-        return sum(1 for p in self.plan if p.row == row)
+        return sum(1 for p in self.leaf_plan if p.row == row)
 
     # ── X ─────────────────────────────────────────────────────────────────────
-    def lift_x(self, side: int, column: int) -> int:
-        """X of lift column `column` on side 0 (left) or 1 (right)."""
+    @property
+    def _m4_lift_offset(self) -> int:
+        if not self.m6_lifts:
+            return 0
+        return (self.m6_lifts - 1) * M6_LIFT_PITCH + M6_TO_M4_LIFT_GAP
+
+    def m6_lift_x(self, side: int, column: int) -> int:
+        """X of M6 lift column `column` on side 0 (left) or 1 (right)."""
         if side == 0:
-            return self.half.width + LIFT_INSET + column * LIFT_PITCH
-        return self.x_right - LIFT_INSET - column * LIFT_PITCH
+            return self.half.width + LIFT_INSET + column * M6_LIFT_PITCH
+        return self.x_right - LIFT_INSET - column * M6_LIFT_PITCH
+
+    def lift_x(self, side: int, column: int) -> int:
+        """X of M4 lift column `column` on side 0 (left) or 1 (right)."""
+        if side == 0:
+            return (
+                self.half.width
+                + LIFT_INSET
+                + self._m4_lift_offset
+                + column * LIFT_PITCH
+            )
+        return self.x_right - LIFT_INSET - self._m4_lift_offset - column * LIFT_PITCH
+
+    def placement_lift_x(self, side: int, p: LanePlacement) -> int:
+        """X of placement `p`'s lift column on `side`."""
+        if p.layer == "M6":
+            return self.m6_lift_x(side, p.lift)
+        return self.lift_x(side, p.lift)
 
     @property
     def x_right(self) -> int:
         return self.min_right_x if self.right_x is None else self.right_x
 
     @cached_property
+    def _lift_strip_width(self) -> int:
+        """Span from half edge to the innermost lift column centre on one side."""
+        if self.lifts:
+            return LIFT_INSET + self._m4_lift_offset + (self.lifts - 1) * LIFT_PITCH
+        return LIFT_INSET + (self.m6_lifts - 1) * M6_LIFT_PITCH + GATE_PITCH
+
+    @cached_property
     def x0(self) -> int:
         """X of the rows' left edge: a gate pitch past the last left lift, on the gate grid."""
-        edge = self.lift_x(0, self.lifts - 1) + 2 * GATE_PITCH
+        edge = self.half.width + self._lift_strip_width + 2 * GATE_PITCH
         return -(-edge // GATE_PITCH) * GATE_PITCH
 
     @property
@@ -360,7 +934,7 @@ class RomLaneSpec:
     @cached_property
     def min_right_x(self) -> int:
         """The narrowest right half: its lifts a gate pitch clear of the rows, on a whole tile."""
-        need = self.x1 + 2 * GATE_PITCH + (self.lifts - 1) * LIFT_PITCH + LIFT_INSET
+        need = self.x1 + 2 * GATE_PITCH + self._lift_strip_width
         tile = self.half.bitcell.width
         return -(-need // tile) * tile
 
@@ -371,16 +945,52 @@ class RomLaneSpec:
         return {"VSS": f + STRAP_PITCH, "VDD": f + 2 * STRAP_PITCH}
 
     @property
+    def prech_pin(self) -> str:
+        """Name of the lane's precharge input pin."""
+        return self.row_spec(1).prech_pin
+
+    @property
     def prechn_x(self) -> int:
         return self.sense_x + self.row_spec(1).prechn_x
+
+    @property
+    def prech_seln_x(self) -> int:
+        """X of ``PRECH_SELN``'s column, which runs the lane's height (col 0)."""
+        return self.sense_x + self.row_spec(1).prech_seln_x
+
+    @property
+    def latch_align_x(self) -> int:
+        """X of the column aligned directly beneath ``rom_latch`` col 0 (``AL_HOLD``)."""
+        return self.sense_x + self.row_spec(1).latch_align_x
 
     @property
     def sample_x(self) -> int:
         """X of ``SAMPLE``'s column, which runs the lane's height."""
         return self.sense_x + self.row_spec(1).sample_x
 
+    @cached_property
+    def feedback_row(self) -> int:
+        """Populated row furthest from the controller above the lane."""
+        return min(p.row for p in self.leaf_plan)
+
+    @property
+    def feedback_net(self) -> str:
+        return f"S_SAMPLEB_R{self.feedback_row}"
+
+    @property
+    def feedback_y(self) -> int:
+        return int(self.to_absolute(self.feedback_row, self.row_spec(1).levels["CKB"]))
+
+    def ysel_x(self, way: int) -> int:
+        """X of ``YSEL<way>``'s column, which runs the lane's height."""
+        return self.sense_x + self.row_spec(1).ysel_x(way)
+
     def leaf_x(self, slot: int, column: int) -> int:
         return self.sense_x + self.row_spec(self.leaves).leaf_x(slot, column)
+
+    def leaf_bl_x(self, slot: int, side: int, way: int = 0) -> int:
+        """X of `slot`'s bitline M3 column for `side` (0=BLL, 1=BLR) and `way`."""
+        return self.sense_x + self.row_spec(self.leaves).bl_x(slot, side, way)
 
     def m4_ends(self, side: int) -> int:
         """X of every M4 wire's outer end on `side`, past lift column 0, on the M4 grid.
@@ -395,20 +1005,29 @@ class RomLaneSpec:
         x = self.lift_x(1, 0) + V3_M4_CAP
         return x + -x % M4_X_GRID
 
+    def m6_ends(self, side: int) -> int:
+        """X of every M6 bitline's outer end on `side`, on the 48 nm M6 X-grid."""
+        x5 = self._nearest_m5(self.m6_lift_x(side, 0))
+        if side == 0:
+            x = x5 - V5_M6_CAP
+            return x - x % M6_X_GRID
+        x = x5 + V5_M6_CAP
+        return x + -x % M6_X_GRID
+
     def to_absolute(self, row: int, y_local: float) -> float:
         """Y of a point at `y_local` in `row`'s unflipped cell."""
         y0 = self.row_y(row)
         return y0 + (self.row_height - y_local if row % 2 else y_local)
 
     def d_pin(self, bit: int) -> tuple[float, float]:
-        p = self.plan[bit]
+        p = self.leaf_plan[bit]
         rs = self.row_spec(self.leaves)
         x = self.leaf_x(p.slot, 2)
         return x, self.to_absolute(p.row, rs.levels["n"])
 
     def q_pin(self, bit: int) -> tuple[float, float]:
-        """Where bit `bit`'s latch output ``Q<b>`` is labelled: its M3 at the Q track."""
-        p = self.plan[bit]
+        """Where logical bit `bit`'s latch output ``Q<b>`` is labelled: its M3 at the Q track."""
+        p = self.leaf_plan[bit]
         rs = self.row_spec(self.leaves)
         x = self.sense_x + rs.q_x(p.slot)
         return x, self.to_absolute(p.row, rs.levels["Q"])
@@ -416,49 +1035,77 @@ class RomLaneSpec:
     @property
     def cell_name(self) -> str:
         vt_tag = "" if self.vt == "rvt" else f"_{self.vt}"
+        mux_tag = "" if self.mux == 1 else f"_m{self.mux}"
+        sp_tag = "_sp" if self.selective_precharge else ""
+        bank_tag = ""
+        if self.y_origin:
+            bank_tag += f"_y{self.y_origin}"
+        if self.flip_bitlines:
+            bank_tag += "_fb"
+        if self.bit_offset:
+            bank_tag += f"_o{self.bit_offset}"
+        if self.bitline_names != ("BLL", "BLR"):
+            bank_tag += f"_{self.bitline_names[0]}"
         return (
             f"rom_lane{'_q' if self.sample else ''}{'r' if self.register else ''}"
-            f"{'k' if self.keeper else ''}"
+            f"{'k' if self.keeper else ''}{mux_tag}{sp_tag}"
             f"_{self.half.cell_name.removeprefix('rom_array_')}"
             f"_x{self.x_right}_{self.n_fins}n{self.p_fins}p"
             f"_h{self.band_height[0]}x{self.band_height[1]}{vt_tag}"
-            f"{'' if self.q_labels else '_nq'}"
+            f"{'' if self.q_labels else '_nq'}{bank_tag}"
         )
 
     # ── Netlist ───────────────────────────────────────────────────────────────
     def devices(self) -> list[tuple[str, str, str, str, str, int]]:
-        """Every leaf's transistors, named and netted by bit, then each row's own.
+        """Every leaf's transistors, named and netted by logical leaf, then each row's own.
 
         A row's two clock inverters drive that row's latches only, so their
         outputs are ``SAMPLEB_R<row>`` and ``SAMPLEL_R<row>``.
         """
         rs = self.row_spec(1)
+        bll_name, blr_name = self.bitline_names
         out = []
-        for p in self.plan:
-            b = p.bit
+        for p in self.leaf_plan:
+            leaf = p.leaf
+            is_rep = self.replica and leaf == self.replica_leaf
+            rename: dict[str, str] = {
+                "D<0>": self.d_net(leaf),
+                "Q<0>": "Q_REPLICA" if is_rep else f"Q<{self.bit_offset + leaf}>",
+                "X0": f"X{leaf}",
+                "LX0": f"LX{leaf}",
+                "LY0": f"LY{leaf}",
+                "LQ0": f"LQ{leaf}",
+                "RX0": f"RX{leaf}",
+                "RY0": f"RY{leaf}",
+                "SAMPLEB": f"SAMPLEB_R{p.row}",
+                "SAMPLEL": f"SAMPLEL_R{p.row}",
+                **{
+                    f"K{side}{i}0": f"K{side}{i}_{leaf}"
+                    for side in "LR"
+                    for i in range(rs.stack_depth - 1)
+                },
+            }
+            if self.mux == 1:
+                rename["BLL<0>"] = f"{bll_name}<{leaf}>"
+                rename["BLR<0>"] = f"{blr_name}<{leaf}>"
+            else:
+                rename["SAL0"] = f"SAL{leaf}"
+                rename["SAR0"] = f"SAR{leaf}"
+                if self.selective_precharge:
+                    rename["PRECHNSA"] = f"PRECHNSA_R{p.row}"
+                else:
+                    rename["PRECHNL"] = f"PRECHNL_R{p.row}"
+                for way in range(self.mux):
+                    phys_b = self.replica_bit if is_rep else leaf * self.mux + way
+                    rename[f"BLL<0_{way}>"] = f"{bll_name}<{phys_b}>"
+                    rename[f"BLR<0_{way}>"] = f"{blr_name}<{phys_b}>"
+                    rename[f"YSELL{way}"] = f"YSELL{way}_R{p.row}"
+                    if self.selective_precharge:
+                        rename[f"PRECHNL{way}"] = f"PRECHNL{way}_R{p.row}"
             for device, drain, gate, source, flavor, fins in rs.leaf_devices(0):
-                rename = {
-                    "BLL<0>": f"BLL<{b}>",
-                    "BLR<0>": f"BLR<{b}>",
-                    "D<0>": self.d_net(b),
-                    "Q<0>": f"Q<{b}>",
-                    "X0": f"X{b}",
-                    "LX0": f"LX{b}",
-                    "LY0": f"LY{b}",
-                    "LQ0": f"LQ{b}",
-                    "RX0": f"RX{b}",
-                    "RY0": f"RY{b}",
-                    "SAMPLEB": f"SAMPLEB_R{p.row}",
-                    "SAMPLEL": f"SAMPLEL_R{p.row}",
-                    **{
-                        f"K{side}{i}0": f"K{side}{i}_{b}"
-                        for side in "LR"
-                        for i in range(rs.stack_depth - 1)
-                    },
-                }
                 out.append(
                     (
-                        f"{device[:-1]}_B{b}",
+                        f"{device[:-1]}_B{leaf}",
                         rename.get(drain, drain),
                         rename.get(gate, gate),
                         rename.get(source, source),
@@ -470,7 +1117,27 @@ class RomLaneSpec:
             if not self.row_leaves(r):
                 continue
             for device, drain, gate, source, flavor, fins in rs.lead_devices:
-                rename = {"SAMPLEB": f"SAMPLEB_R{r}", "SAMPLEL": f"SAMPLEL_R{r}"}
+                rename = {
+                    "SAMPLEB": f"SAMPLEB_R{r}",
+                    "SAMPLEL": f"SAMPLEL_R{r}",
+                    "PRECHNB": f"PRECHNB_R{r}",
+                    "PRECHNL": f"PRECHNL_R{r}",
+                    "PRECH_SELL": f"PRECH_SELL_R{r}",
+                    "PRECHNSA": f"PRECHNSA_R{r}",
+                    **{
+                        f"YSEL{tag}{w}": f"YSEL{tag}{w}_R{r}"
+                        for w in range(self.mux)
+                        for tag in ("B", "L")
+                    },
+                    **(
+                        {
+                            **{f"PRECHNL{w}": f"PRECHNL{w}_R{r}" for w in range(self.mux)},
+                            **{f"PN{w}": f"PN{w}_R{r}" for w in range(self.mux)},
+                        }
+                        if self.selective_precharge
+                        else {}
+                    ),
+                }
                 out.append(
                     (
                         f"{device}_R{r}",
@@ -484,24 +1151,35 @@ class RomLaneSpec:
         return out
 
     def d_net(self, bit: int) -> str:
-        """The net of `bit`'s leaf output: ``READY`` for the replica."""
-        return "READY" if self.replica and bit == self.replica_bit else f"D<{bit}>"
+        """The net of logical leaf `bit`'s output: ``READY`` for the replica."""
+        return (
+            "READY"
+            if self.replica and bit == self.replica_leaf
+            else f"D<{self.bit_offset + bit}>"
+        )
 
     @property
     def data_bits(self) -> range:
-        """The bits that are data, not the replica."""
-        return range(self.half.bits - 1 if self.replica else self.half.bits)
+        """The logical data bits, not the replica."""
+        return range(self.logical_data_bits)
 
     @property
     def pins(self) -> tuple[str, ...]:
-        bits = range(self.half.bits)
+        phys_bits = range(self.half.bits)
+        leaves = range(self.logical_leaves)
+        bll_name, blr_name = self.bitline_names
         return (
-            *(f"BLL<{b}>" for b in bits),
-            *(f"BLR<{b}>" for b in bits),
-            *(self.d_net(b) for b in bits),
-            *((f"Q<{b}>" for b in self.data_bits) if self.sample else ()),
-            "PRECHN",
+            *(f"{bll_name}<{b}>" for b in phys_bits),
+            *(f"{blr_name}<{b}>" for b in phys_bits),
+            *(self.d_net(leaf) for leaf in leaves),
+            *(
+                (f"Q<{self.bit_offset + b}>" for b in self.data_bits)
+                if self.sample
+                else ()
+            ),
+            self.prech_pin,
             *(("SAMPLE",) if self.sample else ()),
+            *(tuple(f"YSEL<{w}>" for w in range(self.mux)) if self.mux > 1 else ()),
             "VDD",
             "VSS",
         )
@@ -516,7 +1194,9 @@ class RomLaneSpec:
             bulk = "VSS" if flavor == "n" else "VDD"
             for fin in range(fins):
                 d, s = (
-                    f"{net}_f{fin}" if net.startswith(("X", "KL", "KR")) else net
+                    f"{net}_f{fin}"
+                    if net.startswith(("X", "KL", "KR", "PN"))
+                    else net
                     for net in (drain, source)
                 )
                 lines.append(
@@ -604,47 +1284,134 @@ def build_rom_lane(
             x += cpp * GATE_PITCH
         assert x == spec.x1
 
-    # Bitlines: M2 on to the lift, M3 up to the track, M4 to the leaf.
+    # Bitlines: M2 on to the lift, M3 up to the track, M4 (or M4->M5->M6) to the leaf.
+    half5 = M5_WIDTH // 2
     for p in spec.plan:
         y_bl = spec.bitline_y(p.bit)
-        lo, hi = spec.lift_span(y_bl, p.track)
-        leaf = (spec.leaf_x(p.slot, 0), spec.leaf_x(p.slot, 4))
-        for side in (0, 1):
-            x = spec.lift_x(side, p.lift)
-            edge = spec.half.width if side == 0 else spec.x_right
-            box(
-                cell,
-                "M2",
-                min(edge, x - PAD),
-                y_bl - HALF,
-                max(edge, x + PAD),
-                y_bl + HALF,
+        is_rep = spec.replica and p.bit == spec.replica_bit
+        if is_rep and spec.mux > 1:
+            # Replica bitline ties all M ways on its leaf so whichever YSEL<w>
+            # is high turns on exactly one pass-NMOS (tracking mux delay).
+            leaf_cols = (
+                [spec.leaf_bl_x(p.slot, 0, w) for w in range(spec.mux)],
+                [spec.leaf_bl_x(p.slot, 1, w) for w in range(spec.mux)],
             )
-            square(cell, "V2", x, y_bl)
-            _label(cell, f"{('BLL', 'BLR')[side]}<{p.bit}>", "M2", (x, y_bl))
-            box(cell, "M3", x - HALF, lo, x + HALF, hi)
-            inner = leaf[side] + (V3_M4_CAP if side == 0 else -V3_M4_CAP)
-            inner += -inner % M4_X_GRID if side == 0 else -(inner % M4_X_GRID)
-            outer = spec.m4_ends(side)
-            box(cell, "M4", min(outer, inner), p.track - M4_HALF,
-                max(outer, inner), p.track + M4_HALF)  # fmt: skip
-            for xv in (x, leaf[side]):
+        else:
+            leaf_cols = (
+                [spec.leaf_bl_x(p.slot, 0, p.way)],
+                [spec.leaf_bl_x(p.slot, 1, p.way)],
+            )
+        if p.layer == "M4":
+            lo, hi = spec.lift_span(y_bl, p.track)
+            for side in (0, 1):
+                x = spec.lift_x(side, p.lift)
+                edge = spec.half.width if side == 0 else spec.x_right
                 box(
                     cell,
-                    "V3",
-                    xv - HALF,
-                    p.track - M4_HALF,
-                    xv + HALF,
-                    p.track + M4_HALF,
+                    "M2",
+                    min(edge, x - PAD),
+                    y_bl - HALF,
+                    max(edge, x + PAD),
+                    y_bl + HALF,
                 )
-        _label(cell, spec.d_net(p.bit), "M3", spec.d_pin(p.bit))
-        if spec.sample and spec.q_labels and p.bit in spec.data_bits:
-            _label(cell, f"Q<{p.bit}>", "M3", spec.q_pin(p.bit))
+                square(cell, "V2", x, y_bl)
+                _label(cell, f"{spec.bitline_names[side]}<{p.bit}>", "M2", (x, y_bl))
+                box(cell, "M3", x - HALF, lo, x + HALF, hi)
+                far_leaf = max(leaf_cols[side]) if side == 0 else min(leaf_cols[side])
+                inner = far_leaf + (V3_M4_CAP if side == 0 else -V3_M4_CAP)
+                inner += -inner % M4_X_GRID if side == 0 else -(inner % M4_X_GRID)
+                outer = spec.m4_ends(side)
+                box(cell, "M4", min(outer, inner), p.track - M4_HALF,
+                    max(outer, inner), p.track + M4_HALF)  # fmt: skip
+                for xv in (x, *leaf_cols[side]):
+                    box(
+                        cell,
+                        "V3",
+                        xv - HALF,
+                        p.track - M4_HALF,
+                        xv + HALF,
+                        p.track + M4_HALF,
+                    )
+        else:
+            assert p.pad_track is not None
+            y6 = p.track
+            y4_lift = spec._nearest_m4(y6)
+            y4_leaf = p.pad_track
+            lo, hi = spec.lift_span(y_bl, y4_lift)
+            for side in (0, 1):
+                leaf_x = leaf_cols[side][0]
+                x_lift = spec.m6_lift_x(side, p.lift)
+                edge = spec.half.width if side == 0 else spec.x_right
+                box(
+                    cell,
+                    "M2",
+                    min(edge, x_lift - PAD),
+                    y_bl - HALF,
+                    max(edge, x_lift + PAD),
+                    y_bl + HALF,
+                )
+                square(cell, "V2", x_lift, y_bl)
+                _label(cell, f"{spec.bitline_names[side]}<{p.bit}>", "M2", (x_lift, y_bl))
+                box(cell, "M3", x_lift - HALF, lo, x_lift + HALF, hi)
+                # Staircases M3 -> V3 -> M4 pad -> V4 -> M5 stub -> V5 at both ends.
+                x5_lift = spec._nearest_m5(x_lift)
+                x5_leaf = spec._nearest_m5(leaf_x)
+                for xm3, xm5, y4 in (
+                    (x_lift, x5_lift, y4_lift),
+                    (leaf_x, x5_leaf, y4_leaf),
+                ):
+                    box(
+                        cell,
+                        "V3",
+                        xm3 - HALF,
+                        y4 - M4_HALF,
+                        xm3 + HALF,
+                        y4 + M4_HALF,
+                    )
+                    p0 = min(xm3 - V3_M4_CAP, xm5 - V4_CAP)
+                    p1 = max(xm3 + V3_M4_CAP, xm5 + V4_CAP)
+                    p0 -= p0 % M4_X_GRID
+                    p1 += -p1 % M4_X_GRID
+                    box(cell, "M4", p0, y4 - M4_HALF, p1, y4 + M4_HALF)
+                    box(
+                        cell,
+                        "V4",
+                        xm5 - half5,
+                        y4 - half5,
+                        xm5 + half5,
+                        y4 + half5,
+                    )
+                    m5_lo, m5_hi = spec._m5_stub_span(y4, y6)
+                    box(cell, "M5", xm5 - half5, m5_lo, xm5 + half5, m5_hi)
+                    box(
+                        cell,
+                        "V5",
+                        xm5 - half5,
+                        y6 - M6_HALF,
+                        xm5 + half5,
+                        y6 + M6_HALF,
+                    )
+                inner = x5_leaf + (V5_M6_CAP if side == 0 else -V5_M6_CAP)
+                inner += -inner % M6_X_GRID if side == 0 else -(inner % M6_X_GRID)
+                outer = spec.m6_ends(side)
+                box(
+                    cell,
+                    "M6",
+                    min(outer, inner),
+                    y6 - M6_HALF,
+                    max(outer, inner),
+                    y6 + M6_HALF,
+                )
+
+    for lp in spec.leaf_plan:
+        _label(cell, spec.d_net(lp.leaf), "M3", spec.d_pin(lp.leaf))
+        if spec.sample and spec.q_labels and lp.leaf in spec.data_bits:
+            _label(cell, f"Q<{spec.bit_offset + lp.leaf}>", "M3", spec.q_pin(lp.leaf))
 
     if spec.replica:
         # READY: a V3 off the replica's D column onto its own track, and a V4
         # up to the M5 riser, which the parent carries on up.
-        p = spec.plan[spec.replica_bit]
+        p = spec.leaf_plan[spec.replica_leaf]
         x_d, y = spec.leaf_x(p.slot, 2), spec.ready_track
         x5 = spec.ready_x
         x0 = min(x_d - V3_M4_CAP, x5 - V4_CAP)
@@ -655,30 +1422,40 @@ def build_rom_lane(
         box(cell, "V3", x_d - HALF, y - M4_HALF, x_d + HALF, y + M4_HALF)
         half5 = M5_WIDTH // 2
         box(cell, "V4", x5 - half5, y - half5, x5 + half5, y + half5)
-        box(cell, "M5", x5 - half5, y - V4_CAP, x5 + half5, spec.height)
+        box(cell, "M5", x5 - half5, y - V4_CAP, x5 + half5, spec.y_origin + spec.height)
 
-    # PRECHN, and SAMPLE beside it: the rows' first columns, through the rows
-    # without leaves too.
-    columns = {"PRECHN": spec.prechn_x}
+    # PRECHN / PRECH_SELN, SAMPLE and (with mux > 1) YSEL<0..mux-1>: full-height M3 columns.
+    columns = {spec.prech_pin: spec.prechn_x}
     if spec.sample:
         columns["SAMPLE"] = spec.sample_x
+    if spec.mux > 1:
+        for way in range(spec.mux):
+            columns[f"YSEL<{way}>"] = spec.ysel_x(way)
+    y_bot, y_top = spec.y_origin, spec.y_origin + spec.height
     for net, x in columns.items():
-        box(cell, "M3", x - HALF, 0, x + HALF, spec.height)
-        _label(cell, net, "M3", (x, spec.height - h / 2))
+        box(cell, "M3", x - HALF, y_bot, x + HALF, y_top)
+        _label(cell, net, "M3", (x, y_top - h / 2))
 
     # Supplies: a via stack on every rail of the strap's net.
     for net, x in spec.strap_xs.items():
-        y1 = spec.height if net == "VDD" or top is None else top
-        box(cell, "M3", x - HALF, -CAP, x + HALF, y1 + CAP)
+        y0_s = y_bot
+        y1_s = y_top
+        if net == "VSS" and top is not None:
+            y0_s = min(y0_s, top)
+            y1_s = max(y1_s, top)
+        box(cell, "M3", x - HALF, y0_s - CAP, x + HALF, y1_s + CAP)
+        vss_rail_ys = set()
         for r in range(spec.rows + 1):
             rail_net = "VSS" if r % 2 == 0 else "VDD"
             if rail_net != net:
                 continue
             y = spec.row_y(r)
+            if rail_net == "VSS":
+                vss_rail_ys.add(y)
             square(cell, "V1", x, y)
             box(cell, "M2", x - PAD, y - HALF, x + PAD, y + HALF)
             square(cell, "V2", x, y)
-        if net == "VSS" and top is not None:
+        if net == "VSS" and top is not None and top not in vss_rail_ys:
             square(cell, "V2", x, top)
-        _label(cell, net, "M3", (x, spec.height - h / 2))
+        _label(cell, net, "M3", (x, y_top - h / 2))
     return cell

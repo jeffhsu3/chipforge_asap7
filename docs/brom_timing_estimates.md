@@ -1,5 +1,11 @@
 # BROM timing estimates and sampled operating bounds
 
+> The whole output register — the both-rail interlock and the per-bit latch
+> data paths — was strengthened from 2-fin to 4-fin devices after the
+> extracted-RC failure analysis (see [brom_extraction.md](brom_extraction.md));
+> the estimates below predate that change and will shift (mostly they improve
+> slightly). Regenerate before using any number from this page.
+
 The timing tools now characterize the rising-edge output register, sweep
 complete self-timed read schedules, and attach matching results to compiler
 manifests. Results remain estimates: `timing_qualified`, `extracted` and

@@ -23,7 +23,7 @@ from chipforge_asap7.brom import (
     size_control_distribution,
     size_wire_rc_distribution,
 )
-from chipforge_asap7.brom.views import macro_lef, macro_verilog
+from chipforge_asap7.brom.views import macro_lef, macro_verilog, rename_lef_macro
 from chipforge_asap7.layout.layers import LAYERS
 
 SHAPES = {
@@ -147,6 +147,24 @@ def test_verilog_rejects_other_words():
         macro_verilog(c, spec, [1] * 8)
 
 
+def test_macro_lef_prebuilt_plan_and_rename(monkeypatch):
+    from chipforge_asap7.brom import dense_macro
+
+    spec = BromSpec(16, 2, ways=4)
+    c = macro_circuit(spec, words_for(spec))
+    top, plan = dense_macro.dense_macro_layout(c)
+    expected = macro_lef(c, top)
+    renamed_expected = macro_lef(c, top, name="stable_macro_name")
+
+    def fail_layout(_circuit):
+        raise AssertionError("macro_lef(plan=...) must not re-invoke dense_macro_layout")
+
+    monkeypatch.setattr(dense_macro, "dense_macro_layout", fail_layout)
+    with_plan = macro_lef(c, top, plan=plan)
+    assert with_plan == expected
+    assert rename_lef_macro(with_plan, c.name, "stable_macro_name") == renamed_expected
+
+
 def acknowledgments(state):
     """What each completion input stands for, read off the settled circuit."""
     candidates = any(v for n, v in state.items() if n.startswith("C<"))
@@ -228,6 +246,12 @@ def drive(c, mode, spec, steps, seed, watched):
     "mode,spec,sizing",
     [
         ("phases", BromSpec(32, 2, ways=4), None),
+        ("phases", BromSpec(16, 4, ways=2), None),
+        ("self_timed", BromSpec(16, 4, ways=2, registered_output=True), None),
+        ("phases", BromSpec(64, 4, ways=8), None),
+        ("self_timed", BromSpec(64, 4, ways=8, registered_output=True), None),
+        ("phases", BromSpec(32, 4, ways=4, banks=2), None),
+        ("self_timed", BromSpec(32, 4, ways=4, banks=2, registered_output=True), None),
         # Sizing adds noninverting buffer chains; the model must not change.
         ("phases", BromSpec(64, 4), "sized"),
         pytest.param(

@@ -8,6 +8,7 @@ transient bench also need gdscheck, KLayout and ngspice.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from dataclasses import replace
 from pathlib import Path
@@ -256,12 +257,14 @@ def test_each_role_block_matches_its_flat_unit_fin_reference(
     assert result.extracted_netlist.read_text().count("M$") == fins
 
 
-def test_a_column_matches_its_netlist(tmp_path: Path, require_klayout):
-    """Four wordlines: KLayout's compare slows steeply with more identical cells."""
+@pytest.mark.parametrize("replica_row", [None, 0])
+def test_a_column_matches_its_netlist(tmp_path: Path, require_klayout, replica_row):
+    """Four wordlines: KLayout's compare slows steeply with more identical cells.
+    A replica row's cells match the bitcell with ``QB`` on VDD."""
     from chipforge_asap7.verification import run_hierarchical_lvs
 
     cells = load_cell_library()
-    spec = ColumnSpec(4)
+    spec = ColumnSpec(4, replica_row=replica_row)
     column = build_column(cells, spec)
     gds = tmp_path / "column.gds"
     cells.library.write_gds(str(gds))
@@ -284,6 +287,7 @@ def _row_name(row) -> str:
 def _macro_rows():
     """Every distinct row of the default macro, and the wide select row of a
     32-bit one (12-finger buffers)."""
+    from chipforge_asap7.devices.rom_latch import RomAddressLatchRowSpec
     from chipforge_asap7.sram1r1w.periphery import MacroSpec
 
     spec = MacroSpec()
@@ -291,7 +295,9 @@ def _macro_rows():
         *spec.controllers.values(),
         *spec.select_rows.values(),
         *spec.rank_rows.values(),
-        *spec.latch_rows.values(),
+        spec.literals,
+        *(RomAddressLatchRowSpec(latches=len(chunk)) for chunks in spec.access_latches.values() for chunk in chunks),
+        RomAddressLatchRowSpec(latches=2),
         MacroSpec(bits=32).select_rows["W"],
     ]
     return list({_row_name(row): row for row in rows}.values())
@@ -579,3 +585,192 @@ def test_each_decoder_selects_one_row_and_one_wordline(port, wordlines):
             for half in ("U", "L"):
                 lines = [i for i in range(wordlines) if v[f"{wordline}{half}[{i}]"]]
                 assert lines == ([slot] if on else []), (address, on, half)
+
+
+@pytest.mark.slow
+def test_the_access_latches_hold_within_the_liberty(tmp_path: Path, external_tool):
+    """The hold bench at 64x2, typical: each port's latches ignore a change
+    the Liberty's hold after CLK rises, and LCK rises well before PRECHN."""
+    from chipforge_asap7.devices.rom_timing import CORNERS, default_osdi
+    from chipforge_asap7.sram1r1w.macro_bench import run_hold_bench
+    from chipforge_asap7.sram1r1w.periphery import MacroSpec
+    from chipforge_asap7.sram1r1w.views import CORNERS as TIMING
+
+    external_tool(shutil.which("ngspice") is not None, "ngspice is not installed")
+    try:
+        osdi = default_osdi(tmp_path)
+    except FileNotFoundError as error:
+        pytest.skip(str(error))
+    result = run_hold_bench(MacroSpec(16, 2), CORNERS["typical"], osdi, tmp_path / "hold")
+    for port in "WR":
+        assert result.hold_ps[port] <= TIMING["tt"].hold, result
+        assert result.lck_ps[port] < result.prechn_ps[port] - 20, result
+
+
+@pytest.mark.parametrize(("wordlines", "bits"), [(16, 2), (32, 28)])
+def test_the_access_latches_close_one_gate_after_clkb(wordlines, bits):
+    """Each port's address and ``DIN`` latches are clocked on its ``LCK``, not
+    its ``PRECHN``: closed (high) while ``CLKB`` is low (``CLK`` high, the
+    port enabled) or the precharge is off (``PN`` low), switch level."""
+    from chipforge_asap7.sram1r1w.periphery import LATCH_CLOCKS, MacroSpec, macro_devices
+
+    spec = MacroSpec(wordlines, bits)
+    devices = macro_devices(spec)
+    clocks = {d.gate for d in devices if re.match(r"M(DL|W|R|DU)A\d+_M(PT|NF|PC|NC)", d.name)}
+    assert clocks == {"wlck", "rlck"} == set(LATCH_CLOCKS.values())
+    for port, lck in (("W", "wlck"), ("R", "rlck")):
+        gate = [d for d in devices if re.match(rf"MC{port}_M[NP]_LCK_\d+$", d.name)]
+        clkb, pn = f"C{port}_CLKB", f"C{port}_PN"
+        assert {d.gate for d in gate} == {clkb, pn}
+        for a in (0, 1):
+            for b in (0, 1):
+                assert _settle(gate, {clkb: a, pn: b})[lck] == 1 - (a & b), (port, a, b)
+
+
+# ── The macro: band, stacks, supply straps, and its views ───────────────────
+MACRO_FLATTEN = ("sram_cell_*", "*tap*", "*filler*", "*FILLER*", "*__row", "*__leaf*", "*_core", "*__nand",
+                 "*__inv", "*__drv", "nand_fin*", "inv_fin*", "wl_via*", "row_support*", "*slice*",
+                 "io1r1w_*", "array_*", "cap_*", "*edge*")  # fmt: skip
+COLUMN_FLATTEN = ("sram_cell_*", "*tap*", "*filler*", "*FILLER*", "*__row", "*__leaf*", "io1r1w_*", "array_*",
+                  "cap_*", "col_cap_*", "*edge*", "row_*")  # fmt: skip
+
+
+@pytest.fixture(scope="module")
+def macro32x4():
+    from chipforge_asap7.sram1r1w.macro import build_macro
+    from chipforge_asap7.sram1r1w.periphery import MacroSpec
+
+    spec = MacroSpec(32, 4)
+    cells = load_cell_library()
+    return spec, cells, build_macro(spec, cells)
+
+
+def test_the_macro_keeps_its_shapes_inside_its_boundary(macro32x4):
+    """But for the columns' own M2 supply pad, 1 nm past the left edge."""
+    from chipforge_asap7.layout.transform import edge_boundary
+
+    _, _, macro = macro32x4
+    x0, y0, x1, y1 = edge_boundary(macro.cell)
+    (a, b), (c, d) = macro.cell.bounding_box()
+    assert a >= x0 - 0.0011 and b >= y0 - 1e-6 and c <= x1 + 1e-6 and d <= y1 + 1e-6
+    assert (x1 - x0, y1 - y0) == pytest.approx((macro.width, macro.height))
+
+
+def test_the_lef_has_each_pin_once_and_every_signal_pin_at_the_right_edge(macro32x4):
+    import re
+
+    from chipforge_asap7.sram1r1w.views import flow_name, macro_lef
+
+    spec, _, macro = macro32x4
+    lef = macro_lef(spec, macro)
+    pins = re.findall(r"^  PIN (\S+)$", lef, re.MULTILINE)
+    assert pins == [flow_name(p) for p in macro.pins]
+    size = re.search(r"SIZE (\S+) BY (\S+) ;", lef)
+    assert (float(size[1]), float(size[2])) == pytest.approx((macro.width, macro.height), abs=1e-3)
+    for block in re.findall(r"  PIN (\S+)\n(.*?)  END \1", lef, re.DOTALL):
+        name, body = block
+        rects = [tuple(map(float, r)) for r in re.findall(r"RECT (\S+) (\S+) (\S+) (\S+) ;", body)]
+        assert rects, name
+        if name in ("VDD", "VSS"):
+            assert len(rects) == 2 and all(r[3] - r[1] == pytest.approx(macro.height, abs=0.1) for r in rects)
+        else:  # a stub at the edge, reached from outside (views.PIN_DEPTH)
+            assert len(rects) == 1 and "LAYER M4" in body, name
+            assert rects[0][0] == pytest.approx(macro.width - 0.024, abs=1e-4), name
+            assert rects[0][2] == pytest.approx(macro.width, abs=1e-4), name
+
+
+def test_the_liberty_times_every_pin(macro32x4):
+    from chipforge_asap7.sram1r1w.views import CORNERS, macro_liberty
+
+    spec, _, macro = macro32x4
+    for corner in CORNERS:
+        lib = macro_liberty(spec, corner, macro.width * macro.height)
+        assert lib.count("{") == lib.count("}")
+        assert lib.count("timing_type : rising_edge;") == spec.bits
+        assert lib.count("timing_type : setup_rising;") == 2 + 2 * spec.address_bits + spec.bits
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(("wordlines", "bits"), [(32, 4), (16, 20), (32, 28)])
+def test_the_macro_is_drc_clean_but_for_its_io_cells(tmp_path: Path, external_tool, wordlines, bits):
+    from chipforge_asap7.sram1r1w.macro import build_macro
+    from chipforge_asap7.sram1r1w.periphery import MacroSpec
+    from chipforge_asap7.verification.drc import run_drc
+
+    from conftest import find_gdscheck_or_none
+
+    external_tool(find_gdscheck_or_none() is not None, "gdscheck is not installed")
+    cells = load_cell_library()
+    macro = build_macro(MacroSpec(wordlines, bits), cells)
+    gds = tmp_path / "macro.gds"
+    cells.library.write_gds(str(gds))
+    findings = run_drc(gds, tmp_path / "drc", cell_name=macro.cell.name)
+    assert {f.category for f in findings} <= {"M1.S.2", "M2.S.2"}
+
+
+@pytest.mark.parametrize(("wordlines", "bits"), [(16, 2), (16, 28), (32, 2), (32, 16), (32, 20), (32, 28)])
+def test_every_slice_tops_out_on_vss(wordlines, bits):
+    """The strip pairs' outer rails are the slice's top rail, and the column IO
+    blocks abutting the band carry VSS on the rail they share with it."""
+    from chipforge_asap7.sram1r1w.periphery import MacroSpec
+
+    rows = MacroSpec(wordlines, bits).slice.inverter.rows
+    assert MacroSpec(wordlines, bits).slice.rails[-1][1] == "VSS" and len(rows) % 2 == 0
+
+
+def _cut_floating_column_edges(src: Path, dst: Path) -> None:
+    """`src`, but for its deviceless, contactless poly: a GCUT over each gate
+    piece at a column's top and bottom edges that touches no ACTIVE or LIG,
+    and none of the stacks' own gate shapes (their gate-end fill).  Stacked
+    columns continue each other's dummy gates, which a hierarchical
+    extraction makes column pins that no netlist has."""
+    kdb = pytest.importorskip("klayout.db")
+    layout = kdb.Layout()
+    layout.read(str(src))
+    gate, gcut, active, lig = (layout.layer(n, 0) for n in (7, 10, 11, 16))
+    for cell in layout.each_cell():
+        if cell.name.startswith("col1r1w_"):
+            region = lambda li, cell=cell: kdb.Region(cell.begin_shapes_rec(li)).merged()  # noqa: E731
+            pieces, devices = region(gate) - region(gcut), region(active) + region(lig)
+            box = cell.bbox()
+            for y0, y1 in ((box.bottom, box.bottom + 300), (box.top - 300, box.top)):
+                for piece in pieces.interacting(kdb.Region(kdb.Box(box.left, y0, box.right, y1))).each():
+                    if (kdb.Region(piece) & devices).is_empty():
+                        cell.shapes(gcut).insert(piece.bbox())
+        elif cell.name.startswith("sram1r1w_stack"):
+            cell.shapes(gate).clear()
+    layout.write(str(dst))
+
+
+@pytest.mark.slow
+def test_the_macro_matches_its_netlist(tmp_path: Path, require_klayout):
+    """64x2, the smallest the rank lays out, with its columns compared by their
+    pins, then its replica column on its own.  A 16-wordline data column takes
+    KLayout's compare far too long (its cells are all alike); the generator's
+    columns are checked at 4 wordlines (`test_a_column_matches_its_netlist`)."""
+    from chipforge_asap7.sram1r1w.macro import build_macro
+    from chipforge_asap7.sram1r1w.periphery import MacroSpec
+    from chipforge_asap7.verification import run_hierarchical_lvs
+    from chipforge_asap7.verification.lvs import run_lvs
+
+    cells = load_cell_library()
+    macro = build_macro(MacroSpec(16, 2), cells)
+    drawn, gds, cdl = tmp_path / "drawn.gds", tmp_path / "macro.gds", tmp_path / "macro.cdl"
+    cells.library.write_gds(str(drawn))
+    cdl.write_text(macro.netlist)
+    _cut_floating_column_edges(drawn, gds)
+    result = run_lvs(gds, cdl, tmp_path / "lvs", cell_name=macro.cell.name, asap7_standard_cell=True,
+                     flatten_circuits=MACRO_FLATTEN, blank_circuits=("col1r1w_*",))  # fmt: skip
+    assert result.matched, result.report
+    (replica,) = re.findall(r"^\.SUBCKT (col1r1w_\S*_rep\S*)", macro.netlist, re.M)
+    result = run_hierarchical_lvs(drawn, cdl, tmp_path / "replica", cell_name=replica,
+                                  flatten_circuits=COLUMN_FLATTEN)  # fmt: skip
+    assert result.matched, result.failing
+
+
+def test_a_word_wider_than_the_write_io_has_tracks_for_is_refused():
+    from chipforge_asap7.sram1r1w.macro import MAX_BITS, build_macro
+    from chipforge_asap7.sram1r1w.periphery import MacroSpec
+
+    with pytest.raises(ValueError, match="M5 tracks"):
+        build_macro(MacroSpec(32, MAX_BITS + 2), load_cell_library())

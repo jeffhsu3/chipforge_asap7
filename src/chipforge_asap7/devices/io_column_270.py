@@ -131,8 +131,17 @@ class SidewaysIoColumnSpec:
     local_ysel: bool = False
     predecode: bool = False
     m4_grid: tuple[float, float] | None = None
+    # This 6T column always contains both read and write circuitry. Match the
+    # shared pin helper's capability contract without exposing unsupported modes.
+    reads = True
+    writes = True
     two_sided = False
     row_pitch = ROW
+
+    @property
+    def cells(self) -> tuple[str, ...]:
+        """All three logic cells are present in the bidirectional 6T column."""
+        return ("sense_amp", "write_driver", "output_latch")
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "bitline_entry", tuple(self.bitline_entry))

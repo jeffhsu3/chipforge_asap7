@@ -1,9 +1,11 @@
 """LEF, Verilog and Liberty views of a placeable NOR ROM macro.
 
 The macro is ``build_rom(spec, ...)`` with ``spec.edge_pins``: its interface is
-``A[i]``, ``CLK``, ``RESETN``, ``Q[b]``, ``VDD`` and ``VSS``, on M5 columns
-reaching the bottom edge, so GDS labels, CDL, LEF, Verilog and Liberty all name
-the same pins, the way the B-ROM's do.
+``A[i]``, ``CLK``, ``RESETN`` (plus ``CE`` when ``spec.chip_enable`` is set),
+``Q[b]``, ``VDD`` and ``VSS``, on M5 columns reaching the bottom edge (with
+multi-port full-height M5 ``VDD``/``VSS`` straps when ``spec.m5_mesh`` is set),
+so GDS labels, CDL, LEF, Verilog and Liberty all name the same pins, the way the
+B-ROM's do.
 
 Its read takes one cycle, in one of two ways.  With ``register`` it is
 two-phase: ``CLK`` high precharges, ``CLK`` falling closes the address latches
@@ -17,7 +19,8 @@ either phase.
 **Without a timing report, the Liberty is an estimate.**  `estimate_timing` walks
 the macro's actual transistors with the logical-effort numbers
 `chipforge_asap7.devices.sizing.LogicalEffortModel` holds, a rough wire
-capacitance, no wire resistance and a flat margin.  It tracks the macro's size
+capacitance and a flat margin. The muxed flow-through estimate includes
+the RC delay of the sample column and its acknowledgement wire.  It tracks the macro's size
 but no simulation has checked it; the arcs exist so that a design can be placed
 and constrained until the read is simulated.  A corner measured by
 `chipforge_asap7.devices.rom_timing` takes its delays and constraints from the
@@ -26,6 +29,7 @@ measurement instead, plus `MEASURED_MARGIN`; pin capacitances stay estimates.
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, fields
@@ -33,7 +37,14 @@ from typing import TYPE_CHECKING, Any
 
 from ..layout.layers import LAYERS, PIN_LAYERS
 from .rom_decoder import RomDecoderSpec
-from .rom_netlist import rom_macro_devices, rom_macro_ports
+from .rom_netlist import (
+    _controller,
+    _decoder,
+    _lane,
+    _latches,
+    rom_macro_ports,
+)
+from .rom_wire import OHM_PER_UM, wire_rc
 from .sizing import LogicalEffortModel
 
 if TYPE_CHECKING:
@@ -57,6 +68,17 @@ EXACT = ("M4", "M5", "M6")
 #: Liberty corner -> (file suffix, delay scale), the ratios the NOR ROM_FULL
 #: libraries use.
 CORNERS = {"typical": ("tt", 1.0), "fast": ("ff", 0.75), "slow": ("ss", 1.44)}
+#: Per-corner PVT and analytical power scaling: (vdd_v, temp_c, energy_scale,
+#: leakage_scale_vs_tt).  Matches ``rom_timing.CORNERS`` (TT 0.70V 25C,
+#: FF 0.77V -40C, SS 0.63V 125C).
+_CORNER_PVT: dict[str, tuple[float, float, float, float]] = {
+    "typical": (0.70, 25.0, 1.0, 1.0),
+    "fast": (0.77, -40.0, (0.77 / 0.70) ** 2, 0.33),
+    "slow": (0.63, 125.0, (0.63 / 0.70) ** 2, 33.0),
+}
+#: Analytical TT (0.70V, 25C) BSIM-CMG RVT off-leakage per fin, in uW/fin.
+_ARRAY_LEAK_UW_PER_FIN = 17.75e-6
+_PERIPH_LEAK_UW_PER_FIN = 8.5e-6
 #: Multiplies every estimated delay: nothing here has been simulated.
 MARGIN = 1.5
 #: The loads a measured ``Q`` table is indexed by, in fF, as
@@ -79,19 +101,153 @@ def _need(spec: RomDecoderSpec) -> None:
 
 
 # ── LEF ───────────────────────────────────────────────────────────────────────
+_IDENTITY = ((1.0, 0.0), (0.0, 1.0))
+
+
 def _um(nm: float) -> str:
     return f"{nm / 1000:.3f}"
 
 
-def _rects(top: Any, layer: str) -> list[tuple[float, float, float, float]]:
-    spec = (LAYERS[layer]["layer"], LAYERS[layer]["datatype"])
-    rects = set()
-    for points in top.get_polygons(by_spec=spec):
-        if len(points) != 4:
-            raise ValueError(f"non-rectangular {layer} shape in the ROM macro")
+def _ref_matrix(
+    rotation: float | None, magnification: float | None, x_reflection: bool
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    mag = 1.0 if magnification is None else float(magnification)
+    sx, sy = mag, (-mag if x_reflection else mag)
+    if not rotation:
+        return ((sx, 0.0), (0.0, sy))
+    rad = math.radians(float(rotation))
+    c, s = math.cos(rad), math.sin(rad)
+    return ((c * sx, -s * sy), (s * sx, c * sy))
+
+
+def _matmul(
+    a: tuple[tuple[float, float], tuple[float, float]],
+    b: tuple[tuple[float, float], tuple[float, float]],
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    return (
+        (a[0][0] * b[0][0] + a[0][1] * b[1][0], a[0][0] * b[0][1] + a[0][1] * b[1][1]),
+        (a[1][0] * b[0][0] + a[1][1] * b[1][0], a[1][0] * b[0][1] + a[1][1] * b[1][1]),
+    )
+
+
+def _apply_bbox(
+    points: Any,
+    mat: tuple[tuple[float, float], tuple[float, float]],
+    offset: tuple[float, float],
+) -> tuple[float, float, float, float]:
+    tx, ty = offset
+    if mat == _IDENTITY:
         lo, hi = points.min(axis=0), points.max(axis=0)
-        rects.add((float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1])))
-    return sorted(rects)
+        return (
+            float(lo[0]) + tx,
+            float(lo[1]) + ty,
+            float(hi[0]) + tx,
+            float(hi[1]) + ty,
+        )
+    xs = points[:, 0]
+    ys = points[:, 1]
+    nx = mat[0][0] * xs + mat[0][1] * ys + tx
+    ny = mat[1][0] * xs + mat[1][1] * ys + ty
+    return (float(nx.min()), float(ny.min()), float(nx.max()), float(ny.max()))
+
+
+def _rects_by_layer(
+    top: Any, layers: Iterable[str]
+) -> dict[str, list[tuple[float, float, float, float]]]:
+    """Extract rectangular shapes on `layers` in one pass, skipping subtrees
+    that contain none of those layers (such as the bitcell array)."""
+    layer_list = tuple(layers)
+    target = {
+        (LAYERS[layer]["layer"], LAYERS[layer]["datatype"]): layer
+        for layer in layer_list
+    }
+    has_cache: dict[int, bool] = {}
+
+    def has_target(cell: Any) -> bool:
+        cid = id(cell)
+        if cid in has_cache:
+            return has_cache[cid]
+        found = any(
+            (layer, dt) in target
+            for ps in cell.polygons
+            for layer, dt in zip(ps.layers, ps.datatypes)
+        )
+        if not found and cell.paths:
+            found = any(
+                (layer, dt) in target
+                for path in cell.paths
+                for layer, dt in zip(path.layers, path.datatypes)
+            )
+        if not found:
+            found = any(has_target(ref.ref_cell) for ref in cell.references)
+        has_cache[cid] = found
+        return found
+
+    rects: dict[str, set[tuple[float, float, float, float]]] = {
+        layer: set() for layer in layer_list
+    }
+
+    def add_polygons(
+        by_spec: dict[tuple[int, int], list[Any]],
+        mat: tuple[tuple[float, float], tuple[float, float]],
+        offset: tuple[float, float],
+    ) -> None:
+        for spec_key, layer_name in target.items():
+            for points in by_spec.get(spec_key, ()):
+                if len(points) != 4:
+                    raise ValueError(
+                        f"non-rectangular {layer_name} shape in the ROM macro"
+                    )
+                rects[layer_name].add(_apply_bbox(points, mat, offset))
+
+    def add_own_polygons(
+        cell: Any,
+        mat: tuple[tuple[float, float], tuple[float, float]],
+        offset: tuple[float, float],
+    ) -> None:
+        for collection in (cell.polygons, cell.paths):
+            for ps in collection:
+                for points, layer, dt in zip(ps.polygons, ps.layers, ps.datatypes):
+                    layer_name = target.get((int(layer), int(dt)))
+                    if layer_name is None:
+                        continue
+                    if len(points) != 4:
+                        raise ValueError(
+                            f"non-rectangular {layer_name} shape in the ROM macro"
+                        )
+                    rects[layer_name].add(_apply_bbox(points, mat, offset))
+
+    def walk(
+        cell: Any,
+        mat: tuple[tuple[float, float], tuple[float, float]],
+        offset: tuple[float, float],
+    ) -> None:
+        if not has_target(cell):
+            return
+        if cell.polygons or cell.paths:
+            add_own_polygons(cell, mat, offset)
+        for ref in cell.references:
+            if not has_target(ref.ref_cell):
+                continue
+            if hasattr(ref, "columns"):
+                # CellArray fallback: let gdspy expand just this matching array.
+                add_polygons(ref.get_polygons(by_spec=True), mat, offset)
+                continue
+            ox, oy = float(ref.origin[0]), float(ref.origin[1])
+            tx = mat[0][0] * ox + mat[0][1] * oy + offset[0]
+            ty = mat[1][0] * ox + mat[1][1] * oy + offset[1]
+            local = _ref_matrix(
+                ref.rotation, ref.magnification, bool(ref.x_reflection)
+            )
+            child_mat = mat if local == _IDENTITY else _matmul(mat, local)
+            walk(ref.ref_cell, child_mat, (tx, ty))
+
+    walk(top, _IDENTITY, (0.0, 0.0))
+    return {layer: sorted(rects[layer]) for layer in layer_list}
+
+
+def _rects(top: Any, layer: str) -> list[tuple[float, float, float, float]]:
+    return _rects_by_layer(top, (layer,))[layer]
 
 
 def _direction(pin: str) -> tuple[str, str]:
@@ -102,9 +258,12 @@ def _direction(pin: str) -> tuple[str, str]:
     return ("OUTPUT" if pin.startswith("Q[") else "INPUT"), "SIGNAL"
 
 
-def _pin_columns(top: Any) -> dict[str, list[tuple[float, float, float, float]]]:
+def _pin_columns(
+    top: Any, m5: list[tuple[float, float, float, float]] | None = None
+) -> dict[str, list[tuple[float, float, float, float]]]:
     """Each pin's M5 columns: the shape under each of its labels."""
-    m5 = _rects(top, "M5")
+    if m5 is None:
+        m5 = _rects(top, "M5")
     layer, texttype = PIN_LAYERS["M5"]
     columns: dict[str, list] = {}
     for label in top.get_labels(depth=0):
@@ -118,16 +277,13 @@ def _pin_columns(top: Any) -> dict[str, list[tuple[float, float, float, float]]]
     return columns
 
 
-def rom_macro_lef(spec: RomDecoderSpec, top: Any, name: str | None = None) -> str:
-    """LEF 5.8 abstract of `top`, the cell ``build_rom(spec, ...)`` returned.
-
-    Coordinates move so the bounding box's lower-left corner is the LEF origin,
-    and ``FOREIGN``'s point is, per the LEF spec, that origin in the GDS cell's
-    coordinates.  Each pin is the M5 column under its label, one ``PORT`` per
-    column.  M1-M3 are blocked over the whole footprint, M4-M6 only where they
-    are drawn.  `name` overrides the macro's name.
-    """
-    _need(spec)
+def _rom_macro_lef_from_drawn(
+    spec: RomDecoderSpec,
+    top: Any,
+    drawn: dict[str, list[tuple[float, float, float, float]]],
+    columns: dict[str, list[tuple[float, float, float, float]]],
+    name: str | None = None,
+) -> str:
     name = name or top.name
     (x0, y0), (x1, y1) = top.get_bounding_box()
 
@@ -137,8 +293,6 @@ def rom_macro_lef(spec: RomDecoderSpec, top: Any, name: str | None = None) -> st
             f"{_um(r[2] - x0)} {_um(r[3] - y0)} ;"
         )
 
-    drawn = {layer: _rects(top, layer) for layer in EXACT}
-    columns = _pin_columns(top)
     pins, taken = [], set()
     for pin in rom_macro_ports(spec):
         if pin not in columns:
@@ -181,6 +335,32 @@ def rom_macro_lef(spec: RomDecoderSpec, top: Any, name: str | None = None) -> st
     )
 
 
+def rename_lef_macro(lef: str, old_name: str, new_name: str) -> str:
+    """Rename a single-macro LEF produced by `rom_macro_lef` without re-extracting."""
+    if old_name == new_name:
+        return lef
+    return (
+        lef.replace(f"\nMACRO {old_name}\n", f"\nMACRO {new_name}\n", 1)
+        .replace(f"\n  FOREIGN {old_name} ", f"\n  FOREIGN {new_name} ", 1)
+        .replace(f"\nEND {old_name}\n", f"\nEND {new_name}\n", 1)
+    )
+
+
+def rom_macro_lef(spec: RomDecoderSpec, top: Any, name: str | None = None) -> str:
+    """LEF 5.8 abstract of `top`, the cell ``build_rom(spec, ...)`` returned.
+
+    Coordinates move so the bounding box's lower-left corner is the LEF origin,
+    and ``FOREIGN``'s point is, per the LEF spec, that origin in the GDS cell's
+    coordinates.  Each pin is the M5 column under its label, one ``PORT`` per
+    column.  M1-M3 are blocked over the whole footprint, M4-M6 only where they
+    are drawn.  `name` overrides the macro's name.
+    """
+    _need(spec)
+    drawn = _rects_by_layer(top, EXACT)
+    columns = _pin_columns(top, drawn["M5"])
+    return _rom_macro_lef_from_drawn(spec, top, drawn, columns, name=name)
+
+
 # ── Verilog ───────────────────────────────────────────────────────────────────
 def rom_macro_verilog(
     spec: RomDecoderSpec, programmed: Iterable[tuple[int, int]], name: str
@@ -202,16 +382,25 @@ def rom_macro_verilog(
         memory[word] |= 1 << bit
     if spec.flow_through:
         return _flow_through_verilog(spec, memory, name)
+    ce_note = "chip-enabled, " if spec.chip_enable else ""
+    sp_note = (
+        f"selective-precharge (mux={spec.mux}, prech_delay={spec.prech_delay}), "
+        if spec.selective_precharge
+        else ""
+    )
+    port_list = "A, CLK, RESETN, CE, Q" if spec.chip_enable else "A, CLK, RESETN, Q"
     lines = [
         (
             f"// Behavioral model of {name}: {words} x {bits} NOR ROM, self-timed, "
+            f"{ce_note}{sp_note}"
             f"{'registered' if spec.register else 'latched'} output. "
             "Zero delay; no timing."
         ),
-        f"module {name} (A, CLK, RESETN, Q);",
+        f"module {name} ({port_list});",
         f"  input [{ab - 1}:0] A;",
         "  input CLK;",
         "  input RESETN;",
+        *(("  input CE;",) if spec.chip_enable else ()),
         f"  output [{bits - 1}:0] Q;",
         "`ifndef SYNTHESIS",
         f"  reg [{bits - 1}:0] mem [0:{words - 1}];",
@@ -220,7 +409,22 @@ def rom_macro_verilog(
         "  end",
         "  wire PRECHN, EVAL, SAMPLE;",
         "  reg READY;",
-        "  wire REQ = RESETN & ~CLK;",
+    ]
+    if spec.chip_enable:
+        lines += [
+            "  reg cel;",
+            "  // The CE latch is transparent while CLK is high, and cleared by RESETN.",
+            "  always @* begin",
+            "    if (!RESETN)",
+            "      cel = 1'b0;",
+            "    else if (CLK)",
+            "      cel = CE;",
+            "  end",
+            "  wire REQ = RESETN & ~CLK & cel;",
+        ]
+    else:
+        lines.append("  wire REQ = RESETN & ~CLK;")
+    lines += [
         "  assign PRECHN = REQ | EVAL;",
         "  assign EVAL = (REQ | SAMPLE) & PRECHN;",
         "  assign SAMPLE = REQ & EVAL & READY;",
@@ -257,18 +461,29 @@ def rom_macro_verilog(
 def _flow_through_verilog(spec: RomDecoderSpec, memory: list[int], name: str) -> str:
     """A flow-through macro's model, at the clock edge rather than the switch
     level: the controller's read ends itself, which a zero-delay model of its
-    gates would turn into a race.  ``CLK`` rising with ``RESETN`` high latches
-    ``A``, and ``Q`` holds that word until the next read's."""
+    gates would turn into a race.  ``CLK`` rising with ``RESETN`` high (and
+    ``CE`` high when ``spec.chip_enable`` is set) latches ``A``, and ``Q`` holds
+    that word until the next enabled read's."""
     words, bits, ab = spec.array.words, spec.array.bits, spec.address_bits
+    ce_note = "chip-enabled, " if spec.chip_enable else ""
+    sp_note = (
+        f"selective-precharge (mux={spec.mux}, prech_delay={spec.prech_delay}), "
+        if spec.selective_precharge
+        else ""
+    )
+    port_list = "A, CLK, RESETN, CE, Q" if spec.chip_enable else "A, CLK, RESETN, Q"
+    read_guard = "RESETN && CE" if spec.chip_enable else "RESETN"
     lines = [
         (
             f"// Behavioral model of {name}: {words} x {bits} NOR ROM, self-timed, "
+            f"{ce_note}{sp_note}"
             "flow-through output. Zero delay; no timing."
         ),
-        f"module {name} (A, CLK, RESETN, Q);",
+        f"module {name} ({port_list});",
         f"  input [{ab - 1}:0] A;",
         "  input CLK;",
         "  input RESETN;",
+        *(("  input CE;",) if spec.chip_enable else ()),
         f"  output [{bits - 1}:0] Q;",
         "`ifndef SYNTHESIS",
         f"  reg [{bits - 1}:0] mem [0:{words - 1}];",
@@ -278,7 +493,7 @@ def _flow_through_verilog(spec: RomDecoderSpec, memory: list[int], name: str) ->
         "  // CLK rising starts a read of A; the sample latches hold its word",
         "  // until the next read's arrives. Q is unknown until the first read.",
         f"  reg [{bits - 1}:0] sampled;",
-        "  always @(posedge CLK) if (RESETN) sampled <= mem[A];",
+        f"  always @(posedge CLK) if ({read_guard}) sampled <= mem[A];",
         "  assign Q = sampled;",
         "`endif",
         "endmodule",
@@ -290,7 +505,8 @@ def _flow_through_verilog(spec: RomDecoderSpec, memory: list[int], name: str) ->
 # ── Liberty ───────────────────────────────────────────────────────────────────
 @dataclass(frozen=True)
 class RomTimingEstimate:
-    """Typical-corner numbers in ps, margin included, and input pins' fF."""
+    """Typical-corner numbers in ps, margin included, input pins' fF, and
+    analytical dynamic energy / static leakage estimates."""
 
     clk_q: float
     slew: float
@@ -302,17 +518,31 @@ class RomTimingEstimate:
     clk_cap: float
     resetn_cap: float
     address_cap: float
+    read_energy_pj: float = 0.0
+    clk_energy_pj: float = 0.0
+    q_toggle_energy_fj: float = 0.0
+    leakage_uw: float = 0.0
+    power_source: str = "estimated"
+    ce_cap: float | None = None
+    ce_setup: float | None = None
+    ce_hold: float | None = None
 
     def at(self, corner: str) -> RomTimingEstimate:
-        """The delays at `corner`; a capacitance doesn't scale."""
+        """The delays and power at `corner`; a capacitance doesn't scale."""
         _, scale = CORNERS[corner]
-        return RomTimingEstimate(
-            **{
-                f.name: getattr(self, f.name)
-                * (1 if f.name.endswith("_cap") else scale)
-                for f in fields(self)
-            }
-        )
+        _, _, energy_scale, leakage_scale = _CORNER_PVT[corner]
+        values: dict[str, Any] = {}
+        for f in fields(self):
+            val = getattr(self, f.name)
+            if val is None or f.name == "power_source" or f.name.endswith("_cap"):
+                values[f.name] = val
+            elif f.name.endswith(("_pj", "_fj")):
+                values[f.name] = val * energy_scale
+            elif f.name == "leakage_uw":
+                values[f.name] = val * leakage_scale
+            else:
+                values[f.name] = val * scale
+        return RomTimingEstimate(**values)
 
 
 def estimate_timing(
@@ -332,6 +562,12 @@ def estimate_timing(
     (``CLKB``, ``SET``, ``REQB``, ``REQ``), and ``Q`` follows the sample latch.
     Its ``min_period`` is the read, the latch's open time and the precharge;
     its pulses need only arm and set the latch.
+
+    With ``selective_precharge``, each read pulses ``PRECH_SELN`` to precharge
+    only the addressed column way (plus the ``prech_delay`` inverter tail)
+    before ``EVAL`` rises, and removes the post-read global bitline recovery
+    from ``min_period`` / ``min_high``; array bitline dynamic switching scales
+    from ``mux`` ways to ``1`` way.
     """
     _need(spec)
     model = model or LogicalEffortModel()
@@ -339,11 +575,31 @@ def estimate_timing(
     c_fin, tau = model.c_fin_fF, model.tau_ps
     gates, diffusion = Counter(), Counter()
     n_side, p_side = Counter(), Counter()
-    for d in rom_macro_devices(spec, ()):
-        gates[d.gate] += d.fins
-        for net in (d.drain, d.source):
-            diffusion[net] += d.fins
-            (n_side if d.model.startswith("n") else p_side)[net] += d.fins
+    # Tally periphery devices directly and add the array's wordline gate load
+    # analytically: no path below queries array bitline/floating drains or VSS,
+    # avoiding constructing O(words * bits) bitcell Transistor objects.
+    names = spec.port_names
+    periphery = _decoder(spec)
+    if spec.sense:
+        periphery += _lane(spec)
+    if spec.latch:
+        periphery += _latches(spec)
+    if spec.control:
+        periphery += _controller(spec)
+    for d in periphery:
+        gate = names.get(d.gate, d.gate) if names else d.gate
+        drain = names.get(d.drain, d.drain) if names else d.drain
+        source = names.get(d.source, d.source) if names else d.source
+        gates[gate] += d.fins
+        side = n_side if d.model.startswith("n") else p_side
+        diffusion[drain] += d.fins
+        diffusion[source] += d.fins
+        side[drain] += d.fins
+        side[source] += d.fins
+    wl_bits = spec.cells.bits + (spec.top_cells.bits if spec.banks == 2 else 0)
+    wl_fins = wl_bits * spec.array.bitcell.fins
+    for w in range(spec.wl_words):
+        gates[f"WL<{w}>"] += wl_fins
 
     lane = spec.sense_lane
     across_um = (lane.height + spec.right_x) / 1000
@@ -374,8 +630,9 @@ def estimate_timing(
     )
     slew = 2 * stage("Q[0]", q_um, OUTPUT_LOAD_FF)
     # CLK falls: REQ rises, PRECHN rises, the latches' clock closes.
+    prechn_um = spec.latch_row.width / 1000 if spec.selective_precharge else across_um
     closing = (
-        request + stage("C_EN") + stage("PRECHN", across_um) + stage("LA_CK", row_um)
+        request + stage("C_EN") + stage("PRECHN", prechn_um) + stage("LA_CK", row_um)
     )
     hold = closing
     # The address has to get through its latch and the decoder's lines, which
@@ -391,16 +648,61 @@ def estimate_timing(
     bitline_fF = (
         half * fins * DIFFUSION_RATIO * c_fin + row_um * model.wire_cap_fF_per_um
     )
-    discharge = tau * bitline_fF / (2 * fins * c_fin)
-    decode = 2 * stage("DW0_N") + stage("WL<0>", spec.cells.height / 1000)
-    capture = stage("READY", across_um) + stage("C_SN") + stage("SAMPLE", across_um)
-    read = request + evaluate + decode + discharge + capture
-    # CLK rises: SAMPLE falls, EVAL falls, PRECHN falls and the bitlines recover
-    # through both precharge devices' 4 fins.
-    recover = tau * bitline_fF / (2 * 4 * c_fin)
-    precharge = (
-        request + stage("C_SN") + stage("SAMPLE", across_um) + evaluate + recover
+    mux_pass = (
+        tau * bitline_fF / (2 * (lane.n_fins or 4) * c_fin) if spec.mux > 1 else 0.0
     )
+    discharge = tau * bitline_fF / (2 * fins * c_fin) + mux_pass
+    wl_cap_um = (
+        spec.cells.height + (spec.top_cells.height if spec.banks == 2 else 0)
+    ) / 1000
+    wl_branch_um = (
+        max(spec.cells.height, spec.top_cells.height) / 1000
+        if spec.banks == 2
+        else spec.cells.height / 1000
+    )
+    wl_branch_cap = load("WL<0>", wl_cap_um) / spec.banks
+    wl_rc = OHM_PER_UM["M3"] * wl_branch_um * wl_branch_cap / 2000
+    decode = 2 * stage("DW0_N") + stage("WL<0>", wl_cap_um) + wl_rc
+    capture = stage("READY", across_um) + stage("C_SN") + stage("SAMPLE", across_um)
+    t_sel_prech = 0.0
+    if spec.selective_precharge:
+        # REQ rises -> AL_HOLD (PRECHN) closes address latches -> PRECH_SELN
+        # pulses the addressed column way + sense-amp nodes + replica -> replica
+        # READY falls + prech_delay inverter tail sets PDONE -> PRECH_SELN
+        # releases (break-before-make) before EVAL rises.
+        sel_p_fins = lane.row_spec(1).mux_p_fins or lane.p_fins or 4
+        sel_recover = tau * bitline_fF / (2 * sel_p_fins * c_fin)
+        t_sel_prech = (
+            stage("C_EN")
+            + stage("PRECHN", prechn_um)
+            + stage("C_PS_EN")
+            + stage("C_PS0")
+            + stage("PRECH_SELN", across_um)
+            + stage("S_PRECH_SELL_R0", row_um)
+            + stage("S_PRECHNL0_R0", row_um)
+            + sel_recover
+            + stage("READY", across_um)
+            + stage("C_READYN")
+            + stage("C_P_GO_N")
+            + (spec.prech_delay or 4) * stage("C_PL0")
+            + stage("C_P_SET")
+            + stage("C_PDONEN")
+            + stage("C_PDONE")
+            + stage("C_PS0")
+            + stage("PRECH_SELN", across_um)
+            + stage("C_PRECH_SEL")
+        )
+        read = request + t_sel_prech + evaluate + decode + discharge + capture
+        # Post-read drain only (SAMPLE falls, EVAL falls); no global bitline precharge.
+        precharge = request + stage("C_SN") + stage("SAMPLE", across_um) + evaluate
+    else:
+        read = request + evaluate + decode + discharge + capture
+        # CLK rises: SAMPLE falls, EVAL falls, PRECHN falls and the bitlines recover
+        # through the bitline precharge pFETs.
+        recover = tau * bitline_fF / (2 * (lane.p_fins or 4) * c_fin)
+        precharge = (
+            request + stage("C_SN") + stage("SAMPLE", across_um) + evaluate + recover
+        )
 
     def pin_cap(net: str, port: str) -> float:
         return load(net, columns.get(port, 0.0))
@@ -412,7 +714,7 @@ def estimate_timing(
         # inverters drive Q.
         edge = stage("C_CLKB") + stage("C_SET") + stage("C_REQB") + request
         through = stage("C_EV0") + stage("C_EVB") + stage("EVAL", across_um)
-        ft_read = edge + through + decode + discharge + capture
+        ft_read = edge + t_sel_prech + through + decode + discharge + capture
         clk_q = (
             ft_read
             + stage("S_SAMPLEL_R0", row_um)
@@ -421,14 +723,123 @@ def estimate_timing(
             + stage("Q[0]", q_um, OUTPUT_LOAD_FF)
         )
         hold = (
-            edge + stage("C_EN") + stage("PRECHN", across_um) + stage("LA_CK", row_um)
+            edge + stage("C_EN") + stage("PRECHN", prechn_um) + stage("LA_CK", row_um)
         )
         setup = line - (edge + through)
         done = spec.done_delay * stage("C_DL0") + request
         min_period = ft_read + done + precharge
+        if spec.sample_feedback:
+            # The far receiver must switch and the acknowledgement must traverse
+            # the return wire in both directions of the handshake. Half the
+            # distributed column load contributes to its Elmore time constant.
+            column = lane.height / 1000
+            outward_rc = OHM_PER_UM["M3"] * column * load("SAMPLE", column) / 2000
+            segments = spec.sample_return_segments
+            length = sum(um for _, um in segments)
+            ohms, ff = wire_rc(segments, model.wire_cap_fF_per_um)
+            return_rc = ohms * ff / 2000
+            receiver = stage(lane.feedback_net, row_um + length)
+            min_period += 2 * (outward_rc + receiver + return_rc) + done
+            clk_q += outward_rc + receiver
         # CLK low arms the latch (CLKB, ARMB, ARMED); CLK high sets it.
         min_low = stage("C_CLKB") + stage("C_ARMB") + stage("C_ARMED")
         min_high = edge
+
+    # Analytical dynamic read energy (50%-ones typical weight pattern) and
+    # idle static leakage at TT (0.70V, 25C).  Explicitly flagged "estimated".
+    vdd_tt = _CORNER_PVT["typical"][0]
+    vdd2 = vdd_tt * vdd_tt
+    total_rows = len({p.row for p in lane.leaf_plan}) + (
+        len({p.row for p in spec.top_sense_lane.leaf_plan}) if spec.banks == 2 else 0
+    )
+    bl_50_fF = (
+        0.5 * half * fins * DIFFUSION_RATIO * c_fin + row_um * model.wire_cap_fF_per_um
+    )
+    leaf_cap_fF = (
+        load("D<0>")
+        + load("S_LX0")
+        + load("S_LY0")
+        + (load("S_LQ0") + load("S_RX0") + load("S_RY0") if spec.register else 0.0)
+    )
+    q_int_fF = load("Q[0]", q_um, 0.0)
+    q_load_fF = q_int_fF + OUTPUT_LOAD_FF
+    bl_ways = 1.0 if spec.selective_precharge else float(spec.mux)
+    bit_energy_fj = (
+        0.5 * bl_ways * bl_50_fF * vdd2
+        + 0.5 * leaf_cap_fF * vdd2
+        + 0.25 * q_load_fF * vdd2
+    )
+    wl_energy_fj = load("WL<0>", wl_cap_um) * vdd2
+    replica_energy_fj = (bitline_fF + load("READY", across_um)) * vdd2
+    if spec.selective_precharge:
+        row_prech_cap_fF = (
+            load("S_PRECH_SELL_R0")
+            + load("S_PRECHNSA_R0", row_um)
+            + load("S_PRECHNL0_R0", row_um)
+        )
+        trunk_prech_cap_fF = load("PRECHN", prechn_um) + load("PRECH_SELN", across_um)
+    else:
+        row_prech_cap_fF = load("S_PRECHNB_R0", row_um) + load("S_PRECHNL_R0", row_um)
+        trunk_prech_cap_fF = load("PRECHN", across_um)
+    row_cap_fF = (
+        load("S_SAMPLEB_R0", row_um)
+        + load("S_SAMPLEL_R0", row_um)
+        + (
+            row_prech_cap_fF
+            + 2.0 * (load("S_YSELB0_R0", row_um) + load("S_YSELL0_R0", row_um))
+            if spec.mux > 1
+            else 0.0
+        )
+    )
+    trunk_cap_fF = (
+        trunk_prech_cap_fF
+        + load("SAMPLE", across_um)
+        + load("EVAL", across_um)
+        + load("DW0_N")
+        + 0.5
+        * spec.address_bits
+        * (load("A[0]") + load("AL<0>", across_um) + load("LA_X0") + load("LA_Y0"))
+        + 2.0 * load("PA<0>", across_um)
+        + 2.0 * load("PB<0>", across_um)
+        + load("CLK")
+        + 2.0 * load("C_REQ")
+        + (load("C_CLKB") + load("C_CS") + load("C_CR") if spec.chip_enable else 0.0)
+    )
+    shared_energy_fj = 1.2 * (
+        wl_energy_fj + replica_energy_fj + (total_rows * row_cap_fF + trunk_cap_fF) * vdd2
+    )
+    read_energy_pj = (shared_energy_fj + spec.array.bits * bit_energy_fj) / 1000.0
+    q_toggle_energy_fj = 0.5 * (load("S_LX0") + load("S_LY0") + q_int_fF) * vdd2
+    clk_energy_pj = max(
+        0.0,
+        read_energy_pj
+        - spec.array.bits * (0.25 * OUTPUT_LOAD_FF * vdd2 + 0.5 * q_toggle_energy_fj) / 1000.0,
+    )
+    array_active_frac = 1.0 / spec.mux if spec.selective_precharge else 1.0
+    prog_array_fins = (
+        0.5 * array_active_frac * spec.array.words * spec.array.bits + spec.wl_words
+    ) * fins
+    periph_fins = sum(d.fins for d in periphery if not d.gate.endswith("_EDGE_G"))
+    leakage_uw = (
+        prog_array_fins * _ARRAY_LEAK_UW_PER_FIN
+        + periph_fins * _PERIPH_LEAK_UW_PER_FIN
+    )
+
+    ce_cap: float | None = None
+    ce_setup: float | None = None
+    ce_hold: float | None = None
+    if spec.chip_enable:
+        ce_cap = pin_cap("CE", "CE")
+        ce_set = stage("C_CEB") + stage("C_CS") + stage("C_CELB") + stage("C_CEL")
+        ce_clr = stage("C_CR") + stage("C_CEL") + stage("C_CELB")
+        if spec.flow_through:
+            ce_setup_raw = max(ce_set, ce_clr)
+            ce_hold_raw = 0.0
+        else:
+            ce_setup_raw = max(ce_set - stage("C_CLKB"), ce_clr)
+            ce_hold_raw = stage("C_CLKB")
+        ce_setup = max(MARGIN * ce_setup_raw, MIN_CONSTRAINT_PS)
+        ce_hold = max(MARGIN * ce_hold_raw, MIN_CONSTRAINT_PS)
 
     return RomTimingEstimate(
         clk_q=MARGIN * clk_q,
@@ -443,6 +854,14 @@ def estimate_timing(
         address_cap=max(
             pin_cap(f"A[{i}]", f"A[{i}]") for i in range(spec.address_bits)
         ),
+        read_energy_pj=read_energy_pj,
+        clk_energy_pj=clk_energy_pj,
+        q_toggle_energy_fj=q_toggle_energy_fj,
+        leakage_uw=leakage_uw,
+        power_source="estimated",
+        ce_cap=ce_cap,
+        ce_setup=ce_setup,
+        ce_hold=ce_hold,
     )
 
 
@@ -458,9 +877,18 @@ def _scalar(kind: str, value: float) -> str:
     return f'          {kind} (scalar) {{ values ("{value:.2f}"); }}\n'
 
 
+def _power_scalar(kind: str, value: float, indent: str = "          ") -> str:
+    return f'{indent}{kind} (scalar) {{ values ("{value:.4f}"); }}\n'
+
+
 def _table(kind: str, values: Iterable[float]) -> str:
     row = ", ".join(f"{value:.2f}" for value in values)
     return f'          {kind} (rom_q_load) {{ values ("{row}"); }}\n'
+
+
+def _power_table(kind: str, values: Iterable[float]) -> str:
+    row = ", ".join(f"{value:.4f}" for value in values)
+    return f'          {kind} (rom_q_power) {{ values ("{row}"); }}\n'
 
 
 def _guarded(value: float) -> float:
@@ -468,13 +896,22 @@ def _guarded(value: float) -> float:
     return max(value + abs(value) * (MEASURED_MARGIN - 1), MIN_CONSTRAINT_PS)
 
 
-def _constraint(kind: str, value: float) -> str:
+def _measured_attr(measured: Any, *names: str) -> float | None:
+    """Read an optional numeric field from a SPICE `CornerTiming` object/record."""
+    for attr in names:
+        val = getattr(measured, attr, None)
+        if val is not None:
+            return float(val)
+    return None
+
+
+def _constraint(kind: str, value: float, indent: str = "        ") -> str:
     return (
-        '        timing() {\n          related_pin : "CLK";\n'
-        f"          timing_type : {kind};\n"
-        + _scalar("rise_constraint", value)
-        + _scalar("fall_constraint", value)
-        + "        }\n"
+        f'{indent}timing() {{\n{indent}  related_pin : "CLK";\n'
+        f"{indent}  timing_type : {kind};\n"
+        + f'{indent}  rise_constraint (scalar) {{ values ("{value:.2f}"); }}\n'
+        + f'{indent}  fall_constraint (scalar) {{ values ("{value:.2f}"); }}\n'
+        + f"{indent}}}\n"
     )
 
 
@@ -503,8 +940,12 @@ def rom_macro_liberty(
             "the Liberty's Q arc launches at CLK rising: needs register or flow_through"
         )
     suffix, _ = CORNERS[corner]
+    vdd_v, temp_c, _, _ = _CORNER_PVT[corner]
     t = (estimate or estimate_timing(spec)).at(corner)
     ab, bits = spec.address_bits, spec.array.bits
+    cell_leakage_line = ""
+    clk_power_block = ""
+    q_power_block = ""
     if measured is None:
         setup, hold = t.setup, t.hold
         min_low, min_high, min_period = t.min_low, t.min_high, t.min_period
@@ -515,7 +956,32 @@ def rom_macro_liberty(
             + _scalar("fall_transition", t.slew)
         )
         templates = ""
-        status = "ESTIMATED, NOT CHARACTERIZED\n * (chipforge_asap7.devices.rom_views)."
+        if t.leakage_uw > 0:
+            cell_leakage_line = f"    cell_leakage_power : {t.leakage_uw * 1000.0:.3f};\n"
+        if t.clk_energy_pj > 0:
+            clk_fj = t.clk_energy_pj * 1000.0
+            rise_frac = (
+                0.9
+                if spec.flow_through
+                else (0.1 if spec.selective_precharge else 0.5)
+            )
+            clk_power_block = (
+                "      internal_power() {\n"
+                + _power_scalar("rise_power", clk_fj * rise_frac, indent="        ")
+                + _power_scalar("fall_power", clk_fj * (1.0 - rise_frac), indent="        ")
+                + "      }\n"
+            )
+        if t.q_toggle_energy_fj > 0:
+            q_power_block = (
+                '        internal_power() {\n          related_pin : "CLK";\n'
+                + _power_scalar("rise_power", t.q_toggle_energy_fj)
+                + _power_scalar("fall_power", t.q_toggle_energy_fj)
+                + "        }\n"
+            )
+        status = (
+            "ESTIMATED, NOT CHARACTERIZED\n"
+            " * (chipforge_asap7.devices.rom_views).  Power/energy are analytical estimates."
+        )
     else:
         setup, hold = _guarded(measured.setup), _guarded(measured.hold)
         min_low = MEASURED_MARGIN * measured.min_low
@@ -532,24 +998,92 @@ def rom_macro_liberty(
             + _table("rise_transition", scaled(measured.q_rise_slew))
             + _table("fall_transition", scaled(measured.q_fall_slew))
         )
+        load_index = ", ".join(f"{load:g}" for load in LIBERTY_LOADS_FF)
         templates = (
             "  lu_table_template (rom_q_load) {\n"
             "    variable_1 : total_output_net_capacitance;\n"
-            f'    index_1 ("{", ".join(f"{load:g}" for load in LIBERTY_LOADS_FF)}");\n'
+            f'    index_1 ("{load_index}");\n'
             "  }\n"
         )
+        has_q_pwr_table = (
+            measured.q_rise_energy_fj is not None
+            and measured.q_fall_energy_fj is not None
+        )
+        if has_q_pwr_table:
+            templates += (
+                "  power_lut_template (rom_q_power) {\n"
+                "    variable_1 : total_output_net_capacitance;\n"
+                f'    index_1 ("{load_index}");\n'
+                "  }\n"
+            )
+            q_power_block = (
+                '        internal_power() {\n          related_pin : "CLK";\n'
+                + _power_table("rise_power", measured.q_rise_energy_fj)
+                + _power_table("fall_power", measured.q_fall_energy_fj)
+                + "        }\n"
+            )
+        if measured.leakage_uw is not None:
+            cell_leakage_line = (
+                f"    cell_leakage_power : {measured.leakage_uw * 1000.0:.3f};\n"
+            )
+        if measured.clk_energy_pj is not None:
+            clk_fj = measured.clk_energy_pj * 1000.0
+            rise_frac = (
+                0.9
+                if spec.flow_through
+                else (0.1 if spec.selective_precharge else 0.5)
+            )
+            clk_power_block = (
+                "      internal_power() {\n"
+                + _power_scalar("rise_power", clk_fj * rise_frac, indent="        ")
+                + _power_scalar("fall_power", clk_fj * (1.0 - rise_frac), indent="        ")
+                + "      }\n"
+            )
         limit = (
             "no limit found"
             if measured.max_low is None
             else f"about {measured.max_low:g} ps"
         )
+        power_note = ""
+        if measured.read_energy_pj is not None and measured.leakage_uw is not None:
+            power_note = (
+                f"\n * Power/energy measured in BSIM-CMG SPICE: "
+                f"{measured.read_energy_pj:.4f} pJ/read, {measured.leakage_uw:.4f} uW leakage."
+            )
         status = (
             f"SIMULATED, NOT SIGN-OFF: ngspice on a reduced netlist with\n"
             f" * estimated wire RC, margin {MEASURED_MARGIN:g}, nothing extracted\n"
             " * (chipforge_asap7.devices.rom_timing).  Pin capacitances are estimates.\n"
-            f" * CLK may stay low for {limit} before a bitline droops too far."
+            f" * CLK may stay low for {limit} before a bitline droops too far.{power_note}"
         )
     edge = "rising" if spec.flow_through else "falling"
+    ce_pin = ""
+    if spec.chip_enable:
+        fallback = (
+            estimate_timing(spec).at(corner)
+            if t.ce_cap is None or t.ce_setup is None or t.ce_hold is None
+            else t
+        )
+        est_ce_cap = t.ce_cap if t.ce_cap is not None else fallback.ce_cap
+        est_ce_setup = t.ce_setup if t.ce_setup is not None else fallback.ce_setup
+        est_ce_hold = t.ce_hold if t.ce_hold is not None else fallback.ce_hold
+        assert est_ce_cap is not None and est_ce_setup is not None and est_ce_hold is not None
+        if measured is None:
+            ce_cap, ce_setup, ce_hold = est_ce_cap, est_ce_setup, est_ce_hold
+        else:
+            meas_cap = _measured_attr(measured, "ce_cap", "ce_cap_ff")
+            meas_setup = _measured_attr(measured, "ce_setup", "ce_setup_ps")
+            meas_hold = _measured_attr(measured, "ce_hold", "ce_hold_ps")
+            ce_cap = meas_cap if meas_cap is not None else est_ce_cap
+            ce_setup = _guarded(meas_setup) if meas_setup is not None else est_ce_setup
+            ce_hold = _guarded(meas_hold) if meas_hold is not None else est_ce_hold
+        ce_pin = (
+            "    pin(CE) {\n      direction : input;\n"
+            f"      capacitance : {ce_cap:.3f};\n"
+            + _constraint(f"setup_{edge}", ce_setup, indent="      ")
+            + _constraint(f"hold_{edge}", ce_hold, indent="      ")
+            + "    }\n"
+        )
     a_pins = "".join(
         f"      pin(A[{i}]) {{\n        direction : input;\n"
         f"        capacitance : {t.address_cap:.3f};\n"
@@ -561,7 +1095,11 @@ def rom_macro_liberty(
     q_pins = "".join(
         f"      pin(Q[{b}]) {{\n        direction : output;\n"
         '        timing() {\n          related_pin : "CLK";\n'
-        "          timing_type : rising_edge;\n" + q_arcs + "        }\n      }\n"
+        "          timing_type : rising_edge;\n"
+        + q_arcs
+        + "        }\n"
+        + q_power_block
+        + "      }\n"
         for b in range(bits)
     )
     return (
@@ -569,7 +1107,9 @@ def rom_macro_liberty(
         f"library({name}_{suffix}) {{\n"
         "  technology (cmos);\n  delay_model : table_lookup;\n"
         '  time_unit : "1ps";\n  voltage_unit : "1V";\n  current_unit : "1mA";\n'
-        '  pulling_resistance_unit : "1kohm";\n  capacitive_load_unit (1, ff);\n'
+        '  pulling_resistance_unit : "1kohm";\n  leakage_power_unit : "1nW";\n'
+        "  capacitive_load_unit (1, ff);\n"
+        f"  nom_process : 1;\n  nom_temperature : {temp_c:g};\n  nom_voltage : {vdd_v:g};\n"
         "  slew_upper_threshold_pct_fall : 80;\n"
         "  slew_lower_threshold_pct_fall : 20;\n"
         "  slew_upper_threshold_pct_rise : 80;\n"
@@ -581,14 +1121,18 @@ def rom_macro_liberty(
         + _bus_type(f"ROM_Q_{bits}", bits)
         + f"  cell({name}) {{\n    area : {area_um2:.4f};\n    dont_touch : true;\n"
         "    dont_use : true;\n    interface_timing : true;\n"
-        "    pin(CLK) {\n      direction : input;\n      clock : true;\n"
+        + cell_leakage_line
+        + "    pin(CLK) {\n      direction : input;\n      clock : true;\n"
         f"      capacitance : {t.clk_cap:.3f};\n"
         f"      min_pulse_width_low : {min_low:.2f};\n"
         f"      min_pulse_width_high : {min_high:.2f};\n"
-        f"      min_period : {min_period:.2f};\n    }}\n"
+        f"      min_period : {min_period:.2f};\n"
+        + clk_power_block
+        + "    }\n"
         "    pin(RESETN) {\n      direction : input;\n"
         f"      capacitance : {t.resetn_cap:.3f};\n    }}\n"
-        f"    bus(A) {{\n      bus_type : ROM_A_{ab};\n"
+        + ce_pin
+        + f"    bus(A) {{\n      bus_type : ROM_A_{ab};\n"
         f"      direction : input;\n{a_pins}    }}\n"
         f"    bus(Q) {{\n      bus_type : ROM_Q_{bits};\n"
         f"      direction : output;\n{q_pins}    }}\n"
@@ -606,14 +1150,17 @@ def rom_macro_views(
     """The macro's views by file name: ``macro.lef``, ``macro.v`` and, with
     ``register`` or ``flow_through``, ``macro_{tt,ff,ss}.lib``, from `timing`
     for a corner it has."""
+    _need(spec)
+    drawn = _rects_by_layer(top, EXACT)
+    pin_cols = _pin_columns(top, drawn["M5"])
     views = {
-        "macro.lef": rom_macro_lef(spec, top),
+        "macro.lef": _rom_macro_lef_from_drawn(spec, top, drawn, pin_cols),
         "macro.v": rom_macro_verilog(spec, programmed, top.name),
     }
     if spec.register or spec.flow_through:
         columns = {
             pin: max(r[3] - r[1] for r in rects) / 1000
-            for pin, rects in _pin_columns(top).items()
+            for pin, rects in pin_cols.items()
         }
         estimate = estimate_timing(spec, columns)
         (x0, y0), (x1, y1) = top.get_bounding_box()

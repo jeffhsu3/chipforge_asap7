@@ -11,9 +11,9 @@ centre band, once for both halves.
 
 Per port, the band holds four rows:
 
-* **enable latch** (`RomAddressLatchRowSpec`, one latch on ``CLK``): ``WEB``
-  or ``REB``, held while CLK is high.  Its complement node is the port's
-  active-high enable ``WE`` or ``RE``.
+* **enable latch** (`RomAddressLatchRowSpec` on ``CLK``, one row for both
+  ports): ``WEB`` or ``REB``, held while CLK is high, as ``WEBL`` or ``REBL``.  An inverter
+  in the literal row makes the port's active-high enable ``WE`` or ``RE``.
 * **controller** (`control_row`): the NOR ROM's edge-triggered controller
   (`chipforge_asap7.devices.rom_control`), as a `GateRowSpec`.  CLK's rise
   latches a request; three phases rise in order and fall in reverse once
@@ -28,18 +28,23 @@ Per port, the band holds four rows:
   ``DONE`` delay        `write_delay`        `read_delay`
   ====================  ===================  =========================
 
-* **address latches** (`RomAddressLatchRowSpec` on the port's ``PRECHN``),
-  and the write port's ``DIN`` latches.  Each latch's ``Y`` node is its
-  address bit's complement.
+* **address latches** (`RomAddressLatchRowSpec` on the port's ``LCK``),
+  and the write port's ``DIN`` latches, cut into rows as wide as the control
+  end (`MacroSpec.access_latches`).  The literal row (`literal_row`) inverts
+  each latched address bit into its complement, since a latch's own
+  complement node is not a pin of its row.
 * **select row** (`select_row`): the column select and the ``B`` lines.
 
 and the two ports share one **rank** of ``PS`` gates (`rank_row`), one per
 wordline slice, between the two halves' slices.
 
-The read's ``READY`` is a replica bitline: `replica_cells` cells hold 0 on one
-bitline loaded like a real one, on a replica wordline driven like a half's
-from ``REN``.  It discharges `replica_cells` times faster than a real bitline,
-so ``sae`` fires once a real one has fallen about ``VDD / (2 * replica_cells)``.
+The read's ``READY`` is a replica bitline, ``RBLR``: one more column at the
+foot of the upper half (`MacroSpec.replica_column`), on the upper half's real
+wordlines, whose row `REPLICA_ROW` holds replica cells (``QB`` on VDD, so
+each reads 0).  Whatever word a read selects, one cell on its wordline
+discharges ``RBLR``, through the same decode and wordline as the word's own
+cell, so ``sae`` fires once a real bitline has fallen about as far as
+``RBLR`` has to trip the controller, about ``VDD / 2``.
 The read IO's output latch takes the word then.
 
 Decode, from the latched address ``AL<k>`` and its complement ``ALN<k>``:
@@ -54,14 +59,21 @@ Decode, from the latched address ``AL<k>`` and its complement ``ALN<k>``:
 The enable is on the four ``B`` lines rather than on every slice's select, so
 the ``PS`` lines are static through an access and only ``B`` carries its edge.
 
-Compared with one controller per port fed through a gated clock, these are
-fused:
+The rows are the ones the control end draws (`chipforge_asap7.sram1r1w.centre`),
+so this netlist is the drawn macro's.  Compared with one controller per port
+fed through a gated clock, these are fused:
 
 * ``CLKB = NAND(CLK, WE)``: the clock gate is the controller's first gate;
 * ``REQ = NOR(DONE, REQB)``: there is no reset;
 * ``wrenan`` is the write controller's ``EVB`` node, and ``READY`` the read
   controller's own inverter;
 * the write controller's ``SN`` is a NAND2, its ``READY`` being high.
+
+Each port's access latches hold while its ``LCK = NAND(CLKB, PN)`` is high:
+from one gate after ``CLKB`` falls (``CLK`` rising with the port enabled)
+until both ``CLK`` has fallen and the precharge is back on (``PN``, the
+complement of ``PRECHN``).  So their hold is two gates from ``CLK``, and a
+``CLK`` low phase shorter than the access cannot open them under it.
 
 The netlist is flat outside the columns: one `Transistor` per device on the
 macro's nets.  Each bit's column is an instance of `column_netlist`.
@@ -71,7 +83,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 
 from ..devices.driver_slice import DriverSliceSpec
@@ -86,16 +98,40 @@ from .cells import CellLibrary
 from .column import ColumnSpec, column_netlist, column_pins
 
 __all__ = [
+    "CONTROLLER_NETS",
+    "LATCH_CLOCKS",
+    "MIN_DRIVER_FINS",
+    "REPLICA_ROW",
     "MacroSpec",
     "control_row",
     "decode_devices",
+    "even_driver_rows",
+    "literal_row",
     "macro_cdl",
     "macro_devices",
     "macro_pins",
     "rank_row",
+    "replica_nets",
     "select_row",
 ]
 
+#: The column's fixed widths, nm: the write IO, the edge cap, the read IO;
+#: a cell's pitch and a tap's (`ColumnSpec`).
+WRITE_IO_NM, CAP_NM, READ_IO_NM, CELL_NM, TAP_NM = 1404, 216, 1620, 108, 216
+#: The control end's left margin, nm, for the supply straps (as the 6T's).
+SUPPLY_MARGIN_NM = 108
+GATE_PITCH_NM, LATCH_TAP_NM = 54, 108
+#: The replica column's replica row: its ``RBL`` is ``RBLR``.
+REPLICA_ROW = 0
+#: Each group of access latches' clock (`MacroSpec.access_latches`).
+LATCH_CLOCKS = {"DL": "wlck", "W": "wlck", "R": "rlck", "DU": "wlck"}
+#: Each controller's pins on the macro's nets.
+CONTROLLER_NETS = {
+    "W": {"CLK": "CLK", "EB": "WE", "PRECHN": "wprechn", "EVAL": "wrena", "SAMPLE": "WEN", "EVB": "wrenan",
+          "LCK": "wlck"},
+    "R": {"CLK": "CLK", "EB": "RE", "RBL": "RBLR", "PRECHN": "rprechn", "EVAL": "REN", "SAMPLE": "sae",
+          "LCK": "rlck"},
+}  # fmt: skip
 #: One column's height, um: a wordline crosses this much of each bit.
 COLUMN_UM = MUX_ROWS * 0.594
 #: What one 8T cell presents to its wordline, with its 0.594 um of wire: the
@@ -133,6 +169,33 @@ def _groups(bits: int) -> tuple[int, ...]:
     return tuple(base + (g < extra) for g in range(count))
 
 
+#: The fewest fins a driver row is drawn with (`DriverSliceSpec.from_sizing`'s floor).
+MIN_DRIVER_FINS = 2
+
+
+def even_driver_rows(spec: DriverSliceSpec) -> DriverSliceSpec:
+    """`spec` with its tallest driver row split in two, balanced (at least
+    `MIN_DRIVER_FINS` each), if it has an odd number of driver rows.
+
+    The slice's rails run VSS, VDD, VSS up its NAND, then alternate up the
+    driver's rows, so an even number of them puts VSS on its top rail.  The
+    strip pair's outer rails are that top rail (`strips.build_strip_pair`),
+    and the stacks' column IO blocks, abutted on the band's edges, carry VSS
+    on the rail they share with it: a VDD top rail would short the two.
+    """
+    rows = spec.inverter.rows
+    if len(rows) % 2 == 0:
+        return spec
+    k = max(range(len(rows)), key=lambda i: max(rows[i]))
+    n, p = rows[k]
+    halves = tuple(
+        (max(a, MIN_DRIVER_FINS), max(b, MIN_DRIVER_FINS))
+        for a, b in (((n + 1) // 2, (p + 1) // 2), (n // 2, p // 2))
+    )
+    rows = (*rows[:k], *halves, *rows[k + 1 :])
+    return replace(spec, inverter=replace(spec.inverter, rows=rows))
+
+
 @dataclass(frozen=True)
 class MacroSpec:
     """A ``wordlines * 4`` word by `bits` macro, in two half words.
@@ -143,7 +206,6 @@ class MacroSpec:
         write_delay: inverters (odd) from the write wordline's rise to its
             controller's ``DONE``: the write pulse.
         read_delay: inverters (odd) that ``sae`` stays high.
-        replica_cells: cells discharging the replica bitline.
         tap_pitch: the columns' (`ColumnSpec`).
         control_fingers: fingers of each controller output driver.
     """
@@ -152,7 +214,6 @@ class MacroSpec:
     bits: int = 2
     write_delay: int = 21
     read_delay: int = 7
-    replica_cells: int = 2
     tap_pitch: int | None = None
     control_fingers: int = 4
     model: LogicalEffortModel = field(default_factory=LogicalEffortModel, repr=False)
@@ -167,8 +228,6 @@ class MacroSpec:
             value = getattr(self, name)
             if value < 1 or value % 2 == 0:
                 raise ValueError(f"{name} must be odd and positive, got {value}")
-        if not 1 <= self.replica_cells <= w:
-            raise ValueError(f"replica_cells must be 1..{w}, got {self.replica_cells}")
 
     @property
     def words(self) -> int:
@@ -201,6 +260,11 @@ class MacroSpec:
         return ColumnSpec(self.wordlines, self.tap_pitch)
 
     @property
+    def replica_column(self) -> ColumnSpec:
+        """The replica: a column whose row `REPLICA_ROW` is a replica row."""
+        return ColumnSpec(self.wordlines, self.tap_pitch, replica_row=REPLICA_ROW)
+
+    @property
     def name(self) -> str:
         return f"sram1r1w_{self.words}x{self.bits}"
 
@@ -211,9 +275,12 @@ class MacroSpec:
 
     @cached_property
     def slice(self) -> DriverSliceSpec:
-        """Both halves' slice, sized for the larger half."""
-        return DriverSliceSpec.from_sizing(
-            size_decoder(self.wordline_load_ff, self.wordlines), max_active_fins=12
+        """Both halves' slice, sized for the larger half, with an even number
+        of driver rows (`even_driver_rows`)."""
+        return even_driver_rows(
+            DriverSliceSpec.from_sizing(
+                size_decoder(self.wordline_load_ff, self.wordlines), max_active_fins=12
+            )
         )
 
     # ── Sizing ────────────────────────────────────────────────────────────────
@@ -247,20 +314,63 @@ class MacroSpec:
     @property
     def controllers(self) -> dict[str, GateRowSpec]:
         return {
-            port: control_row(port, delay, self.control_fingers)
+            port: control_row(port, delay, self.control_fingers, self.latch_clock_fingers(port))
             for port, delay in (("W", self.write_delay), ("R", self.read_delay))
         }
 
+    def latch_clock_fingers(self, port: str) -> int:
+        """``LCK``'s NAND2: the clock input of every latch on the port's
+        ``LCK`` (`access_latches`), each row's ``CK`` inverter included; at
+        least `control_fingers`, as the controller's other outputs, for its
+        wire through the control end."""
+        clock = CONTROLLER_NETS[port]["LCK"]
+        fins = sum(
+            fins
+            for group, chunks in self.access_latches.items()
+            if LATCH_CLOCKS[group] == clock
+            for chunk in chunks
+            for _, _, gate, _, _, fins in RomAddressLatchRowSpec(latches=len(chunk)).devices
+            if gate == "PRECHN"
+        )
+        return max(self.control_fingers, _fingers(fins))
+
     @property
-    def latch_rows(self) -> dict[str, RomAddressLatchRowSpec]:
-        """Each port's enable latch, and its address latches (and the write ``DIN``)."""
+    def column_width_nm(self) -> int:
+        """The column's width: both IO blocks, the cap, the cells and the taps."""
+        pitch = self.tap_pitch or math.gcd(self.wordlines, 16)
+        taps = self.wordlines // pitch
+        return WRITE_IO_NM + CAP_NM + self.wordlines * CELL_NM + taps * TAP_NM + READ_IO_NM
+
+    @property
+    def control_width_nm(self) -> int:
+        """The control end's width: the column's, less the supply margin.
+        `centre` checks it against the drawn band."""
+        return self.column_width_nm - SUPPLY_MARGIN_NM
+
+    @property
+    def access_latches(self) -> dict[str, tuple[tuple[tuple[str, str], ...], ...]]:
+        """The latches on each port's ``PRECHN`` as ``(D, Q)`` nets, cut into
+        rows: as many to a row as fit, with its tap, a gate pitch inside the
+        control end's width.  ``"W"`` and ``"R"`` are each port's address;
+        ``"DL"`` and ``"DU"`` the write port's ``DIN`` of each half, which
+        the control end puts in its bottom and top rows, by the half they
+        drive."""
         a = self.address_bits
-        return {
-            "W_enable": RomAddressLatchRowSpec(latches=1),
-            "R_enable": RomAddressLatchRowSpec(latches=1),
-            "W": RomAddressLatchRowSpec(latches=a + self.bits),
-            "R": RomAddressLatchRowSpec(latches=a),
-        }
+        access = {
+            "DL": [(f"DIN<{i}>", f"DL<{i}>") for i in self.halves["L"]],
+            "W": [(f"WADDR<{k}>", f"WAL<{k}>") for k in range(a)],
+            "R": [(f"RADDR<{k}>", f"RAL<{k}>") for k in range(a)],
+            "DU": [(f"DIN<{i}>", f"DL<{i}>") for i in self.halves["U"]],
+        }  # fmt: skip
+        room = self.control_width_nm - GATE_PITCH_NM - LATCH_TAP_NM
+        fit = 1
+        while RomAddressLatchRowSpec(latches=fit + 1).width <= room:
+            fit += 1
+        return {p: tuple(tuple(v[k : k + fit]) for k in range(0, len(v), fit)) for p, v in access.items()}
+
+    @property
+    def literals(self) -> GateRowSpec:
+        return literal_row(self)
 
     @property
     def select_rows(self) -> dict[str, GateRowSpec]:
@@ -287,15 +397,31 @@ def macro_pins(spec: MacroSpec) -> tuple[str, ...]:
 
 
 # ── Rows ──────────────────────────────────────────────────────────────────────
-def control_row(port: str, delay: int, fingers: int) -> GateRowSpec:
+def literal_row(spec: MacroSpec) -> GateRowSpec:
+    """``WE``, ``RE`` and each port's ``ALN<k>``: an inverter on each latch's ``Q``."""
+    gates = [Gate("WE", "inv", ("WEBL",)), Gate("RE", "inv", ("REBL",))]
+    for port in PORTS:
+        gates += [Gate(f"{port}ALN<{k}>", "inv", (f"{port}AL<{k}>",), 2) for k in range(spec.address_bits)]
+    return GateRowSpec(
+        tuple(gates),
+        inputs=tuple(g.ins[0] for g in gates),
+        outputs=tuple(g.out for g in gates),
+        name=f"sram1r1w_literals_{spec.words}x{spec.bits}",
+    )
+
+
+def control_row(port: str, delay: int, fingers: int, latch_fingers: int = 1) -> GateRowSpec:
     """A port's controller: the NOR ROM's edge controller, fused for this macro.
 
     Inputs ``CLK``, the enable ``EB`` and, reading, the replica bitline
-    ``RBL``.  The write controller's ``EVB`` is ``wrenan``: a driver too."""
+    ``RBL``.  The write controller's ``EVB`` is ``wrenan``: a driver too.
+    ``LCK = NAND(CLKB, PN)``, of `latch_fingers`, clocks the port's access
+    latches; ``CLKB`` is sized for it and the two NOR2s it also drives."""
     read = port == "R"
     chain = [f"DL{i}" for i in range(delay - 1)] + ["DONE"]
+    clkb = _fingers((2 + latch_fingers) * FINGER_FINS)
     gates = [
-        Gate("CLKB", "nand2", ("CLK", "EB")),
+        Gate("CLKB", "nand2", ("CLK", "EB"), clkb),
         Gate("ARMED", "nor2", ("REQ", "ARMB")),
         Gate("ARMB", "nor2", ("CLKB", "ARMED")),
         Gate("SET", "nor2", ("CLKB", "ARMB")),
@@ -304,6 +430,7 @@ def control_row(port: str, delay: int, fingers: int) -> GateRowSpec:
         Gate("EN", "nor2", ("REQ", "EVAL")),
         Gate("PRECHN", "inv", ("EN",), fingers),
         Gate("PN", "inv", ("PRECHN",)),
+        Gate("LCK", "nand2", ("CLKB", "PN"), latch_fingers),
         Gate("ERN", "nor2", ("REQ", "SAMPLE")),
         Gate("EV0", "nor2", ("ERN", "PN")),
         Gate("EVB", "inv", ("EV0",), 1 if read else fingers),
@@ -324,10 +451,10 @@ def control_row(port: str, delay: int, fingers: int) -> GateRowSpec:
     return GateRowSpec(
         tuple(gates),
         inputs=("CLK", "EB", "RBL") if read else ("CLK", "EB"),
-        outputs=("PRECHN", "EVAL", "SAMPLE")
+        outputs=("PRECHN", "EVAL", "SAMPLE", "LCK")
         if read
-        else ("PRECHN", "EVAL", "SAMPLE", "EVB"),
-        name=f"sram1r1w_control_{PORTS[port]}_d{delay}_f{fingers}",
+        else ("PRECHN", "EVAL", "SAMPLE", "EVB", "LCK"),
+        name=f"sram1r1w_control_{PORTS[port]}_d{delay}_f{fingers}_l{latch_fingers}",
     )
 
 
@@ -347,8 +474,7 @@ def _group_line(port: str, group: int, value: int) -> str:
 def select_row(spec: MacroSpec, port: str) -> GateRowSpec:
     """A port's column select, ``B`` lines and, past `RANK_BITS`, the rank's groups.
 
-    The read port's row also drives the replica's ``B`` line, ``RB``, through
-    the same gates as a real ``B`` line."""
+    """
     select = "wysel" if port == "W" else "rysel"
     gates: list[Gate] = []
     for k in range(MUX_ROWS):
@@ -383,10 +509,6 @@ def select_row(spec: MacroSpec, port: str) -> GateRowSpec:
                 ]
                 outputs.append(line)
             start += width
-    if port == "R":
-        gates.append(Gate("RBN", "nand3", ("REN", "REN", "REN")))
-        gates += _chain("RBN", "RB", spec.b_fingers)
-        outputs.append("RB")
     used = {n for g in gates for n in g.ins} - {g.out for g in gates}
     return GateRowSpec(
         tuple(gates),
@@ -518,75 +640,45 @@ def decode_devices(spec: MacroSpec, port: str) -> list[Transistor]:
     return out + _slices(spec, port)
 
 
-def _replica(spec: MacroSpec) -> list[Transistor]:
-    """A read bitline loaded as a real one, `replica_cells` cells reading 0 onto
-    it, on a wordline loaded as one half's and driven from ``RB``."""
-    slice_ = spec.slice
-    out = _slice_nand(slice_.nand, "RB", "RB", "RPWN", "RPS_")
-    out += _slice_driver(slice_.inverter, "RPWN", "RWLR", "RPD_")
-    # RB carries one slice NAND; a B line carries one per slice in each half.
-    nand = slice_.nand
-    for c in range(2 * spec.slices - 1):
-        for k in range(nand.fingers):
-            out += [
-                _t(f"MRPBN{c}_{k}", "VSS", "RB", "VSS", "n", nand.n_band.spec.fins),
-                _t(f"MRPBP{c}_{k}", "VDD", "RB", "VDD", "p", nand.p_band.spec.fins),
-            ]
-    cells = len(spec.halves["U"]) * MUX_ROWS
-    for c in range(cells * 2 - spec.replica_cells):
-        out.append(
-            Transistor(f"MRPL{c}", "VSS", "RWLR", "VSS", "VSS", "nmos_sram", 20, 2)
-        )
-    for c in range(spec.replica_cells):
-        q = f"RPQ{c}"
-        out += [
-            Transistor(f"MRPA{c}", "RBLR", "RWLR", q, "VSS", "nmos_sram", 20, 2),
-            Transistor(f"MRPD{c}", q, "VDD", "VSS", "VSS", "nmos_sram", 20, 2),
-        ]
-    for c in range(spec.wordlines - spec.replica_cells):
-        out.append(
-            Transistor(f"MRPO{c}", "RBLR", "VSS", "VDD", "VSS", "nmos_sram", 20, 2)
-        )
-    out += [
-        _t("MRPPRE", "RBLR", "rprechn", "VDD", "p", 6),
-        _t("MRPMN", "RBLR", "VSS", "VDD", "n", 6),
-        _t("MRPMP", "VDD", "VDD", "RBLR", "p", 6),
-    ]
+def macro_devices(spec: MacroSpec) -> list[Transistor]:
+    """Every transistor outside the columns."""
+    enables = {}
+    for k, port in enumerate(PORTS):
+        enables |= {f"D<{k}>": f"{port}EB", f"Q<{k}>": f"{port}EBL"}
+    out = _latch_row(RomAddressLatchRowSpec(latches=len(PORTS)), "CLK", enables, "E_")
+    for port in PORTS:
+        out += _gate_row(spec.controllers[port], f"C{port}_", CONTROLLER_NETS[port])
+    for group, chunks in spec.access_latches.items():
+        for c, chunk in enumerate(chunks):
+            nets = {}
+            for k, (d, q) in enumerate(chunk):
+                nets |= {f"D<{k}>": d, f"Q<{k}>": q}
+            out += _latch_row(RomAddressLatchRowSpec(latches=len(chunk)), LATCH_CLOCKS[group], nets, f"{group}A{c}_")
+    out += _gate_row(spec.literals, "N_")
+    out += decode_devices(spec, "W") + decode_devices(spec, "R")
     return out
 
 
-def macro_devices(spec: MacroSpec) -> list[Transistor]:
-    """Every transistor outside the columns."""
-    a, b = spec.address_bits, spec.bits
-    rows = spec.latch_rows
-    out: list[Transistor] = []
-    for port, enable in (("W", "WE"), ("R", "RE")):
-        out += _latch_row(rows[f"{port}_enable"], "CLK",
-                          {"D<0>": f"{port}EB", "Q<0>": f"{port}EBL", "Y0": enable}, f"{port}E_")  # fmt: skip
-    out += _gate_row(spec.controllers["W"], "CW_", {
-        "CLK": "CLK", "EB": "WE", "PRECHN": "wprechn", "EVAL": "wrena", "SAMPLE": "WEN", "EVB": "wrenan"})  # fmt: skip
-    out += _gate_row(spec.controllers["R"], "CR_", {
-        "CLK": "CLK", "EB": "RE", "RBL": "RBLR", "PRECHN": "rprechn", "EVAL": "REN", "SAMPLE": "sae"})  # fmt: skip
-    write = {f"D<{k}>": f"WADDR<{k}>" for k in range(a)}
-    write |= {f"Q<{k}>": f"WAL<{k}>" for k in range(a)} | {
-        f"Y{k}": f"WALN<{k}>" for k in range(a)
-    }
-    write |= {f"D<{a + i}>": f"DIN<{i}>" for i in range(b)}
-    write |= {f"Q<{a + i}>": f"DL<{i}>" for i in range(b)}
-    out += _latch_row(rows["W"], "wprechn", write, "WL_")
-    read = {f"D<{k}>": f"RADDR<{k}>" for k in range(a)}
-    read |= {f"Q<{k}>": f"RAL<{k}>" for k in range(a)} | {
-        f"Y{k}": f"RALN<{k}>" for k in range(a)
-    }
-    out += _latch_row(rows["R"], "rprechn", read, "RL_")
-    out += decode_devices(spec, "W") + decode_devices(spec, "R")
-    return out + _replica(spec)
+def replica_nets(spec: MacroSpec) -> dict[str, str]:
+    """The macro's net on each of the replica column's pins that is not the
+    column's own: its wordlines are the upper half's, its ``RBL`` is
+    ``RBLR``, its ``D`` on VSS and its ``Q`` (``RPQ``) unused."""
+    nets = {"oe": "VDD", "oeb": "VSS", "D": "VSS", "Q": "RPQ", f"RBL[{REPLICA_ROW}]": "RBLR"}
+    for w in range(spec.wordlines):
+        nets[f"WWL[{w}]"] = f"WWLU[{w}]"
+        nets[f"RWL[{w}]"] = f"RWLU[{w}]"
+    return nets
 
 
 def macro_cdl(spec: MacroSpec, cells: CellLibrary) -> str:
-    """The macro: the column subcircuit, then the periphery flat and one column per bit."""
-    column = spec.column
-    lines = [column_netlist(cells, column).replace("\n.END\n", "\n")]
+    """The macro: the column subcircuits, then the periphery flat, one column
+    per bit and the replica column."""
+    column, replica = spec.column, spec.replica_column
+    blocks: dict[str, str] = {}
+    for c in (column, replica):
+        for name, text in _subckts(column_netlist(cells, c)).items():
+            blocks.setdefault(name, text)
+    lines = [*blocks.values()]
     devices = macro_devices(spec)
     lines.append(f".SUBCKT {spec.name} {' '.join(macro_pins(spec))}")
     lines += [d.cdl() for d in devices]
@@ -600,5 +692,21 @@ def macro_cdl(spec: MacroSpec, cells: CellLibrary) -> str:
         lines.append(
             f"Xbit{i} {' '.join(nets.get(p, p) for p in column_pins(column))} {column.name}"
         )
+    nets = replica_nets(spec)
+    lines.append(f"Xreplica {' '.join(nets.get(p, p) for p in column_pins(replica))} {replica.name}")
     lines += [f".ENDS {spec.name}", ".END", ""]
     return "\n".join(lines)
+
+
+def _subckts(text: str) -> dict[str, str]:
+    """Each ``.SUBCKT`` block of `text` by name."""
+    out, current, name = {}, [], None
+    for line in text.splitlines():
+        if line.upper().startswith(".SUBCKT"):
+            name, current = line.split()[1], [line]
+        elif name is not None:
+            current.append(line)
+            if line.upper().startswith(".ENDS"):
+                out[name] = "\n".join(current) + "\n"
+                name = None
+    return out

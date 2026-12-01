@@ -8,11 +8,14 @@ keep re-deriving: the GDS layer map and the fin / gate substrate grids under
 Like chipforge_gt2n, it owns its ROM macro backends. With chipforge installed
 (the ``chipforge`` extra), importing this package registers
 ``rom_macro_backend="asap7_brom"`` and ``"asap7_nor_rom"``
-(`chipforge_asap7.chipforge_backend`). Without chipforge it imports as before.
+(`chipforge_asap7.chipforge_backend`), and, with a chipforge that has the
+1R1W contract, the ``"asap7"`` 1R1W SRAM provider
+(`chipforge_asap7.chipforge_backend.sram1r1w`). Without chipforge it imports
+as before.
 """
 
 from . import devices, layout
-from ._chipforge import rom_interface_available
+from ._chipforge import rom_interface_available, two_port_available
 
 if rom_interface_available():
     from .chipforge_backend import (
@@ -22,6 +25,11 @@ if rom_interface_available():
 
     register_asap7_brom_backend()
     register_asap7_nor_rom_backend()
+
+if two_port_available():
+    from .chipforge_backend.sram1r1w import register_asap7_1r1w_backend
+
+    register_asap7_1r1w_backend()
 
 __all__ = ["devices", "layout"]
 __version__ = "0.1.0"

@@ -15,10 +15,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from .circuit import Circuit, ReplicaInstance, SelectorInstance
-from .compiler import BromSpec, add_readout
+from .compiler import BromSpec, add_mux2, add_mux8, add_readout
 from .controller import clocked_macro_circuit
 from .sample_distribution import add_sample_receivers
-
+from .selector import mid_tap_blocks
 
 #: Dummy candidate gates per bank cell.
 LOAD_GATES = 8
@@ -43,11 +43,8 @@ def add_replica(c: Circuit, spec: BromSpec, replica: ReplicaSpec) -> None:
         raise ValueError(
             "replica requires a macro with one unreplicated selector array"
         )
-    blocks = spec.blocks + replica.extra_blocks
-    if blocks * c.array.plan.height + 81 > 30_000:
-        raise ValueError(
-            "replica exceeds single tap row reach; reduce depth or extra_blocks"
-        )
+    blocks = spec.replica_blocks + replica.extra_blocks
+    mid_tap_blocks(blocks, block_height=c.array.plan.height)
     last = blocks - 1
     # One observed bitline, the full array height plus extra blocks: a
     # one-column selector strip whose every block keeps a real selector and
@@ -71,10 +68,20 @@ def add_replica(c: Circuit, spec: BromSpec, replica: ReplicaSpec) -> None:
             gate("buffer", source, target)
             source = target
 
-    # Match EVAL -> evaluate -> block SEL -> candidate, including the full
-    # sixteen-AND SEL load. Only candidate 15 has gates.
+    # Match EVAL & PRECHN -> (bank select ->) block SEL -> candidate,
+    # including the full sixteen-AND SEL load. Only candidate 15 has gates.
     evaluate, sel = c.node(), c.node()
-    gate("and2", "EVAL", "PRECHN", evaluate)
+    if spec.banks == 2:
+        eval_raw = c.node()
+        gate("and2", "EVAL", "PRECHN", eval_raw)
+        eval_bank = c.node()
+        start = len(c.devices)
+        c.and2(eval_raw, "VDD", eval_bank)
+        c.group_since("replica_eval_bank", start)
+        evaluate = eval_bank
+    else:
+        eval_bank = None
+        gate("and2", "EVAL", "PRECHN", evaluate)
     gate("and2", "VDD", evaluate, sel)
     for k in range(16):
         gate("and2", "VDD" if k == 15 else "VSS", sel, f"RC<{last},{k}>")
@@ -100,18 +107,41 @@ def add_replica(c: Circuit, spec: BromSpec, replica: ReplicaSpec) -> None:
         # One dense cell: the gates share VSS diffusion between them.
         c.logic_units.append(("replica_candidate_load", c.placement_groups[-1][1]))
     start = len(c.devices)
-    add_readout(
-        c,
-        "RBL",
-        "RDOUT",
-        keeper_fins=spec.keeper_fins,
-        keeper_stack=spec.keeper_stack,
-    )
+    if spec.banks == 2:
+        c.fet(True, "RBL", "PRECHN", "VDD")
+        c.nand("RBL", "VDD", "RDOUT")
+        source = "VDD"
+        for stage in range(spec.keeper_stack if spec.keeper_fins else 0):
+            drain = "RBL" if stage == spec.keeper_stack - 1 else c.node()
+            c.fet(True, drain, "RDOUT", source, fins=spec.keeper_fins)
+            source = drain
+    else:
+        add_readout(
+            c,
+            "RBL",
+            "RDOUT",
+            keeper_fins=spec.keeper_fins,
+            keeper_stack=spec.keeper_stack,
+        )
     c.group_since("replica_readout", start)
     data = "RDOUT"
-    if spec.ways == 4:
+    if spec.ways == 2:
+        muxed = c.node()
+        add_mux2(c, [data, "VSS"], ["VDD", "VSS"], muxed)
+        data = muxed
+    elif spec.ways == 4:
         muxed = c.node()
         c.mux4([data, "VSS", "VSS", "VSS"], ["VDD", "VSS", "VSS", "VSS"], muxed)
+        data = muxed
+    elif spec.ways == 8:
+        muxed = c.node()
+        add_mux8(
+            c,
+            [data, "VSS", "VSS", "VSS", "VSS", "VSS", "VSS", "VSS"],
+            ["VDD", "VSS", "VSS", "VSS"],
+            ["VDD", "VSS"],
+            muxed,
+        )
         data = muxed
     # Include a real 8T latch input load on the replicated readout/mux path.
     members = next(m for name, m in c.placement_groups if name == "output_latch_0")
@@ -127,8 +157,13 @@ def add_replica(c: Circuit, spec: BromSpec, replica: ReplicaSpec) -> None:
     tail = c.node()
     delay(candidate, tail, replica.guard_pairs)
     pending = "EVAL"
-    for i, signal in enumerate((evaluate, sel, candidate, tail)):
-        target = "CANDIDATE_BUSY" if i == 3 else c.node()
+    busy_signals = (
+        (eval_bank, evaluate, sel, candidate, tail)
+        if eval_bank is not None
+        else (evaluate, sel, candidate, tail)
+    )
+    for i, signal in enumerate(busy_signals):
+        target = "CANDIDATE_BUSY" if i == len(busy_signals) - 1 else c.node()
         gate("or2", pending, signal, target)
         pending = target
     # PRECHN retains a bank-end observer. Sampling uses local gate receivers

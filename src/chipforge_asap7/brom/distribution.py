@@ -46,7 +46,10 @@ def size_control_distribution(
         by_name = {d.name: d for d in c.devices}
         for role, members in c.placement_groups:
             if role.startswith(("cgen_", "left_cgen_")):
-                embedded[by_name[members[4]].nodes[0]] = (role, members)
+                if len(members) == 2:
+                    embedded[by_name[members[0]].nodes[0]] = (role, members)
+                elif len(members) == 6 and not role.startswith("cgen_spine_"):
+                    embedded[by_name[members[4]].nodes[0]] = (role, members)
     for net in sorted(gates):
         if net in ("VDD", "VSS"):
             continue

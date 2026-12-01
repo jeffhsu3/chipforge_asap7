@@ -419,9 +419,10 @@ Every case keeps the full 100 mV split. Findings:
 
 ### Rail coupling
 
-The predecode nets are M4 rails on adjacent 48 nm tracks, and most of their
-capacitance is to each other. A FasterCap 2-D solve of seven 24 x 48 nm M4
-lines in k = 2.7 gives, per µm:
+The predecode router uses M4 on 48 nm tracks and M6 on 64 nm tracks.
+The decoder bench uses each segment’s sheet resistance and width and includes
+the M4 pad, M5 jog and vias that connect an M3 stub to M6. The following
+FasterCap results describe seven 24 × 48 nm M4 lines in k = 2.7, per µm.
 
 | Plane under the rails | To ground | To each adjacent rail | To each next rail | Total |
 | --- | ---: | ---: | ---: | ---: |
@@ -430,8 +431,8 @@ lines in k = 2.7 gives, per µm:
 | M3 top (solid) | 0.043 | 0.060 | 0.002 | 0.170 fF |
 
 So 80-95 % of a rail's capacitance couples to its two neighbours. By default
-(`--rail-coupling switching`) every M4 rail section on a simulated net
-couples to the rails on its adjacent tracks over their shared length, at
+(`--rail-coupling switching`) each rail section on a simulated net
+couples over its overlap with adjacent tracks on the same metal layer, at
 0.0655 fF/µm (`RAIL_COUPLING_FF_PER_UM`). Its ground share is 0.0233 fF/µm:
 the ground cap plus both next-neighbour couplings. A stretch with no rail
 beside it puts that side's share to ground. A neighbour that is not simulated
@@ -441,7 +442,12 @@ too: stepping from all ones to zero, they fall while the word's lines rise.
 restores the earlier grounded rails at the assumed 0.2 fF/µm. The M3 stubs
 and joins keep 0.2 fF/µm in every mode.
 
-At 256 words per bitline, BUFx4 address drivers, in ps:
+In this 2-D estimate, M6 over an M4 ground plane has the same capacitance
+per unit length. Its width, thickness, pitch and ground clearance all scale
+by 4/3, from 24/48/48/78 nm to 32/64/64/104 nm.
+
+The historical M4-only bench gave the following results with 256 words per
+bitline and BUFx4 address drivers, in ps.
 
 | Bits | Rails | `t_pa` | `t_pb` | `t_sense` 1 fin, 25 °C | 2 fins, 25 °C | 1 fin, 125 °C | 2 fins, 125 °C | `split` 125 °C 1 / 2 fins (mV) |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -724,8 +730,8 @@ pair 0   row 1 (flipped)  [NAND INV fill][NAND INV fill] ...
   would need every line, 32 rails at 256 words, which is why the interleave
   is 8 and not 6.
 - **Rail placement:** the rails sit on the absolute M4 track lattice
-  (M4.AUX.1, M4.AUX.2), so the decoder is drawn in array coordinates, `gap`
-  above the array. A pair grows past its two rows when its rails need it.
+  (M4.AUX.1, M4.AUX.2), so the decoder is drawn in array coordinates,
+  `effective_gap` above the array. A pair grows past its two rows when its rails need it.
 - **Inputs:** `A` and `B` reach their rails on M3 stubs. The stubs run on free
   tracks, 36 nm from every wordline, so the wordlines of the rows above pass
   between them.
@@ -935,10 +941,11 @@ option. `--stage-effort` changes the automatic sizing target (default 4).
 ### Shape search and routing-aware packing
 
 `search_rom_shapes` searches the existing NOR-ROM's address split, decoder
-interleave and optional strap intervals, at a fixed word count and bit width.
-Each shape gets a bounded placement search. It scores the generated routing
-plan, including the lane, joins and M4 tracks, rather than counting gates or
-rails alone:
+interleave, strap interval, fin count and mux ratio at a fixed word count and
+bit width. Each candidate inherits the requested minimum `gap` and computes
+its own `effective_gap` from the latch row and channel tracks. The bounded
+placement search scores the generated macro envelope, including the lane,
+joins and routed tracks.
 
 ```python
 from chipforge_asap7.devices import (
@@ -1057,6 +1064,45 @@ every other bitline floats.
 uv run asap7-rom --array.words 64 --array.bits 8 --out build/rom.gds
 ```
 
+## Array LVS
+
+The array is electrically complete -- the tap row ties the substrate, and the
+strap rows tie every wordline to M3 and every ISO gate to VSS -- so it can be
+compared against a flat unit-fin reference, one MOS per FIN x GATE channel,
+with no subcircuit pairing:
+
+```python
+from chipforge_asap7.verification import render_rom_array_lvs_schematic, run_lvs
+
+reference = tmp_path / "rom_array.lvs.spice"
+reference.write_text(render_rom_array_lvs_schematic(spec, sites))
+result = run_lvs(gds, reference, out, cell_name=top.name,
+                 merge_fin_diffusion=True)
+```
+
+- **Devices:** every word transistor (`M_W<w>_B<b>_f<fin>`) and every tile's
+  `ISO` isolation device (`M_ISO_T<t>_B<b>_f<fin>`). The strap and tap rows
+  contribute none -- their poly stripes cross no ACTIVE.
+- **Nets:** a word's drain sits on its bitline exactly when that bit is
+  programmed, otherwise on its own floating net `F_W<w>_B<b>`. Bodies are
+  `VSS`, reached through the tap row's p+ ties, not through a global tie, so
+  a broken tap shows up as a body-net mismatch. The last tile's ISO far
+  diffusion ends the strip and is modelled as a dangling net,
+  `F_ISO_END_B<b>`.
+- The reference is flat: the rows' ACTIVE strips touch across the tile
+  boundaries, so the extractor cannot keep the tiles apart. `first_word` and
+  `bitline` mirror `build_rom_array`'s labels for the half-array builds.
+
+`tests/test_rom_lvs.py` compares 1- and 2-fin RVT arrays and a 1-fin LVT
+array, and pins the extracted pin set to `WL<*>`, `BL<*>` and `VSS`. The
+negative controls fail as they should: a reference that programs one extra
+bit, and one whose two floating nets are bridged into one.
+
+The decoder and the full macro (halves plus center lane) have no LVS yet.
+The NAND and inverter cells they are built from carry their own unit-fin
+references and LVS tests; wiring those into a macro-level comparison is the
+remaining step.
+
 ## Status
 
 `build_rom_array` builds the strap rows and the tap row, then closes the
@@ -1080,4 +1126,5 @@ Still to do, in the periphery:
 - Extracted transient validation of the sized decoder and distributed
   wordline RC; the load-based sizing model is an initial estimate.
 - Bitline precharge, sensing and the `BLL`/`BLR` select, in the center lane.
-- KLayout LVS against `RomBitcellSpec.netlist`.
+- LVS of the decoder and the full macro; the array itself is compared
+  against a unit-fin reference (see [Array LVS](#array-lvs)).

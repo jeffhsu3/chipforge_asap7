@@ -9,8 +9,11 @@ from chipforge_asap7.devices import (
     RomArraySpec,
     RomBitcellSpec,
     RomDecoderSpec,
+    rom_metrics,
     size_rom_decoder,
 )
+from chipforge_asap7.devices.rom_control import auto_done_delay
+from chipforge_asap7.devices.rom_sizing import FASTERCAP_FF_PER_UM
 
 NO_WIRE = LogicalEffortModel(wire_cap_fF_per_um=0)
 
@@ -56,7 +59,7 @@ def test_depth_changes_predecoder_fanout_independently_of_wordline_drive():
     for name in ("driver", "post_nand"):
         assert shallow.stages[name].drive == deep.stages[name].drive
     assert deep.stages["pre_driver"].drive > shallow.stages["pre_driver"].drive
-    assert deep.fanout["PB<0>"] == 32
+    assert deep.fanout["PB<0>"] == 16
     assert shallow.fanout["PB<0>"] == 8
 
 
@@ -91,13 +94,26 @@ def test_estimated_wires_include_array_poly_and_decoder_route_length():
     result = size_rom_decoder(spec(64))
     s = result.spec
     metal_length = max(s.pin_y(row, "Y") for row in range(s.interleave)) / 1000
-    expected = result.wl_gate_load_fF + 0.2 * (s.array.height / 1000 + metal_length)
+    expected = (
+        result.wl_gate_load_fF
+        + 0.2 * (s.array.height / 1000)
+        + FASTERCAP_FF_PER_UM["M3"] * metal_length
+    )
     assert result.wl_load_fF == pytest.approx(expected)
     assert result.wire_load_fF["PB<0>"] > 0
     assert not result.supplied_wl_load
     assert result.wl_wire_delay_ps is None
-    assert "distributed wire delay not included" in result.summary()
-    assert all(s.effort <= 4 + 1e-12 for s in result.stages.values())
+    assert result.routed_elmore_delay_ps is not None
+    assert result.routed_elmore_delay_ps > result.gate_delay_ps
+    assert "routed-RC Elmore delay" in result.summary()
+
+    legacy = size_rom_decoder(spec(64), routed_rc=False)
+    ls = legacy.spec
+    l_metal = max(ls.pin_y(row, "Y") for row in range(ls.interleave)) / 1000
+    l_expected = legacy.wl_gate_load_fF + 0.2 * (ls.array.height / 1000 + l_metal)
+    assert legacy.wl_load_fF == pytest.approx(l_expected)
+    assert "distributed wire delay not included" in legacy.summary()
+    assert all(st.effort <= 4 + 1e-12 for st in legacy.stages.values())
 
 
 def test_large_load_folds_driver_without_changing_the_address_mapping():
@@ -151,11 +167,42 @@ def test_unbuildable_drive_does_not_silently_clip_or_change_interleave():
 
 
 def test_a_runaway_predecoder_fails_fast_instead_of_iterating():
-    # At interleave 16 a 512-word bank's predecoders lengthen the very rails
-    # they drive faster than their drive grows: sizing must stop, not grind.
+    # In legacy uncapped capacitance mode, a 512-word k=16 bank's predecoders
+    # lengthen the rails faster than their drive grows and fail fast; in
+    # routed-RC mode, slot/lane finger budgets guarantee convergence.
     wide = RomDecoderSpec(
         array=RomArraySpec(words=512, bits=256, bitcell=RomBitcellSpec(fins=2)),
         interleave=16,
     )
     with pytest.raises(ValueError, match="diverges: the predecoder driver"):
-        size_rom_decoder(wide)
+        size_rom_decoder(wide, routed_rc=False)
+    routed = size_rom_decoder(wide)
+    assert routed.routed_elmore_delay_ps is not None
+    assert routed.spec.predecoder_driver_fingers <= 6
+
+
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "banks"),
+    [
+        (1024, 148, 2, 1),
+        (4096, 148, 4, 1),
+        (4096, 148, 8, 2),
+    ],
+)
+def test_routed_rc_sizing_converges_on_hero_macros_within_area_budget(
+    words, bits, mux, banks
+):
+    base = RomDecoderSpec(
+        RomArraySpec(words, bits, RomBitcellSpec(1), strap_every=64),
+        mux=mux,
+        banks=banks,
+        flow_through=True,
+        edge_pins=True,
+    )
+    sized = size_rom_decoder(base)
+    assert sized.routed_elmore_delay_ps is not None
+    assert rom_metrics(sized.spec).area_um2 <= rom_metrics(base).area_um2 * 1.01
+    assert sized.spec.inverter.pull_up_fins >= 16
+    assert sized.spec.done_delay == auto_done_delay(base)
+    untuned = size_rom_decoder(base, tune_done_delay=False)
+    assert untuned.spec.done_delay == base.done_delay

@@ -1,0 +1,802 @@
+"""The split 6T column: OpenFinRAM's released 6T cells, two half arrays, one sense spine.
+
+Needs gdstk and OpenFinRAM's released bank (``OPENFINRAM_ROOT``, or OpenFinRAM
+beside this repository); skips without them.  DRC, LVS and the transient
+bench also need gdscheck, KLayout and ngspice.
+"""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+import pytest
+
+gdstk = pytest.importorskip("gdstk")
+
+from chipforge_asap7.devices.io_column import io_column_pins
+from chipforge_asap7.devices.io_column_270 import SidewaysIoColumnSpec
+from chipforge_asap7.devices.io_column_270_split import SplitIoColumnSpec
+from chipforge_asap7.layout.transform import edge_boundary
+from chipforge_asap7.sram6t.array import half_geometry
+from chipforge_asap7.sram6t.cells import default_source, load_cells
+from chipforge_asap7.sram6t.column import (
+    ColumnSpec,
+    build_column,
+    column_netlist,
+    column_pins,
+    io_spec,
+)
+from chipforge_asap7.sram6t.column_bench import (
+    DEFAULT_SEQUENCE,
+    BenchTiming,
+    _schedule,
+    bench_spec,
+)
+
+pytestmark = pytest.mark.skipif(
+    not default_source().is_file(),
+    reason="OpenFinRAM's released 6T bank is missing (set OPENFINRAM_ROOT)",
+)
+
+#: The one-sided OpenFinRAM 6T tile's own findings (its IO block standing
+#: alone in x, no M4 grid, the cap's LISD), which the split column repeats
+#: once for each half.
+KNOWN_TILE_FINDINGS = {
+    "FIN.S.1",
+    "M4.AUX.1",
+    "M4.AUX.2",
+    "M2.S.4",
+    "SRAM.LISD.S.4",
+    "M1.S.4",
+    "V0.M1.AUX.3",
+}
+FLATTEN = ("sram_cell_*", "tapcell_*", "FILLER_*", "dummy_*", "sramcol_*", "array_*", "half_*", "end_row_*",
+           "io6t_*", "iocol270_*", "bitline_mux270_*", "sarow*", "wrdrv*", "outlatch*", "*__row", "*__leaf*",
+           "tap_fin_*", "filler_fin_*", "row_support*", "col_cap_6t", "dummy_6t")  # fmt: skip
+
+
+@pytest.fixture(scope="module")
+def cells():
+    return load_cells()
+
+
+def test_a_file_other_than_the_released_bank_is_refused(tmp_path: Path):
+    other = tmp_path / "bank.gds"
+    other.write_bytes(default_source().read_bytes() + b"\0")
+    with pytest.raises(ValueError, match="not the recorded bank"):
+        load_cells(other)
+
+
+def test_a_word_maps_to_a_side_a_slot_and_a_row():
+    spec = ColumnSpec(4)
+    assert spec.words == 32
+    assert spec.location(0) == {"side": "L", "wordline": 0, "row": 0}
+    assert spec.location(7) == {"side": "L", "wordline": 1, "row": 3}
+    assert spec.location(16) == {"side": "R", "wordline": 0, "row": 0}
+    with pytest.raises(ValueError):
+        spec.location(32)
+    with pytest.raises(ValueError):
+        ColumnSpec(3)
+
+
+def test_the_spine_is_the_one_sided_block_plus_a_mirrored_leaf_column():
+    spec = io_spec()
+    side = spec.side
+    assert isinstance(side, SidewaysIoColumnSpec) and not isinstance(
+        side, SplitIoColumnSpec
+    )
+    assert (
+        spec.width
+        == side.width
+        + (side.logic_x - side.gap_x)
+        + spec.leaves.width
+        + spec.entry_margin
+    )
+    pins = spec.pin_positions
+    for r in range(4):
+        for net in ("BL", "BLN", "YSEL", "YSELN"):
+            (_, (x, y)), (_, (xr, yr)) = pins[f"{net}[{r}]"], pins[f"{net}_R[{r}]"]
+            assert (xr, yr) == (spec.width - x, y)
+    # The netlist helpers see a two-sided block: right leaves, one amplifier.
+    names = io_column_pins(spec)
+    assert "PRECHN_R" in names and names.count("SAE") == 1
+    with pytest.raises(ValueError):
+        SplitIoColumnSpec(compact=False)
+
+
+def test_the_column_exposes_both_sides_and_nothing_internal(cells):
+    spec = ColumnSpec(4)
+    column = build_column(cells, spec)
+    labels = {lb.text for lb in column.labels}
+    assert set(column_pins(spec)) <= labels
+    assert not {t for t in labels if t.startswith("BL")}
+    # Two halves, each filler | cap | cells | dummy | tap, and the spine.
+    x0, _, x1, _ = edge_boundary(column)
+    half = half_geometry(cells, 4)
+    assert half["width"] == pytest.approx(half["array_x"] + 0.108 * (4 + 2))
+    assert x1 - x0 == pytest.approx(2 * half["width"] + io_spec().width / 1000)
+
+
+def test_the_netlist_has_every_cell_cap_and_dummy_once():
+    spec = ColumnSpec(4, bottom=False, top=False)
+    masters = [
+        line.split()[-1]
+        for line in column_netlist(spec).splitlines()
+        if line.startswith("X")
+    ]
+    assert masters.count("sram_cell_6t_122") == 2 * 4 * 4
+    assert masters.count("col_cap_6t") == masters.count("dummy_6t") == 2 * 4
+    assert masters.count("io6t_spine_block") == 1
+    assert masters.count("end_row_6t_x4") == 0
+    assert [line.split()[-1] for line in column_netlist(ColumnSpec(4)).splitlines()
+            if line.startswith("X")].count("end_row_6t_x4") == 4  # fmt: skip
+
+
+def test_the_bench_keeps_the_other_side_precharged_and_deselected():
+    spec = bench_spec(4)
+    steps = _schedule(spec, DEFAULT_SEQUENCE, BenchTiming())
+    t = BenchTiming()
+    for n, access in enumerate(DEFAULT_SEQUENCE):
+        other = "_R" if access.side == "L" else ""
+        mid = n * t.period + t.sense
+        level = {
+            pin: max((s for s in steps[pin] if s[0] <= mid), key=lambda s: s[0])[1]
+            for pin in steps
+        }
+        assert level[f"PRECHN{other}"] == 0
+        assert all(level[f"YSEL{other}[{r}]"] == 0 for r in range(4))
+        assert level["SAE"] == (0 if access.write else 1)
+
+
+@pytest.mark.slow
+def test_the_column_adds_no_drc_finding_beyond_the_tiles(
+    cells, tmp_path: Path, external_tool
+):
+    from conftest import find_gdscheck_or_none
+
+    from chipforge_asap7.verification.drc import run_drc
+
+    external_tool(find_gdscheck_or_none() is not None, "gdscheck is not installed")
+    column = build_column(cells, ColumnSpec(4))
+    gds = tmp_path / "column.gds"
+    cells.library.write_gds(str(gds))
+    findings = run_drc(gds, tmp_path / "drc", cell_name=column.name)
+    assert {f.category for f in findings} <= KNOWN_TILE_FINDINGS
+
+
+@pytest.mark.parametrize(("bottom", "top"), [(False, False), (True, True)])
+def test_the_column_matches_its_netlist(cells, tmp_path: Path, require_klayout, bottom, top):
+    """Four word slots a side: KLayout's compare slows steeply with more identical cells.
+    With its end rows, the reference holds each end row's dummies (`end_row_netlist`)."""
+    from chipforge_asap7.verification import run_hierarchical_lvs
+
+    spec = ColumnSpec(4, bottom=bottom, top=top)
+    column = build_column(cells, spec)
+    gds = tmp_path / "column.gds"
+    cells.library.write_gds(str(gds))
+    cdl = tmp_path / "column.cdl"
+    cdl.write_text(column_netlist(spec))
+    result = run_hierarchical_lvs(
+        gds, cdl, tmp_path / "lvs", cell_name=column.name, flatten_circuits=FLATTEN
+    )
+    assert result.matched, result.failing
+
+
+@pytest.mark.slow
+def test_both_sides_write_and_read_through_the_one_amplifier(
+    tmp_path: Path, external_tool
+):
+    from chipforge_asap7.devices.rom_timing import CORNERS, default_osdi
+    from chipforge_asap7.sram6t.column_bench import run_bench
+
+    external_tool(shutil.which("ngspice") is not None, "ngspice is not installed")
+    try:
+        osdi = default_osdi(tmp_path)
+    except FileNotFoundError as error:
+        pytest.skip(str(error))
+    result = run_bench(4, CORNERS["typical"], osdi, tmp_path / "bench")
+    assert result.passed, result
+    assert result.hold_margin_mv > 300
+
+
+# ── Decode and control (switch level) ────────────────────────────────────────
+def _settle(devices, inputs):
+    """Every net static CMOS `devices` drive from `inputs` (net -> 0/1), switch level."""
+    values = {"VDD": 1, "VSS": 0, **inputs}
+    by_net = {}
+    for d in devices:
+        for net in (d.drain, d.source):
+            by_net.setdefault(net, []).append(d)
+
+    def reaches(net, rail, kind, seen):
+        if net == rail:
+            return True
+        seen.add(net)
+        for d in by_net.get(net, ()):
+            on = values.get(d.gate) == (1 if kind == "n" else 0)
+            other = d.source if d.drain == net else d.drain
+            if d.model.startswith(kind + "mos") and on and other not in seen and reaches(other, rail, kind, seen):
+                return True
+        return False
+
+    for _ in range(64):
+        changed = False
+        for net in by_net:
+            if net in values:
+                continue
+            up, down = reaches(net, "VDD", "p", set()), reaches(net, "VSS", "n", set())
+            if up != down:
+                values[net], changed = int(up), True
+        if not changed:
+            return values
+    raise AssertionError("the logic did not settle")
+
+
+@pytest.mark.parametrize("wordlines", [4, 8, 16, 32, 128])
+def test_the_decoder_selects_one_side_one_row_and_one_wordline(wordlines):
+    """From the latched address: the addressed side's select row and one wordline
+    in each half on that side; nothing on the other side, and no wordline without
+    the enable."""
+    from chipforge_asap7.sram6t.periphery import MacroSpec, decode_devices, wordline_net
+
+    spec = MacroSpec(wordlines=wordlines)
+    devices = decode_devices(spec)
+    step = max(1, spec.words // 64)
+    for address in [*range(0, spec.words, step), spec.words - 1]:
+        where = spec.location(address)
+        for on in (0, 1):
+            latched = {}
+            for k in range(spec.address_bits):
+                latched[f"AL<{k}>"] = address >> k & 1
+                latched[f"ALN<{k}>"] = 1 - (address >> k & 1)
+            v = _settle(devices, {"WLEN": on, **latched})
+            for side in ("L", "R"):
+                suffix = "" if side == "L" else "_R"
+                for r in range(4):
+                    selected = side == where["side"] and r == where["row"]
+                    assert v[f"YSEL{suffix}[{r}]"] == selected, (address, side, r)
+                    assert v[f"YSELN{suffix}[{r}]"] == (not selected), (address, side, r)
+                for half in ("U", "L"):
+                    lines = [i for i in range(wordlines) if v[wordline_net(half, side, i)]]
+                    hit = on and side == where["side"]
+                    assert lines == ([where["wordline"]] if hit else []), (address, on, half, side)
+
+
+def test_the_mode_gates_write_only_on_a_write_and_sense_only_on_a_read():
+    from chipforge_asap7.sram6t.periphery import MacroSpec, _gate_row
+
+    devices = _gate_row(MacroSpec().mode, "W_")
+    for we in (0, 1):
+        for wlen in (0, 1):
+            for sample in (0, 1):
+                v = _settle(devices, {"WE": we, "RE": 1 - we, "WLEN": wlen, "SAMPLE": sample})
+                assert v["wrena"] == (wlen and we) and v["wrenan"] == 1 - v["wrena"]
+                assert v["SAE"] == (sample and not we)
+
+
+def test_the_macro_netlist_has_one_split_column_per_bit():
+    from chipforge_asap7.sram6t.periphery import MacroSpec, macro_cdl, macro_pins
+
+    spec = MacroSpec(wordlines=8, bits=4)
+    cdl = macro_cdl(spec)
+    header = next(line for line in cdl.splitlines() if line.startswith(f".SUBCKT {spec.name} "))
+    assert header.split()[2:] == list(macro_pins(spec))
+    bits = [line for line in cdl.splitlines() if line.startswith("Xbit")]
+    assert len(bits) == 4
+    # Each half's stack is closed by the dummy end rows: below its first
+    # column (next to the band) and above its last.
+    assert [line.split()[-1] for line in bits] == [spec.column_of(i).name for i in range(4)]
+    assert [spec.column_of(i).name[-5:] for i in range(4)] == ["_endb", "_endt", "_endb", "_endt"]
+    # Bit 0 is in the upper half, bit 3 in the lower; both sides' wordlines reach each.
+    assert "WLU[0]" in bits[0] and "WLU_R[7]" in bits[0] and "WLL_R[7]" in bits[3]
+    # One replica column, its bitline RBLR.
+    replica = [line.split() for line in cdl.splitlines() if line.startswith("Xreplica ")]
+    assert len(replica) == 1 and replica[0][-2] == "RBLR"
+
+
+# ── Wordline strips ───────────────────────────────────────────────────────────
+def _strips(cells, wordlines):
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+    from chipforge_asap7.sram6t.strips import build_strips
+
+    spec = MacroSpec(wordlines=wordlines)
+    column = build_column(cells, ColumnSpec(wordlines))
+    return spec, column, build_strips(cells, column, spec.slice, wordlines)
+
+
+def test_the_strips_drive_each_side_s_wordlines_from_below(cells):
+    spec, column, strips = _strips(cells, 8)
+    ours = {lb.text: lb for lb in strips.labels}
+    theirs = {lb.text: lb for lb in column.labels if lb.text.startswith("WL")}
+    assert set(theirs) <= set(ours)
+    for name, label in theirs.items():
+        assert ours[name].layer == label.layer == 30
+        assert float(ours[name].origin[0]) == pytest.approx(float(label.origin[0]))
+    for k in range(spec.slices):
+        for suffix in ("", "_R"):
+            sel = ours[f"SEL{suffix}[{k}]"]
+            assert sel.layer == 30 and float(sel.origin[1]) < 0.01
+    # Nothing under the spine: the band goes there.
+    half = half_geometry(cells, 8)["width"]
+    _, _, x1, _ = edge_boundary(column)
+    for lb in strips.labels:
+        x = float(lb.origin[0])
+        assert x <= half + 1e-6 or x >= x1 - half - 1e-6, lb.text
+
+
+def test_the_strips_match_their_netlist(cells, tmp_path: Path, require_klayout):
+    from chipforge_asap7.sram6t.strips import strips_netlist
+    from chipforge_asap7.verification import run_hierarchical_lvs
+
+    spec, _, strips = _strips(cells, 8)
+    gds, cdl = tmp_path / "strips.gds", tmp_path / "strips.cdl"
+    cells.library.write_gds(str(gds))
+    cdl.write_text(strips_netlist(spec.slice, 8, strips.name))
+    flatten = ("wl_slice_*", "wl6t_strip_*", "wl_via*", "nand_fin*", "inv_fin*", "*__nand", "*__drv")
+    result = run_hierarchical_lvs(gds, cdl, tmp_path / "lvs", cell_name=strips.name, flatten_circuits=flatten)
+    assert result.matched, result.failing
+
+
+@pytest.mark.slow
+def test_the_strips_add_only_grid_findings_under_a_column(cells, tmp_path: Path, external_tool):
+    from conftest import find_gdscheck_or_none
+
+    from chipforge_asap7.verification.drc import run_drc
+
+    external_tool(find_gdscheck_or_none() is not None, "gdscheck is not installed")
+    _, column, strips = _strips(cells, 8)
+    _, _, _, top = edge_boundary(strips)
+    tile = cells.library.new_cell("strip_tile_6t")
+    tile.add(gdstk.Reference(column, (0, top - edge_boundary(column)[1])), gdstk.Reference(strips))
+    gds = tmp_path / "tile.gds"
+    cells.library.write_gds(str(gds))
+    findings = run_drc(gds, tmp_path / "drc", cell_name=tile.name)
+    grid = {"M4.AUX.1", "M4.AUX.2"}  # no M4 grid is given
+    assert {f.category for f in findings if f.bbox[1] < (top + 0.05) * 1000} <= grid
+    assert {f.category for f in findings} <= KNOWN_TILE_FINDINGS | grid
+
+
+@pytest.mark.slow
+def test_the_macro_reads_and_writes_both_sides_from_the_clock(tmp_path: Path, external_tool):
+    """The whole netlist at typical, 2 ns: about three minutes."""
+    from chipforge_asap7.devices.rom_timing import CORNERS, default_osdi
+    from chipforge_asap7.sram6t.macro_bench import run_macro_bench
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+
+    external_tool(shutil.which("ngspice") is not None, "ngspice is not installed")
+    try:
+        osdi = default_osdi(tmp_path)
+    except FileNotFoundError as error:
+        pytest.skip(str(error))
+    result = run_macro_bench(MacroSpec(8, 2), CORNERS["typical"], osdi, tmp_path / "macro")
+    assert result.passed, result
+    assert result.min_write_margin_ps > 50
+
+
+# ── Wordline core ─────────────────────────────────────────────────────────────
+CORE_FLATTEN = ("wl_slice_*", "wl6t_strip_*", "wl_via*", "nand_fin*", "inv_fin*", "*__nand", "*__inv",
+                "*__drv", "tap_fin*", "filler_fin*", "sram6t_core_*_rank")  # fmt: skip
+
+
+def test_the_rank_lines_meet_both_halves_strips(cells):
+    """Each PS line runs from the lower strips' SEL to the upper's: the left
+    side's under the left slices, the right side's mirrored."""
+    from chipforge_asap7.sram6t.band import build_wordline_core
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+
+    spec = MacroSpec(8, 2)
+    core = build_wordline_core(spec, cells)
+    _, _, width, _ = edge_boundary(core.column)
+    sel = {lb.text: float(lb.origin[0]) for lb in core.strips.labels if lb.text.startswith("SEL")}
+    for k in range(spec.slices):
+        assert sel[f"SEL_R[{k}]"] == pytest.approx(width - sel[f"SEL[{k}]"])
+    for side, row in core.rows.items():
+        assert {g.out for g in row.gates if g.out.startswith("PS[")} == {
+            f"PS[{k + spec.slices * (side == 'R')}]" for k in range(spec.slices)
+        }
+    # The core's outer edges are the strips' column edges, the band between.
+    _, y0, _, y1 = edge_boundary(core.cell)
+    _, _, _, ph = edge_boundary(core.strips)
+    assert y1 - y0 == pytest.approx(2 * ph + core.band_height)
+    labels = {lb.text for lb in core.cell.labels}
+    assert {"WLU[0]", "WLU_R[7]", "WLL[0]", "WLL_R[7]", "B_U[0]", "B_L_R[3]"} <= labels
+
+
+def test_the_rank_takes_up_to_32_word_slots_a_side(cells):
+    from chipforge_asap7.sram6t.band import build_wordline_core
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+
+    with pytest.raises(NotImplementedError, match="M2 levels"):
+        build_wordline_core(MacroSpec(64, 2), cells)
+
+
+@pytest.mark.parametrize("wordlines", [4, 16])
+def test_the_wordline_core_matches_its_netlist(tmp_path: Path, require_klayout, wordlines):
+    from chipforge_asap7.sram6t.band import build_wordline_core
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+    from chipforge_asap7.verification import run_hierarchical_lvs
+
+    cells = load_cells()
+    core = build_wordline_core(MacroSpec(wordlines, 2), cells)
+    gds, cdl = tmp_path / "core.gds", tmp_path / "core.cdl"
+    cells.library.write_gds(str(gds))
+    cdl.write_text(core.netlist)
+    result = run_hierarchical_lvs(gds, cdl, tmp_path / "lvs", cell_name=core.cell.name,
+                                  flatten_circuits=CORE_FLATTEN)  # fmt: skip
+    assert result.matched, result.failing
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(("wordlines", "bits"), [(8, 2), (16, 32)])
+def test_the_wordline_core_adds_no_drc_finding_between_two_columns(tmp_path: Path, external_tool, wordlines, bits):
+    """A column on the upper strips, one mirrored under the lower: what is left
+    is the columns' own tile findings, none in the core."""
+    from conftest import find_gdscheck_or_none
+
+    from chipforge_asap7.sram6t.band import build_wordline_core
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+    from chipforge_asap7.verification.drc import run_drc
+
+    external_tool(find_gdscheck_or_none() is not None, "gdscheck is not installed")
+    cells = load_cells()
+    core = build_wordline_core(MacroSpec(wordlines, bits), cells)
+    column = core.column
+    _, cy0, _, _ = edge_boundary(column)
+    _, bottom, _, top = edge_boundary(core.cell)
+    tile = cells.library.new_cell("tile")
+    tile.add(
+        gdstk.Reference(core.cell),
+        gdstk.Reference(column, (0, top - cy0)),
+        gdstk.Reference(column, (0, bottom + cy0), x_reflection=True),
+    )
+    gds = tmp_path / "tile.gds"
+    cells.library.write_gds(str(gds))
+    findings = run_drc(gds, tmp_path / "drc", cell_name="tile")
+    assert {f.category for f in findings} <= KNOWN_TILE_FINDINGS | {"M4.AUX.1", "M4.AUX.2"}
+    assert not [f for f in findings if bottom * 1000 - 1 <= f.bbox[1] <= top * 1000 + 1]
+
+
+# ── Control end and centre band ──────────────────────────────────────────────
+BAND_FLATTEN = (*CORE_FLATTEN, "*_core", *FLATTEN, "col6t_*", "sram6t_replica_tie")
+
+
+def test_the_control_end_packs_every_gate_into_rows_no_wider_than_the_macro():
+    from chipforge_asap7.sram6t.control_end import control_gates, control_items
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+
+    spec = MacroSpec(16, 32)
+    items = control_items(spec, 7000, {"SAE"})
+    assert all(it.width <= 7000 for it in items)
+    gates = [g for it in items if not it.latch for g in it.spec.gates]
+    assert sorted(g.out for g in gates) == sorted(g.out for g in control_gates(spec))
+    latches = [it for it in items if it.latch]
+    assert sum(it.spec.latches for it in latches) == 1 + spec.address_bits + 1 + spec.bits
+    for it in items:
+        _ = None if it.latch else it.spec.net_levels  # every row's nets fit its M2 levels
+
+
+def test_the_centre_band_hands_each_column_line_to_its_edges(cells):
+    """Each spine line reaches both of the band's edges: the through-lines on
+    M3 at their spine pins, ``SAE``, ``wrena`` and ``wrenan`` on M5.  Each
+    DL<i> reaches its own half's edge, and the macro's inputs the right edge
+    on M4."""
+    from chipforge_asap7.sram6t.centre import (
+        SPINE_NETS,
+        THROUGH_NETS,
+        build_centre_band,
+    )
+    from chipforge_asap7.sram6t.column import io_spec
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+
+    spec = MacroSpec(8, 2)
+    band = build_centre_band(spec, load_cells())
+    at = {}
+    for lb in band.cell.labels:
+        at.setdefault(lb.text, []).append((lb.layer, float(lb.origin[0]), float(lb.origin[1])))
+    for net in set(SPINE_NETS.values()):
+        ys = sorted(y for layer, _, y in at[net] if layer == (30 if net in THROUGH_NETS else 50))
+        assert ys[0] < band.bottom + 0.01 and ys[-1] > band.top - 0.01, net
+    io_x = half_geometry(load_cells(), 8)["width"]
+    yseln = io_x + io_spec().pin_positions["YSELN[2]"][1][0] / 1000
+    assert {round(x - yseln, 6) for _, x, _ in at["YSELN[2]"]} == {0}
+    assert all(y > band.top - 0.01 for _, _, y in at["DL<0>"])
+    assert all(y < band.bottom + 0.01 for _, _, y in at["DL<1>"])
+    _, _, x_right, _ = edge_boundary(band.cell)
+    for net in ("CLK", "CEB", "WEB", "ADDR<0>", "DIN<1>"):
+        assert [(layer, round(x_right - x, 2)) for layer, x, _ in at[net]] == [(40, 0.04)], net
+
+
+@pytest.mark.parametrize(("wordlines", "bits"), [(8, 2), (16, 32)])
+def test_the_centre_band_matches_its_netlist(tmp_path: Path, require_klayout, wordlines, bits):
+    from chipforge_asap7.sram6t.centre import build_centre_band
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+    from chipforge_asap7.verification import run_hierarchical_lvs
+
+    cells = load_cells()
+    band = build_centre_band(MacroSpec(wordlines, bits), cells)
+    gds, cdl = tmp_path / "band.gds", tmp_path / "band.cdl"
+    cells.library.write_gds(str(gds))
+    cdl.write_text(band.netlist)
+    result = run_hierarchical_lvs(gds, cdl, tmp_path / "lvs", cell_name=band.cell.name,
+                                  flatten_circuits=BAND_FLATTEN)  # fmt: skip
+    assert result.matched, result.failing
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(("wordlines", "bits"), [(4, 2), (8, 2), (32, 2), (16, 32)])
+def test_the_centre_band_adds_no_drc_finding_between_two_columns(tmp_path: Path, external_tool, wordlines, bits):
+    from conftest import find_gdscheck_or_none
+
+    from chipforge_asap7.sram6t.centre import build_centre_band
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+    from chipforge_asap7.verification.drc import run_drc
+
+    external_tool(find_gdscheck_or_none() is not None, "gdscheck is not installed")
+    cells = load_cells()
+    band = build_centre_band(MacroSpec(wordlines, bits), cells)
+    _, cy0, _, _ = edge_boundary(band.column)
+    tile = cells.library.new_cell("tile")
+    tile.add(
+        gdstk.Reference(band.cell),
+        gdstk.Reference(band.column, (0, band.top - cy0)),
+        gdstk.Reference(band.column, (0, band.bottom + cy0), x_reflection=True),
+    )
+    gds = tmp_path / "tile.gds"
+    cells.library.write_gds(str(gds))
+    findings = run_drc(gds, tmp_path / "drc", cell_name="tile")
+    assert {f.category for f in findings} <= KNOWN_TILE_FINDINGS | {"M4.AUX.1", "M4.AUX.2"}
+    # Inside the band, only the replica column's own tile findings.
+    r0, r1 = (round(y * 1000) for y in band.replica)
+    inside = [f for f in findings if band.bottom * 1000 - 1 <= f.bbox[1] <= band.top * 1000 + 1]
+    assert not [f for f in inside if not r0 <= f.bbox[1] <= r1]
+
+
+# ── The replica column ───────────────────────────────────────────────────────
+def test_the_replica_column_reads_0_from_its_first_cells_onto_rblr():
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+    from chipforge_asap7.sram6t.replica import (
+        REPLICA_CELL,
+        replica_column_netlist,
+        replica_nets,
+        replica_slots,
+    )
+
+    spec = MacroSpec(8, 2)
+    cdl = replica_column_netlist(spec)
+    cells = [line.split() for line in cdl.splitlines() if line.startswith(("Xl_", "Xr_")) and "_end_" not in line]
+    replicas = [c for c in cells if c[-1] == REPLICA_CELL]
+    assert [c[0] for c in replicas] == ["Xl_0_0", "Xl_0_1"]
+    assert all(c[2] == "RBL" for c in replicas)
+    nets = replica_nets(spec)
+    assert [nets[f"WL[{k}]"] for k in range(3)] == ["RWLR", "RWLR", "VSS"]
+    # RBLR's select held on, the rest off; the amplifier, driver and latch off.
+    assert (nets["YSEL[0]"], nets["YSELN[0]"]) == ("VDD", "VSS")
+    assert {nets[f"YSEL{s}[{r}]"] for s in ("", "_R") for r in range(4)} - {"VDD"} == {"VSS"}
+    assert [nets[p] for p in ("SAE", "WRENA", "WRENAN", "D")] == ["VSS", "VSS", "VDD", "VSS"]
+    # RWLR carries about a real wordline's cells: one per row of each upper column.
+    assert replica_slots(spec) == (range(2), range(0))
+    assert replica_slots(MacroSpec(8, 32)) == (range(2), range(8))
+
+
+def test_the_bench_drops_transistors_with_every_terminal_on_one_net():
+    from chipforge_asap7.sram6t.macro_bench import _drop_shorted
+
+    cdl = """.SUBCKT fill WL VSS
+M1 VSS VSS VSS VSS nmos_rvt nfin=60
+M2 VSS WL VSS VSS nmos_rvt nfin=2
+.ENDS fill
+.SUBCKT top A VSS
+X1 A VSS fill
+X2 VSS VSS fill
+.ENDS top
+.END
+"""
+    out = _drop_shorted(cdl).splitlines()
+    # M1 shorts everywhere, M2 only where WL is on VSS: X2 gets its own copy.
+    assert "X1 A VSS fill" in out
+    copy = next(line.split()[-1] for line in out if line.startswith("X2 "))
+    fill, empty = out[out.index(".SUBCKT fill WL VSS") :][:3], out[out.index(f".SUBCKT {copy} WL VSS") :][:2]
+    assert fill[1].startswith("M2") and fill[2] == ".ENDS fill"
+    assert copy.startswith("fill__") and empty[1] == f".ENDS {copy}"
+    assert ".SUBCKT top A VSS" in out
+    assert out[-1] == ".END"
+
+
+def test_the_replica_column_matches_its_netlist(tmp_path: Path, require_klayout):
+    from chipforge_asap7.sram6t.column import column_pins
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+    from chipforge_asap7.sram6t.replica import (
+        _name,
+        build_replica_column,
+        replica_column_netlist,
+        replica_nets,
+    )
+    from chipforge_asap7.verification import run_hierarchical_lvs
+
+    cells = load_cells()
+    spec = MacroSpec(8, 2)
+    risers = {"RWLR": 0.252, "RBLR": 1.308, "PRECHN": 1.452}  # stand-ins for the band's
+    replica = build_replica_column(cells, spec, risers)
+    top = cells.library.new_cell("replica_top")
+    top.add(gdstk.Reference(replica.cell))
+    for net, x in risers.items():
+        top.add(gdstk.Label(net, (x, 0.005), layer=50, texttype=251))
+    for lb in replica.cell.labels:
+        top.add(gdstk.Label(lb.text, tuple(lb.origin), layer=lb.layer, texttype=251))
+    nets = replica_nets(spec)
+    pins = [*column_pins(ColumnSpec(8)), "RBL"]
+    cdl = replica_column_netlist(spec) + (
+        f".SUBCKT replica_top RWLR RBLR PRECHN VDD VSS\nXR {' '.join(nets[p] for p in pins)} {_name(spec)}\n"
+        ".ENDS replica_top\n.END\n"
+    )
+    gds = tmp_path / "replica.gds"
+    cells.library.write_gds(str(gds))
+    (tmp_path / "replica.cdl").write_text(cdl)
+    result = run_hierarchical_lvs(gds, tmp_path / "replica.cdl", tmp_path / "lvs", cell_name="replica_top",
+                                  flatten_circuits=(*FLATTEN, "col6t_*", "sram6t_replica_tie"))  # fmt: skip
+    assert result.matched, result.failing
+
+
+# ── Column stacks and the macro ──────────────────────────────────────────────
+MACRO_FLATTEN = BAND_FLATTEN
+
+
+def test_jogs_keep_the_m4_rules_between_neighbouring_tracks():
+    from chipforge_asap7.sram6t.jogs import Shape, conflict, pack_jogs
+
+    line = Shape(0, -12, 270, 12)
+    assert conflict(line, Shape(270, 36, 540, 60))  # corners touching across a track (M4.S.3)
+    assert conflict(line, Shape(297, -12, 400, 12))  # ends 27 nm apart on one track (M4.S.2)
+    assert conflict(line, Shape(20, 36, 300, 60))  # ends 20 nm apart, 24 nm between (M4.S.4)
+    assert conflict(line, Shape(240, 36, 400, 60))  # a 30 nm run beside it (M4.S.5)
+    assert not conflict(line, Shape(0, 36, 270, 60))  # aligned
+    assert not conflict(line, Shape(324, 36, 500, 60))  # 54 nm on
+    a = pack_jogs([("a", (27, 297), [0, 48])], [line])["a"]
+    assert a.y == 48  # off the line's own track
+    assert (a.lo, a.hi) != (27, 297) and not conflict(a.shape, line)  # lengthened past the line's ends
+    with pytest.raises(RuntimeError):  # a jog is only ever lengthened, never moved off its pins
+        pack_jogs([("c", (297, 513), [0])], [line])
+
+
+@pytest.mark.parametrize(("wordlines", "bits"), [(8, 3)])
+def test_the_macro_matches_its_netlist(tmp_path: Path, require_klayout, wordlines, bits):
+    """The band and both stacks, the lower one bit shorter."""
+    from chipforge_asap7.sram6t.macro import build_macro
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+    from chipforge_asap7.verification import run_hierarchical_lvs
+
+    cells = load_cells()
+    macro = build_macro(MacroSpec(wordlines, bits), cells)
+    assert [s.bits for s in macro.stacks.values()] == [(0, 1), (2,)]
+    gds, cdl = tmp_path / "macro.gds", tmp_path / "macro.cdl"
+    cells.library.write_gds(str(gds))
+    cdl.write_text(macro.netlist)
+    result = run_hierarchical_lvs(gds, cdl, tmp_path / "lvs", cell_name=macro.cell.name,
+                                  flatten_circuits=MACRO_FLATTEN)  # fmt: skip
+    assert result.matched, result.failing
+
+
+#: Compares two SPICE netlists flat (KLayout's `NetlistComparer`), run by
+#: ``klayout -b -r`` with ``a``, ``b`` and ``out`` set by ``-rd``.
+COMPARE_NETLISTS = """\
+import pya
+
+def load(path):
+    nl = pya.Netlist()
+    nl.read(path, pya.NetlistSpiceReader())
+    for c in [c for c in nl.each_circuit() if c.name != "TOP"]:
+        nl.flatten_circuit(c)
+    nl.combine_devices()
+    nl.make_top_level_pins()
+    nl.purge()
+    nl.simplify()
+    return nl
+
+ok = pya.NetlistComparer().compare(load(a), load(b))  # noqa: F821
+open(out, "w").write("match" if ok else "mismatch")  # noqa: F821
+"""
+
+
+def _for_comparison(cdl: str, top: str) -> str:
+    """`cdl` with its top renamed ``TOP`` and each ``nf=K`` device split into
+    K parallel ones (KLayout's SPICE reader ignores ``nf``)."""
+    import re
+
+    lines = []
+    for line in cdl.splitlines():
+        m = re.match(r"^(M\S+)(.*)\bnf=(\d+)(.*)$", line)
+        if m and int(m[3]) > 1:
+            lines += [f"{m[1]}_f{k}{m[2]}nf=1{m[4]}" for k in range(int(m[3]))]
+        else:
+            lines.append(line)
+    text = "\n".join(lines) + "\n"
+    return text.replace(f".SUBCKT {top} ", ".SUBCKT TOP ").replace(f".ENDS {top}", ".ENDS TOP")
+
+
+@pytest.mark.parametrize(("wordlines", "bits"), [(8, 2), (4, 8)])
+def test_the_simulated_netlist_is_the_drawn_one(tmp_path: Path, require_klayout, wordlines, bits):
+    """`macro_cdl`, which the bench simulates, is the drawn macro's netlist
+    flattened: its columns' dummy end rows, and its access latches cut into
+    the drawn rows (two at 32x8, each with its clock inverter)."""
+    import subprocess
+
+    from chipforge_asap7.sram6t.macro import build_macro
+    from chipforge_asap7.sram6t.periphery import MacroSpec, macro_cdl
+
+    spec = MacroSpec(wordlines, bits)
+    macro = build_macro(spec, load_cells())
+    assert len(spec.access_latches) == (2 if bits == 8 else 1)
+    drawn, simulated, out, script = (tmp_path / n for n in ("drawn.cdl", "sim.cdl", "out.txt", "cmp.py"))
+    drawn.write_text(_for_comparison(macro.netlist, macro.cell.name))
+    simulated.write_text(_for_comparison(macro_cdl(spec), spec.name))
+    script.write_text(COMPARE_NETLISTS)
+    run = subprocess.run([str(require_klayout), "-b", "-r", str(script), "-rd", f"a={drawn}", "-rd", f"b={simulated}",
+                          "-rd", f"out={out}"], capture_output=True, text=True, timeout=900, check=False)  # fmt: skip
+    assert out.is_file(), (run.stdout + run.stderr)[-1500:]
+    assert out.read_text() == "match"
+
+
+def test_each_dout_leaves_its_half_at_the_far_edge():
+    from chipforge_asap7.sram6t.macro import build_macro
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+
+    spec = MacroSpec(8, 4)
+    macro = build_macro(spec, load_cells())
+    _, y0, _, y1 = edge_boundary(macro.cell)
+    at = {lb.text: (lb.layer, float(lb.origin[1])) for lb in macro.cell.labels if lb.text.startswith("DOUT")}
+    for i in range(spec.bits):
+        layer, y = at[f"DOUT<{i}>"]
+        assert layer == 50
+        assert (y > y1 - 0.01) if spec.half_of(i) == "U" else (y < y0 + 0.01), i
+    assert y1 - y0 == pytest.approx(macro.band.top - macro.band.bottom + 2 * (0.648 + 2 * 1.08))
+
+
+@pytest.mark.parametrize(("wordlines", "bits"), [(4, 2), (8, 3)])
+def test_the_metal_joins_each_supply_into_one_net_at_the_m5_straps(wordlines, bits):
+    """Every VDD and VSS label in the macro sits on one piece of metal per net
+    (M1 up, vias included), and the M5 straps are the supplies' pins."""
+    from collections import Counter
+
+    from chipforge_asap7.sram6t.macro import build_macro
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+    from chipforge_asap7.verification.connectivity import MetalGraph
+
+    macro = build_macro(MacroSpec(wordlines, bits), load_cells())
+    flat = macro.cell.copy("flat", deep_copy=True).flatten()
+    graph = MetalGraph(flat)
+    pieces = {}
+    for net in ("VDD", "VSS"):
+        roots = Counter()
+        for lb in flat.labels:
+            if lb.text == net:
+                found = graph.at(lb.layer, (float(lb.origin[0]), float(lb.origin[1])))
+                assert len(found) == 1, (net, lb.layer, lb.origin)
+                roots[next(iter(found))] += 1
+        assert len(roots) == 1, (net, sorted(roots.values()))
+        pieces[net] = set(roots)
+    assert not pieces["VDD"] & pieces["VSS"]
+    m5 = sorted((lb.text, round(float(lb.origin[0]) * 1000)) for lb in macro.cell.labels if lb.layer == 50 and lb.text in ("VDD", "VSS"))
+    assert [n for n, _ in m5] == ["VDD", "VDD", "VSS", "VSS"]
+    assert {x for _, x in m5} == {x for side in macro.band.straps.values() for x in side.values()}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(("wordlines", "bits"), [(4, 2), (32, 2), (16, 32)])
+def test_the_macro_adds_no_drc_finding_to_its_columns(tmp_path: Path, external_tool, wordlines, bits):
+    """The categories are the columns' own tile findings, less M4.AUX: every
+    spine draws its M4 on the macro's tracks, in its column's phase, and every
+    jog and tie takes a track."""
+    from conftest import find_gdscheck_or_none
+
+    from chipforge_asap7.sram6t.macro import build_macro
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+    from chipforge_asap7.verification.drc import run_drc
+
+    external_tool(find_gdscheck_or_none() is not None, "gdscheck is not installed")
+    cells = load_cells()
+    macro = build_macro(MacroSpec(wordlines, bits), cells)
+    gds = tmp_path / "macro.gds"
+    cells.library.write_gds(str(gds))
+    findings = run_drc(gds, tmp_path / "drc", cell_name=macro.cell.name)
+    assert {f.category for f in findings} <= KNOWN_TILE_FINDINGS - {"M4.AUX.1", "M4.AUX.2"}

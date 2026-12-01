@@ -36,7 +36,9 @@ def bank_inputs(monkeypatch, depth, bits, ways):
     return captured
 
 
-@pytest.mark.parametrize("depth,bits,ways", [(16, 148, 1), (64, 148, 4), (16, 9, 4)])
+@pytest.mark.parametrize(
+    "depth,bits,ways", [(16, 148, 1), (32, 148, 2), (16, 9, 2), (64, 148, 4), (16, 9, 4)]
+)
 def test_slices_keep_data_local_and_every_cell_legal(monkeypatch, depth, bits, ways):
     inputs = bank_inputs(monkeypatch, depth, bits, ways)
     units = dense_units(inputs["circuit"])
@@ -73,14 +75,16 @@ def test_slices_keep_data_local_and_every_cell_legal(monkeypatch, depth, bits, w
             assert {r for r, _ in points[net]} == {row}
             xs = [x for _, x in points[net]]
             assert max(xs) - min(xs) < 1500
-    if ways == 4:
+    if ways > 1:
         for column in range(bits * ways):
             ((_, x),) = points[f"BL<{column}>"]
             # Tap gaps can displace a readout, but never by a bank-wide run.
             assert abs(x - spans[f"BL<{column}>"][0]) <= 432
 
 
-@pytest.mark.parametrize("depth,bits,ways", [(16, 148, 1), (64, 148, 4), (16, 9, 4)])
+@pytest.mark.parametrize(
+    "depth,bits,ways", [(16, 148, 1), (32, 148, 2), (16, 9, 2), (64, 148, 4), (16, 9, 4)]
+)
 def test_bands_keep_each_bit_under_its_bitlines(monkeypatch, depth, bits, ways):
     inputs = bank_inputs(monkeypatch, depth, bits, ways)
     units = dense_units(inputs["circuit"])
@@ -109,7 +113,7 @@ def test_bands_keep_each_bit_under_its_bitlines(monkeypatch, depth, bits, ways):
     for bit in range(bits):
         center = sum(spans[f"BL<{bit * ways + i}>"][0] for i in range(ways)) / ways
         # Data flows down from the array: mux (or readout), latch, register.
-        mux = locations[f"output_mux_{bit}" if ways == 4 else f"readout_{bit}"]
+        mux = locations[f"output_mux_{bit}" if ways > 1 else f"readout_{bit}"]
         latch = locations[f"output_latch_{bit}"]
         slave = locations[f"register_slave_{bit}"]
         assert slave[0] < latch[0] < mux[0]
@@ -119,6 +123,26 @@ def test_bands_keep_each_bit_under_its_bitlines(monkeypatch, depth, bits, ways):
     # worst where a full band pushes the last bits along their row.
     assert sum(offsets) / len(offsets) < 2000
     assert max(offsets) < usable / 2
+
+
+def test_band_search_tries_later_spares_after_an_empty_one(monkeypatch):
+    spares, found = [], []
+    original = db.banded_rows
+
+    def needs_spare_rows(*args, spare, **kwargs):
+        # As a bank whose control logic only fits with five or more spare rows.
+        result = None if spare < 5 else original(*args, spare=spare, **kwargs)
+        spares.append(spare)
+        found.append(result is not None)
+        return result
+
+    monkeypatch.setattr(db, "banded_rows", needs_spare_rows)
+    circuit = self_timed_macro_circuit(
+        BromSpec(16, 9, 2, registered_output=True), [0] * 16
+    )
+    dm.dense_macro_layout(circuit)
+    assert 5 in spares
+    assert any(found)
 
 
 @pytest.mark.slow
@@ -140,16 +164,14 @@ def test_wide_registered_macro_uses_slices_and_routes(monkeypatch, depth, ways):
         BromSpec(depth, 148, ways, registered_output=True), [0] * depth
     )
     top, plan = dm.dense_macro_layout(circuit)
-    # Bit tiles still compete with the function bands for wide words.
+    # Function bands skip redundant bit tiles once their routed height already
+    # beats the bit-tile row lower bound, so 4-way banks (including 1024-word)
+    # route cleanly without falling back to bit tiles or joint repair.
     assert any(banded)
-    assert called == ([True, True] if depth == 1024 else [True])
-    if depth == 1024:
-        assert plan["joint_optimization"]
-        assert all(
-            record["capacity_sum"] == record["capacity_floor"]
-            and record["global_optimal"] is False
-            for record in plan["joint_optimization"]
-        )
+    expected_calls = [] if ways == 4 else [True]
+    assert called == expected_calls
+    if ways == 4:
+        assert not plan["joint_optimization"]
     dm.verify_dense_routes(top, plan["checkpoints"])
     # Local placement keeps the bank inside the original array footprint.
     assert top.get_bounding_box()[1][0] < 100_000

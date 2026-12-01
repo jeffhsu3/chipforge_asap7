@@ -20,6 +20,8 @@ from chipforge_asap7.devices.rom_sense import (
     RomSenseRowSpec,
     build_rom_sense_row,
 )
+from chipforge_asap7.devices.rowcell import via_y
+from chipforge_asap7.layout.grid import GATE_PITCH
 from chipforge_asap7.verification.lvs import run_lvs
 
 NO_TAP_IN_CELL = {"ACTIVE.LUP.1"}
@@ -36,6 +38,41 @@ SPECS = [
     RomSenseRowSpec(leaves=3, sample=True, register=True),
     RomSenseRowSpec(leaves=3, sample=True, keeper=True),
     RomSenseRowSpec(leaves=3, sample=True, register=True, keeper=True),
+    RomSenseRowSpec(leaves=2, mux=2),
+    RomSenseRowSpec(leaves=2, mux=4),
+    RomSenseRowSpec(leaves=2, mux=8),
+    RomSenseRowSpec(leaves=2, sample=True, mux=2),
+    RomSenseRowSpec(leaves=2, sample=True, mux=4),
+    RomSenseRowSpec(leaves=2, sample=True, mux=8),
+    RomSenseRowSpec(leaves=2, sample=True, keeper=True, mux=2),
+    RomSenseRowSpec(leaves=2, sample=True, keeper=True, mux=4),
+    RomSenseRowSpec(leaves=2, sample=True, keeper=True, mux=8),
+    RomSenseRowSpec(leaves=2, sample=True, register=True, mux=2),
+    RomSenseRowSpec(leaves=2, sample=True, register=True, mux=4),
+    RomSenseRowSpec(leaves=2, sample=True, register=True, mux=8),
+    RomSenseRowSpec(leaves=2, sample=True, register=True, keeper=True, mux=8),
+    RomSenseRowSpec(leaves=2, mux=2, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, mux=4, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, mux=8, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, sample=True, mux=2, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, sample=True, mux=4, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, sample=True, mux=8, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, sample=True, keeper=True, mux=2, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, sample=True, keeper=True, mux=4, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, sample=True, keeper=True, mux=8, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, sample=True, register=True, mux=2, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, sample=True, register=True, mux=4, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, sample=True, register=True, keeper=True, mux=8, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, n_fins=1, p_fins=1, mux=2, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, n_fins=1, p_fins=1, mux=4, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, n_fins=1, p_fins=1, mux=8, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, n_fins=1, p_fins=1, sample=True, mux=2, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, n_fins=1, p_fins=1, sample=True, mux=4, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, n_fins=1, p_fins=1, sample=True, mux=8, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, n_fins=2, p_fins=2, mux=2, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, n_fins=2, p_fins=2, mux=4, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, n_fins=2, p_fins=2, mux=8, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, n_fins=2, p_fins=2, sample=True, keeper=True, mux=4, selective_precharge=True),
 ]
 
 
@@ -78,17 +115,44 @@ def test_terminated_row_is_clean(spec, asap7_drc):
 
 @pytest.mark.parametrize(
     "sample",
-    [False, True, "register", "keeper"],
-    ids=["leaves", "sampled", "registered", "kept"],
+    [
+        False,
+        True,
+        "register",
+        "keeper",
+        "mux2",
+        "mux4",
+        "mux8",
+        "sp_mux2",
+        "sp_mux4",
+        "sp_mux8",
+    ],
+    ids=[
+        "leaves",
+        "sampled",
+        "registered",
+        "kept",
+        "mux2",
+        "mux4",
+        "mux8",
+        "sp_mux2",
+        "sp_mux4",
+        "sp_mux8",
+    ],
 )
 def test_mirrored_rows_stack_cleanly(asap7_drc, sample):
     """Rows flipped about their shared rail, as the lane stacks them."""
     library = _library()
+    selective = isinstance(sample, str) and sample.startswith("sp_")
+    mode = sample.removeprefix("sp_") if selective else sample
+    mux = 2 if mode == "mux2" else 4 if mode == "mux4" else 8 if mode == "mux8" else 1
     spec = RomSenseRowSpec(
-        leaves=3,
+        leaves=2 if mux > 1 else 3,
         sample=bool(sample),
-        register=sample in ("register", "keeper"),
-        keeper=sample == "keeper",
+        register=mode in ("register", "keeper", "mux2", "mux4", "mux8"),
+        keeper=mode == "keeper" or selective,
+        mux=mux,
+        selective_precharge=selective,
     )
     row = build_rom_sense_row(spec, lib=library)
     top = library.new_cell("rom_sense_stacked")
@@ -212,3 +276,144 @@ def test_a_keeper_widens_each_slice_and_the_lead(register):
     # The left keeper's supply is the column before its slice.
     for k in range(3):
         assert kept.leaf_x(k, -KEEPER_STACK) == kept.slice_x(k, -1)
+
+
+def test_mux_validation():
+    with pytest.raises(ValueError, match="mux must be one of"):
+        RomSenseRowSpec(mux=3)
+    with pytest.raises(TypeError, match="mux must be an integer"):
+        RomSenseRowSpec(mux=True)
+    with pytest.raises(ValueError, match="keeper needs sample"):
+        RomSenseRowSpec(sample=False, keeper=True, mux=2)
+
+
+@pytest.mark.parametrize("mux", [2, 4, 8])
+def test_post_mux_keeper_is_1fin_2stack_on_sal_and_sar(mux: int):
+    spec = RomSenseRowSpec(leaves=2, sample=True, keeper=True, mux=mux)
+    for k in range(spec.leaves):
+        keepers = [d for d in spec.leaf_devices(k) if d[0].startswith("MK")]
+        assert len(keepers) == 2 * KEEPER_STACK
+        assert {d[4] for d in keepers} == {"p"}
+        assert {d[5] for d in keepers} == {1}
+        for side in ("L", "R"):
+            stack = [d for d in keepers if d[0].startswith(f"MK{side}")]
+            ends = [n for d in stack for n in (d[1], d[3])]
+            assert ends[0] == f"SA{side}{k}" and ends[-1] == "VDD"
+            assert [d[2] for d in stack] == [f"D<{k}>"] * (KEEPER_STACK - 1) + [
+                "SAMPLEB"
+            ]
+
+
+def test_mux_row_buffers_are_tapered_and_mux_fins_capped():
+    m2 = RomSenseRowSpec(leaves=2, sample=True, mux=2)
+    m4 = RomSenseRowSpec(leaves=2, sample=True, mux=4)
+    m8 = RomSenseRowSpec(leaves=2, sample=True, mux=8)
+    assert m2.prechn_buf_fins == (6, 6)
+    assert m2.ysel_buf_fins == (6, 6)
+    assert m2.sample_buf_fins == (6, 6)
+    assert m2.mux_n_fins == 6 and m2.mux_p_fins == 6
+    assert m4.prechn_buf_fins == (4, 8)
+    assert m4.ysel_buf_fins == (4, 6)
+    assert m4.sample_buf_fins == (6, 8)
+    assert m4.mux_n_fins == 6 and m4.mux_p_fins == 6
+    assert m8.prechn_buf_fins == (3, 12)
+    assert m8.ysel_buf_fins == (3, 6)
+    assert m8.sample_buf_fins == (4, 12)
+    assert m8.mux_n_fins == 6 and m8.mux_p_fins == 6
+
+
+def test_swapped_mux_ysel_fails(tmp_path: Path, require_klayout):
+    """A reference with YSEL<0> and YSEL<1> swapped on one pass FET must fail LVS."""
+    spec = RomSenseRowSpec(leaves=2, sample=True, mux=2)
+    library = _library()
+    build_rom_sense_row(spec, lib=library)
+    gds = tmp_path / "row.gds"
+    library.write_gds(str(gds))
+    reference = tmp_path / "reference.spice"
+    text = spec.lvs_reference()
+    wrong = text.replace("MNML00_f0 SAL0 YSELL0", "MNML00_f0 SAL0 YSELL1")
+    assert wrong != text
+    reference.write_text(wrong)
+    assert not run_lvs(
+        gds, reference, tmp_path / "lvs", cell_name=spec.cell_name, tie_bodies=True
+    ).matched
+
+
+def test_selective_precharge_validation():
+    with pytest.raises(ValueError, match="selective_precharge requires mux > 1"):
+        RomSenseRowSpec(mux=1, selective_precharge=True)
+    with pytest.raises(ValueError, match="M2 levels"):
+        RomSenseRowSpec(
+            sample=True, mux=4, band_height=(297, 324), selective_precharge=True
+        )
+
+
+@pytest.mark.parametrize(
+    ("mux", "height", "stack_fins", "dev_fins"),
+    [
+        (2, 594, (9, 9), (6, 6)),
+        (4, 756, (12, 12), (8, 8)),
+        (8, 1026, (17, 17), (12, 12)),
+    ],
+)
+def test_selective_precharge_geometry_and_columns(mux, height, stack_fins, dev_fins):
+    base = RomSenseRowSpec(leaves=2, sample=True, mux=mux)
+    sp = RomSenseRowSpec(leaves=2, sample=True, mux=mux, selective_precharge=True)
+    assert sp.height == height
+    assert sp.stack_fins == stack_fins
+    assert (sp.n_fins, sp.p_fins) == dev_fins
+    # Zero leaf width growth vs global precharge.
+    assert sp.leaf_columns == base.leaf_columns
+    # Rail-aligned via rows stay at 48 nm / height - 48 nm.
+    assert via_y(sp.bands["n"]) == 48
+    assert via_y(sp.bands["p"]) == sp.height - 48
+    # Exact lead column layout: col 0=PRECH_SELN, cols 1..M=YSEL, col M+1=latch_align, col M+2=SAMPLE.
+    assert sp.prech_seln_x == sp.prechn_x == GATE_PITCH
+    for w in range(mux):
+        assert sp.ysel_x(w) == (2 + w) * GATE_PITCH
+    assert sp.latch_align_x == (2 + mux) * GATE_PITCH
+    assert sp.sample_x == (3 + mux) * GATE_PITCH
+    assert "PRECH_SELN" in sp.pins and "PRECHN" not in sp.pins
+    assert "_sp_" in sp.cell_name
+
+
+@pytest.mark.parametrize("mux", [2, 4, 8])
+def test_selective_precharge_netlist_and_naming(mux):
+    sp = RomSenseRowSpec(leaves=2, sample=True, mux=mux, selective_precharge=True)
+    lead = {d[0]: d for d in sp.lead_devices}
+    assert lead["MPPB"][1:4] == ("PRECH_SELL", "PRECH_SELN", "VDD")
+    assert lead["MNPB"][1:4] == ("PRECH_SELL", "PRECH_SELN", "VSS")
+    assert lead["MPPL"][1:4] == ("PRECHNSA", "PRECH_SELL", "VDD")
+    assert lead["MNPL"][1:4] == ("PRECHNSA", "PRECH_SELL", "VSS")
+    for w in range(mux):
+        assert lead[f"MPNA{w}"][1:4] == (f"PRECHNL{w}", "PRECH_SELL", "VDD")
+        assert lead[f"MPNB{w}"][1:4] == (f"PRECHNL{w}", f"YSELL{w}", "VDD")
+        assert lead[f"MNNA{w}"][1:4] == (f"PRECHNL{w}", "PRECH_SELL", f"PN{w}")
+        assert lead[f"MNNB{w}"][1:4] == (f"PN{w}", f"YSELL{w}", "VSS")
+        assert f"PN{w}" in sp.series_nodes
+    for k in range(sp.leaves):
+        leaf = {d[0]: d for d in sp.leaf_devices(k)}
+        assert leaf[f"MPL{k}"][2] == "PRECHNSA"
+        assert leaf[f"MPR{k}"][2] == "PRECHNSA"
+        for w in range(mux):
+            assert leaf[f"MPML{w}{k}"][2] == f"PRECHNL{w}"
+            assert leaf[f"MPMR{w}{k}"][2] == f"PRECHNL{w}"
+
+
+def test_swapped_selective_precharge_way_fails(tmp_path: Path, require_klayout):
+    """Swapping PRECHNL0 and PRECHNL1 on one mux PMOS precharger must fail LVS."""
+    spec = RomSenseRowSpec(leaves=2, sample=True, mux=4, selective_precharge=True)
+    library = _library()
+    build_rom_sense_row(spec, lib=library)
+    gds = tmp_path / "row.gds"
+    library.write_gds(str(gds))
+    reference = tmp_path / "reference.spice"
+    text = spec.lvs_reference()
+    wrong = text.replace(
+        "MPML00_f0 BLL<0_0> PRECHNL0 VDD", "MPML00_f0 BLL<0_0> PRECHNL1 VDD"
+    )
+    assert wrong != text
+    reference.write_text(wrong)
+    assert not run_lvs(
+        gds, reference, tmp_path / "lvs", cell_name=spec.cell_name, tie_bodies=True
+    ).matched

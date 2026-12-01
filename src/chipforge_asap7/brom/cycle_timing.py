@@ -3,13 +3,18 @@
 from .timing import settling_delay
 
 
-def measure_cycle_paths(time, traces, spec, words, vdd, *, phase_scale=1):
+def measure_cycle_paths(
+    time, traces, spec, words, vdd, *, phase_scale=1, addresses=None
+):
     from .replica_timing import crossing
 
     t = time * 1e12
     reads = []
-    for address, word in enumerate(words):
-        base = address * 1000 * phase_scale
+    seq = list(range(len(words))) if addresses is None else list(addresses)
+    bl_prefixes = ("BL_BOT", "BL_TOP") if spec.banks == 2 else ("BL",)
+    for cycle, address in enumerate(seq):
+        word = words[address]
+        base = cycle * 1000 * phase_scale
         fall = crossing(
             t,
             traces["CLK"],
@@ -51,7 +56,8 @@ def measure_cycle_paths(time, traces, spec, words, vdd, *, phase_scale=1):
             for n in ("PRECHN", "EVAL", "SAMPLE", "READ_READY", "CANDIDATE_BUSY")
         ]
         recover += [
-            settling_delay(t, traces[f"BL<{i}>"], rise, deadline, True, vdd)
+            settling_delay(t, traces[f"{p}<{i}>"], rise, deadline, True, vdd)
+            for p in bl_prefixes
             for i in range(spec.columns)
         ]
         row["rise_to_idle_and_precharged_ps"] = (

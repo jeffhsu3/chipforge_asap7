@@ -52,6 +52,80 @@ CONFIGS: dict[str, dict[str, Any]] = {
         "control": True,
         "register": True,
     },
+    "64x16_mux2": {"words": 64, "bits": 16, "flow_through": True, "mux": 2},
+    "64x16_mux4": {"words": 64, "bits": 16, "flow_through": True, "mux": 4},
+    "64x16_mux2_sp": {
+        "words": 64,
+        "bits": 16,
+        "flow_through": True,
+        "mux": 2,
+        "selective_precharge": True,
+    },
+    "64x16_mux2_banks2_sp": {
+        "words": 64,
+        "bits": 16,
+        "flow_through": True,
+        "mux": 2,
+        "banks": 2,
+        "selective_precharge": True,
+    },
+    "64x16_mux4_sp": {
+        "words": 64,
+        "bits": 16,
+        "flow_through": True,
+        "mux": 4,
+        "selective_precharge": True,
+    },
+    "64x16_mux4_keeper_sp": {
+        "words": 64,
+        "bits": 16,
+        "flow_through": False,
+        "keeper": True,
+        "mux": 4,
+        "selective_precharge": True,
+    },
+    "128x16_mux8_banks2_sp": {
+        "words": 128,
+        "bits": 16,
+        "flow_through": True,
+        "mux": 8,
+        "banks": 2,
+        "selective_precharge": True,
+    },
+    "16x6_ce_ft": {
+        "words": 16,
+        "bits": 6,
+        "flow_through": True,
+        "chip_enable": True,
+    },
+    "16x6_ce_reg": {
+        "words": 16,
+        "bits": 6,
+        **SELF_TIMED,
+        "control": True,
+        "register": True,
+        "chip_enable": True,
+    },
+    "64x16_mux2_banks2_sp_ce_mesh": {
+        "words": 64,
+        "bits": 16,
+        "flow_through": True,
+        "mux": 2,
+        "banks": 2,
+        "selective_precharge": True,
+        "chip_enable": True,
+        "m5_mesh": True,
+    },
+    "64x16_mux4_keeper_sp_ce_mesh": {
+        "words": 64,
+        "bits": 16,
+        "flow_through": False,
+        "keeper": True,
+        "mux": 4,
+        "selective_precharge": True,
+        "chip_enable": True,
+        "m5_mesh": True,
+    },
 }
 
 
@@ -166,3 +240,83 @@ def test_a_bit_the_cdl_does_not_program_fails(tmp_path: Path, require_klayout):
     gds, name = _build(spec, sites, tmp_path)
     cdl = rom_macro_cdl(spec, sites - {min(sites)}, name=name)
     assert not _lvs(gds, cdl, tmp_path, name).matched
+
+
+def test_selective_precharge_preserves_external_ports_and_scopes_internal_nets():
+    base = _spec(128, 16, flow_through=True, mux=8, banks=2)
+    sp = _spec(
+        128,
+        16,
+        flow_through=True,
+        mux=8,
+        banks=2,
+        selective_precharge=True,
+    )
+    assert rom_macro_ports(sp) == rom_macro_ports(base)
+    devices = rom_macro_devices(sp)
+    ctrl_nets = {
+        n for d in devices if d.name.startswith("MC_") for n in (d.drain, d.gate, d.source)
+    }
+    latch_nets = {
+        n for d in devices if d.name.startswith("MLA_") for n in (d.drain, d.gate, d.source)
+    }
+    bot_lane_nets = {
+        n for d in devices if d.name.startswith("MS_") for n in (d.drain, d.gate, d.source)
+    }
+    top_lane_nets = {
+        n for d in devices if d.name.startswith("MST_") for n in (d.drain, d.gate, d.source)
+    }
+    # PRECH_SELN links controller to both sense lanes; PRECHN stays strictly
+    # between controller and address latches (AL_HOLD).
+    assert "PRECH_SELN" in ctrl_nets
+    assert "PRECH_SELN" in bot_lane_nets and "PRECH_SELN" in top_lane_nets
+    assert "PRECH_SELN" not in latch_nets
+    assert "PRECHN" in ctrl_nets and "PRECHN" in latch_nets
+    assert "PRECHN" not in bot_lane_nets and "PRECHN" not in top_lane_nets
+    # Selective-precharge lane-local and series nets are prefixed per bank.
+    assert any(n.startswith("S_PRECH_SELL_R") for n in bot_lane_nets)
+    assert any(n.startswith("S_PRECHNSA_R") for n in bot_lane_nets)
+    assert any(n.startswith("S_PRECHNL0_R") for n in bot_lane_nets)
+    assert any(n.startswith("ST_PRECHNL0_R") for n in top_lane_nets)
+    split_nets = {n for d in devices for n in d.split}
+    assert any(n.startswith("S_PN0_R") for n in split_nets)
+    assert any(n.startswith("ST_PN0_R") for n in split_nets)
+
+
+def test_chip_enable_and_m5_mesh_netlist_ports_and_device_invariance():
+    base = _spec(64, 16, flow_through=True, mux=2, edge_pins=True)
+    ce = _spec(64, 16, flow_through=True, mux=2, edge_pins=True, chip_enable=True)
+    ce_mesh = _spec(
+        64,
+        16,
+        flow_through=True,
+        mux=2,
+        edge_pins=True,
+        chip_enable=True,
+        m5_mesh=True,
+    )
+    assert "CE" not in rom_macro_ports(base)
+    assert rom_macro_ports(ce) == (
+        *(f"A[{i}]" for i in range(6)),
+        "CLK",
+        "RESETN",
+        "CE",
+        *(f"Q[{b}]" for b in range(16)),
+        "VDD",
+        "VSS",
+    )
+    assert rom_macro_ports(ce_mesh) == rom_macro_ports(ce)
+    # m5_mesh only reinforces BEOL supply straps and adds zero transistors.
+    sites = {(0, 0), (63, 15)}
+    assert rom_macro_devices(ce_mesh, sites) == rom_macro_devices(ce, sites)
+
+    ctrl_nets = {
+        n
+        for d in rom_macro_devices(ce, sites)
+        if d.name.startswith("MC_")
+        for n in (d.drain, d.gate, d.source)
+    }
+    assert "CE" in ctrl_nets
+    assert {"C_CEB", "C_CS", "C_CR", "C_CEL", "C_CELB"} <= ctrl_nets
+    split_nets = {n for d in rom_macro_devices(ce, sites) for n in d.split}
+    assert {"C_CS_p1", "C_CS_p2", "C_CR_p1", "C_CEL_p1", "C_CEL_p2", "C_CELB_p1"} <= split_nets

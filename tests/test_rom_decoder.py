@@ -44,12 +44,33 @@ def _spec(words=16, bits=4, fins=2, **kwargs):
 
 @pytest.mark.parametrize(
     ("words", "predecode", "pa_bits", "rails"),
-    [(8, False, 3, 3), (16, True, 3, 4), (64, True, 4, 8), (256, True, 5, 16)],
+    [(8, False, 3, 3), (16, True, 3, 4), (64, True, 3, 10), (256, True, 4, 20)],
 )
-def test_split_takes_the_fewest_rails(words, predecode, pa_bits, rails):
+def test_split_picks_minimum_routed_area(words, predecode, pa_bits, rails):
     spec = _spec(words, predecode=predecode, lane=words >= 16)
     assert (spec.pa_bits, spec.pair_rails) == (pa_bits, rails)
     assert all(len(spec.rails(p)) == rails for p in range(spec.pairs))
+    if predecode:
+        lo, hi = spec.rows_span
+        best_area = (hi - lo) * (spec.y0 + spec.height)
+        for delta in (-1, 1):
+            a = spec.pa_bits + delta
+            if spec.row_bits <= a < spec.address_bits:
+                alt = replace(spec, split=a)
+                alo, ahi = alt.rows_span
+                assert best_area <= (ahi - alo) * (alt.y0 + alt.height)
+
+
+def test_1024_word_default_split_beats_six_bit_pa():
+    arr = RomArraySpec(1024, 148)
+    spec = RomDecoderSpec(arr, flow_through=True, edge_pins=True)
+    alt = RomDecoderSpec(arr, split=6, flow_through=True, edge_pins=True)
+    assert spec.pa_bits == 5
+    lo, hi = spec.rows_span
+    alo, ahi = alt.rows_span
+    assert (hi - lo) * (spec.y0 + spec.height) < (ahi - alo) * (alt.y0 + alt.height)
+    assert spec.pair_height <= 1200  # down from 2403 nm M4-only
+    assert any(layer == "M6" for layer in spec.segment_layers.values())
 
 
 def test_every_word_has_one_pa_and_one_pb_line():
@@ -82,17 +103,24 @@ def test_stubs_keep_off_every_wordline_track():
     assert odd["B"] == even["B"] and abs(odd["A"] - even["A"]) >= 36
 
 
-def test_rails_sit_on_the_m4_lattice_inside_their_pair():
+def test_rails_sit_on_the_m4_or_m6_lattice_inside_their_pair():
     spec = _spec(256)
     for pair in range(spec.pairs):
-        ys = [spec.rail_y(pair, line) for line in spec.rails(pair)]
-        assert len(set(ys)) == len(ys)
-        assert all((y - 12) % 48 == 0 for y in ys)
         lo = spec.y0 + pair * spec.pair_height
-        assert (
-            lo + RAIL_MARGIN <= min(ys)
-            and max(ys) <= lo + spec.pair_height - RAIL_MARGIN
-        )
+        hi = lo + spec.pair_height
+        ys = []
+        for line in spec.rails(pair):
+            y = spec.rail_y(pair, line)
+            ys.append(y)
+            layer = spec.segment_layers[pair, line]
+            if layer == "M4":
+                assert (y - 12) % 48 == 0
+                assert lo + RAIL_MARGIN <= y <= hi - RAIL_MARGIN
+            else:
+                assert layer == "M6" and (y - 16) % 64 == 0
+                assert lo + 16 <= y <= hi - 16
+        # Left-half and right-half PB rails share horizontal tracks.
+        assert len(set(ys)) < len(ys)
 
 
 @pytest.mark.parametrize(("words", "interleave"), [(16, 8), (256, 8), (32, 16)])
@@ -168,15 +196,23 @@ def test_the_lane_splits_the_words_between_two_halves(words, interleave):
     (_, left_hi), (right_lo, _) = spec.side_span(0), spec.side_span(1)
     assert left_hi < spec.pre_x(0) and spec.pre_x(spec.pre_columns) < right_lo
     assert spec.half.width < spec.pre_x(0)
-    # A PB line only the left half uses joins on the lane's left side.
+    # Left-only PB lines join left of the predecoders, right-only PB lines join
+    # right of them, and internal nets split across both sides of the lane.
     left_pb = {spec.lines(w)[1] for w in range(n)} - {
         spec.lines(w)[1] for w in range(n, words)
+    }
+    right_pb = {spec.lines(w)[1] for w in range(n, words)} - {
+        spec.lines(w)[1] for w in range(n)
     }
     for line, x in spec.joins.items():
         if line in left_pb:
             assert left_hi < x < spec.pre_x(0), line
-        else:
+        elif line in right_pb:
             assert spec.pre_x(spec.pre_columns) < x < right_lo, line
+        else:
+            assert (left_hi < x < spec.pre_x(0)) or (
+                spec.pre_x(spec.pre_columns) < x < right_lo
+            ), line
     # Every row's cells tile its span without overlaps.
     for row in range(interleave):
         cells = [
@@ -190,18 +226,28 @@ def test_the_lane_splits_the_words_between_two_halves(words, interleave):
         assert all(a[1] == b[0] for a, b in pairwise(cells)), row
 
 
-def test_m4_segments_keep_their_tracks_apart():
+def test_m4_and_m6_segments_keep_their_tracks_apart():
     """Same track: 48 nm between ends.  Next track: tips never corner to corner."""
     spec = _spec(256)
     for pair in range(spec.pairs):
-        segs = [v for (p, _), v in spec.segments.items() if p == pair]
-        for i, (y, x0, x1) in enumerate(segs):
-            assert x0 % 48 == 0 and x1 % 48 == 0
-            for y2, a, b in segs[i + 1 :]:
-                if y2 == y:
-                    assert x1 + 48 <= a or b + 48 <= x0
-                elif abs(y2 - y) == 48:
-                    assert x0 != b and x1 != a
+        for layer, pitch in (("M4", 48), ("M6", 64)):
+            segs = [
+                v
+                for (p, line), v in spec.segments.items()
+                if p == pair and spec.segment_layers[p, line] == layer
+            ]
+            if layer == "M4":
+                # Include M4 drop pads for M6 segments so pad/segment clearance is checked.
+                for (p, _), drops in spec.m6_drops.items():
+                    if p == pair:
+                        segs.extend((y4, pad_x0, pad_x1) for _, y4, pad_x0, pad_x1, *_ in drops)
+            for i, (y, x0, x1) in enumerate(segs):
+                assert x0 % 48 == 0 and x1 % 48 == 0
+                for y2, a, b in segs[i + 1 :]:
+                    if y2 == y:
+                        assert x1 + 48 <= a or b + 48 <= x0
+                    elif abs(y2 - y) == pitch:
+                        assert x0 != b and x1 != a
 
 
 @pytest.mark.parametrize(
@@ -278,14 +324,51 @@ def test_only_a_row_too_long_for_its_end_taps_gets_a_tap_in_the_lane():
 @pytest.mark.parametrize(
     "spec",
     [
-        {"array": RomArraySpec(1024, 8), "lane": False},
-        {"array": RomArraySpec(2048, 16)},
+        {"array": RomArraySpec(1024, 8), "lane": False, "driver_fingers": 4},
+        {"array": RomArraySpec(2048, 16), "driver_fingers": 4},
     ],
-    ids=["no_lane_for_a_tap", "too_long_for_one_tap"],
+    ids=["no_lane_or_slot_room", "too_long_without_slot_room"],
 )
 def test_a_row_no_tap_can_reach_is_refused(spec):
     with pytest.raises(ValueError, match=r"N-well taps.*ACTIVE\.LUP\.1"):
         RomDecoderSpec(**spec)
+
+
+def test_periodic_slot_taps_cover_2048_words_without_widening():
+    spec = RomDecoderSpec(array=RomArraySpec(2048, 16))
+    assert spec.slot_tap_words
+    for row in range(spec.interleave):
+        taps = spec.row_well_taps(row)
+        assert max(b - a for a, b in pairwise(taps)) <= 2 * WELL_TAP_REACH
+    # Also works without a lane when slots have filler room.
+    no_lane = RomDecoderSpec(array=RomArraySpec(1024, 8), lane=False)
+    assert no_lane.slot_tap_words
+    for row in range(no_lane.interleave):
+        taps = no_lane.row_well_taps(row)
+        assert max(b - a for a, b in pairwise(taps)) <= 2 * WELL_TAP_REACH
+
+
+def test_2048_words_are_drc_clean(asap7_drc):
+    spec = RomDecoderSpec(array=RomArraySpec(2048, 16))
+    library = _library()
+    top = build_rom(spec, [(0, 0), (2047, 15)], lib=library)
+    assert set(asap7_drc(library, top, tag=top.name)) == set()
+
+
+def test_compact_gap_channel_packs_onto_48nm_tracks():
+    spec = RomDecoderSpec(RomArraySpec(1024, 148), flow_through=True, edge_pins=True)
+    tracks = spec.latch_tracks
+    assert all((y - 12) % 48 == 0 for y in tracks.values())
+    assert tracks["SAMPLE"] < tracks["READY"] < min(
+        tracks[line] for line in spec.channel_lines
+    )
+    # 13 channel nets packed onto 48 nm tracks (with sharing) stay well below
+    # the old 2 * 48 nm stride (~1836 nm).
+    assert spec.effective_gap <= 1250
+    for b in spec.channel_lines:
+        for o in spec.channel_lines:
+            if o != b and abs(spec.channel_source_x(b) - spec.joins[o]) < GATE_PITCH:
+                assert tracks[o] - tracks[b] >= 2 * 48
 
 
 @pytest.mark.parametrize(
@@ -888,7 +971,8 @@ def test_sample_stands_in_the_sense_lane():
 def test_latch_grows_the_gap():
     plain = _spec(16, 4, 2, enable=True, sense=True)
     latched = _spec(16, 4, 2, enable=True, sense=True, latch=True)
-    assert latched.gap > plain.gap
+    assert latched.gap == plain.gap
+    assert latched.effective_gap > plain.effective_gap
     assert latched.address_line == "AL"
     assert latched.right_x >= latched.latch_ends[1] + GATE_PITCH
     assert set(latched.latch_tracks) == {
@@ -1010,3 +1094,647 @@ def test_cli_can_size_from_a_supplied_wordline_load(tmp_path, capsys):
     )
     assert out.stat().st_size > 0
     assert "WL 8.000 fF (supplied total)" in capsys.readouterr().out
+
+
+def test_mux_spec_validation_and_site_mapping():
+    with pytest.raises(ValueError, match="mux must be one of"):
+        RomDecoderSpec(array=RomArraySpec(64, 16), mux=3)
+    with pytest.raises(TypeError, match="mux must be an integer"):
+        RomDecoderSpec(array=RomArraySpec(64, 16), mux=True)
+    keeper_spec = RomDecoderSpec(
+        array=RomArraySpec(64, 16),
+        mux=2,
+        sample=True,
+        keeper=True,
+        flow_through=False,
+    )
+    assert keeper_spec.mux == 2
+    assert keeper_spec.keeper is True
+    assert keeper_spec.sample is True
+    with pytest.raises(ValueError, match="no register and no keeper"):
+        RomDecoderSpec(
+            array=RomArraySpec(64, 16), mux=2, flow_through=True, keeper=True
+        )
+    with pytest.raises(ValueError, match="wordline count"):
+        RomDecoderSpec(array=RomArraySpec(16, 16), mux=4)
+
+    spec = RomDecoderSpec(array=RomArraySpec(64, 16), flow_through=True, mux=4)
+    assert spec.wl_words == 16
+    assert spec.wl_address_bits == 4
+    assert spec.address_bits == 6
+    assert spec.mux_bits == 2
+    assert spec.phys_data_bits == 64
+    assert spec.replica_bit == 64
+    assert spec.map_site(0, 0) == (0, 0)
+    assert spec.map_site(16, 0) == (0, 1)
+    assert spec.map_site(47, 5) == (15, 22)
+    assert spec.map_site(63, 15) == (15, 63)
+
+
+@pytest.mark.parametrize("mux", [2, 4])
+def test_mux_extracted_rom_reads_every_word_correctly(mux, tmp_path):
+    """Switch-level simulation of the KLayout-extracted GDS reads all 64 words
+    across every mux way."""
+    words, bits = 64, 16
+    spec = RomDecoderSpec(
+        array=RomArraySpec(words, bits),
+        flow_through=True,
+        mux=mux,
+    )
+    sites = {
+        (w, b) for w in range(words) for b in range(bits) if (w * 5 + b * 3) % 7 < 3
+    }
+    devices, net = _extract(tmp_path, spec, sites)
+    supplies = {net["VDD"]: 1, net["VSS"]: 0}
+
+    def word(address):
+        return [int((address, b) in sites) for b in range(bits)]
+
+    def pins(address, clk, resetn=1):
+        return {
+            **supplies,
+            **{net[f"A<{i}>"]: (address >> i) & 1 for i in range(spec.address_bits)},
+            net["CLK"]: clk,
+            net["RESETN"]: resetn,
+        }
+
+    def q(value):
+        return [value[net[f"Q<{b}>"]] for b in range(bits)]
+
+    value = _settle(devices, net, pins(0, 0, resetn=0), {})
+    value = _settle(devices, net, pins(0, 0, resetn=1), value)
+    for address in range(words):
+        value = _settle(devices, net, pins(address, 1), value)
+        assert q(value) == word(address), (mux, address)
+        value = _settle(devices, net, pins(address ^ 7, 0), value)
+        assert q(value) == word(address), (mux, address)
+
+
+def test_default_wl_driver_upgrades_inside_slot_at_zero_area_cost():
+    # Small low-load macro keeps 2 fingers.
+    small = RomDecoderSpec(RomArraySpec(64, 16, RomBitcellSpec(1)), flow_through=True)
+    assert small.driver_fingers == 2
+
+    # Tall / dual-bank / mux>=4 macro upgrades to 4 fingers inside existing slot.
+    explicit_2f = RomDecoderSpec(
+        RomArraySpec(64, 16, RomBitcellSpec(1), strap_every=64),
+        mux=2,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        driver_fingers=2,
+    )
+    auto_4f = RomDecoderSpec(
+        RomArraySpec(64, 16, RomBitcellSpec(1), strap_every=64),
+        mux=2,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+    )
+    assert explicit_2f.driver_fingers == 2
+    assert auto_4f.driver_fingers == 4
+    assert auto_4f.rows_span == explicit_2f.rows_span
+    assert auto_4f.pair_height == explicit_2f.pair_height
+
+    # Ultra-deep wl_words=2048 keeps 2 fingers for periodic in-slot well taps
+    # and upgrades driver_fins vertically inside the existing pair height.
+    deep = RomDecoderSpec(
+        RomArraySpec(16384, 148, RomBitcellSpec(1), strap_every=64),
+        mux=8,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+    )
+    assert deep.driver_fingers == 2
+    assert deep.driver_fins == (6, 6)
+    assert deep.slot_tap_words
+
+
+def test_done_delay_none_auto_tunes_while_explicit_int_is_honored():
+    from chipforge_asap7.devices.rom_control import auto_done_delay
+
+    default_spec = RomDecoderSpec(
+        RomArraySpec(64, 16, RomBitcellSpec(1)), mux=2, flow_through=True
+    )
+    auto_spec = RomDecoderSpec(
+        RomArraySpec(64, 16, RomBitcellSpec(1)),
+        mux=2,
+        flow_through=True,
+        done_delay=None,
+    )
+    explicit_spec = RomDecoderSpec(
+        RomArraySpec(64, 16, RomBitcellSpec(1)),
+        mux=2,
+        flow_through=True,
+        done_delay=9,
+    )
+    assert default_spec.done_delay == 15
+    assert auto_spec.done_delay == auto_done_delay(auto_spec)
+    assert auto_spec.done_delay < 15
+    assert explicit_spec.done_delay == 9
+
+
+def test_dual_bank_parallel_m5_bridges_are_drc_clean(asap7_drc):
+    for words, mux in ((64, 2), (128, 8)):
+        spec = RomDecoderSpec(
+            RomArraySpec(words, 16, RomBitcellSpec(1), strap_every=64),
+            mux=mux,
+            banks=2,
+            flow_through=True,
+            edge_pins=True,
+        )
+        all_tracks: list[int] = []
+        for net in spec.bridge_nets:
+            tracks = spec.bridge_m5_tracks[net]
+            assert len(tracks) == 2
+            all_tracks.extend(tracks)
+        all_tracks.sort()
+        assert all(b - a >= 96 for a, b in pairwise(all_tracks))
+        library = _library()
+        top = build_rom(spec, [(0, 0), (words - 1, 15)], lib=library)
+        assert set(asap7_drc(library, top, tag=top.name)) == set()
+
+
+@pytest.mark.parametrize("mux", [2, 4])
+def test_mux_keeper_macro_drc_and_flat_lvs(mux, asap7_drc, require_klayout, tmp_path):
+    """End-to-end macro with mux>1 and post-mux keeper=True passes DRC and flat LVS."""
+    from chipforge_asap7.verification.lvs import run_lvs
+    from chipforge_asap7.verification.lvs_report import summarize_lvsdb
+    from chipforge_asap7.verification.rom_macro_lvs import (
+        label_floating_drains,
+        rom_macro_reference,
+    )
+
+    spec = RomDecoderSpec(
+        array=RomArraySpec(64, 16),
+        mux=mux,
+        sample=True,
+        keeper=True,
+        flow_through=False,
+    )
+    sites = {
+        (w, b) for w in range(64) for b in range(16) if (w * 3 + b * 5) % 7 < 3
+    }
+    library = _library()
+    top = build_rom(spec, sites, lib=library)
+    assert set(asap7_drc(library, top, tag=top.name)) == set()
+
+    label_floating_drains(spec, sites, top)
+    gds = tmp_path / f"rom_mux{mux}_keeper.gds"
+    library.write_gds(str(gds))
+    reference = rom_macro_reference(spec, sites, name_floating=True)
+    ref = tmp_path / f"rom_mux{mux}_keeper.spice"
+    ref.write_text(reference.render(top.name))
+    res = run_lvs(
+        gds,
+        ref,
+        tmp_path / f"lvs_mux{mux}",
+        cell_name=top.name,
+        flat=True,
+    )
+    assert res.matched
+    circuits = summarize_lvsdb(res.report)["circuits"]
+    assert [c.get("renamed_pins", []) for c in circuits] == [[]] * len(circuits)
+
+
+def test_selective_precharge_spec_validation_alignment_and_sizing(tmp_path):
+    from chipforge_asap7.devices.rom_control import auto_prech_delay
+
+    with pytest.raises(ValueError, match="mux > 1"):
+        RomDecoderSpec(RomArraySpec(64, 16), mux=1, selective_precharge=True)
+    with pytest.raises(ValueError, match="even integer >= 2"):
+        RomDecoderSpec(
+            RomArraySpec(64, 16), mux=2, selective_precharge=True, prech_delay=3
+        )
+    with pytest.raises(ValueError, match="even integer >= 2"):
+        RomDecoderSpec(
+            RomArraySpec(64, 16), mux=2, selective_precharge=True, prech_delay=0
+        )
+    with pytest.raises(TypeError, match="prech_delay must be an integer"):
+        RomDecoderSpec(
+            RomArraySpec(64, 16), mux=2, selective_precharge=True, prech_delay=True
+        )
+    with pytest.raises(TypeError, match="selective_precharge must be a bool"):
+        RomDecoderSpec(RomArraySpec(64, 16), mux=2, selective_precharge=1)  # type: ignore[arg-type]
+
+    # Auto-resolved prech_delay, cell_name tag, alignment, bridge, and controller rows.
+    sp_m2 = RomDecoderSpec(
+        RomArraySpec(64, 16), mux=2, banks=2, flow_through=True, selective_precharge=True
+    )
+    assert sp_m2.prech_delay == auto_prech_delay(sp_m2)
+    assert f"_sp{sp_m2.prech_delay}" in sp_m2.cell_name
+    assert sp_m2.control_row.rows == 2
+    assert sp_m2.latch_x == sp_m2.sense_lane.latch_align_x - sp_m2.latch_row.prechn_x
+    assert sp_m2.bridge_nets == ("PRECH_SELN", "SAMPLE", "YSEL<0>", "YSEL<1>")
+    assert "PRECH_SELN" in sp_m2.channel_nets
+    assert "PRECHN" not in sp_m2.channel_nets
+    for net in sp_m2.bridge_nets:
+        assert len(sp_m2.bridge_m5_tracks[net]) == 2
+
+    # Tall prech_delay on M=8 automatically selects rows=3 controller packing.
+    sp_m8_r3 = RomDecoderSpec(
+        RomArraySpec(128, 16),
+        mux=8,
+        banks=2,
+        flow_through=True,
+        selective_precharge=True,
+        prech_delay=20,
+    )
+    assert sp_m8_r3.control_row.rows == 3
+    assert "_sp20" in sp_m8_r3.cell_name
+
+    # size_rom_decoder preserves selective_precharge and prech_delay.
+    sized = size_rom_decoder(sp_m2)
+    assert sized.spec.selective_precharge is True
+    assert sized.spec.prech_delay == sp_m2.prech_delay
+
+    # CLI exposes --selective-precharge and --prech-delay.
+    out = tmp_path / "rom_sp.gds"
+    main(
+        [
+            "--array.words",
+            "64",
+            "--array.bits",
+            "16",
+            "--mux",
+            "2",
+            "--flow-through",
+            "--selective-precharge",
+            "--prech-delay",
+            "6",
+            "--out",
+            str(out),
+        ]
+    )
+    assert out.stat().st_size > 0
+
+
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "banks", "kwargs"),
+    [
+        (64, 16, 2, 1, {"flow_through": True}),
+        (64, 16, 2, 1, {"flow_through": False, "register": True}),
+        (64, 16, 2, 1, {"flow_through": False, "keeper": True}),
+        (64, 16, 2, 2, {"flow_through": True}),
+        (64, 16, 4, 1, {"flow_through": True}),
+        (64, 16, 4, 1, {"flow_through": False, "keeper": True}),
+        (128, 16, 8, 2, {"flow_through": True}),
+        (128, 16, 8, 2, {"flow_through": False, "register": True}),
+        (128, 16, 8, 2, {"flow_through": True, "prech_delay": 20}),
+    ],
+)
+def test_selective_precharge_macro_drc_and_openroad_lef(
+    words, bits, mux, banks, kwargs, asap7_drc, tmp_path, external_tool
+):
+    import shutil
+    import subprocess
+
+    from test_rom_views import TECH_LEF
+
+    from chipforge_asap7.devices.rom_netlist import rom_macro_ports
+    from chipforge_asap7.devices.rom_views import rom_macro_views
+
+    spec = RomDecoderSpec(
+        RomArraySpec(words, bits),
+        mux=mux,
+        banks=banks,
+        edge_pins=True,
+        selective_precharge=True,
+        **kwargs,
+    )
+    sites = [(w, b) for w in range(words) for b in range(bits) if (w * 5 + b * 3) % 7 < 3]
+    library = _library()
+    top = build_rom(spec, sites, lib=library)
+    assert set(asap7_drc(library, top, tag=top.name)) == set()
+
+    openroad = shutil.which("openroad")
+    external_tool(openroad is not None, "openroad is not installed")
+    external_tool(TECH_LEF.exists(), f"no ASAP7 tech LEF at {TECH_LEF}")
+    views = rom_macro_views(spec, sites, top)
+    lef_path = tmp_path / f"{top.name}.lef"
+    lef_path.write_text(views["macro.lef"])
+    script = tmp_path / "read.tcl"
+    script.write_text(
+        f"read_lef {TECH_LEF}\nread_lef {lef_path}\n"
+        "foreach lib [[ord::get_db] getLibs] { foreach m [$lib getMasters] {\n"
+        '  puts "MASTER [$m getType] [llength [$m getMTerms]]" } }\nexit\n'
+    )
+    out = subprocess.run(
+        [openroad, "-no_init", "-no_splash", "-exit", str(script)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert f"MASTER BLOCK {len(rom_macro_ports(spec))}" in out
+    assert "ERROR" not in out
+
+
+@pytest.mark.parametrize("fins", [1, 2])
+def test_selective_precharge_4096x148_hero_lef(fins, tmp_path, external_tool):
+    import shutil
+    import subprocess
+
+    from test_rom_views import TECH_LEF
+
+    from chipforge_asap7.devices.rom_netlist import rom_macro_ports
+    from chipforge_asap7.devices.rom_views import rom_macro_views
+
+    arr = RomArraySpec(4096, 148, RomBitcellSpec(fins=fins), strap_every=64)
+    spec = RomDecoderSpec(
+        arr,
+        mux=8,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        done_delay=None,
+        selective_precharge=True,
+    )
+    sites = [(0, 0), (4095, 147)]
+    library = _library()
+    top = build_rom(spec, sites, lib=library)
+
+    openroad = shutil.which("openroad")
+    external_tool(openroad is not None, "openroad is not installed")
+    external_tool(TECH_LEF.exists(), f"no ASAP7 tech LEF at {TECH_LEF}")
+    views = rom_macro_views(spec, sites, top)
+    lef_path = tmp_path / f"hero_f{fins}.lef"
+    lef_path.write_text(views["macro.lef"])
+    script = tmp_path / f"read_f{fins}.tcl"
+    script.write_text(
+        f"read_lef {TECH_LEF}\nread_lef {lef_path}\n"
+        "foreach lib [[ord::get_db] getLibs] { foreach m [$lib getMasters] {\n"
+        '  puts "MASTER [$m getType] [llength [$m getMTerms]]" } }\nexit\n'
+    )
+    out = subprocess.run(
+        [openroad, "-no_init", "-no_splash", "-exit", str(script)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert f"MASTER BLOCK {len(rom_macro_ports(spec))}" in out
+    assert "ERROR" not in out
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("fins", [1, 2])
+def test_selective_precharge_4096x148_hero_drc(fins, asap7_drc):
+    arr = RomArraySpec(4096, 148, RomBitcellSpec(fins=fins), strap_every=64)
+    spec = RomDecoderSpec(
+        arr,
+        mux=8,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        done_delay=None,
+        selective_precharge=True,
+    )
+    sites = [(0, 0), (4095, 147)]
+    library = _library()
+    top = build_rom(spec, sites, lib=library)
+    assert set(asap7_drc(library, top, tag=top.name)) == set()
+
+
+# ── Phase 4: Synchronous CE & Over-Array m5_mesh Tests ──────────────────────
+def test_ce_and_m5_mesh_validation_sizing_and_cli(tmp_path):
+    with pytest.raises(TypeError, match="chip_enable must be a bool"):
+        RomDecoderSpec(RomArraySpec(64, 16), chip_enable=1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="m5_mesh must be a bool"):
+        RomDecoderSpec(RomArraySpec(64, 16), m5_mesh=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="m5_mesh_pitch_um"):
+        RomDecoderSpec(RomArraySpec(64, 16), m5_mesh=True, m5_mesh_pitch_um=0.0)
+
+    # chip_enable turns on control without forcing edge_pins; m5_mesh turns on edge_pins.
+    ce_int = RomDecoderSpec(RomArraySpec(64, 16), chip_enable=True)
+    assert ce_int.control and not ce_int.edge_pins
+    assert "_ce" in ce_int.cell_name and "_pins" not in ce_int.cell_name
+
+    ce_mesh = RomDecoderSpec(
+        RomArraySpec(64, 16),
+        mux=2,
+        banks=2,
+        flow_through=True,
+        selective_precharge=True,
+        chip_enable=True,
+        m5_mesh=True,
+    )
+    assert ce_mesh.edge_pins and ce_mesh.control
+    assert "_ce_pins_mesh" in ce_mesh.cell_name
+
+    # size_rom_decoder preserves chip_enable, m5_mesh, and m5_mesh_pitch_um.
+    sized = size_rom_decoder(replace(ce_mesh, m5_mesh_pitch_um=8.5))
+    assert sized.spec.chip_enable is True
+    assert sized.spec.m5_mesh is True
+    assert sized.spec.m5_mesh_pitch_um == 8.5
+    assert "_mesh8p5" in sized.spec.cell_name
+
+    # CLI exposes --chip-enable and --m5-mesh.
+    out = tmp_path / "rom_ce_mesh.gds"
+    main(
+        [
+            "--array.words",
+            "64",
+            "--array.bits",
+            "16",
+            "--mux",
+            "2",
+            "--flow-through",
+            "--selective-precharge",
+            "--chip-enable",
+            "--m5-mesh",
+            "--out",
+            str(out),
+        ]
+    )
+    assert out.stat().st_size > 0
+
+
+@pytest.mark.parametrize("flow_through", [True, False])
+def test_extracted_macro_chip_enable_holds_q_and_ignores_mid_phase_ce(
+    flow_through: bool, tmp_path
+):
+    """Switch-level simulation of full macro netlist (and gdstk GDS when installed) with CE."""
+    import importlib.util
+
+    from chipforge_asap7.devices.rom_netlist import rom_macro_devices
+
+    words, bits = 32, 8
+    spec = RomDecoderSpec(
+        RomArraySpec(words, bits),
+        mux=2,
+        flow_through=flow_through,
+        register=not flow_through,
+        chip_enable=True,
+        edge_pins=False,
+    )
+    sites = {
+        (w, b) for w in range(words) for b in range(bits) if (w * 5 + b * 3) % 7 < 3
+    }
+    if importlib.util.find_spec("gdstk") is not None:
+        devices, net = _extract(tmp_path, spec, sites)
+    else:
+        raw_devs = rom_macro_devices(spec, sites)
+        devices = [
+            {
+                "terminals": (d.drain, d.source),
+                "gate": d.gate,
+                "pmos": d.model.startswith("p"),
+            }
+            for d in raw_devs
+            if not d.gate.endswith("_EDGE_G")
+        ]
+        all_nets = {n for d in devices for n in (*d["terminals"], d["gate"])}
+        net = {n: n for n in all_nets}
+    assert "CE" in net
+    supplies = {net["VDD"]: 1, net["VSS"]: 0}
+
+    def word(addr: int) -> list[int]:
+        return [int((addr, b) in sites) for b in range(bits)]
+
+    def pins(addr: int, clk: int, ce: int, resetn: int = 1) -> dict:
+        return {
+            **supplies,
+            **{net[f"A<{i}>"]: (addr >> i) & 1 for i in range(spec.address_bits)},
+            net["CLK"]: clk,
+            net["RESETN"]: resetn,
+            net["CE"]: ce,
+        }
+
+    def q(val: dict) -> list[int]:
+        return [val[net[f"Q<{b}>"]] for b in range(bits)]
+
+    assert word(3) != word(18) != word(27)
+    if flow_through:
+        val = _settle(devices, net, pins(0, 0, ce=0, resetn=0), {})
+        val = _settle(devices, net, pins(3, 0, ce=1), val)
+        # Active read of word 3 on CLK↑ with CE=1.
+        val = _settle(devices, net, pins(3, 1, ce=1), val)
+        assert q(val) == word(3)
+        val = _settle(devices, net, pins(18, 0, ce=0), val)
+        # Inhibited cycle on CLK↑ with CE=0: Q holds word 3!
+        val = _settle(devices, net, pins(18, 1, ce=0), val)
+        assert q(val) == word(3)
+        assert all(val[net[f"WL<{w}>"]] == 0 for w in range(spec.wl_words))
+        # Mid-high toggle CE: 0 -> 1 while CLK=1 still high MUST NOT trigger word 18!
+        val = _settle(devices, net, pins(18, 1, ce=1), val)
+        assert q(val) == word(3)
+        assert all(val[net[f"WL<{w}>"]] == 0 for w in range(spec.wl_words))
+        # Next cycle on word 27 with CE=1 reads word 27 cleanly.
+        val = _settle(devices, net, pins(27, 0, ce=1), val)
+        val = _settle(devices, net, pins(27, 1, ce=1), val)
+        assert q(val) == word(27)
+    else:
+        val = _settle(devices, net, pins(0, 1, ce=0, resetn=0), {})
+        val = _settle(devices, net, pins(3, 1, ce=1), val)
+        # Active read of word 3 on CLK↓ with CE=1, registered onto Q on CLK↑.
+        val = _settle(devices, net, pins(3, 0, ce=1), val)
+        val = _settle(devices, net, pins(18, 1, ce=0), val)
+        assert q(val) == word(3)
+        # Inhibited cycle on CLK↓ with CE=0: SAMPLE stays 0, Q holds word 3!
+        val = _settle(devices, net, pins(18, 0, ce=0), val)
+        assert val[net["SAMPLE"]] == 0 and q(val) == word(3)
+        # Mid-low toggle CE: 0 -> 1 while CLK=0 MUST NOT trigger word 18!
+        val = _settle(devices, net, pins(18, 0, ce=1), val)
+        assert val[net["SAMPLE"]] == 0 and q(val) == word(3)
+        # Subsequent CLK↑ still holds word 3 on Q!
+        val = _settle(devices, net, pins(27, 1, ce=1), val)
+        assert q(val) == word(3)
+        # Next active cycle reads word 27 cleanly.
+        val = _settle(devices, net, pins(27, 0, ce=1), val)
+        val = _settle(devices, net, pins(0, 1, ce=0), val)
+        assert q(val) == word(27)
+
+
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "banks", "flow_through", "selective_precharge"),
+    [
+        (16, 6, 1, 1, True, False),
+        (16, 6, 1, 1, False, False),
+        (64, 16, 4, 1, True, True),
+        (128, 16, 8, 2, True, True),
+    ],
+)
+def test_ce_internal_pins_macro_drc(
+    words, bits, mux, banks, flow_through, selective_precharge, asap7_drc
+):
+    spec = RomDecoderSpec(
+        RomArraySpec(words, bits),
+        mux=mux,
+        banks=banks,
+        flow_through=flow_through,
+        register=not flow_through,
+        selective_precharge=selective_precharge,
+        chip_enable=True,
+        edge_pins=False,
+    )
+    sites = [(0, 0), (words - 1, bits - 1)]
+    library = _library()
+    top = build_rom(spec, sites, lib=library)
+    assert set(asap7_drc(library, top, tag=top.name)) == set()
+
+
+def test_hero_4096x148_ce_selective_precharge_m5_mesh_lef(
+    tmp_path, external_tool
+):
+    import shutil
+    import subprocess
+
+    from test_rom_views import TECH_LEF
+
+    from chipforge_asap7.devices.rom_netlist import rom_macro_ports
+    from chipforge_asap7.devices.rom_views import rom_macro_views
+
+    arr = RomArraySpec(4096, 148, RomBitcellSpec(fins=1), strap_every=64)
+    spec = RomDecoderSpec(
+        arr,
+        mux=8,
+        banks=2,
+        flow_through=True,
+        done_delay=None,
+        selective_precharge=True,
+        chip_enable=True,
+        m5_mesh=True,
+    )
+    assert spec.edge_pins
+    sites = [(0, 0), (4095, 147)]
+    library = _library()
+    top = build_rom(spec, sites, lib=library)
+
+    openroad = shutil.which("openroad")
+    external_tool(openroad is not None, "openroad is not installed")
+    external_tool(TECH_LEF.exists(), f"no ASAP7 tech LEF at {TECH_LEF}")
+    views = rom_macro_views(spec, sites, top)
+    lef_path = tmp_path / "hero_4096x148_ce_sp_mesh.lef"
+    lef_path.write_text(views["macro.lef"])
+    script = tmp_path / "read_hero_mesh.tcl"
+    script.write_text(
+        f"read_lef {TECH_LEF}\nread_lef {lef_path}\n"
+        "foreach lib [[ord::get_db] getLibs] { foreach m [$lib getMasters] {\n"
+        '  puts "MASTER [$m getType] [llength [$m getMTerms]]" } }\nexit\n'
+    )
+    out = subprocess.run(
+        [openroad, "-no_init", "-no_splash", "-exit", str(script)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert f"MASTER BLOCK {len(rom_macro_ports(spec))}" in out
+    assert "ERROR" not in out
+
+
+@pytest.mark.slow
+def test_hero_4096x148_ce_selective_precharge_m5_mesh_drc(asap7_drc):
+    arr = RomArraySpec(4096, 148, RomBitcellSpec(fins=1), strap_every=64)
+    spec = RomDecoderSpec(
+        arr,
+        mux=8,
+        banks=2,
+        flow_through=True,
+        done_delay=None,
+        selective_precharge=True,
+        chip_enable=True,
+        m5_mesh=True,
+    )
+    sites = [(0, 0), (4095, 147)]
+    library = _library()
+    top = build_rom(spec, sites, lib=library)
+    assert set(asap7_drc(library, top, tag=top.name)) == set()

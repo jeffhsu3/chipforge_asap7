@@ -186,6 +186,16 @@ def test_gt2n_flag_names_through_the_asap7_command(tmp_path):
     assert status == 0
     assert after["physical_sha256"] == before["physical_sha256"]
     assert {
+        "architecture": "brom",
+        "platform": "asap7",
+        "depth": 16,
+        "num_words": 16,
+        "word_bits": 2,
+        "physical_word_bits": 8,
+        "column_mux": 4,
+        "column_mux_in_macro": True,
+        "address_bits": 4,
+    } == {
         key: after[key]
         for key in (
             "architecture",
@@ -198,17 +208,115 @@ def test_gt2n_flag_names_through_the_asap7_command(tmp_path):
             "column_mux_in_macro",
             "address_bits",
         )
-    } == {
-        "architecture": "brom",
-        "platform": "asap7",
-        "depth": 16,
-        "num_words": 16,
-        "word_bits": 2,
-        "physical_word_bits": 8,
-        "column_mux": 4,
-        "column_mux_in_macro": True,
-        "address_bits": 4,
     }
+
+
+def test_column_mux_2_cli_and_pruned_guard(tmp_path, capsys):
+    words = tmp_path / "words.json"
+    words.write_text(json.dumps(list(range(16))))
+    out = tmp_path / "mux2"
+    main(
+        [
+            "--words-json",
+            str(words),
+            "--word-bits",
+            "4",
+            "--column-mux",
+            "2",
+            "--self-timed",
+            "--registered-output",
+            "--output-dir",
+            str(out),
+        ]
+    )
+    report = json.loads((out / "manifest.json").read_text())
+    assert report["column_mux"] == 2
+    assert report["column_mux_in_macro"] is True
+    assert report["physical_word_bits"] == 8
+    assert report["depth"] == 16
+    assert (out / "macro.lef").exists() and (out / "macro.v").exists()
+
+    with pytest.raises(SystemExit):
+        main(
+            [
+                "--words-json",
+                str(words),
+                "--word-bits",
+                "4",
+                "--column-mux",
+                "2",
+                "--pruned",
+                "--output-dir",
+                str(tmp_path / "bad_pruned"),
+            ]
+        )
+    assert "--pruned" in capsys.readouterr().err
+
+
+def test_column_mux_8_and_dual_bank_cli(tmp_path, capsys):
+    words = tmp_path / "words.json"
+    words.write_text(json.dumps(list(range(64))))
+    out_m8 = tmp_path / "mux8"
+    main(
+        [
+            "--words-json",
+            str(words),
+            "--word-bits",
+            "8",
+            "--column-mux",
+            "8",
+            "--self-timed",
+            "--registered-output",
+            "--output-dir",
+            str(out_m8),
+        ]
+    )
+    report_m8 = json.loads((out_m8 / "manifest.json").read_text())
+    assert report_m8["column_mux"] == 8
+    assert report_m8["banks"] == 1
+    assert report_m8["physical_word_bits"] == 64
+    assert (out_m8 / "macro.lef").exists() and (out_m8 / "macro.v").exists()
+
+    out_b2 = tmp_path / "dual"
+    main(
+        [
+            "--words-json",
+            str(words),
+            "--word-bits",
+            "8",
+            "--column-mux",
+            "4",
+            "--banks",
+            "2",
+            "--self-timed",
+            "--registered-output",
+            "--output-dir",
+            str(out_b2),
+        ]
+    )
+    report_b2 = json.loads((out_b2 / "manifest.json").read_text())
+    assert report_b2["column_mux"] == 4
+    assert report_b2["banks"] == 2
+    assert "_m4_b2_" in report_b2["top_cell"]
+    assert (out_b2 / "macro.lef").exists() and (out_b2 / "macro.v").exists()
+
+    with pytest.raises(SystemExit):
+        main(
+            [
+                "--words-json",
+                str(words),
+                "--word-bits",
+                "8",
+                "--column-mux",
+                "4",
+                "--banks",
+                "2",
+                "--pruned",
+                "--output-dir",
+                str(tmp_path / "bad_dual_pruned"),
+            ]
+        )
+    assert "--pruned" in capsys.readouterr().err
 
 
 def test_the_words_file_is_given_once(tmp_path, capsys):
@@ -235,3 +343,24 @@ def test_bad_timing_report_is_a_usage_error(tmp_path):
                 + ["--timing-report", str(report), "--out", str(tmp_path / "out")]
             )
         assert not (tmp_path / "out").exists()
+
+
+def test_cli_builds_layout_and_lef_once(tmp_path, monkeypatch):
+    from chipforge_asap7.brom import __main__ as brom_cli
+
+    calls = {"layout": 0, "lef": 0}
+    real_layout = brom_cli.dense_macro_layout
+    real_lef = brom_cli.macro_lef
+
+    def counted_layout(*args, **kwargs):
+        calls["layout"] += 1
+        return real_layout(*args, **kwargs)
+
+    def counted_lef(*args, **kwargs):
+        calls["lef"] += 1
+        return real_lef(*args, **kwargs)
+
+    monkeypatch.setattr(brom_cli, "dense_macro_layout", counted_layout)
+    monkeypatch.setattr(brom_cli, "macro_lef", counted_lef)
+    compile_words(tmp_path, "--self-timed", "--registered-output")
+    assert calls == {"layout": 1, "lef": 1}

@@ -504,9 +504,9 @@ def test_the_checks_pass_and_are_recorded(tmp_path, require_klayout, external_to
 @pytest.mark.parametrize(
     "bits, strap_every",
     [
-        (8, 8),  # One lane row is too few tracks, so more straps add a row.
+        (8, 16),  # M4+M6 sense-lane routing keeps strap_every=16 without extra rows.
         (12, 16),  # The bitlines leave a track for the Q columns.
-        (15, 8),  # More straps, and the latch row's rail just off the VSS bar.
+        (15, 16),  # M4+M6 sense-lane routing keeps strap_every=16 cleanly.
     ],
 )
 def test_narrow_widths_pass_their_checks(
@@ -570,7 +570,9 @@ def test_a_drc_violation_fails_the_run(tmp_path, monkeypatch):
     assert r["artifacts"]["macro"]["drc"] == {"M1.W.1": 1}
 
 
-@pytest.mark.parametrize("words, bits, register", [(16, 3, True), (128, 7, False)])
+@pytest.mark.parametrize(
+    "words, bits, register", [(64, 5, False), (16, 4, False), (512, 4, True)]
+)
 def test_latch_row_vss_strap_clears_the_lanes_vdd_strap(words, bits, register):
     """The two climb past the array's top edge together; 18 nm apart they touched,
     which shorted VDD to VSS."""
@@ -584,23 +586,24 @@ def test_latch_row_vss_strap_clears_the_lanes_vdd_strap(words, bits, register):
         register=register,
         edge_pins=True,
     )
-    assert spec.latch_tap_shift == 1
+    assert spec.latch_tap_shift >= 1
     gap = spec.latch_strap_xs["VSS"] - spec.sense_lane.strap_xs["VDD"]
     assert abs(gap) >= 54
 
 
 def test_macro_with_a_moved_latch_tap_is_clean(tmp_path: Path, require_klayout):
     spec = RomDecoderSpec(
-        array=RomArraySpec(16, 3),
+        array=RomArraySpec(16, 4),
         sense=True,
         enable=True,
         latch=True,
         sample=True,
         control=True,
-        register=True,
+        register=False,
         edge_pins=True,
     )
-    sites = [(w, b) for w in range(16) for b in range(3) if (w + b) % 2]
+    assert spec.latch_tap_shift >= 1
+    sites = [(w, b) for w in range(16) for b in range(4) if (w + b) % 2]
     assert not write_rom_package(spec, sites, tmp_path, drc=True, lvs=True)
 
 
@@ -691,3 +694,598 @@ def test_timing_needs_something_to_apply_to(tmp_path: Path, capsys):
     with pytest.raises(SystemExit):
         main(_argv("--register", "--timing", str(tmp_path / "t.json")))
     assert "--timing is for" in capsys.readouterr().err
+
+
+# ── Hierarchical fingerprint & fast abstract derivation ──────────────────────
+def test_hierarchical_fingerprint_invariants():
+    spec = _spec()
+    lib_a = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
+    gdspy.current_library = lib_a
+    top_a = build_rom(spec, [(0, 0), (15, 5)], name="img_alpha", lib=lib_a)
+
+    lib_b = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
+    gdspy.current_library = lib_b
+    top_b = build_rom(spec, [(1, 2), (7, 4), (8, 0)], name="img_beta", lib=lib_b)
+
+    # Cross-image equality across different top/half names and bit patterns.
+    base = frozen_geometry_sha256(spec, top_a)
+    assert frozen_geometry_sha256(spec, top_b) == base
+
+    # Adding a data-site V1 directly on top is still ignored as programming.
+    sx, sy = spec.half.site(2, 3)
+    top_a.add(
+        gdspy.Rectangle(
+            (sx - 9, sy - 9), (sx + 9, sy + 9), layer=V1[0], datatype=V1[1]
+        )
+    )
+    assert frozen_geometry_sha256(spec, top_a) == base
+
+    # Adding an M2 directly over a data site MUST change the fingerprint.
+    m2 = LAYERS["M2"]
+    top_m2 = _built([(0, 0)])
+    top_m2.add(
+        gdspy.Rectangle(
+            (sx - 9, sy - 9),
+            (sx + 9, sy + 9),
+            layer=m2["layer"],
+            datatype=m2["datatype"],
+        )
+    )
+    assert frozen_geometry_sha256(spec, top_m2) != base
+
+    # Adding a non-data-site V1 inside a half array cell MUST change it.
+    top_half_v1 = _built([(0, 0)])
+    half_left = next(
+        r.ref_cell for r in top_half_v1.references if r.ref_cell.name == "top_left"
+    )
+    half_left.add(gdspy.Rectangle((0, 0), (18, 18), layer=V1[0], datatype=V1[1]))
+    assert frozen_geometry_sha256(spec, top_half_v1) != base
+
+    # Mutating a shared frozen child cell (bitcell) MUST change it.
+    top_bc = _built([(0, 0)])
+    half_bc = next(
+        r.ref_cell for r in top_bc.references if r.ref_cell.name == "top_left"
+    )
+    bitcell = next(
+        r.ref_cell
+        for r in half_bc.references
+        if r.ref_cell.name.startswith("rom_bitcell")
+    )
+    bitcell.add(
+        gdspy.Rectangle(
+            (0, 0), (10, 10), layer=m2["layer"], datatype=m2["datatype"]
+        )
+    )
+    assert frozen_geometry_sha256(spec, top_bc) != base
+
+    # Moving a label inside a child cell MUST change it.
+    top_lbl = _built([(0, 0)])
+    half_lbl = next(
+        r.ref_cell for r in top_lbl.references if r.ref_cell.name == "top_left"
+    )
+    half_lbl.labels[0].position = half_lbl.labels[0].position + (1, 0)
+    assert frozen_geometry_sha256(spec, top_lbl) != base
+
+
+def test_derived_abstract_gds_matches_fresh_unprogrammed_build(tmp_path: Path):
+    from chipforge_asap7.devices.cli import write_gds
+    from chipforge_asap7.devices.rom_package import _TIMESTAMP
+
+    spec = _spec()
+    sites = sites_from_words(IMAGE, spec)
+    pkg_dir = tmp_path / "pkg"
+    assert not write_rom_package(spec, sites, pkg_dir)
+    _, fresh = write_gds(
+        lambda lib: build_rom(spec, (), name=spec.macro_name, lib=lib),
+        tmp_path / "fresh_abstract.gds",
+        timestamp=_TIMESTAMP,
+    )
+    assert (pkg_dir / "abstract.gds").read_bytes() == fresh.read_bytes()
+
+
+def test_write_rom_package_without_abstract_files(tmp_path: Path):
+    spec = _spec()
+    sites = sites_from_words(IMAGE, spec)
+    full_dir = tmp_path / "full"
+    fast_dir = tmp_path / "fast"
+    assert not write_rom_package(spec, sites, full_dir, write_abstract=True)
+    assert not write_rom_package(spec, sites, fast_dir, write_abstract=False)
+    assert (full_dir / "abstract.gds").is_file()
+    assert (full_dir / "abstract.lef").is_file()
+    assert not (fast_dir / "abstract.gds").exists()
+    assert not (fast_dir / "abstract.lef").exists()
+    full_m = json.loads((full_dir / "manifest.json").read_text())
+    fast_m = json.loads((fast_dir / "manifest.json").read_text())
+    assert fast_m["abstract"] == full_m["abstract"]
+    assert fast_m["artifacts"]["macro"] == full_m["artifacts"]["macro"]
+
+
+@pytest.mark.parametrize(("mux", "banks"), [(2, 1), (4, 1), (8, 1), (2, 2), (8, 2)])
+def test_mux_package_has_frozen_abstract_and_cli_flag(
+    mux: int, banks: int, tmp_path: Path
+):
+    words, bits = (128 if mux == 8 else 64), 16
+    img_a = [((w * 37 + 11) & ((1 << bits) - 1)) for w in range(words)]
+    img_b = [((w * 53 + 3) & ((1 << bits) - 1)) for w in range(words)]
+    p_a, p_b = tmp_path / "a.json", tmp_path / "b.json"
+    p_a.write_text(json.dumps(img_a))
+    p_b.write_text(json.dumps(img_b))
+    out_a, out_b = tmp_path / f"m{mux}_b{banks}_a", tmp_path / f"m{mux}_b{banks}_b"
+    for p_img, out in ((p_a, out_a), (p_b, out_b)):
+        main(
+            [
+                "--array.words", str(words), "--array.bits", str(bits),
+                "--mux", str(mux), "--banks", str(banks), "--flow-through",
+                "--words", str(p_img), "--package", str(out),
+            ]
+        )  # fmt: skip
+    ma = json.loads((out_a / "manifest.json").read_text())
+    mb = json.loads((out_b / "manifest.json").read_text())
+    assert ma["spec"]["mux"] == mux
+    assert ma["spec"]["banks"] == banks
+    assert ma["abstract"]["frozen_geometry_sha256"] == mb["abstract"]["frozen_geometry_sha256"]
+    assert ma["abstract"]["lef_sha256"] == mb["abstract"]["lef_sha256"]
+    assert (out_a / "abstract.gds").read_bytes() == (out_b / "abstract.gds").read_bytes()
+
+
+def test_package_forwards_estimated_and_measured_power_into_manifest(tmp_path: Path):
+    spec = _small()
+    # Without a timing report, all corners carry estimated power metrics.
+    est_out = tmp_path / "est_pkg"
+    assert not write_rom_package(spec, [], est_out)
+    est_m = json.loads((est_out / "manifest.json").read_text())
+    for corner in ("typical", "fast", "slow"):
+        p = est_m["power"]["corners"][corner]
+        assert p["source"] == "estimated"
+        assert p["read_energy_pj"] > 0 and p["fj_per_bit"] > 0
+        assert p["leakage_uw"] > 0 and p["active_power_mw"] > 0
+
+    # With a measured report containing power data, measured metrics forward cleanly.
+    corner_data = {
+        "clk_q_rise": [90.0, 100.0, 130.0],
+        "clk_q_fall": [80.0, 90.0, 120.0],
+        "q_rise_slew": [10.0, 20.0, 50.0],
+        "q_fall_slew": [9.0, 19.0, 49.0],
+        "setup": -20.0,
+        "hold": 30.0,
+        "min_low": 150.0,
+        "min_high": 60.0,
+        "droop": 1.0,
+        "max_low": 200000,
+        "aborted": 0,
+        "read_energy_pj": 0.042,
+        "read_energy_0_pj": 0.038,
+        "read_energy_1_pj": 0.046,
+        "fj_per_bit": 7.0,
+        "clk_energy_pj": 0.040,
+        "q_rise_energy_fj": [0.35, 0.37, 0.40],
+        "q_fall_energy_fj": [0.45, 0.47, 0.48],
+        "leakage_uw": 0.015,
+        "active_power_mw": 0.200,
+        "power_source": "measured",
+    }
+    report_path = tmp_path / "powered_timing.json"
+    report_path.write_text(
+        json.dumps(
+            {
+                "format": REPORT_FORMAT,
+                "macro": spec.macro_name,
+                "circuit_sha256": circuit_digest(spec),
+                "corners": {"typical": corner_data},
+                "failed": {},
+            }
+        )
+    )
+    meas_out = tmp_path / "meas_pkg"
+    assert not write_rom_package(spec, [], meas_out, timing=report_path)
+    meas_m = json.loads((meas_out / "manifest.json").read_text())
+    assert meas_m["power"]["corners"]["typical"] == {
+        "source": "measured",
+        "read_energy_pj": 0.042,
+        "read_energy_0_pj": 0.038,
+        "read_energy_1_pj": 0.046,
+        "fj_per_bit": 7.0,
+        "leakage_uw": 0.015,
+        "active_power_mw": 0.2,
+    }
+    assert meas_m["power"]["corners"]["fast"]["source"] == "estimated"
+    assert meas_m["timing"]["corners"]["typical"]["read_energy_pj"] == 0.042
+    assert meas_m["timing"]["corners"]["typical"]["leakage_uw"] == 0.015
+    tt_lib = (meas_out / "macro_tt.lib").read_text()
+    assert "power_lut_template (rom_q_power)" in tt_lib
+    assert "cell_leakage_power : 15.000;" in tt_lib
+
+
+# ── Selective precharge packaging ────────────────────────────────────────────
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "banks", "flow_through", "prech_delay", "expected_pd"),
+    [
+        (64, 16, 2, 2, True, None, 6),
+        (128, 16, 8, 2, True, 10, 10),
+        (64, 16, 2, 2, False, 8, 8),
+    ],
+    ids=["64x16_m2_b2_ft_auto", "128x16_m8_b2_ft_pd10", "64x16_m2_b2_reg_pd8"],
+)
+def test_selective_precharge_package_cli_manifest_and_abstract(
+    words: int,
+    bits: int,
+    mux: int,
+    banks: int,
+    flow_through: bool,
+    prech_delay: int | None,
+    expected_pd: int,
+    tmp_path: Path,
+):
+    img_a = [((w * 37 + 11) & ((1 << bits) - 1)) for w in range(words)]
+    img_b = [((w * 53 + 3) & ((1 << bits) - 1)) for w in range(words)]
+    p_a, p_b = tmp_path / "a.json", tmp_path / "b.json"
+    p_a.write_text(json.dumps(img_a))
+    p_b.write_text(json.dumps(img_b))
+    mode_flag = "--flow-through" if flow_through else "--register"
+    pd_flags = ["--prech-delay", str(prech_delay)] if prech_delay is not None else []
+    out_a, out_b = tmp_path / "pkg_a", tmp_path / "pkg_b"
+    for p_img, out in ((p_a, out_a), (p_b, out_b)):
+        main(
+            [
+                "--array.words", str(words), "--array.bits", str(bits),
+                "--mux", str(mux), "--banks", str(banks), mode_flag,
+                "--selective-precharge", *pd_flags,
+                "--words", str(p_img), "--package", str(out),
+            ]
+        )  # fmt: skip
+    ma = json.loads((out_a / "manifest.json").read_text())
+    mb = json.loads((out_b / "manifest.json").read_text())
+    assert ma["precharge"] == "selective"
+    assert ma["spec"]["selective_precharge"] is True
+    assert ma["spec"]["prech_delay"] == expected_pd
+    assert f"prech_delay={expected_pd}" in ma["interface"]
+    assert "selectively precharges" in ma["interface"]
+    assert f"_sp{expected_pd}" in ma["abstract"]["cell"]
+    assert f"_sp{expected_pd}" in ma["top_cell"]
+    assert (
+        ma["abstract"]["frozen_geometry_sha256"]
+        == mb["abstract"]["frozen_geometry_sha256"]
+    )
+    assert ma["abstract"]["lef_sha256"] == mb["abstract"]["lef_sha256"]
+    assert (out_a / "abstract.gds").read_bytes() == (out_b / "abstract.gds").read_bytes()
+    assert ma["read"]["contract"] == (
+        "edge_flow_through" if flow_through else "two_phase"
+    )
+    assert set(ma["artifacts"]["macro"]["liberty"]) == {"tt", "ff", "ss"}
+    for lib_name in ("macro_tt.lib", "macro_ff.lib", "macro_ss.lib"):
+        assert (out_a / lib_name).is_file()
+    verilog = (out_a / "macro.v").read_text()
+    assert f"selective-precharge (mux={mux}, prech_delay={expected_pd})" in verilog
+    assert ma["power"]["corners"]["typical"]["source"] == "estimated"
+    assert ma["power"]["corners"]["typical"]["read_energy_pj"] > 0
+
+
+def test_global_precharge_manifest_keeps_global_mode_and_interface(images):
+    _, (_, r), _ = images
+    assert r["precharge"] == "global"
+    assert r["spec"]["selective_precharge"] is False
+    assert r["spec"]["prech_delay"] is None
+    assert r["interface"].startswith("CLK high precharges;")
+
+
+def test_selective_precharge_package_drc_lvs_and_derived_abstract(
+    tmp_path: Path, require_klayout, external_tool
+):
+    from chipforge_asap7.devices.cli import write_gds
+    from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
+    from chipforge_asap7.devices.rom_package import _TIMESTAMP
+    from chipforge_asap7.verification.drc import find_gdscheck
+
+    try:
+        find_gdscheck()
+        found = True
+    except FileNotFoundError:
+        found = False
+    external_tool(found, "gdscheck is not installed (set GDSCHECK)")
+
+    spec = RomDecoderSpec(
+        array=RomArraySpec(64, 16, RomBitcellSpec(fins=1)),
+        mux=2,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        selective_precharge=True,
+    )
+    sites = [(w, b) for w in range(64) for b in range(16) if (w * 3 + b) % 5 == 0]
+    pkg_dir = tmp_path / "sp_pkg"
+    assert not write_rom_package(spec, sites, pkg_dir, drc=True, lvs=True)
+    manifest = json.loads((pkg_dir / "manifest.json").read_text())
+    macro = manifest["artifacts"]["macro"]
+    assert macro["drc"] == {}
+    assert macro["lvs"] == "passed"
+    assert macro["renamed_pins"] == macro["missing_pins"] == macro["extra_pins"] == []
+    _, fresh = write_gds(
+        lambda lib: build_rom(spec, (), name=spec.macro_name, lib=lib),
+        tmp_path / "fresh_abstract.gds",
+        timestamp=_TIMESTAMP,
+    )
+    assert (pkg_dir / "abstract.gds").read_bytes() == fresh.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("extra_flags", "error"),
+    [
+        (["--selective-precharge"], "mux > 1"),
+        (["--mux", "2", "--selective-precharge", "--prech-delay", "5"], "even integer >= 2"),
+    ],
+    ids=["mux1_rejected", "odd_prech_delay_rejected"],
+)
+def test_selective_precharge_cli_validation(
+    extra_flags: list[str], error: str, capsys, tmp_path: Path
+):
+    with pytest.raises(SystemExit) as caught:
+        main(
+            [
+                "--array.words", "64", "--array.bits", "16", "--flow-through",
+                *extra_flags, "--package", str(tmp_path / "out"),
+            ]
+        )  # fmt: skip
+    assert caught.value.code == 2
+    assert error in capsys.readouterr().err
+
+
+# ── Phase 4: Synchronous CE & m5_mesh Packaging ──────────────────────────────
+@pytest.mark.parametrize("flow_through", [True, False], ids=["flow_through", "register"])
+def test_chip_enable_and_m5_mesh_package_cli_manifest_and_abstract(
+    flow_through: bool, tmp_path: Path
+):
+    from chipforge_asap7.devices.rom_package import main as pkg_main
+    from chipforge_asap7.devices.rom_package import read_contract
+
+    words, bits = 64, 16
+    img_a = [((w * 37 + 11) & ((1 << bits) - 1)) for w in range(words)]
+    img_b = [((w * 53 + 3) & ((1 << bits) - 1)) for w in range(words)]
+    p_a, p_b = tmp_path / "a.json", tmp_path / "b.json"
+    p_a.write_text(json.dumps(img_a))
+    p_b.write_text(json.dumps(img_b))
+    mode_flag = "--flow-through" if flow_through else "--register"
+    out_a, out_b = tmp_path / "ce_mesh_a", tmp_path / "ce_mesh_b"
+
+    # Compile image A via asap7-rom CLI (`rom_decoder.main`) and image B via `rom_package.main`.
+    main(
+        [
+            "--array.words", str(words), "--array.bits", str(bits),
+            "--mux", "2", "--banks", "2", mode_flag,
+            "--selective-precharge", "--chip-enable", "--m5-mesh",
+            "--m5-mesh-pitch-um", "8.0",
+            "--words", str(p_a), "--package", str(out_a),
+        ]
+    )  # fmt: skip
+    rc = pkg_main(
+        [
+            "--array.words", str(words), "--array.bits", str(bits),
+            "--mux", "2", "--banks", "2", mode_flag,
+            "--selective-precharge", "--chip-enable", "--m5-mesh",
+            "--m5-mesh-pitch-um", "8.0",
+            "--words", str(p_b), "--package", str(out_b),
+        ]
+    )  # fmt: skip
+    assert rc == 0
+
+    ma = json.loads((out_a / "manifest.json").read_text())
+    mb = json.loads((out_b / "manifest.json").read_text())
+    expected_edge = "rise" if flow_through else "fall"
+    expected_contract = "edge_flow_through" if flow_through else "two_phase"
+    assert ma["read"] == {
+        "contract": expected_contract,
+        "latency": 1,
+        "addr_hold_edge": expected_edge,
+        "reset": {"pin": "RESETN", "active": "low"},
+        "chip_enable": {"pin": "CE", "active": "high"},
+    }
+    assert ma["spec"]["chip_enable"] is True
+    assert ma["spec"]["m5_mesh"] is True
+    assert ma["spec"]["m5_mesh_pitch_um"] == 8.0
+    assert "CE" in ma["pins"]
+    assert "_ce" in ma["abstract"]["cell"] and "_mesh" in ma["abstract"]["cell"]
+    assert "CE active high" in ma["interface"]
+    assert (
+        "sampled on CLK rising" if flow_through else "sampled on CLK falling"
+    ) in ma["interface"]
+
+    # Without chip_enable, read_contract omits "chip_enable".
+    plain_spec = _spec()
+    plain_read = read_contract(plain_spec)
+    assert plain_read is not None and "chip_enable" not in plain_read
+
+    # Two distinct programmed images share identical frozen geometry and abstract views.
+    assert ma["top_cell"] != mb["top_cell"]
+    assert ma["abstract"] == mb["abstract"]
+    assert (out_a / "abstract.gds").read_bytes() == (out_b / "abstract.gds").read_bytes()
+    assert (out_a / "abstract.lef").read_bytes() == (out_b / "abstract.lef").read_bytes()
+
+
+def test_chip_enable_m5_mesh_package_drc_lvs_and_derived_abstract(
+    tmp_path: Path, require_klayout, external_tool
+):
+    from chipforge_asap7.devices.cli import write_gds
+    from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
+    from chipforge_asap7.devices.rom_package import _TIMESTAMP
+    from chipforge_asap7.verification.drc import find_gdscheck, run_gdscheck
+
+    try:
+        find_gdscheck()
+        found = True
+    except FileNotFoundError:
+        found = False
+    external_tool(found, "gdscheck is not installed (set GDSCHECK)")
+
+    spec = RomDecoderSpec(
+        array=RomArraySpec(64, 16, RomBitcellSpec(fins=1)),
+        mux=2,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        selective_precharge=True,
+        chip_enable=True,
+        m5_mesh=True,
+    )
+    sites = [(w, b) for w in range(64) for b in range(16) if (w * 3 + b) % 5 == 0]
+    pkg_dir = tmp_path / "ce_mesh_pkg"
+    assert not write_rom_package(spec, sites, pkg_dir, drc=True, lvs=True)
+    manifest = json.loads((pkg_dir / "manifest.json").read_text())
+    macro = manifest["artifacts"]["macro"]
+    assert macro["drc"] == {}
+    assert macro["lvs"] == "passed"
+    assert macro["renamed_pins"] == macro["missing_pins"] == macro["extra_pins"] == []
+    assert manifest["read"]["chip_enable"] == {"pin": "CE", "active": "high"}
+    assert manifest["spec"]["chip_enable"] is True
+    assert manifest["spec"]["m5_mesh"] is True
+
+    _, fresh = write_gds(
+        lambda lib: build_rom(spec, (), name=spec.macro_name, lib=lib),
+        tmp_path / "fresh_abstract.gds",
+        timestamp=_TIMESTAMP,
+    )
+    assert (pkg_dir / "abstract.gds").read_bytes() == fresh.read_bytes()
+    assert not run_gdscheck(
+        pkg_dir / "abstract.gds",
+        tmp_path / "abstract_drc",
+        cell_name=manifest["abstract"]["cell"],
+    )
+
+
+def test_spice_measured_chip_enable_package_liberty_and_opensta(
+    tmp_path: Path, external_tool
+):
+    """End-to-end BSIM-CMG SPICE ``characterize`` (``ce_cap``, ``ce_setup``, ``ce_hold``,
+    ``measure_energy``, ``measure_leakage``) -> ``write_rom_package(..., timing=...)``
+    on ``64x16 f1 M=2 b=2`` (``chip_enable=True, selective_precharge=True, m5_mesh=True``)
+    emits SPICE-measured ``setup_rising``/``hold_rising`` on ``pin(CE)`` and passes OpenSTA."""
+    import math
+    import shutil
+
+    from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
+    from chipforge_asap7.devices.rom_timing import (
+        CORNERS as TIMING_CORNERS,
+    )
+    from chipforge_asap7.devices.rom_timing import (
+        characterize,
+        load_report,
+        measure_energy,
+    )
+    from chipforge_asap7.devices.rom_views import _guarded
+
+    sta = shutil.which("sta")
+    ngspice = shutil.which("ngspice")
+    osdi = Path(__file__).resolve().parents[1] / "build/brom_timing/model/BSIMCMG107.osdi"
+    try:
+        has_model = TIMING_CORNERS["typical"].model_card().is_file()
+    except FileNotFoundError:
+        has_model = False
+    external_tool(sta is not None, "OpenSTA is not installed")
+    external_tool(ngspice is not None, "ngspice is not installed")
+    external_tool(osdi.is_file(), "BSIMCMG107.osdi is not built")
+    external_tool(has_model, "ASAP7 model card not found")
+
+    spec = RomDecoderSpec(
+        array=RomArraySpec(64, 16, RomBitcellSpec(fins=1)),
+        mux=2,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        selective_precharge=True,
+        chip_enable=True,
+        m5_mesh=True,
+    )
+    rep = characterize(
+        spec,
+        ("typical",),
+        osdi,
+        tmp_path / "char",
+        jobs=16,
+        resolution=60.0,
+    )
+    assert not rep["failed"], rep["failed"]
+    rep_path = tmp_path / "timing_ce.json"
+    rep_path.write_text(json.dumps(rep, indent=2))
+    mc = load_report(rep_path, spec)["typical"]
+    assert mc.ce_cap is not None and math.isfinite(mc.ce_cap) and mc.ce_cap > 0
+    assert mc.ce_setup is not None and math.isfinite(mc.ce_setup)
+    assert mc.ce_hold is not None and math.isfinite(mc.ce_hold)
+    assert mc.read_energy_pj is not None and mc.read_energy_pj > 0
+    assert mc.leakage_uw is not None and mc.leakage_uw > 0
+
+    e_dis = measure_energy(
+        spec,
+        TIMING_CORNERS["typical"],
+        osdi,
+        tmp_path / "dis_energy",
+        low=800.0,
+        high=800.0,
+        loads_ff=(1.0,),
+        jobs=4,
+        enabled=False,
+    )
+    assert e_dis.read_energy_pj < 0.05 * mc.read_energy_pj
+
+    words = [((w * 257 + 43) & 0xFFFF) for w in range(64)]
+    pkg_dir = tmp_path / "pkg_ce_spice"
+    assert not write_rom_package(
+        spec, sites_from_words(words, spec), pkg_dir, timing=rep_path
+    )
+    manifest = json.loads((pkg_dir / "manifest.json").read_text())
+    assert manifest["read"]["chip_enable"] == {"pin": "CE", "active": "high"}
+    tc = manifest["timing"]["corners"]["typical"]
+    assert tc["source"] == "spice"
+    assert tc["ce_cap_ff"] == mc.ce_cap
+    assert tc["ce_setup_ps"] == mc.ce_setup
+    assert tc["ce_hold_ps"] == mc.ce_hold
+
+    tt_lib = (pkg_dir / "macro_tt.lib").read_text()
+    expected_ce_block = (
+        "    pin(CE) {\n      direction : input;\n"
+        f"      capacitance : {mc.ce_cap:.3f};\n"
+        '      timing() {\n        related_pin : "CLK";\n'
+        "        timing_type : setup_rising;\n"
+        f'        rise_constraint (scalar) {{ values ("{_guarded(mc.ce_setup):.2f}"); }}\n'
+        f'        fall_constraint (scalar) {{ values ("{_guarded(mc.ce_setup):.2f}"); }}\n'
+        "      }\n"
+        '      timing() {\n        related_pin : "CLK";\n'
+        "        timing_type : hold_rising;\n"
+        f'        rise_constraint (scalar) {{ values ("{_guarded(mc.ce_hold):.2f}"); }}\n'
+        f'        fall_constraint (scalar) {{ values ("{_guarded(mc.ce_hold):.2f}"); }}\n'
+        "      }\n"
+        "    }\n"
+    )
+    assert expected_ce_block in tt_lib
+    assert "Power/energy measured in BSIM-CMG SPICE" in tt_lib
+
+    top_cell = manifest["top_cell"]
+    (tmp_path / "top.v").write_text(
+        "module top(input clk, input rn, input ce, input [5:0] a, output [15:0] q);\n"
+        f"  {top_cell} u (.A(a), .CLK(clk), .RESETN(rn), .CE(ce), .Q(q));\nendmodule\n"
+    )
+    sta_script = tmp_path / "sta_ce.tcl"
+    sta_script.write_text(
+        f"read_liberty {pkg_dir / 'macro_tt.lib'}\n"
+        f"read_verilog {tmp_path / 'top.v'}\n"
+        "link_design top\n"
+        "create_clock -name c -period 2000 [get_ports clk]\n"
+        "set_input_delay 20 -clock c [get_ports a]\n"
+        "set_input_delay 20 -clock c [get_ports ce]\n"
+        "set_output_delay 20 -clock c [get_ports q]\n"
+        "report_checks -to [get_ports q[0]] -format short\n"
+        "report_checks -from [get_ports a[0]] -format short\n"
+        "report_checks -from [get_ports ce] -format short\n"
+        "report_check_types -min_period -verbose\n"
+        "set_power_activity -input -activity 0.5\n"
+        "report_power\n"
+    )
+    sta_res = subprocess.run(
+        [sta, "-no_init", "-exit", str(sta_script)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    sta_out = sta_res.stdout + sta_res.stderr
+    assert "Warning" not in sta_out and "Error" not in sta_out, sta_out
+    assert "Endpoint: q[0]" in sta_out
+    assert "Startpoint: a[0]" in sta_out
+    assert "Startpoint: ce" in sta_out
+

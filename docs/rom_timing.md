@@ -32,6 +32,8 @@ Both have a latency of one cycle. Most of this page measures the two-phase
 read, which came first; [the flow-through read](#the-flow-through-read) has
 its own numbers.
 
+Version 2 reports include the corrected output ladder and mux-way droop measurement.
+Regenerate earlier timing reports before using them for Liberty.
 A report belongs to one shape and one circuit: `--timing` refuses a report whose
 macro name differs, or whose `circuit_sha256` no longer matches the macro's
 transistors. A shape's name stays the same when its circuit changes, so the name
@@ -52,7 +54,9 @@ size compared so far, the reduced netlist agrees with the flat one within about
 
 It measures bit 0, the far end of its wordline and of the `PRECHN` and `SAMPLE`
 columns, reading the two words furthest from the lane, with every other word of
-that bit programmed. Each read takes `Q[0]` the other way: words 0, W-1, 0.
+that bit programmed. The registered droop run probes the physical bitline pair selected
+by the high address bits. It uses the first crossing of 2/3 VDD when observed
+and otherwise extrapolates each line separately. Each read takes `Q[0]` the other way: words 0, W-1, 0.
 
 ## What it measures
 
@@ -89,7 +93,10 @@ corners. Where larger steps finished at 64x16, they moved results under 1 ps.
 With keepers, 1024x148 still found no operating point at the fast corner
 without help. When ngspice says so, `simulate` runs the deck again with a first
 guess for each `Q` pin, VDD and then 0. `Q` may start at either rail, and the
-first read overwrites it, so the guess doesn't change what is measured. `rshunt=1e9` also
+first read overwrites it, so the guess doesn't change what is measured.
+Muxed flow-through runs try the low initial output first and evaluate devices
+at every Newton iteration during the far row’s sample transition. These
+runs select KLU when the ngspice build advertises it. `rshunt=1e9` also
 worked, but it leaks about 0.8 nA from every node.
 
 ## Measured results
@@ -190,7 +197,10 @@ rise.
 (`PRECHN` rises) and then the wordlines on (`EVAL`). The address latches close
 as `PRECHN` rises, just after the rise, so `A` is held to the rise. The
 replica bitline's fall raises `SAMPLE`, which opens one latch per bit. A chain
-of `done_delay` inverters after `SAMPLE` raises `DONE`, which resets `REQ`:
+of `done_delay` inverters raises `DONE`, which resets `REQ`. In a muxed
+flow-through macro the chain starts from the inverted sample clock at the
+farthest populated row. Its return wire holds the read open until that row
+receives the pulse. Once the controller clears the request,
 `SAMPLE` falls, the latches close on the word, and the bitlines precharge.
 `CLK` must fall between reads to arm the next one, but only for a few gates.
 
@@ -198,6 +208,22 @@ of `done_delay` inverters after `SAMPLE` raises `DONE`, which resets `REQ`:
 about 20 ps, the latches did not flip `Q` at 256x148. At 9 they did at
 typical, and 15, about 60 ps, read at every corner up to 1024x148.
 `RomControlSpec.done_delay` and `RomDecoderSpec.done_delay` default to 15.
+
+The 4:1 muxed 4096 × 148 macro with one-fin bitcells and a 64-row strap
+interval passed the reduced BSIM-CMG read at the following estimated Liberty
+periods. With a 1 fF output load, 5 ps clock slew and 50% duty cycle, each
+read drove the far bit through 1, 0, 1 for addresses 0, 4095, 0.
+
+| Corner | Tested period (ps) | Peak far-row SAMPLE (V) |
+|---|---:|---:|
+| Fast | 1729.61 | 0.609 |
+| Typical | 2306.14 | 0.594 |
+| Slow | 3320.85 | 0.563 |
+
+The same typical-corner sequence also passed at 1592 ps, the period at which
+the far latch previously missed the read. These runs used estimated wire RC.
+The new GDS passed full DRC at 94.992 × 39.771 µm, up from 94.992 × 39.627 µm
+before the feedback route.
 
 The shortest period at 50% duty against the two-phase read's, in ps, bare, at
 148 bits. A two-phase period is twice `min_low`:

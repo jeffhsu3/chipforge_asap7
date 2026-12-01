@@ -59,7 +59,7 @@ def test_controller_can_abort_before_read_ready():
     assert phases(state) == (0, 0, 0)
 
 
-@pytest.mark.parametrize("ways,depth", [(1, 8), (4, 16)])
+@pytest.mark.parametrize("ways,depth", [(1, 8), (2, 16), (4, 16)])
 def test_clocked_macro_reads_and_holds(ways, depth):
     spec = BromSpec(depth, 2, ways=ways)
     words = [i % 4 for i in range(depth)]

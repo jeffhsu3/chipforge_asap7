@@ -226,6 +226,31 @@ def test_sweep_is_repeatable():
     assert runs[0] == runs[1]
 
 
+def test_sweep_handles_tight_tip_touching_bottlenecks(monkeypatch):
+    # Chain of 4-clique tip-touching bottlenecks where greedy puts the earlier
+    # spanning interval on track 0 and the tip-toucher on interior track 1
+    # (needing 5 tracks). Only placing the tip-toucher on an outer track (0/3)
+    # and the spanning interval on the adjacent banned track (1/2) fits in 4.
+    intervals = tuple(
+        iv
+        for step in range(16)
+        for base in (step * 1000,)
+        for iv in (
+            (base, base + 260),  # starts first -> greedy takes track 0
+            (base + 40, base + 240),  # tip at base + 200 touches two starts
+            (base + 200, base + 380),
+            (base + 200, base + 380),
+        )
+    )
+    assert max(compact._greedy(intervals, 40)) + 1 > 4
+    calls = count_solver_calls(monkeypatch)
+    result = assign_tracks(intervals, end_space=40)
+    assert not calls
+    assert result.method == "sweep" and result.solver_status is None
+    assert result.optimal and result.track_count == len(result.witness) == 4
+    assert compact._legal(intervals, 40, result.tracks)
+
+
 def test_clique_is_the_most_intervals_at_one_x():
     assert len(compact._clique(((0, 10), (5, 15), (9, 20), (15, 30)))) == 3
 
@@ -288,3 +313,39 @@ def test_cli_legacy_flag_reports_dense_geometry(tmp_path):
     assert report["periphery_layout"] == "shared_diffusion_cmos"
     assert report["physical_sha256"]
     assert all(r["placement_certificates"] for r in report["artifacts"].values())
+
+
+def test_indexed_column_and_bus_packers_keep_spacing_rules():
+    top = dense_bank_router.TOP
+    demands = [
+        (60, 36, top, "A", (36, 84), "M4"),
+        (60, 36, top, "B", (36, 156), "M6"),
+        (60, 36, top, "A", None, None),
+        (108, 36, 420, "C", None, None),
+        (108, 420, 852, "D", None, None),
+        (108, 468, 852, "E", None, None),
+    ]
+    xs = dense_bank_router._pack_columns(demands, 600, blocked=frozenset({108}))
+    assert xs is not None
+    assert xs[0] == 60
+    # Different kind cannot sit adjacent to M4 (108 is also blocked).
+    assert abs(xs[1] - xs[0]) >= 96
+    # Same net A cannot sit on adjacent track over overlapping y.
+    assert abs(xs[2] - xs[0]) >= 96
+    # D starts exactly where C ends -> S.3 forbids adjacent track.
+    assert xs[4] != xs[3] and abs(xs[4] - xs[3]) != 48
+    # E starts 48 nm past C's end -> may share C's track cleanly.
+    assert xs[5] == xs[3]
+
+    buses = dense_bank_router._pack_buses(
+        [
+            (0, 500, [(63, 393)]),
+            (500, 900, [(63, 393)]),
+            (548, 900, [(63, 393)]),
+        ]
+    )
+    assert all(b is not None for b in buses)
+    # 500 touches 500 on adjacent track -> must skip at least 2 tracks (128 nm).
+    assert abs(buses[1][0] - buses[0][0]) >= 128
+    # 548 clears 500 + 48 -> reuses first bus's track.
+    assert buses[2][0] == buses[0][0]

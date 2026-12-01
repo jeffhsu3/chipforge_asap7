@@ -15,7 +15,6 @@ from ..verification.lvs_report import summarize_lvsdb
 from . import (
     BromSpec,
     ReplicaSpec,
-    build_macro,
     build_periphery,
     cgen_circuit,
     clocked_macro_circuit,
@@ -32,16 +31,28 @@ from . import (
     size_wire_rc_distribution,
 )
 from .abstract import PROGRAMMING_LAYERS, abstract_name, frozen_geometry_sha256
-from .dense_macro import dense_macro_layout
+from .dense_macro import dense_macro_layout, verify_dense_routes
 from .periphery import periphery_plan
-from .views import macro_lef, macro_verilog
+from .views import macro_lef, macro_verilog, rename_lef_macro
 
 
-def _write_abstract(out: Path, circuit, top, lib) -> dict:
+def _write_abstract(
+    out: Path,
+    circuit,
+    top,
+    lib,
+    *,
+    lef: str | None = None,
+    plan: dict | None = None,
+) -> dict:
     """Write the stable-named LEF and GDS, and return the manifest's record."""
     name = abstract_name(circuit.name)
-    lef = macro_lef(circuit, top, name=name)
-    (out / "abstract.lef").write_text(lef)
+    abstract_lef = (
+        rename_lef_macro(lef, circuit.name, name)
+        if lef is not None
+        else macro_lef(circuit, top, name=name, plan=plan)
+    )
+    (out / "abstract.lef").write_text(abstract_lef)
     lib.rename_cell(top, name)
     lib.write_gds(str(out / "abstract.gds"))
     lib.rename_cell(top, circuit.name)
@@ -49,7 +60,7 @@ def _write_abstract(out: Path, circuit, top, lib) -> dict:
         "cell": name,
         "lef": "abstract.lef",
         "gds": "abstract.gds",
-        "lef_sha256": sha256(lef.encode()).hexdigest(),
+        "lef_sha256": sha256(abstract_lef.encode()).hexdigest(),
         "frozen_geometry_sha256": frozen_geometry_sha256(top),
         "programming_layers": {
             layer: [LAYERS[layer]["layer"], LAYERS[layer]["datatype"]]
@@ -84,10 +95,17 @@ def main(argv: list[str] | None = None) -> None:
         "--ways",
         dest="ways",
         type=int,
-        choices=(1, 4),
+        choices=(1, 2, 4, 8),
         default=1,
         help="logical words per physical row; the macro selects the word "
         "(--ways is the old name)",
+    )
+    parser.add_argument(
+        "--banks",
+        type=int,
+        choices=(1, 2),
+        default=1,
+        help="selector array banks sharing central periphery (1 or 2)",
     )
     parser.add_argument("--fins", type=int, choices=(1, 2, 3), default=2)
     parser.add_argument("--vt", choices=("rvt", "lvt", "slvt", "sram"), default="rvt")
@@ -197,6 +215,10 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--pruned-periphery-vt and --pruned-crit-vt require --pruned")
     if args.pruned and (args.wire_rc_controls or args.sized_controls):
         parser.error("--pruned sizes its own controls and cannot combine with --sized-controls/--wire-rc-controls")
+    if args.pruned and args.ways not in (1, 4):
+        parser.error("--pruned currently supports only --column-mux 1 or 4")
+    if args.pruned and args.banks != 1:
+        parser.error("--pruned currently supports only --banks 1")
     if args.pruned and args.keeper_fins and args.ways != 1:
         parser.error("--pruned ways=4 uses gated tristate sense without bitline keeper")
     if (args.words is None) == (args.words_json is None):
@@ -213,6 +235,7 @@ def main(argv: list[str] | None = None) -> None:
         args.keeper_fins,
         args.keeper_stack,
         args.registered_output,
+        args.banks,
     )
     macro = (
         self_timed_macro_circuit(
@@ -276,7 +299,7 @@ def main(argv: list[str] | None = None) -> None:
         for circuit in circuits.values():
             compact_periphery(circuit)
     args.out.mkdir(parents=True, exist_ok=True)
-    _, physical = dense_macro_layout(macro)
+    macro_top, physical = dense_macro_layout(macro)
     report = {
         # The shape keys chipforge_gt2n's ROM manifests carry, by the same names.
         "architecture": "brom",
@@ -287,6 +310,7 @@ def main(argv: list[str] | None = None) -> None:
         "physical_word_bits": spec.columns,
         "column_mux": spec.ways,
         "column_mux_in_macro": spec.ways > 1,
+        "banks": spec.banks,
         "address_bits": spec.address_bits,
         "spec": asdict(spec),
         "top_cell": macro.name,
@@ -336,7 +360,7 @@ def main(argv: list[str] | None = None) -> None:
         ),
         "layout": "pruned_dense_cmos" if args.pruned else "dense_cmos_split_selector",
         "selector_plan": asdict(macro.array.plan),
-        "array_core_nm": [spec.columns * 108, spec.blocks * 432],
+        "array_core_nm": [spec.columns * 108, spec.array_height_nm],
         "periphery_layout": "shared_diffusion_cmos",
         "physical_plan": physical,
         "physical_sha256": physical["physical_sha256"],
@@ -363,11 +387,12 @@ def main(argv: list[str] | None = None) -> None:
     failed = False
     for role, circuit in circuits.items():
         lib = require_gdspy().GdsLibrary(unit=1e-9, precision=1e-10)
-        top = (
-            build_macro(circuit, lib=lib)
-            if role == "macro"
-            else build_periphery(circuit, lib=lib)
-        )
+        if role == "macro":
+            verify_dense_routes(macro_top, physical["checkpoints"])
+            lib.add(macro_top)
+            top = macro_top
+        else:
+            top = build_periphery(circuit, lib=lib)
         gds = args.out / f"{role}.gds"
         lib.write_gds(str(gds))
         (args.out / f"{role}.cdl").write_text(circuit.netlist())
@@ -394,11 +419,16 @@ def main(argv: list[str] | None = None) -> None:
         }
         if role == "macro":
             record["array_route_connectivity"] = "pending_lvs"
-            (args.out / "macro.lef").write_text(macro_lef(circuit, top))
+            lef = macro_lef(circuit, top, plan=physical)
+            (args.out / "macro.lef").write_text(lef)
             (args.out / "macro.v").write_text(macro_verilog(circuit, spec, words))
             record["lef"], record["verilog"] = "macro.lef", "macro.v"
             report["abstract"] = (
-                None if args.pruned else _write_abstract(args.out, circuit, top, lib)
+                None
+                if args.pruned
+                else _write_abstract(
+                    args.out, circuit, top, lib, lef=lef, plan=physical
+                )
             )
         report["artifacts"][role] = record
         report_path.write_text(json.dumps(report, indent=2) + "\n")

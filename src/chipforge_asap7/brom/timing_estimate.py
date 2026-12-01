@@ -272,7 +272,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--depth", type=int, default=4)
     p.add_argument("--bits", type=int, default=2)
-    p.add_argument("--ways", type=int, choices=(1, 4), default=1)
+    p.add_argument("--ways", type=int, choices=(1, 2, 4, 8), default=1)
+    p.add_argument("--banks", type=int, choices=(1, 2), default=1)
     p.add_argument("--keeper-fins", type=int, choices=(0, 1, 2, 3), default=0)
     p.add_argument("--words", type=Path)
     p.add_argument("--register-report", type=Path)
@@ -296,6 +297,7 @@ def main():
         ways=args.ways,
         keeper_fins=args.keeper_fins,
         registered_output=True,
+        banks=args.banks,
     )
     r = sweep_timing(
         spec,

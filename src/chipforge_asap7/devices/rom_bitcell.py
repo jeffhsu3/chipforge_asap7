@@ -62,8 +62,10 @@ from .finfet import (
 from .inverter import ACTIVE_ABUT_OVERHANG
 
 __all__ = [
+    "MID_TAP_HEIGHT",
     "ROM_TILE_WORDS",
     "STRAP_HEIGHT",
+    "STRAP_HEIGHT_2F",
     "TAP_HEIGHT",
     "RomArraySpec",
     "RomBitcellSpec",
@@ -87,8 +89,10 @@ STUB_LENGTH = 2 * (HALF + M1_V0_ENCLOSURE)
 #: 26 nm (M1.S.2 asks 25), and the other end faces the neighbouring tile's
 #: stub at 36.
 STUB_REACH = STUB_LENGTH - HALF
-#: Strap row height; see `build_rom_strap` for why it is 108 and not 81.
+#: Strap row height: 108 nm for 1-fin (drain stubs come within 32 nm of the
+#: row edge), 81 nm for 2-fin and taller (`build_rom_strap`).
 STRAP_HEIGHT = 4 * FIN_PITCH
+STRAP_HEIGHT_2F = 3 * FIN_PITCH
 #: Strap-row levels, from its bottom: the ISO LIG (and its V0), the M2 VSS
 #: track, and the wordline LIGs with their V0/V1/V2 stacks.  The ISO and
 #: wordline LIGs are 31 nm apart (LIG.S.4); the M2 landings stand 28 nm above
@@ -105,9 +109,14 @@ STRAP_WL_XS = (HALF, 2 * GATE_PITCH - HALF)
 #: takes two pitches to reach ACTIVE.A.1A's 864 nm².
 TAP_TIE_HEIGHT = 2 * FIN_PITCH
 TAP_HEIGHT = FIN_PITCH + TAP_TIE_HEIGHT
+#: Intermediate tap row height inside tall (>30 um) arrays: one fin pitch of
+#: PSELECT clearance both below and above the 54 nm p+ tie (PSELECT.ACTIVE.EN.2).
+MID_TAP_HEIGHT = 2 * FIN_PITCH + TAP_TIE_HEIGHT
 #: Every n-type ACTIVE must lie within this reach of a substrate tap
-#: (ACTIVE.LUP.1).  The array's only tap row is along its top edge.
+#: (ACTIVE.LUP.1).  Arrays taller than this insert intermediate tap rows at
+#: strap boundaries so every bit stays within `TAP_MAX_REACH` of a tap.
 LATCHUP_REACH = 30_000
+TAP_MAX_REACH = LATCHUP_REACH - 1_500
 HALF_LIG = 8  # a 16 nm LIG (LIG.W.1): 20 x 16 on the gate is LIG.GATE.A.3's 320 nm²
 LIG_PAST_GATE = 1  # LIG.GATE.EX.1
 CAP = HALF + M1_V0_ENCLOSURE  # 14: M1 past a V0, along the bar
@@ -158,6 +167,11 @@ class RomBitcellSpec:
     def height(self) -> int:
         """Row (bit) pitch: the active fins plus one empty fin pitch."""
         return (self.fins + 1) * FIN_PITCH
+
+    @property
+    def strap_height(self) -> int:
+        """Strap row height: 108 nm for 1-fin, 81 nm for 2-fin and taller."""
+        return STRAP_HEIGHT if self.fins == 1 else STRAP_HEIGHT_2F
 
     @property
     def active_span(self) -> tuple[int, int]:
@@ -300,11 +314,8 @@ class RomArraySpec:
             raise ValueError(f"bits must be >= 1, got {self.bits}")
         if self.strap_every < 1:
             raise ValueError(f"strap_every must be >= 1, got {self.strap_every}")
-        if self.height > LATCHUP_REACH:
-            raise ValueError(
-                f"the array is {self.height} nm tall; its bottom row would be "
-                f"further than {LATCHUP_REACH} nm from the tap row (ACTIVE.LUP.1)"
-            )
+        # Validate that intermediate tap placement satisfies ACTIVE.LUP.1.
+        self.mid_tap_groups  # noqa: B018
 
     @property
     def cell_name(self) -> str:
@@ -323,31 +334,107 @@ class RomArraySpec:
         return -(-self.bits // self.strap_every)
 
     @property
+    def strap_height(self) -> int:
+        return self.bitcell.strap_height
+
+    @property
+    def mid_tap_groups(self) -> tuple[int, ...]:
+        """Strap group indices ``g > 0`` preceded by an intermediate tap row.
+
+        Arrays within `LATCHUP_REACH` need only the top tap row and return
+        ``()``.  Taller arrays insert a `MID_TAP_HEIGHT` (108 nm) p+ tap row
+        directly under selected strap rows so every bit row stays within
+        `TAP_MAX_REACH` of a substrate tap (`ACTIVE.LUP.1`).
+        """
+        strap_h = self.strap_height
+        base_height = (
+            self.straps * strap_h + self.bits * self.bitcell.height + TAP_HEIGHT
+        )
+        if base_height <= LATCHUP_REACH:
+            return ()
+        group_h = strap_h + self.strap_every * self.bitcell.height
+        # First mid-tap must be within TAP_MAX_REACH of the bottom bit row (y = strap_h).
+        taps: list[int] = []
+        # Walk groups to place intermediate taps just before the furthest strap
+        # group that keeps every bit row below it within reach.
+        # Distance from bottom bit row to first tap tie (at tap_y + FIN_PITCH).
+        # With tap before group k, tap_y = k * group_h (no prior mid-taps),
+        # so tie bottom = k * group_h + FIN_PITCH; bit 0 active bottom = strap_h.
+        # Reach from bit 0 to tie <= TAP_MAX_REACH => k * group_h <= TAP_MAX_REACH.
+        max_first = TAP_MAX_REACH // group_h
+        if max_first < 1 or max_first >= self.straps:
+            raise ValueError(
+                f"array height {base_height} nm exceeds ACTIVE.LUP.1 ({LATCHUP_REACH} nm) "
+                f"and strap_every={self.strap_every} leaves no strap boundary within "
+                f"{TAP_MAX_REACH} nm for an intermediate tap row"
+            )
+        taps.append(max_first)
+        # Subsequent taps cover up to 2 * TAP_MAX_REACH between adjacent taps,
+        # until the top tap row covers the remaining bits.
+        while True:
+            prev_g = taps[-1]
+            # Vertical span from prev mid-tap tie top to top tap tie bottom:
+            remaining_groups = self.straps - prev_g
+            rem_bits = self.bits - prev_g * self.strap_every
+            rem_h = remaining_groups * strap_h + rem_bits * self.bitcell.height
+            if rem_h <= 2 * TAP_MAX_REACH:
+                break
+            step = (2 * TAP_MAX_REACH) // group_h
+            if step < 1:
+                raise ValueError(
+                    f"strap_every={self.strap_every} is too large for ACTIVE.LUP.1 "
+                    f"intermediate tap spacing"
+                )
+            nxt = prev_g + step
+            if nxt >= self.straps:
+                raise ValueError(
+                    f"strap_every={self.strap_every} leaves too many bits above the "
+                    f"last strap boundary for ACTIVE.LUP.1"
+                )
+            taps.append(nxt)
+        return tuple(taps)
+
+    @property
     def width(self) -> int:
         """Width of the tiled core, without the edge dummies and select."""
         return self.tiles * self.bitcell.width
 
     @property
     def height(self) -> int:
-        """Height of the tiled core: every strap row, every bit row and the tap row."""
+        """Height of the tiled core: straps, bit rows, mid-taps and top tap."""
         return self.tap_y + TAP_HEIGHT
 
     @property
     def tap_y(self) -> int:
-        """Bottom Y of the tap row, which sits on the last bit row."""
-        return self.straps * STRAP_HEIGHT + self.bits * self.bitcell.height
+        """Bottom Y of the top tap row, which sits on the last bit row."""
+        return (
+            self.straps * self.strap_height
+            + len(self.mid_tap_groups) * MID_TAP_HEIGHT
+            + self.bits * self.bitcell.height
+        )
 
     @property
     def strap_ys(self) -> list[int]:
         """Bottom Y of each strap row."""
-        group = STRAP_HEIGHT + self.strap_every * self.bitcell.height
-        return [g * group for g in range(self.straps)]
+        group = self.strap_height + self.strap_every * self.bitcell.height
+        mids = self.mid_tap_groups
+        return [
+            g * group + sum(1 for m in mids if m <= g) * MID_TAP_HEIGHT
+            for g in range(self.straps)
+        ]
+
+    @property
+    def mid_tap_ys(self) -> list[int]:
+        """Bottom Y of each intermediate tap row (directly under its strap row)."""
+        ys = self.strap_ys
+        return [ys[g] - MID_TAP_HEIGHT for g in self.mid_tap_groups]
 
     def row_y(self, bit: int) -> int:
         """Bottom Y of bit row `bit`."""
         if not 0 <= bit < self.bits:
             raise IndexError(f"bit {bit} is outside 0..{self.bits - 1}")
-        return (bit // self.strap_every + 1) * STRAP_HEIGHT + bit * self.bitcell.height
+        g, offset = divmod(bit, self.strap_every)
+        return self.strap_ys[g] + self.strap_height + offset * self.bitcell.height
 
     def wordline_x(self, word: int) -> int:
         """X of word `word`'s M3 strap."""
@@ -384,7 +471,7 @@ def build_rom_strap(
     from the ISO LIG.  81 nm would leave room for neither.
     """
     cell = _new_cell(name or _strap_name(spec), lib)
-    width, height = spec.width, STRAP_HEIGHT
+    width, height = spec.width, spec.strap_height
     gates = spec.gate_xs
 
     box(cell, "NSELECT", 0, 0, width, height)
@@ -409,14 +496,25 @@ def build_rom_strap(
         _square(cell, "V1", x, STRAP_VSS_Y)
 
     # WLa and WLb: LIG from the gate out to the V0, which is flush with its end.
+    # For the compact 81 nm 2-fin+ strap, shift the 28 nm M1 bar down by 2 nm
+    # (7 nm bottom / 3 nm top enclosure: V0.M1.EN.1 & V1.M1.EN.1) so its top
+    # clears the next bit row's drain stub by 32 nm (M1.S.5 asks 31).
     y = STRAP_WL_Y
+    m1_shift = 0 if height == STRAP_HEIGHT else 2
     for tile_word, gate in enumerate(("WLa", "WLb")):
         x_gate, x_via = gates[gate], STRAP_WL_XS[tile_word]
         near = x_gate + (HALF_GATE + LIG_PAST_GATE) * (1 if x_via < x_gate else -1)
         far = x_via - HALF if x_via < x_gate else x_via + HALF
         box(cell, "LIG", near, y - HALF_LIG, far, y + HALF_LIG)
         _square(cell, "V0", x_via, y)
-        box(cell, "M1", x_via - HALF, y - CAP, x_via + HALF, y + CAP)
+        box(
+            cell,
+            "M1",
+            x_via - HALF,
+            y - CAP - m1_shift,
+            x_via + HALF,
+            y + CAP - m1_shift,
+        )
         _square(cell, "V1", x_via, y)
         box(cell, "M2", x_via - PAD, y - HALF, x_via + PAD, y + HALF)
         _square(cell, "V2", x_via, y)
@@ -426,7 +524,11 @@ def build_rom_strap(
 
 
 def build_rom_tap(
-    spec: RomBitcellSpec, *, name: str | None = None, lib: Any = None
+    spec: RomBitcellSpec,
+    *,
+    mid: bool = False,
+    name: str | None = None,
+    lib: Any = None,
 ) -> Any:
     """Draw the tap row for `spec`'s tile and return the gdspy Cell.
 
@@ -439,10 +541,13 @@ def build_rom_tap(
     The bottom fin pitch holds no ACTIVE: it is the 27 nm the last bit row's
     NSELECT reaches past its ACTIVE.  The tie fills the two pitches above it,
     16 x 54 nm being ACTIVE.A.1A's 864 nm², and the array's PSELECT frame
-    covers the 27 nm above it.
+    covers the 27 nm above it (or when `mid=True`, the cell itself includes
+    that top fin pitch of PSELECT before the strap row above).
     """
-    cell = _new_cell(name or _tap_name(spec), lib)
-    width, height = spec.width, TAP_HEIGHT
+    height = MID_TAP_HEIGHT if mid else TAP_HEIGHT
+    default_name = _mid_tap_name(spec) if mid else _tap_name(spec)
+    cell = _new_cell(name or default_name, lib)
+    width = spec.width
     box(cell, "PSELECT", 0, 0, width, height)
     if vt_layer := VT_LAYERS[spec.vt]:
         box(cell, vt_layer, 0, 0, width, height)
@@ -453,7 +558,8 @@ def build_rom_tap(
         box(cell, "GATE", x_gate - HALF_GATE, 0, x_gate + HALF_GATE, height)
 
     x_s = spec.sd_xs["S"]
-    act_lo, act_hi = height - TAP_TIE_HEIGHT, height
+    act_lo = FIN_PITCH
+    act_hi = act_lo + TAP_TIE_HEIGHT
     half_tie = TAP_ACTIVE_WIDTH // 2
     box(cell, "ACTIVE", x_s - half_tie, act_lo, x_s + half_tie, act_hi)
     box(cell, "SDT", x_s - HALF_SD, act_lo, x_s + HALF_SD, act_hi)
@@ -469,8 +575,14 @@ def _tap_name(spec: RomBitcellSpec) -> str:
     return "rom_tap" + ("" if spec.vt == "rvt" else f"_{spec.vt}")
 
 
+def _mid_tap_name(spec: RomBitcellSpec) -> str:
+    return "rom_mid_tap" + ("" if spec.vt == "rvt" else f"_{spec.vt}")
+
+
 def _strap_name(spec: RomBitcellSpec) -> str:
-    return "rom_strap" + ("" if spec.vt == "rvt" else f"_{spec.vt}")
+    vt_tag = "" if spec.vt == "rvt" else f"_{spec.vt}"
+    h_tag = "" if spec.strap_height == STRAP_HEIGHT else f"_h{spec.strap_height}"
+    return f"rom_strap{vt_tag}{h_tag}"
 
 
 def _cell(lib: Any, name: str, build: Any) -> Any:
@@ -522,6 +634,16 @@ def build_rom_array(
         cell.add(
             gdspy.CellArray(strap, spec.tiles, 1, (bitcell.width, 0), (0, y_strap))
         )
+    if spec.mid_tap_groups:
+        mid_tap = _cell(
+            lib,
+            _mid_tap_name(bitcell),
+            lambda: build_rom_tap(bitcell, mid=True, lib=lib),
+        )
+        for y_mid in spec.mid_tap_ys:
+            cell.add(
+                gdspy.CellArray(mid_tap, spec.tiles, 1, (bitcell.width, 0), (0, y_mid))
+            )
     cell.add(gdspy.CellArray(tap, spec.tiles, 1, (bitcell.width, 0), (0, spec.tap_y)))
     for first in range(0, spec.bits, spec.strap_every):
         rows = min(spec.strap_every, spec.bits - first)
@@ -569,10 +691,16 @@ def build_rom_array(
     sel_x0 = -ACTIVE_ABUT_OVERHANG - SELECT_X_ENC
     sel_x1 = width + ACTIVE_ABUT_OVERHANG + SELECT_X_ENC
     sel_y0, sel_y1 = -SELECT_Y_ENC, height + SELECT_Y_ENC
-    for layer, y0, y1 in (
-        ("NSELECT", sel_y0, spec.tap_y),
-        ("PSELECT", spec.tap_y, sel_y1),
-    ):
+    # Alternate NSELECT and PSELECT along the left/right edges over every tap row.
+    edge_bands: list[tuple[str, int, int]] = []
+    cursor = sel_y0
+    for y_mid in spec.mid_tap_ys:
+        edge_bands.append(("NSELECT", cursor, y_mid))
+        edge_bands.append(("PSELECT", y_mid, y_mid + MID_TAP_HEIGHT))
+        cursor = y_mid + MID_TAP_HEIGHT
+    edge_bands.append(("NSELECT", cursor, spec.tap_y))
+    edge_bands.append(("PSELECT", spec.tap_y, sel_y1))
+    for layer, y0, y1 in edge_bands:
         box(cell, layer, sel_x0, y0, 0, y1)
         box(cell, layer, width, y0, sel_x1, y1)
     box(cell, "NSELECT", 0, sel_y0, width, 0)

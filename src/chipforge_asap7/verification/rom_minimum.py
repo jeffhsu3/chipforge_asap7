@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 from collections import Counter
@@ -64,6 +65,37 @@ LIMITS = (
     "Z3 proof terms are saved; they are not independently checked by a second proof checker.",
     "DRC checks the finite witness; it does not certify every array size or programmed image.",
 )
+
+
+def find_gdscheck_root() -> Path | None:
+    """Locate the sibling gdscheck checkout containing ``pdks/asap7``.
+
+    Checks ``GDSCHECK_ROOT``, the sibling directory of this checkout, and
+    (when running inside a git worktree) the main checkout's sibling directory
+    via ``git rev-parse --git-common-dir``.
+    """
+    candidates: list[Path] = []
+    if env := os.environ.get("GDSCHECK_ROOT"):
+        candidates.append(Path(env).expanduser())
+    here = Path(__file__).resolve()
+    if len(here.parents) > 4:
+        candidates.append(here.parents[4] / "gdscheck")
+    try:
+        common = subprocess.check_output(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=here.parent,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        common_dir = (here.parent / common).resolve()
+        if len(common_dir.parents) > 1:
+            candidates.append(common_dir.parents[1] / "gdscheck")
+    except (OSError, subprocess.CalledProcessError, IndexError):
+        pass
+    for candidate in candidates:
+        if (candidate / "pdks/asap7/pdk.yml").is_file():
+            return candidate
+    return None
 
 
 def rule_manifest() -> dict[str, Any]:
@@ -725,13 +757,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "--gdscheck-root",
         type=Path,
-        required=True,
-        help="checkout containing the pinned pdks/asap7 sources",
+        default=None,
+        help="checkout containing the pinned pdks/asap7 sources (auto-detected if omitted)",
     )
     parser.add_argument("--gdscheck", type=Path)
     parser.add_argument("--z3", type=Path, default=shutil.which("z3"))
     parser.add_argument("--out", type=Path, default=Path("build/rom_minimum"))
     args = parser.parse_args(argv)
+    gdscheck_root = args.gdscheck_root or find_gdscheck_root()
+    if gdscheck_root is None:
+        parser.error(
+            "--gdscheck-root is required; supply a gdscheck checkout containing pdks/asap7"
+        )
     if args.z3 is None:
         parser.error("Z3 is required; install its executable or supply --z3")
     try:
@@ -742,7 +779,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             result = prove_minimum(
                 fins,
                 destination,
-                pdk=args.gdscheck_root / "pdks/asap7",
+                pdk=gdscheck_root / "pdks/asap7",
                 z3=Path(args.z3),
                 gdscheck=binary,
             )

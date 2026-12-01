@@ -14,7 +14,9 @@ import pytest
 
 from chipforge_asap7.devices.rom_predecode_spice import (
     ADDRESS_BUFFERS,
+    M4_M6_VERTICAL_COUPLING_FF_PER_UM,
     RAIL_COUPLING_FF_PER_UM,
+    RAIL_PITCH_BY_LAYER,
     predecode_network,
 )
 from chipforge_asap7.devices.rom_read_spice import (
@@ -173,12 +175,16 @@ def test_the_sized_driver_grows_with_the_wordline_load():
         assert (
             sized(2, 64, predecode=predecode)[2] > sized(1, 64, predecode=predecode)[2]
         )
-    # Without predecoders a minimal decoder sizes the driver, widening the
-    # interleave when it must; with them, the whole 512-word decoder sizes
-    # its predecoders too, and for 2 fins x 256 bits they never converge.
-    assert sized(2, 256, predecode=False)[2] > sized(1, 256, predecode=False)[2]
-    with pytest.raises(ValueError, match="diverges"):
-        sized(2, 256)
+    # Both without and with predecoders, routed-RC sizing caps drive inside the
+    # slot/pair-height area budget so 2 fins x 256 bits and 2 fins x 1024 bits
+    # converge monotonically instead of blowing up area or diverging.
+    for predecode in (False, True):
+        assert (
+            sized(2, 256, predecode=predecode)[2]
+            >= sized(1, 256, predecode=predecode)[2]
+            > sized(1, 16, predecode=predecode)[2]
+        )
+    assert sized(2, 1024)[2] >= sized(2, 256)[2]
     assert decoder_driver(1, 64, RomReadConditions(driver="ideal")) is None
     explicit = RomReadConditions(driver=(2, 2, 4, 4))
     assert decoder_driver(1, 64, explicit) == (2, 2, 4, 4)
@@ -277,12 +283,108 @@ def test_adjacent_rails_couple_by_their_overlap():
         for (p, line), (y, x0, x1) in spec.segments.items():
             if line != first:
                 continue
-            for dy in (-48, 48):
+            layer = spec.segment_layers[p, line]
+            if spec.segment_layers.get((p, second)) != layer:
+                continue
+            pitch = 64 if layer == "M6" else 48
+            for dy in (-pitch, pitch):
                 other = spec.segments.get((p, second))
                 if other and other[0] == y + dy:
                     overlap += max(0, min(x1, other[2]) - max(x0, other[1]))
         # Each pair is counted once in total, whichever rail it was seen from.
         assert ff == pytest.approx(overlap / 1000 * RAIL_COUPLING_FF_PER_UM, rel=1e-4)
+
+
+def test_mux_decoder_bench_uses_the_wordline_address_and_holds_eval():
+    from chipforge_asap7.devices import RomArraySpec, RomDecoderSpec
+
+    spec = RomDecoderSpec(RomArraySpec(64, 16), mux=4, flow_through=True)
+    net = predecode_network(spec, 0, nmos="n", pmos="p", wire_ff_per_um=0.2)
+    assert net.previous == spec.wl_words - 1
+    assert len(net.sources) == spec.wl_address_bits
+    assert len(net.held) == 1 and net.held[0][0].startswith("EVAL") and net.held[0][1]
+
+
+def test_decoder_resistance_follows_routed_layers_and_shared_drop():
+    from chipforge_asap7.verification.stack import STACK_CONDUCTORS
+
+    spec = decoder_spec(1, 256, RomReadConditions(bits=64))
+    net = predecode_network(spec, 0, nmos="n", pmos="p", wire_ff_per_um=0.2)
+    stack = {c.name: c for c in STACK_CONDUCTORS}
+    resistors = {
+        (a, b): float(r)
+        for _, a, b, r in (line.split() for line in net.lines if line.startswith("RQ"))
+    }
+    layers = set()
+    for (pair, line), layer in spec.segment_layers.items():
+        if line not in net.tree:
+            continue
+        layers.add(layer)
+        tag = f"{line.replace('<', 'v').replace('>', '')}_p{pair}_"
+        rails = [
+            (int(a.split(tag + "x")[1]), int(b.split(tag + "x")[1]), r)
+            for (a, b), r in resistors.items()
+            if a.startswith(tag + "x") and b.startswith(tag + "x")
+        ]
+        y, x0, x1 = spec.segments[pair, line]
+        assert sum(b - a for a, b, _ in rails) == x1 - x0
+        width = 32 if layer == "M6" else 24
+        assert sum(r for _, _, r in rails) == pytest.approx(
+            (x1 - x0) / width * stack[layer].sheet_resistance_ohm, rel=1e-5
+        )
+        for x, y4, _, _, x5, _, _ in spec.m6_drops.get((pair, line), ()):
+            pad = f"{tag}d{x}"
+            assert resistors[pad, f"{pad}_m4x{x}"] == pytest.approx(
+                stack["M3"].via_resistance_ohm
+            )
+            assert resistors[f"{pad}_m4x{x5}", f"{tag}x{x5}"] == pytest.approx(
+                stack["M4"].via_resistance_ohm
+                + stack["M5"].via_resistance_ohm
+                + abs(y - y4) / 24 * stack["M5"].sheet_resistance_ohm,
+                rel=1e-5,
+            )
+    assert layers == {"M4", "M6"}
+
+
+def test_m4_m6_vertical_coupling_conserves_total_cap_and_models_pad_overhang():
+    assert RAIL_PITCH_BY_LAYER == {"M4": 48, "M6": 64}
+    assert M4_M6_VERTICAL_COUPLING_FF_PER_UM > 0
+    spec = decoder_spec(1, 256, RomReadConditions(bits=64))
+    lat = predecode_network(
+        spec, 0, nmos="n", pmos="p", wire_ff_per_um=0.2, vertical_coupling=False
+    )
+    vert = predecode_network(
+        spec, 0, nmos="n", pmos="p", wire_ff_per_um=0.2, vertical_coupling=True
+    )
+    assert lat.vertical_couplers == 0
+    assert vert.vertical_couplers > 0
+    assert vert.couplers == lat.couplers + vert.vertical_couplers
+
+    def total_cap_ff(net):
+        gnd = sum(
+            float(line.split()[3].rstrip("f"))
+            for line in net.lines
+            if line.startswith("CQ_")
+        )
+        # Each mutual cap C between two nodes contributes C to each node's self-cap.
+        mut = sum(
+            2.0 * float(line.split()[3].rstrip("f"))
+            for line in net.lines
+            if line.startswith("CC")
+        )
+        return gnd + mut
+
+    # Vertical coupling reallocates ground cap into M4<->M6 mutual couplers
+    # without double-counting total rail self-capacitance.
+    assert total_cap_ff(vert) == pytest.approx(total_cap_ff(lat), rel=1e-6)
+    # Every M6 drop M4 pad carries capacitance even when V3 and V4 share X.
+    cq_nodes = {line.split()[1] for line in lat.lines if line.startswith("CQ_")}
+    for (pair, line), drops in spec.m6_drops.items():
+        if line not in lat.tree:
+            continue
+        net_tag = line.replace("<", "v").replace(">", "")
+        for x, _, _, _, x5, _, _ in drops:
+            assert f"{net_tag}_p{pair}_d{x}_m4x{x5}" in cq_nodes
 
 
 def test_grounded_rails_have_no_couplers_or_aggressors():

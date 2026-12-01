@@ -19,6 +19,19 @@ from chipforge_asap7.brom.dense_cell import cell_plan
 from chipforge_asap7.brom.dense_macro import dense_macro_layout, verify_dense_routes
 
 
+def test_mux2_exhaustive_including_non_one_hot():
+    from chipforge_asap7.brom.compiler import add_mux2
+
+    c = Circuit("mux2", (), 2)
+    add_mux2(c, ["a", "b"], ["s0", "s1"], "q")
+    assert len(c.devices) == 10
+    for data in range(4):
+        for sel in range(4):
+            values = {n: (data >> i) & 1 for i, n in enumerate("ab")}
+            values.update({f"s{i}": (sel >> i) & 1 for i in range(2)})
+            assert settle(c, values)["q"] == bool(data & sel)
+
+
 def test_mux4_fusion_exhaustive_including_non_one_hot():
     c = Circuit("mux", (), 2)
     c.mux4(["a", "b", "c", "d"], ["s0", "s1", "s2", "s3"], "q")
@@ -85,8 +98,11 @@ SHAPES = [
     # Three columns a side: the lane's two VSS drops once landed 24 nm apart.
     (16, 6, 1),
     (16, 9, 1),
+    (16, 4, 2),
+    (64, 16, 2),
     (16, 4, 4),
     (64, 16, 4),
+    (64, 8, 8),
     pytest.param(1024, 16, 4, marks=pytest.mark.slow),
     # The word slice shapes, whose track problems reach the CP-SAT fallback.
     pytest.param(64, 30, 4, marks=pytest.mark.slow),
@@ -100,13 +116,23 @@ def test_dense_shape_matrix(depth, bits, ways, tmp_path, asap7_drc, require_klay
     from chipforge_asap7.verification.lvs_report import summarize_lvsdb
 
     s = BromSpec(depth, bits, ways)
-    words = [
-        sum(
-            (((bit * ways + addr % ways) % 16) >> (addr // ways % 4) & 1) << bit
-            for bit in range(bits)
-        )
-        for addr in range(depth)
-    ]
+    # Block 0 exercises all 16 selector patterns across columns; subsequent
+    # blocks mix the block index so large 64-block arrays avoid exact periodic
+    # symmetry that makes flat LVS compare stall.
+    words = []
+    for addr in range(depth):
+        block = addr // (4 * ways)
+        row = addr // ways % 4
+        word = 0
+        for bit in range(bits):
+            col = bit * ways + addr % ways
+            pattern = (
+                col % 16
+                if block == 0
+                else (((block * 1021 + col + 1) * 2654435761) >> 24) & 15
+            )
+            word |= ((pattern >> row) & 1) << bit
+        words.append(word)
     c = macro_circuit(s, words)
     top, plan = dense_macro_layout(c)
     verify_dense_routes(top, plan["checkpoints"])
@@ -205,7 +231,8 @@ def test_registered_bank_rows_abut_and_share_power_rails():
         bottom = origin - unit["height_nm"] if unit["mirror_y"] else origin
         rows[bottom].append((x, x + unit["width_nm"]))
         assert unit["mirror_y"] == bool(bottom // 432 % 2)
-    assert sorted(rows) == [0, 432, 864]
+    assert sorted(rows) == [432 * i for i in range(len(rows))]
+    assert 2 <= len(rows) <= 4
     # Spacers, fillers and taps close every gap between logic cells, so each
     # row is one continuous frame.
     bank = next(
@@ -226,10 +253,12 @@ def test_registered_bank_rows_abut_and_share_power_rails():
     # Mirroring makes the touching rails VDD/VDD and VSS/VSS. These points
     # must reach the public supplies through the new upper-metal routing.
     component = metal_components(top, recursive=True)
-    for y, net in ((0, "VSS"), (432, "VDD"), (864, "VSS"), (1296, "VDD")):
+    for i in range(len(rows) + 1):
+        y = 432 * i
+        net = "VDD" if i % 2 else "VSS"
         assert component("M1", 24, y) == component(*plan["ports"][net])
     lo, hi = top.get_bounding_box()
-    assert (hi[0] - lo[0]) * (hi[1] - lo[1]) / 1e6 < 90
+    assert (hi[0] - lo[0]) * (hi[1] - lo[1]) / 1e6 < 75
 
 
 def test_widened_fallback_bank_with_replica_routes_cleanly(monkeypatch):
@@ -245,3 +274,123 @@ def test_widened_fallback_bank_with_replica_routes_cleanly(monkeypatch):
     )
     top, plan = dense_macro_layout(c)
     verify_dense_routes(top, plan["checkpoints"])
+
+
+def test_dual_nor2_cgen_and_center_spine_decoder_structure():
+    from chipforge_asap7.brom.dense_cgen import build_dual_dense_lane
+    from chipforge_asap7.brom.dense_macro import bank_circuit
+
+    # Compact shared-abstract dual-NOR2 CGEN lane stays under 3.0 um per side.
+    for fins in (1, 2, 3):
+        lane = build_dual_dense_lane(fins, "rvt", columns=4)
+        assert lane.array_x <= 2916
+        assert set(lane.inputs) >= {f"GB<{k}>" for k in range(1, 15)} | {"SELB"}
+        assert set(lane.outputs) == {f"C<{k}>" for k in range(1, 16)}
+
+    # 16-block macro moves all SELB<b> gates into the central spine and feeds
+    # them with only 8 predecode risers (4 BLK_L + 4 EVH) from the bottom bank.
+    spec = BromSpec(256, 8, ways=4)
+    c = macro_circuit(spec, [(i * 17 + 3) % 256 for i in range(256)])
+    spine_groups = [r for r, _ in c.placement_groups if r.startswith("cgen_spine_")]
+    assert len(spine_groups) == spec.blocks
+    bank = bank_circuit(c)
+    bank_nets = {n for d in bank.devices for n in d.nodes}
+    assert all(f"SELB<{b}>" not in bank_nets for b in range(spec.blocks))
+    assert all(f"SEL<{b}>" not in bank_nets for b in range(spec.blocks))
+    assert {f"BLK_L<{i}>" for i in range(4)} <= bank_nets
+    assert {f"EVH<{i}>" for i in range(4)} <= bank_nets
+    # k=0 has zero CGEN devices and ties selector gates directly to VSS.
+    assert not any(
+        r.startswith(("cgen_", "left_cgen_"))
+        and not r.startswith("cgen_spine_")
+        and r.endswith("_0")
+        for r, _ in c.placement_groups
+    )
+    top, plan = dense_macro_layout(c)
+    verify_dense_routes(top, plan["checkpoints"])
+    center_lo, center_hi = plan["center_nm"]
+    assert center_hi - center_lo <= 1728
+
+
+def test_mid_tap_2048x16_dense_macro_drc_and_lvs(tmp_path, asap7_drc, require_klayout):
+    from chipforge_asap7.verification.lvs import run_lvs
+    from chipforge_asap7.verification.lvs_report import summarize_lvsdb
+
+    spec = BromSpec(2048, 16, ways=4)
+    assert spec.mid_tap_blocks == (64,)
+    words = [(i * 2654435761 + 17) & 0xFFFF for i in range(spec.depth)]
+    c = macro_circuit(spec, words)
+    top, plan = dense_macro_layout(c)
+    verify_dense_routes(top, plan["checkpoints"])
+    lib = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
+    lib.add(top)
+    assert not asap7_drc(lib, top)
+    path = tmp_path / "macro_2048x16.gds"
+    ref = tmp_path / "macro_2048x16.sp"
+    lib.write_gds(str(path))
+    ref.write_text(c.lvs_reference())
+    result = run_lvs(
+        path,
+        ref,
+        tmp_path / "lvs",
+        cell_name=top.name,
+        merge_fin_diffusion=True,
+        timeout=1800,
+    )
+    assert result.matched, result.log.read_text()
+    assert not any(
+        r["renamed_pins"] for r in summarize_lvsdb(result.report)["circuits"]
+    )
+
+
+@pytest.mark.parametrize(
+    "depth,bits,ways,self_timed",
+    [
+        (64, 16, 4, False),
+        (64, 16, 4, True),
+        (128, 16, 8, False),
+    ],
+)
+def test_dual_bank_dense_macro_drc_and_lvs(
+    depth, bits, ways, self_timed, tmp_path, asap7_drc, require_klayout
+):
+    from chipforge_asap7.brom import ReplicaSpec
+    from chipforge_asap7.verification.lvs import run_lvs
+    from chipforge_asap7.verification.lvs_report import summarize_lvsdb
+
+    spec = BromSpec(
+        depth,
+        bits,
+        ways=ways,
+        banks=2,
+        registered_output=self_timed,
+    )
+    mask = (1 << bits) - 1
+    words = [((i * 2654435761) ^ (i << 3) ^ 0x5A5A) & mask for i in range(depth)]
+    c = (
+        self_timed_macro_circuit(spec, words, replica=ReplicaSpec(share=4))
+        if self_timed
+        else macro_circuit(spec, words)
+    )
+    top, plan = dense_macro_layout(c)
+    assert plan["banks"] == 2
+    verify_dense_routes(top, plan["checkpoints"])
+    lib = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
+    lib.add(top)
+    assert not asap7_drc(lib, top)
+    path = tmp_path / "dual_macro.gds"
+    ref = tmp_path / "dual_macro.sp"
+    lib.write_gds(str(path))
+    ref.write_text(c.lvs_reference())
+    result = run_lvs(
+        path,
+        ref,
+        tmp_path / "lvs_dual",
+        cell_name=top.name,
+        merge_fin_diffusion=True,
+        timeout=1800,
+    )
+    assert result.matched, result.log.read_text()
+    assert not any(
+        r["renamed_pins"] for r in summarize_lvsdb(result.report)["circuits"]
+    )

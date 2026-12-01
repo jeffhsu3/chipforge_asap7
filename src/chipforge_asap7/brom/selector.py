@@ -19,6 +19,67 @@ from ..devices.finfet import VT_LAYERS
 from ..devices.rowcell import label, square
 from ..layout.layers import box, require_gdspy
 
+#: Maximum NMOS-to-substrate-tap reach allowed by ASAP7 ACTIVE.LUP.1 (nm).
+LATCHUP_REACH = 30_000
+#: Target maximum reach from any selector transistor to a substrate tap (nm).
+TAP_MAX_REACH = 28_000
+#: Default block period between mid-tap rows for a 432 nm selector block.
+TAP_EVERY_BLOCKS = 64
+#: Height of each periodic p+ substrate mid-tap row (nm): aligned to the 27 nm
+#: FIN, 36 nm M2, 48 nm M4, and 432 nm standard-cell row lattices.
+MID_TAP_HEIGHT = 432
+
+
+def mid_tap_blocks(blocks: int, block_height: int = 432) -> tuple[int, ...]:
+    """Block boundaries ``m`` (``0 < m < blocks``) where a p+ mid-tap row sits.
+
+    Each boundary ``m`` places a ``MID_TAP_HEIGHT`` (432 nm) substrate tap row
+    immediately after block ``m - 1`` (before block ``m``). Arrays that fit
+    within the single top-tap latch-up reach
+    (``blocks * block_height + 81 <= LATCHUP_REACH``) return ``()`` so <=69-block
+    arrays remain byte-for-byte unchanged.
+    """
+    if type(blocks) is not int or blocks < 1:
+        raise ValueError("blocks must be a positive integer")
+    if (
+        type(block_height) is not int
+        or block_height < 432
+        or block_height % 432
+        or block_height > TAP_MAX_REACH
+    ):
+        raise ValueError(
+            "block_height must be a 432 nm multiple within the latch-up tap reach"
+        )
+    if blocks * block_height + 81 <= LATCHUP_REACH:
+        return ()
+    stride = TAP_MAX_REACH // block_height
+    return tuple(range(stride, blocks, stride))
+
+
+def mid_tap_ys(plan: SelectorPlan, blocks: int) -> tuple[int, ...]:
+    """Bottom Y coordinate (nm) of each periodic mid-tap row in a ``blocks`` array."""
+    taps = mid_tap_blocks(blocks, block_height=plan.height)
+    return tuple(m * plan.height + i * MID_TAP_HEIGHT for i, m in enumerate(taps))
+
+
+def block_y(plan: SelectorPlan, block: int, total_blocks: int | None = None) -> int:
+    """Bottom Y coordinate (nm) of ``block`` in an array of ``total_blocks`` blocks."""
+    if type(block) is not int or block < 0:
+        raise ValueError("block must be a non-negative integer")
+    if total_blocks is None:
+        total_blocks = block + 1
+    elif type(total_blocks) is not int or block >= total_blocks:
+        raise ValueError("block must be in 0..total_blocks - 1")
+    taps = mid_tap_blocks(total_blocks, block_height=plan.height)
+    taps_below = sum(1 for m in taps if m <= block)
+    return block * plan.height + taps_below * MID_TAP_HEIGHT
+
+
+def array_height(plan: SelectorPlan, blocks: int) -> int:
+    """Selector array core height (nm), including periodic mid-tap rows."""
+    taps = mid_tap_blocks(blocks, block_height=plan.height)
+    return blocks * plan.height + len(taps) * MID_TAP_HEIGHT
+
 
 @dataclass(frozen=True)
 class SelectorPlan:
@@ -81,11 +142,15 @@ def build_selector_array(
     if lib is not None:
         lib.add(top)
     blocks, columns = len(mapping), len(mapping[0])
-    w, h = columns * plan.width, blocks * plan.height
-    if h + 81 > 30_000:
-        raise ValueError("array exceeds the single tap row latch-up reach")
+    tap_ys = mid_tap_ys(plan, blocks)
+    w, h = columns * plan.width, array_height(plan, blocks)
     # The outer source columns close continuous diffusion at both ends.
-    box(top, "NSELECT", -54, -27, w + 54, h)
+    cursor = -27
+    for ty in tap_ys:
+        box(top, "NSELECT", -54, cursor, w + 54, ty)
+        box(top, "PSELECT", -54, ty, w + 54, ty + MID_TAP_HEIGHT)
+        cursor = ty + MID_TAP_HEIGHT
+    box(top, "NSELECT", -54, cursor, w + 54, h)
     box(top, "PSELECT", -54, h, w + 54, h + 108)
     if vt := VT_LAYERS[plan.vt]:
         box(top, vt, -54, -27, w + 54, h + 108)
@@ -93,17 +158,29 @@ def build_selector_array(
         box(top, "FIN", -54, y, w + 54, y + 7)
     for x in range(-27, w + 28, 54):
         box(top, "GATE", x - 10, -5, x + 10, h + 86)
-    for y in [*(b * plan.height for b in range(blocks + 1)), h + 81]:
+    block_ys = tuple(block_y(plan, b, blocks) for b in range(blocks))
+    gcut_ys = list(
+        dict.fromkeys([*(y for oy in block_ys for y in (oy, oy + plan.height)), h + 81])
+    )
+    for y in gcut_ys:
         box(top, "GATE_CUT", -54, y - 22, w + 54, y + 22)
     for col in range(columns + 1):
         x = col * plan.width
         box(top, "M1", x - 9, -14, x + 9, h + 95)
+        for ty in tap_ys:
+            box(top, "ACTIVE", x - 8, ty + 27, x + 8, ty + 81)
+            for metal in ("SDT", "LISD"):
+                box(top, metal, x - 12, ty + 27, x + 12, ty + 81)
+            square(top, "V0", x, ty + 54)
+            square(top, "V1", x, ty + 81)
         # Substrate tap, above the core, at each source column.
         box(top, "ACTIVE", x - 8, h + 27, x + 8, h + 81)
         for metal in ("SDT", "LISD"):
             box(top, metal, x - 12, h + 27, x + 12, h + 81)
         square(top, "V0", x, h + 54)
         square(top, "V1", x, h + 81)
+    for ty in tap_ys:
+        box(top, "M2", -24, ty + 72, w + 24, ty + 90)
     box(top, "M2", -24, h + 72, w + 24, h + 90)
     label(top, "VSS", "M2", (0, h + 81))
     for col in range(columns):
@@ -111,7 +188,7 @@ def build_selector_array(
         box(top, "M3", x - 9, 0, x + 9, h)
         label(top, f"BL<{col}>", "M3", (x, 12))
     for b, row in enumerate(mapping):
-        oy = b * plan.height
+        oy = block_ys[b]
         alo, ahi = oy + 27, oy + 27 * (plan.fins + 1)
         box(top, "ACTIVE", -8, alo, w + 8, ahi)
         for x in range(0, w + 1, 54):

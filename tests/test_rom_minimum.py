@@ -16,6 +16,7 @@ from chipforge_asap7.layout.layers import box, require_gdspy
 from chipforge_asap7.verification.drc import find_gdscheck
 from chipforge_asap7.verification.rom_minimum import (
     extract_witness,
+    find_gdscheck_root,
     layout_constraints,
     measure_routing,
     measure_tile,
@@ -39,8 +40,11 @@ def z3(external_tool):
 
 @pytest.fixture
 def pdk(external_tool):
-    root = Path(__file__).resolve().parents[2] / "gdscheck/pdks/asap7"
-    external_tool(root.is_dir(), "the pinned gdscheck checkout is missing")
+    checkout = find_gdscheck_root()
+    root = checkout / "pdks/asap7" if checkout is not None else None
+    external_tool(
+        root is not None and root.is_dir(), "the pinned gdscheck checkout is missing"
+    )
     return root
 
 
