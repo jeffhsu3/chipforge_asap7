@@ -92,6 +92,40 @@ CONFIGS: dict[str, dict[str, Any]] = {
         "banks": 2,
         "selective_precharge": True,
     },
+    "16x6_ce_ft": {
+        "words": 16,
+        "bits": 6,
+        "flow_through": True,
+        "chip_enable": True,
+    },
+    "16x6_ce_reg": {
+        "words": 16,
+        "bits": 6,
+        **SELF_TIMED,
+        "control": True,
+        "register": True,
+        "chip_enable": True,
+    },
+    "64x16_mux2_banks2_sp_ce_mesh": {
+        "words": 64,
+        "bits": 16,
+        "flow_through": True,
+        "mux": 2,
+        "banks": 2,
+        "selective_precharge": True,
+        "chip_enable": True,
+        "m5_mesh": True,
+    },
+    "64x16_mux4_keeper_sp_ce_mesh": {
+        "words": 64,
+        "bits": 16,
+        "flow_through": False,
+        "keeper": True,
+        "mux": 4,
+        "selective_precharge": True,
+        "chip_enable": True,
+        "m5_mesh": True,
+    },
 }
 
 
@@ -247,3 +281,42 @@ def test_selective_precharge_preserves_external_ports_and_scopes_internal_nets()
     split_nets = {n for d in devices for n in d.split}
     assert any(n.startswith("S_PN0_R") for n in split_nets)
     assert any(n.startswith("ST_PN0_R") for n in split_nets)
+
+
+def test_chip_enable_and_m5_mesh_netlist_ports_and_device_invariance():
+    base = _spec(64, 16, flow_through=True, mux=2, edge_pins=True)
+    ce = _spec(64, 16, flow_through=True, mux=2, edge_pins=True, chip_enable=True)
+    ce_mesh = _spec(
+        64,
+        16,
+        flow_through=True,
+        mux=2,
+        edge_pins=True,
+        chip_enable=True,
+        m5_mesh=True,
+    )
+    assert "CE" not in rom_macro_ports(base)
+    assert rom_macro_ports(ce) == (
+        *(f"A[{i}]" for i in range(6)),
+        "CLK",
+        "RESETN",
+        "CE",
+        *(f"Q[{b}]" for b in range(16)),
+        "VDD",
+        "VSS",
+    )
+    assert rom_macro_ports(ce_mesh) == rom_macro_ports(ce)
+    # m5_mesh only reinforces BEOL supply straps and adds zero transistors.
+    sites = {(0, 0), (63, 15)}
+    assert rom_macro_devices(ce_mesh, sites) == rom_macro_devices(ce, sites)
+
+    ctrl_nets = {
+        n
+        for d in rom_macro_devices(ce, sites)
+        if d.name.startswith("MC_")
+        for n in (d.drain, d.gate, d.source)
+    }
+    assert "CE" in ctrl_nets
+    assert {"C_CEB", "C_CS", "C_CR", "C_CEL", "C_CELB"} <= ctrl_nets
+    split_nets = {n for d in rom_macro_devices(ce, sites) for n in d.split}
+    assert {"C_CS_p1", "C_CS_p2", "C_CR_p1", "C_CEL_p1", "C_CEL_p2", "C_CELB_p1"} <= split_nets

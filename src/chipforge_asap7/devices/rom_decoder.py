@@ -102,6 +102,7 @@ from .nand import NandSpec, build_nand
 from .rom_bitcell import (
     LATCHUP_REACH,
     ROM_TILE_WORDS,
+    STRAP_VSS_Y,
     STRAP_WL_XS,
     RomArraySpec,
     build_rom_array,
@@ -384,7 +385,9 @@ class _SlotSpec:
 #: ``predecode`` and ``lane`` are on by default; turning one off is a choice,
 #: and a part that needs it says so instead.
 _NEEDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("m5_mesh", ("edge_pins",)),
     ("flow_through", ("control",)),
+    ("chip_enable", ("control",)),
     ("edge_pins", ("control",)),
     ("control", ("enable", "latch", "sample")),
     ("register", ("sample",)),
@@ -497,6 +500,16 @@ class RomDecoderSpec:
             selective-precharge tail after replica ``READY`` falls; ``None``
             selects a calibrated value via ``auto_prech_delay`` when
             ``selective_precharge=True``.
+        chip_enable: add active-high synchronous ``CE`` input pin, latched on
+            ``CLK`` rising (`flow_through=True`) or ``CLK`` falling
+            (`flow_through=False`) to inhibit reads cleanly when ``CE=0``.
+            Turns on control.
+        m5_mesh: reinforce macro supply distribution with periodic vertical M3
+            ``VSS`` risers on array tile source columns and obstacle-aware
+            full-height M5 ``VSS`` and ``VDD`` supply straps over the array.
+            Turns on edge_pins.
+        m5_mesh_pitch_um: target horizontal spacing in um between periodic
+            over-array M5 supply strap pairs when ``m5_mesh=True``.
     """
 
     array: RomArraySpec = field(default_factory=RomArraySpec)
@@ -530,8 +543,24 @@ class RomDecoderSpec:
     banks: int = 1
     selective_precharge: bool = False
     prech_delay: int | None = None
+    chip_enable: bool = False
+    m5_mesh: bool = False
+    m5_mesh_pitch_um: float = 10.0
 
     def __post_init__(self) -> None:
+        if not isinstance(self.chip_enable, bool):
+            raise TypeError(f"chip_enable must be a bool, got {self.chip_enable!r}")
+        if not isinstance(self.m5_mesh, bool):
+            raise TypeError(f"m5_mesh must be a bool, got {self.m5_mesh!r}")
+        if (
+            isinstance(self.m5_mesh_pitch_um, bool)
+            or not isinstance(self.m5_mesh_pitch_um, (int, float))
+            or not math.isfinite(self.m5_mesh_pitch_um)
+            or self.m5_mesh_pitch_um <= 0
+        ):
+            raise ValueError(
+                f"m5_mesh_pitch_um must be a finite positive number, got {self.m5_mesh_pitch_um!r}"
+            )
         if isinstance(self.mux, bool) or not isinstance(self.mux, int):
             raise TypeError(f"mux must be an integer, got {self.mux!r}")
         if self.mux not in VALID_MUX:
@@ -2229,9 +2258,68 @@ class RomDecoderSpec:
             },
             **{
                 pin: (self.control_pin_x(pin), ctrl_top - 9)
-                for pin in ("CLK", "RESETN")
+                for pin in (
+                    ("CLK", "RESETN", "CE") if self.chip_enable else ("CLK", "RESETN")
+                )
             },
         }
+
+    @cached_property
+    def m5_mesh_tiles(self) -> tuple[int, ...]:
+        """Tile indices ``0 .. half.tiles - 1`` carrying periodic array VSS risers."""
+        if not self.m5_mesh:
+            return ()
+        tiles = self.half.tiles
+        if tiles <= 1:
+            return (0,) if tiles == 1 else ()
+        half_w_um = self.half.width / 1000.0
+        n_straps = max(2, round(half_w_um / self.m5_mesh_pitch_um) + 1)
+        if n_straps % 2 == 1:
+            n_straps += 1
+        n_straps = min(n_straps, tiles)
+        if n_straps == 1:
+            return (0,)
+        return tuple(
+            sorted(
+                {
+                    round(i * (tiles - 1) / (n_straps - 1))
+                    for i in range(n_straps)
+                }
+            )
+        )
+
+    @cached_property
+    def vss_mesh_columns(
+        self,
+    ) -> tuple[tuple[int, tuple[tuple[int, int, tuple[int, ...]], ...]], ...]:
+        """``(x_s, ((y_lo, y_hi, v2_ys), ...))`` for each over-array M3 VSS riser."""
+        if not self.m5_mesh:
+            return ()
+        bitcell = self.half.bitcell
+        v2_bot = (
+            *(y_s + STRAP_VSS_Y for y_s in self.half.strap_ys),
+            self.cells.height,
+        )
+        bot_span = (v2_bot[0] - CAP, v2_bot[-1] + CAP, v2_bot)
+        spans: list[tuple[int, int, tuple[int, ...]]] = [bot_span]
+        if self.banks == 2:
+            top_half = self.top_half
+            y_ref = self.top_array_y + top_half.height
+            v2_top = tuple(
+                sorted(
+                    [
+                        self.top_array_y,
+                        *(y_ref - (y_s + STRAP_VSS_Y) for y_s in top_half.strap_ys),
+                    ]
+                )
+            )
+            spans.append((v2_top[0] - CAP, v2_top[-1] + CAP, v2_top))
+        span_tup = tuple(spans)
+        return tuple(
+            (x_half + t * bitcell.width + bitcell.sd_xs["S"], span_tup)
+            for x_half in self.half_xs
+            for t in self.m5_mesh_tiles
+        )
 
     @property
     def vss_strap_points(self) -> list[tuple[int, int]]:
@@ -2383,23 +2471,36 @@ class RomDecoderSpec:
     def control_row(self) -> RomControlSpec:
         rs = self.latch_row
         if not self.selective_precharge:
-            return RomControlSpec(
-                fingers=self.control_fingers,
-                edge=self.flow_through,
-                sample_feedback=self.sample_feedback,
-                done_delay=self.done_delay,
-                n_fins=rs.n_fins,
-                p_fins=rs.p_fins,
-                band_height=rs.band_height,
-                vt=rs.vt,
-                rows=2 if self.mux >= 4 else 1,
-                mux=self.mux,
+            row_choices = (
+                ((2, 3) if self.mux >= 4 else (1, 2))
+                if self.chip_enable
+                else ((2,) if self.mux >= 4 else (1,))
             )
+            last_err: ValueError | None = None
+            for ctrl_rows in row_choices:
+                try:
+                    return RomControlSpec(
+                        fingers=self.control_fingers,
+                        edge=self.flow_through,
+                        sample_feedback=self.sample_feedback,
+                        done_delay=self.done_delay,
+                        n_fins=rs.n_fins,
+                        p_fins=rs.p_fins,
+                        band_height=rs.band_height,
+                        vt=rs.vt,
+                        rows=ctrl_rows,
+                        mux=self.mux,
+                        chip_enable=self.chip_enable,
+                    )
+                except ValueError as exc:
+                    last_err = exc
+            assert last_err is not None
+            raise last_err
         assert self.prech_delay is not None
         row_choices = (
             (3,) if self.mux == 8 and self.prech_delay > 14 else (2, 3)
         )
-        last_err: ValueError | None = None
+        last_err = None
         for ctrl_rows in row_choices:
             try:
                 return RomControlSpec(
@@ -2415,6 +2516,7 @@ class RomDecoderSpec:
                     mux=self.mux,
                     selective_precharge=True,
                     prech_delay=self.prech_delay,
+                    chip_enable=self.chip_enable,
                 )
             except ValueError as exc:
                 last_err = exc
@@ -2752,6 +2854,13 @@ class RomDecoderSpec:
                 (p.gate.out, p.pair, p.row, p.column) for p in self.predecoder_placement
             )
             tag += "_p" + sha256(repr(placement).encode()).hexdigest()[:12]
+        mesh_tag = ""
+        if self.m5_mesh:
+            mesh_tag = (
+                "_mesh"
+                if self.m5_mesh_pitch_um == 10.0
+                else f"_mesh{self.m5_mesh_pitch_um:g}".replace(".", "p")
+            )
         return (
             f"rom_decoder_{self.array.cell_name.removeprefix('rom_array_')}"
             f"{'' if self.mux == 1 else f'_m{self.mux}'}"
@@ -2764,7 +2873,9 @@ class RomDecoderSpec:
             f"{f'_c{self.control_fingers}' if self.control else ''}"
             f"{f'_ft{self.done_delay}' if self.flow_through else ''}{'_ack' if self.sample_feedback else ''}"
             f"{f'_sp{self.prech_delay}' if self.selective_precharge else ''}"
-            f"{'_pins' if self.edge_pins else ''}{tag}"
+            f"{'_ce' if self.chip_enable else ''}"
+            f"{'_pins' if self.edge_pins else ''}"
+            f"{mesh_tag}{tag}"
         )
 
 
@@ -3281,6 +3392,15 @@ def _tie_top_array_vss(spec: RomDecoderSpec, cell: Any) -> None:
             _square(cell, "V1", x_s, y_bar)
 
 
+def _draw_array_vss_mesh(spec: RomDecoderSpec, cell: Any) -> None:
+    """Periodic vertical M3 VSS risers on tile S columns across each array half."""
+    for x_s, spans in spec.vss_mesh_columns:
+        for y_lo, y_hi, v2_ys in spans:
+            box(cell, "M3", x_s - HALF, y_lo, x_s + HALF, y_hi)
+            for y_v2 in v2_ys:
+                _square(cell, "V2", x_s, y_v2)
+
+
 def build_rom(
     spec: RomDecoderSpec,
     programmed: Any = (),
@@ -3349,6 +3469,8 @@ def build_rom(
     _tie_array_vss(spec, cell)
     if spec.banks == 2:
         _tie_top_array_vss(spec, cell)
+    if spec.m5_mesh:
+        _draw_array_vss_mesh(spec, cell)
     if spec.sense:
         lane = build_rom_lane(spec.sense_lane, top=spec.cells.height, lib=lib)
         cell.add(gdspy.CellReference(lane))
@@ -3599,7 +3721,7 @@ def _draw_controller(
                     xv + HALF,
                     track + _HALF_M4,
                 )
-    for pin in ("CLK", "RESETN"):
+    for pin in ("CLK", "RESETN", *(("CE",) if spec.chip_enable else ())):
         _label(cell, pin, "M3", (spec.control_pin_x(pin), top - 9))
 
 

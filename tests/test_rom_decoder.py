@@ -1492,3 +1492,249 @@ def test_selective_precharge_4096x148_hero_drc(fins, asap7_drc):
     library = _library()
     top = build_rom(spec, sites, lib=library)
     assert set(asap7_drc(library, top, tag=top.name)) == set()
+
+
+# ── Phase 4: Synchronous CE & Over-Array m5_mesh Tests ──────────────────────
+def test_ce_and_m5_mesh_validation_sizing_and_cli(tmp_path):
+    with pytest.raises(TypeError, match="chip_enable must be a bool"):
+        RomDecoderSpec(RomArraySpec(64, 16), chip_enable=1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="m5_mesh must be a bool"):
+        RomDecoderSpec(RomArraySpec(64, 16), m5_mesh=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="m5_mesh_pitch_um"):
+        RomDecoderSpec(RomArraySpec(64, 16), m5_mesh=True, m5_mesh_pitch_um=0.0)
+
+    # chip_enable turns on control without forcing edge_pins; m5_mesh turns on edge_pins.
+    ce_int = RomDecoderSpec(RomArraySpec(64, 16), chip_enable=True)
+    assert ce_int.control and not ce_int.edge_pins
+    assert "_ce" in ce_int.cell_name and "_pins" not in ce_int.cell_name
+
+    ce_mesh = RomDecoderSpec(
+        RomArraySpec(64, 16),
+        mux=2,
+        banks=2,
+        flow_through=True,
+        selective_precharge=True,
+        chip_enable=True,
+        m5_mesh=True,
+    )
+    assert ce_mesh.edge_pins and ce_mesh.control
+    assert "_ce_pins_mesh" in ce_mesh.cell_name
+
+    # size_rom_decoder preserves chip_enable, m5_mesh, and m5_mesh_pitch_um.
+    sized = size_rom_decoder(replace(ce_mesh, m5_mesh_pitch_um=8.5))
+    assert sized.spec.chip_enable is True
+    assert sized.spec.m5_mesh is True
+    assert sized.spec.m5_mesh_pitch_um == 8.5
+    assert "_mesh8p5" in sized.spec.cell_name
+
+    # CLI exposes --chip-enable and --m5-mesh.
+    out = tmp_path / "rom_ce_mesh.gds"
+    main(
+        [
+            "--array.words",
+            "64",
+            "--array.bits",
+            "16",
+            "--mux",
+            "2",
+            "--flow-through",
+            "--selective-precharge",
+            "--chip-enable",
+            "--m5-mesh",
+            "--out",
+            str(out),
+        ]
+    )
+    assert out.stat().st_size > 0
+
+
+@pytest.mark.parametrize("flow_through", [True, False])
+def test_extracted_macro_chip_enable_holds_q_and_ignores_mid_phase_ce(
+    flow_through: bool, tmp_path
+):
+    """Switch-level simulation of full macro netlist (and gdstk GDS when installed) with CE."""
+    import importlib.util
+
+    from chipforge_asap7.devices.rom_netlist import rom_macro_devices
+
+    words, bits = 32, 8
+    spec = RomDecoderSpec(
+        RomArraySpec(words, bits),
+        mux=2,
+        flow_through=flow_through,
+        register=not flow_through,
+        chip_enable=True,
+        edge_pins=False,
+    )
+    sites = {
+        (w, b) for w in range(words) for b in range(bits) if (w * 5 + b * 3) % 7 < 3
+    }
+    if importlib.util.find_spec("gdstk") is not None:
+        devices, net = _extract(tmp_path, spec, sites)
+    else:
+        raw_devs = rom_macro_devices(spec, sites)
+        devices = [
+            {
+                "terminals": (d.drain, d.source),
+                "gate": d.gate,
+                "pmos": d.model.startswith("p"),
+            }
+            for d in raw_devs
+            if not d.gate.endswith("_EDGE_G")
+        ]
+        all_nets = {n for d in devices for n in (*d["terminals"], d["gate"])}
+        net = {n: n for n in all_nets}
+    assert "CE" in net
+    supplies = {net["VDD"]: 1, net["VSS"]: 0}
+
+    def word(addr: int) -> list[int]:
+        return [int((addr, b) in sites) for b in range(bits)]
+
+    def pins(addr: int, clk: int, ce: int, resetn: int = 1) -> dict:
+        return {
+            **supplies,
+            **{net[f"A<{i}>"]: (addr >> i) & 1 for i in range(spec.address_bits)},
+            net["CLK"]: clk,
+            net["RESETN"]: resetn,
+            net["CE"]: ce,
+        }
+
+    def q(val: dict) -> list[int]:
+        return [val[net[f"Q<{b}>"]] for b in range(bits)]
+
+    assert word(3) != word(18) != word(27)
+    if flow_through:
+        val = _settle(devices, net, pins(0, 0, ce=0, resetn=0), {})
+        val = _settle(devices, net, pins(3, 0, ce=1), val)
+        # Active read of word 3 on CLK↑ with CE=1.
+        val = _settle(devices, net, pins(3, 1, ce=1), val)
+        assert q(val) == word(3)
+        val = _settle(devices, net, pins(18, 0, ce=0), val)
+        # Inhibited cycle on CLK↑ with CE=0: Q holds word 3!
+        val = _settle(devices, net, pins(18, 1, ce=0), val)
+        assert q(val) == word(3)
+        assert all(val[net[f"WL<{w}>"]] == 0 for w in range(spec.wl_words))
+        # Mid-high toggle CE: 0 -> 1 while CLK=1 still high MUST NOT trigger word 18!
+        val = _settle(devices, net, pins(18, 1, ce=1), val)
+        assert q(val) == word(3)
+        assert all(val[net[f"WL<{w}>"]] == 0 for w in range(spec.wl_words))
+        # Next cycle on word 27 with CE=1 reads word 27 cleanly.
+        val = _settle(devices, net, pins(27, 0, ce=1), val)
+        val = _settle(devices, net, pins(27, 1, ce=1), val)
+        assert q(val) == word(27)
+    else:
+        val = _settle(devices, net, pins(0, 1, ce=0, resetn=0), {})
+        val = _settle(devices, net, pins(3, 1, ce=1), val)
+        # Active read of word 3 on CLK↓ with CE=1, registered onto Q on CLK↑.
+        val = _settle(devices, net, pins(3, 0, ce=1), val)
+        val = _settle(devices, net, pins(18, 1, ce=0), val)
+        assert q(val) == word(3)
+        # Inhibited cycle on CLK↓ with CE=0: SAMPLE stays 0, Q holds word 3!
+        val = _settle(devices, net, pins(18, 0, ce=0), val)
+        assert val[net["SAMPLE"]] == 0 and q(val) == word(3)
+        # Mid-low toggle CE: 0 -> 1 while CLK=0 MUST NOT trigger word 18!
+        val = _settle(devices, net, pins(18, 0, ce=1), val)
+        assert val[net["SAMPLE"]] == 0 and q(val) == word(3)
+        # Subsequent CLK↑ still holds word 3 on Q!
+        val = _settle(devices, net, pins(27, 1, ce=1), val)
+        assert q(val) == word(3)
+        # Next active cycle reads word 27 cleanly.
+        val = _settle(devices, net, pins(27, 0, ce=1), val)
+        val = _settle(devices, net, pins(0, 1, ce=0), val)
+        assert q(val) == word(27)
+
+
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "banks", "flow_through", "selective_precharge"),
+    [
+        (16, 6, 1, 1, True, False),
+        (16, 6, 1, 1, False, False),
+        (64, 16, 4, 1, True, True),
+        (128, 16, 8, 2, True, True),
+    ],
+)
+def test_ce_internal_pins_macro_drc(
+    words, bits, mux, banks, flow_through, selective_precharge, asap7_drc
+):
+    spec = RomDecoderSpec(
+        RomArraySpec(words, bits),
+        mux=mux,
+        banks=banks,
+        flow_through=flow_through,
+        register=not flow_through,
+        selective_precharge=selective_precharge,
+        chip_enable=True,
+        edge_pins=False,
+    )
+    sites = [(0, 0), (words - 1, bits - 1)]
+    library = _library()
+    top = build_rom(spec, sites, lib=library)
+    assert set(asap7_drc(library, top, tag=top.name)) == set()
+
+
+def test_hero_4096x148_ce_selective_precharge_m5_mesh_lef(
+    tmp_path, external_tool
+):
+    import shutil
+    import subprocess
+
+    from test_rom_views import TECH_LEF
+
+    from chipforge_asap7.devices.rom_netlist import rom_macro_ports
+    from chipforge_asap7.devices.rom_views import rom_macro_views
+
+    arr = RomArraySpec(4096, 148, RomBitcellSpec(fins=1), strap_every=64)
+    spec = RomDecoderSpec(
+        arr,
+        mux=8,
+        banks=2,
+        flow_through=True,
+        done_delay=None,
+        selective_precharge=True,
+        chip_enable=True,
+        m5_mesh=True,
+    )
+    assert spec.edge_pins
+    sites = [(0, 0), (4095, 147)]
+    library = _library()
+    top = build_rom(spec, sites, lib=library)
+
+    openroad = shutil.which("openroad")
+    external_tool(openroad is not None, "openroad is not installed")
+    external_tool(TECH_LEF.exists(), f"no ASAP7 tech LEF at {TECH_LEF}")
+    views = rom_macro_views(spec, sites, top)
+    lef_path = tmp_path / "hero_4096x148_ce_sp_mesh.lef"
+    lef_path.write_text(views["macro.lef"])
+    script = tmp_path / "read_hero_mesh.tcl"
+    script.write_text(
+        f"read_lef {TECH_LEF}\nread_lef {lef_path}\n"
+        "foreach lib [[ord::get_db] getLibs] { foreach m [$lib getMasters] {\n"
+        '  puts "MASTER [$m getType] [llength [$m getMTerms]]" } }\nexit\n'
+    )
+    out = subprocess.run(
+        [openroad, "-no_init", "-no_splash", "-exit", str(script)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert f"MASTER BLOCK {len(rom_macro_ports(spec))}" in out
+    assert "ERROR" not in out
+
+
+@pytest.mark.slow
+def test_hero_4096x148_ce_selective_precharge_m5_mesh_drc(asap7_drc):
+    arr = RomArraySpec(4096, 148, RomBitcellSpec(fins=1), strap_every=64)
+    spec = RomDecoderSpec(
+        arr,
+        mux=8,
+        banks=2,
+        flow_through=True,
+        done_delay=None,
+        selective_precharge=True,
+        chip_enable=True,
+        m5_mesh=True,
+    )
+    sites = [(0, 0), (4095, 147)]
+    library = _library()
+    top = build_rom(spec, sites, lib=library)
+    assert set(asap7_drc(library, top, tag=top.name)) == set()

@@ -111,7 +111,57 @@ SELECTIVE_SPECS = [
     ),
 ]
 
-ALL_SPECS = [*SPECS, *SELECTIVE_SPECS]
+CE_SPECS = [
+    RomControlSpec(chip_enable=True),
+    RomControlSpec(edge=True, chip_enable=True),
+    RomControlSpec(edge=False, rows=2, mux=4, chip_enable=True),
+    RomControlSpec(
+        edge=True,
+        sample_feedback=True,
+        done_delay=5,
+        rows=2,
+        mux=4,
+        chip_enable=True,
+    ),
+    RomControlSpec(
+        edge=False,
+        rows=2,
+        mux=2,
+        selective_precharge=True,
+        prech_delay=4,
+        chip_enable=True,
+    ),
+    RomControlSpec(
+        edge=True,
+        sample_feedback=True,
+        done_delay=5,
+        rows=2,
+        mux=4,
+        selective_precharge=True,
+        prech_delay=10,
+        chip_enable=True,
+    ),
+    RomControlSpec(
+        edge=False,
+        rows=2,
+        mux=8,
+        selective_precharge=True,
+        prech_delay=14,
+        chip_enable=True,
+    ),
+    RomControlSpec(
+        edge=True,
+        sample_feedback=True,
+        done_delay=5,
+        rows=3,
+        mux=8,
+        selective_precharge=True,
+        prech_delay=28,
+        chip_enable=True,
+    ),
+]
+
+ALL_SPECS = [*SPECS, *SELECTIVE_SPECS, *CE_SPECS]
 
 
 def _library():
@@ -879,3 +929,363 @@ def test_selective_precharge_bsimcmg_fsm_two_cycles(
     assert waves["prechn"][-1] < 0.05 * vdd
     assert waves["pdone"][-1] < 0.05 * vdd
     assert waves["pdonen"][-1] > 0.95 * vdd
+
+
+# ── Synchronous Chip Enable (CE) Tests ───────────────────────────────────────
+def test_chip_enable_validation_and_backwards_compat():
+    default_spec = RomControlSpec(edge=True, rows=2, mux=4)
+    assert not default_spec.chip_enable
+    assert "CE" not in default_spec.pins
+    assert "_ce" not in default_spec.cell_name
+
+    with pytest.raises(TypeError, match="chip_enable must be a bool"):
+        RomControlSpec(chip_enable=1)  # type: ignore[arg-type]
+
+    ce_spec = RomControlSpec(edge=True, rows=2, mux=4, chip_enable=True)
+    assert "_ce_" in ce_spec.cell_name
+    assert "CE" in ce_spec.input_pins
+    assert "CE" in ce_spec.top_pins
+    assert "CE" in ce_spec.pins
+    metal, (px, py) = ce_spec.pin_positions["CE"]
+    assert metal == "M3"
+    assert py == ce_spec.height - M3_EDGE - 9
+    assert px == ce_spec.pin_x("CE")
+
+
+def test_chip_enable_packs_across_all_mux_and_delay_combos():
+    """Synchronous CE NOR-latch gates pack into LEVELS = 7 across all modes."""
+    for edge in (False, True):
+        for mux in (1, 2, 4, 8):
+            for sp in (False, True):
+                pds = (4, 10, 14, 24, 28) if sp else (4,)
+                for pd in pds:
+                    row_choices = (
+                        ((3,) if (mux == 8 and pd > 14) else (2, 3))
+                        if sp
+                        else ((2, 3) if mux >= 4 else (1, 2))
+                    )
+                    spec = None
+                    for rows in row_choices:
+                        try:
+                            spec = RomControlSpec(
+                                edge=edge,
+                                sample_feedback=(edge and mux > 1),
+                                done_delay=5 if edge else 15,
+                                rows=rows,
+                                mux=mux,
+                                selective_precharge=sp,
+                                prech_delay=pd,
+                                chip_enable=True,
+                            )
+                            break
+                        except ValueError:
+                            continue
+                    assert spec is not None
+                    assert all(
+                        max(lvs.values(), default=0) < 7 for lvs in spec.row_net_levels
+                    )
+
+
+@pytest.mark.parametrize("selective_precharge", [False, True])
+def test_chip_enable_edge_latches_on_rising_clk_and_ignores_mid_high_toggle(
+    selective_precharge: bool,
+):
+    spec = RomControlSpec(
+        edge=True,
+        done_delay=3,
+        rows=2,
+        mux=2,
+        selective_precharge=selective_precharge,
+        prech_delay=4,
+        chip_enable=True,
+    )
+    c = _Controller(spec)
+    rdy_idle = 1 if selective_precharge else 0
+    extra = {"AMUX<0>": 0}
+
+    # Reset initializes CEL=0, CELB=1 deterministically.
+    c.step(CLK=0, RESETN=0, CE=0, READY=rdy_idle, **extra)
+    assert (c.value["CEL"], c.value["CELB"], c.value["REQ"]) == (0, 1, 0)
+
+    # Cycle 1 (CE=1 at CLK↑): active read executes and self-drains.
+    c.step(CLK=0, RESETN=1, CE=1, READY=rdy_idle, **extra)
+    assert (c.value["CEL"], c.value["CELB"], c.value["ARMED"]) == (1, 0, 1)
+    c.step(CLK=1, RESETN=1, CE=1, READY=rdy_idle, **extra)
+    assert c.value["REQ"] == 1
+    # CE falling mid-high-phase does NOT abort the active read (CEL stays 1).
+    c.step(CLK=1, RESETN=1, CE=0, READY=rdy_idle, **extra)
+    assert c.value["CEL"] == 1 and c.value["REQ"] == 1
+    if selective_precharge:
+        c.step(CLK=1, RESETN=1, CE=0, READY=0, **extra)
+    assert c.value["EVAL"] == 1
+    c.step(CLK=1, RESETN=1, CE=0, READY=1, **extra)
+    assert c.outputs() == (0, 0, 0) and c.value["REQ"] == 0
+
+    # Rearm on CLK↓ with CE=0.
+    c.step(CLK=0, RESETN=1, CE=0, READY=rdy_idle, **extra)
+    assert (c.value["CEL"], c.value["CELB"], c.value["ARMED"]) == (0, 1, 1)
+
+    # Cycle 2 (CE=0 at CLK↑): read is inhibited; ARMED stays 1!
+    c.step(CLK=1, RESETN=1, CE=0, READY=rdy_idle, **extra)
+    assert (c.value["CEL"], c.value["CELB"], c.value["SET"], c.value["REQ"]) == (
+        0,
+        1,
+        0,
+        0,
+    )
+    assert c.outputs() == (0, 0, 0)
+    if selective_precharge:
+        assert c.value["PRECH_SELN"] == 1
+
+    # CRITICAL HAZARD CHECK: CE rises 0 -> 1 while CLK=1 is still high!
+    c.step(CLK=1, RESETN=1, CE=1, READY=rdy_idle, **extra)
+    assert (c.value["CEL"], c.value["CELB"], c.value["SET"], c.value["REQ"]) == (
+        0,
+        1,
+        0,
+        0,
+    )
+    assert c.outputs() == (0, 0, 0)
+
+    # CLK falls 1 -> 0 while CE=1: CLKB↑ blocks SET before CELB falls -> zero glitch.
+    c.step(CLK=0, RESETN=1, CE=1, READY=rdy_idle, CELB=1, **extra)
+    assert c.value["CLKB"] == 1 and c.value["SET"] == 0 and c.value["REQ"] == 0
+    c.step(CLK=0, RESETN=1, CE=1, READY=rdy_idle, **extra)
+    assert (c.value["CEL"], c.value["CELB"], c.value["SET"], c.value["REQ"]) == (
+        1,
+        0,
+        0,
+        0,
+    )
+
+    # Cycle 3 (CE=1 at CLK↑): next active read fires cleanly!
+    c.step(CLK=1, RESETN=1, CE=1, READY=rdy_idle, **extra)
+    assert c.value["REQ"] == 1
+
+
+@pytest.mark.parametrize("selective_precharge", [False, True])
+def test_chip_enable_level_latches_on_falling_clk_and_ignores_mid_low_toggle(
+    selective_precharge: bool,
+):
+    spec = RomControlSpec(
+        edge=False,
+        rows=2,
+        mux=2,
+        selective_precharge=selective_precharge,
+        prech_delay=4,
+        chip_enable=True,
+    )
+    c = _Controller(spec)
+    rdy_idle = 1 if selective_precharge else 0
+    extra = {"AMUX<0>": 0}
+
+    c.step(CLK=1, RESETN=0, CE=0, READY=rdy_idle, **extra)
+    assert (c.value["CEL"], c.value["CELB"], c.value["REQ"]) == (0, 1, 0)
+
+    # Cycle 1 (CE=1 at CLK↓): active read runs; toggling CE during CLK=0 cannot abort it.
+    c.step(CLK=1, RESETN=1, CE=1, READY=rdy_idle, **extra)
+    assert (c.value["CEL"], c.value["CELB"], c.value["REQ"]) == (1, 0, 0)
+    c.step(CLK=0, RESETN=1, CE=1, READY=rdy_idle, **extra)
+    assert c.value["REQ"] == 1
+    c.step(CLK=0, RESETN=1, CE=0, READY=rdy_idle, **extra)
+    assert c.value["CEL"] == 1 and c.value["CELB"] == 0 and c.value["REQ"] == 1
+    if selective_precharge:
+        c.step(CLK=0, RESETN=1, CE=0, READY=0, **extra)
+    c.step(CLK=0, RESETN=1, CE=0, READY=1, **extra)
+    assert c.outputs() == (1, 1, 1)
+
+    # CLK↑ drains Cycle 1 with CE=0 already set up for Cycle 2.
+    c.step(CLK=1, RESETN=1, CE=0, READY=rdy_idle, **extra)
+    assert c.outputs() == (0, 0, 0) and c.value["REQ"] == 0
+    assert (c.value["CEL"], c.value["CELB"]) == (0, 1)
+
+    # Cycle 2 (CE=0 at CLK↓): read is inhibited; toggling CE 0 -> 1 during CLK=0 cannot fire REQ!
+    c.step(CLK=0, RESETN=1, CE=0, READY=rdy_idle, **extra)
+    assert c.value["REQ"] == 0 and c.outputs() == (0, 0, 0)
+    c.step(CLK=0, RESETN=1, CE=1, READY=rdy_idle, **extra)
+    assert (c.value["CEL"], c.value["CELB"], c.value["REQ"]) == (0, 1, 0)
+    assert c.outputs() == (0, 0, 0)
+    if selective_precharge:
+        assert c.value["PRECH_SELN"] == 1
+
+    # CLK↑ with CE=1 blocks REQ directly via CLK before CELB falls -> zero glitch.
+    c.step(CLK=1, RESETN=1, CE=1, READY=rdy_idle, **extra)
+    assert (c.value["CEL"], c.value["CELB"], c.value["REQ"]) == (1, 0, 0)
+
+    # Cycle 3 (CE=1 at CLK↓): next active read fires cleanly!
+    c.step(CLK=0, RESETN=1, CE=1, READY=rdy_idle, **extra)
+    assert c.value["REQ"] == 1
+
+
+@pytest.mark.parametrize("corner_name", ["typical", "fast", "slow"])
+@pytest.mark.parametrize("selective_precharge", [False, True])
+@pytest.mark.parametrize("edge", [True, False])
+def test_chip_enable_bsimcmg_three_cycles_and_mid_phase_immunity(
+    corner_name: str,
+    selective_precharge: bool,
+    edge: bool,
+    tmp_path: Path,
+    external_tool,
+):
+    """BSIM-CMG 107 ngspice verification of CE: 1 -> 0 -> 1 with mid-phase toggles.
+
+    Verifies across TT, FF, and SS for both edge=True/False and global/selective:
+    - Cycle 1 (CE=1): active read completes; CE falling mid-active-phase does not abort it.
+    - Cycle 2 (CE=0): read is completely inhibited; CE rising 0 -> 1 mid-phase
+      (while CLK=1 in edge=True, or while CLK=0 in edge=False) and subsequent
+      clock recovery edge produce ZERO glitch (< 0.08 VDD) on SET, REQ, EVAL, SAMPLE.
+    - Cycle 3 (CE=1): back-to-back active read fires cleanly on the next clock edge.
+    """
+    ngspice = shutil.which("ngspice")
+    external_tool(ngspice is not None, "ngspice is not installed")
+    osdi = _find_osdi_or_none()
+    external_tool(osdi is not None, "BSIMCMG107.osdi not found")
+    corner = CORNERS[corner_name]
+    try:
+        card_path = corner.model_card()
+    except FileNotFoundError:
+        card_path = None
+    external_tool(card_path is not None, f"ASAP7 model card {corner.card} not found")
+    assert ngspice is not None and osdi is not None and card_path is not None
+
+    spec = RomControlSpec(
+        edge=edge,
+        done_delay=5 if edge else 15,
+        rows=2,
+        mux=2,
+        selective_precharge=selective_precharge,
+        prech_delay=4,
+        chip_enable=True,
+    )
+    vdd = corner.vdd
+    card_txt = card_path.read_text()
+    models_path = tmp_path / f"{corner_name}_models.spice"
+    models_path.write_text(
+        translate_asap7_model(card_txt, "nmos_rvt")
+        + "\n"
+        + translate_asap7_model(card_txt, "pmos_rvt")
+    )
+
+    def _snode(net: str) -> str:
+        if net == "VSS":
+            return "0"
+        return net.replace("<", "_").replace(">", "").lower()
+
+    lines = [
+        f"* CE 3-cycle BSIM-CMG 107 test ({corner_name}, edge={edge}, sp={selective_precharge})",
+        f'.include "{models_path}"',
+        f".temp {corner.temperature_c}",
+        ".options reltol=1e-3 abstol=1e-12 vntol=1e-6 method=gear rshunt=1e10 itl4=100 bypass=0",
+        f"VVDD vdd 0 {vdd}",
+        "VAMUX0 amux_0 0 0",
+        f"VRESETN resetn 0 PWL(0 0 100p 0 110p {vdd})",
+    ]
+    if edge:
+        # CLK rises at 200 ps (CE=1), 1400 ps (CE=0), 2600 ps (CE=1).
+        # CE falls 1->0 at 350 ps (while CLK=1 in Cyc 1), stays 0 across 1400 ps CLK↑,
+        # then rises 0->1 at 1650 ps WHILE CLK=1 IS STILL HIGH (before CLK↓ at 2000 ps)!
+        lines += [
+            (
+                f"VCLK clk 0 PWL(0 0 200p 0 210p {vdd} 800p {vdd} 810p 0 "
+                f"1400p 0 1410p {vdd} 2000p {vdd} 2010p 0 "
+                f"2600p 0 2610p {vdd} 3200p {vdd} 3210p 0)"
+            ),
+            f"VCE ce 0 PWL(0 {vdd} 350p {vdd} 360p 0 1650p 0 1660p {vdd})",
+        ]
+        inhibit_lo, inhibit_hi = 1300e-12, 2550e-12
+        stop_ps = 3600
+    else:
+        # CLK falls at 200 ps (CE=1), 1400 ps (CE=0), 2600 ps (CE=1).
+        # CE falls 1->0 at 350 ps (while CLK=0 in Cyc 1), stays 0 across 1400 ps CLK↓,
+        # then rises 0->1 at 1650 ps WHILE CLK=0 IS STILL LOW (before CLK↑ at 2100 ps)!
+        lines += [
+            (
+                f"VCLK clk 0 PWL(0 {vdd} 200p {vdd} 210p 0 900p 0 910p {vdd} "
+                f"1400p {vdd} 1410p 0 2100p 0 2110p {vdd} "
+                f"2600p {vdd} 2610p 0 3300p 0 3310p {vdd})"
+            ),
+            f"VCE ce 0 PWL(0 {vdd} 350p {vdd} 360p 0 1650p 0 1660p {vdd})",
+        ]
+        inhibit_lo, inhibit_hi = 1300e-12, 2550e-12
+        stop_ps = 3700
+
+    for dev, drain, gate, source, flavor, fins in spec.devices:
+        model = spec.bands[flavor].spec
+        bulk = "0" if flavor == "n" else "vdd"
+        lines.append(
+            f"N{dev} {_snode(drain)} {_snode(gate)} {_snode(source)} {bulk} "
+            f"{model.model} L={model.gate_length}n NFIN={fins} NF=1"
+        )
+
+    prech_gate = "prech_seln" if selective_precharge else "prechn"
+    init_bl = "0" if selective_precharge else f"{vdd}"
+    lines += [
+        "C_BLREP bl_rep 0 8f",
+        f"NP_REP bl_rep {prech_gate} vdd vdd pmos_rvt L=20n NFIN=6 NF=1",
+        "NN_REP bl_rep eval 0 0 nmos_rvt L=20n NFIN=2 NF=1",
+        "NP_RDY ready bl_rep vdd vdd pmos_rvt L=20n NFIN=4 NF=1",
+        "NN_RDY ready bl_rep 0 0 nmos_rvt L=20n NFIN=4 NF=1",
+        "CL_PRECHN prechn 0 5f",
+        *(["CL_PRECH_SELN prech_seln 0 8f"] if selective_precharge else []),
+        "CL_EVAL eval 0 6f",
+        "CL_SAMPLE sample 0 6f",
+        f".nodeset v(bl_rep)={init_bl}"
+        + (f" v(pdone)=0 v(pdonen)={vdd}" if selective_precharge else ""),
+    ]
+
+    watch = ["req", "eval", "sample", "cel", "celb"]
+    if edge:
+        watch.append("set")
+    if selective_precharge:
+        watch.append("prech_seln")
+    out_dat = tmp_path / "ce_waves.dat"
+    lines += [
+        ".control",
+        "set num_threads=1",
+        f"pre_osdi {_osdi_command_path(osdi)}",
+        "set wr_singlescale",
+        "set wr_vecnames",
+        "set numdgt=9",
+        "save " + " ".join(f"v({n})" for n in watch),
+        f"tran 1p {stop_ps}p 0 1p",
+        f"wrdata {out_dat} " + " ".join(f"v({n})" for n in watch),
+        "quit",
+        ".endc",
+        ".end",
+    ]
+    deck = tmp_path / "ce_fsm.spice"
+    deck.write_text("\n".join(lines) + "\n")
+    proc = subprocess.run(
+        [ngspice, "-b", str(deck)], capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 0, f"ngspice failed:\n{proc.stdout}\n{proc.stderr}"
+    data = np.loadtxt(out_dat, skiprows=1)
+    t = data[:, 0]
+    waves = {name: data[:, idx + 1] for idx, name in enumerate(watch)}
+    half = 0.5 * vdd
+
+    mask = t >= 150e-12
+    tm = t[mask]
+    wm = {k: v[mask] for k, v in waves.items()}
+
+    # Exactly 2 active reads (Cycle 1 around 200 ps and Cycle 3 around 2600 ps);
+    # Cycle 2 around 1400 ps is completely inhibited!
+    req_r = _crossings(tm, wm["req"], half, "rise")
+    ev_r = _crossings(tm, wm["eval"], half, "rise")
+    smp_r = _crossings(tm, wm["sample"], half, "rise")
+    assert len(req_r) == 2, f"expected 2 REQ pulses, got {req_r}"
+    assert len(ev_r) == 2, f"expected 2 EVAL pulses, got {ev_r}"
+    assert len(smp_r) == 2, f"expected 2 SAMPLE pulses, got {smp_r}"
+    assert 200e-12 < req_r[0] < 450e-12
+    assert 2600e-12 < req_r[1] < 2850e-12
+
+    # Across the entire inhibited Cycle 2 window (including mid-phase CE↑ at 1650 ps
+    # and CLK recovery edge at 2000/2100 ps), zero glitch (< 0.08 VDD) on REQ/EVAL/SAMPLE/SET!
+    inh = (t >= inhibit_lo) & (t <= inhibit_hi)
+    assert float(waves["req"][inh].max()) < 0.08 * vdd
+    assert float(waves["eval"][inh].max()) < 0.08 * vdd
+    assert float(waves["sample"][inh].max()) < 0.08 * vdd
+    if edge:
+        assert float(waves["set"][inh].max()) < 0.08 * vdd
+    if selective_precharge:
+        assert float(waves["prech_seln"][inh].min()) > 0.92 * vdd

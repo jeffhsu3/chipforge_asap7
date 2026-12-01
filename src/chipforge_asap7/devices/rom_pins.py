@@ -70,6 +70,7 @@ V5_M5_CAP = M6_WIDTH // 2 + 11  # M5 past a V5, along the M5 (V5.M5.EN.1)
 TIP_SPACE = 48  # M4/M5/M6 tip to tip on one track, and tips on the next track
 SIDE_SPACE = 24  # M4.S.1, M5.S.1
 ADJACENT = 3 * M4_WIDTH  # wall to wall: under this, M4/M5 wires are adjacent
+V3_SPACE = 26  # V3.S.2 (18 nm orthogonal, 26 nm corner)
 V4_SPACE = 33  # V4.S.2
 V5_SPACE = 33  # V5.S.2
 REACH = 128  # minimum M5 tracks either side of its M3 that a pin may reach
@@ -82,13 +83,15 @@ Rect = tuple[float, float, float, float]
 
 @dataclass(frozen=True)
 class PinEscape:
-    """One pin's route to the bottom edge.
+    """One pin's route to the bottom edge (or full-height M5 mesh strap).
 
     ``via3_x`` is the M3 it leaves, or ``None`` when it lands on drawn M4
     (the VDD stripe); ``pad`` the M4 pad's x span then is ``None`` too.
     When an M6 hop is used to escape a congested row, ``stub_x`` is the local
     M5 stub's x, ``m6_track`` is the horizontal M6 track y, and ``m6_pad`` is
-    the M6 wire's x span reaching the final M5 column at ``x``.
+    the M6 wire's x span reaching the final M5 column at ``x``.  When ``top``
+    is set (`m5_mesh=True`), the M5 column spans ``[bottom, top]`` and may
+    carry additional ``(track, via3_x, pad)`` landings in ``extra_taps``.
     """
 
     port: str
@@ -100,15 +103,18 @@ class PinEscape:
     stub_x: int | None = None
     m6_track: int | None = None
     m6_pad: tuple[int, int] | None = None
+    top: float | None = None
+    extra_taps: tuple[tuple[int, int | None, tuple[int, int] | None], ...] = ()
 
     @property
     def column(self) -> Rect:
         h = M5_WIDTH // 2
-        top = (
-            self.m6_track + V5_M5_CAP
-            if self.m6_track is not None
-            else self.track + V4_M5_CAP
-        )
+        if self.top is not None:
+            top = self.top
+        elif self.m6_track is not None:
+            top = self.m6_track + V5_M5_CAP
+        else:
+            top = self.track + V4_M5_CAP
         return (self.x - h, self.bottom, self.x + h, top)
 
     @property
@@ -221,6 +227,17 @@ def _m6_clear(pad: tuple[int, int], track: int, m6: Iterable[Rect]) -> bool:
             if _gap(x0, x1, r[0], r[2]) < (TIP_SPACE if gy < 0 else M6_SIDE_SPACE):
                 return False
         elif not _beside(x0, x1, r[0], r[2]):
+            return False
+    return True
+
+
+def _v3_clear(x: int, track: int, v3: Iterable[Rect]) -> bool:
+    """V3.S.2: 26 nm corner-to-corner clearance to any other V3."""
+    hx, hy = HALF, M4_WIDTH // 2
+    for r in v3:
+        gx = max(_gap(x - hx, x + hx, r[0], r[2]), 0)
+        gy = max(_gap(track - hy, track + hy, r[1], r[3]), 0)
+        if math.hypot(gx, gy) < V3_SPACE:
             return False
     return True
 
@@ -664,6 +681,10 @@ def _add_route(
     v4.append((v4_x - h5, route.track - h5, v4_x + h5, route.track + h5))
     if route.pad is not None:
         m4.append(_bar(route.pad, route.track))
+    for t_y, _, t_pad in route.extra_taps:
+        v4.append((route.x - h5, t_y - h5, route.x + h5, t_y + h5))
+        if t_pad is not None:
+            m4.append(_bar(t_pad, t_y))
     if route.m5_stub is not None and route.m6_track is not None and route.m6_pad is not None:
         assert route.stub_x is not None
         h6 = M6_WIDTH // 2
@@ -671,6 +692,143 @@ def _add_route(
         m6.append(_bar_m6(route.m6_pad, route.m6_track))
         v5.append((route.stub_x - h5, route.m6_track - h6, route.stub_x + h5, route.m6_track + h6))
         v5.append((route.x - h5, route.m6_track - h6, route.x + h5, route.m6_track + h6))
+
+
+def _plan_mesh_pins(
+    spec: RomDecoderSpec,
+    cell: Any,
+    bottom: float,
+    y_top: float,
+    m4: list[Rect],
+    m5: list[Rect],
+    m6: list[Rect],
+    v4: list[Rect],
+    v5: list[Rect],
+    taken_m5: set[int],
+    *,
+    reach_tracks: int,
+    x_bounds: tuple[float, float] | None,
+) -> list[PinEscape]:
+    """Obstacle-aware full-height M5 VSS and VDD straps over the array."""
+    v3 = _rects(cell, "V3")
+    h4, h5 = M4_WIDTH // 2, M5_WIDTH // 2
+    mesh_routes: list[PinEscape] = []
+
+    def record(route: PinEscape) -> None:
+        mesh_routes.append(route)
+        _add_route(route, m4, m5, m6, v4, v5, taken_m5)
+        for t_y, v3_x, _ in ((route.track, route.via3_x, route.pad), *route.extra_taps):
+            if v3_x is not None:
+                v3.append((v3_x - HALF, t_y - h4, v3_x + HALF, t_y + h4))
+
+    for x_s, spans in spec.vss_mesh_columns:
+        lo_x = float(x_s - reach_tracks * TRACK_PITCH)
+        hi_x = float(x_s + reach_tracks * TRACK_PITCH)
+        if x_bounds is not None:
+            lo_x = max(lo_x, x_bounds[0])
+            hi_x = min(hi_x, x_bounds[1])
+        span_tracks = [
+            (
+                [
+                    t
+                    for t in _crossing((x_s - HALF, y_lo, x_s + HALF, y_hi))
+                    if bottom + V4_M5_CAP <= t <= y_top - V4_M5_CAP
+                    and _v3_clear(x_s, t, v3)
+                ],
+                v2_ys,
+            )
+            for y_lo, y_hi, v2_ys in spans
+        ]
+        placed_vss: PinEscape | None = None
+        for cx in sorted(_tracks(lo_x, hi_x), key=lambda c: (abs(c - x_s), c)):
+            if cx in taken_m5:
+                continue
+            col_rect = (cx - h5, bottom, cx + h5, y_top)
+            if not _m5_clear(col_rect, _near_m5(m5, cx)):
+                continue
+            pad = _pad(x_s, cx)
+            taps: list[tuple[int, int | None, tuple[int, int] | None]] = []
+            ok = True
+            for cand_ts, v2_ys in span_tracks:
+                span_taps = 0
+                for y_target in v2_ys:
+                    for t in sorted(cand_ts, key=lambda ty: (abs(ty - y_target), ty)):
+                        if any(abs(t - pt) < 2 * TRACK_PITCH for pt, _, _ in taps):
+                            continue
+                        if not _m4_clear(pad, t, _near(m4, t)):
+                            continue
+                        if not _v4_clear(cx, t, v4):
+                            continue
+                        taps.append((t, x_s, pad))
+                        span_taps += 1
+                        break
+                if span_taps == 0:
+                    ok = False
+                    break
+            if ok and taps:
+                t0, v3_0, pad_0 = taps[0]
+                placed_vss = PinEscape(
+                    "VSS",
+                    cx,
+                    t0,
+                    v3_0,
+                    pad_0,
+                    bottom,
+                    top=y_top,
+                    extra_taps=tuple(taps[1:]),
+                )
+                break
+        if placed_vss is None:
+            raise ValueError(f"no free M5 mesh column for VSS at x={x_s}")
+        record(placed_vss)
+
+    y_vdd_bot = spec.vdd_stripe_y
+    stripe_bot = next(
+        r for r in m4 if r[1] < y_vdd_bot < r[3] and r[2] - r[0] > M4_WIDTH * 20
+    )
+    stripes_vdd = [stripe_bot]
+    if spec.banks == 2:
+        y_vdd_top = spec.top_vdd_stripe_y
+        stripe_top = next(
+            r for r in m4 if r[1] < y_vdd_top < r[3] and r[2] - r[0] > M4_WIDTH * 20
+        )
+        stripes_vdd.append(stripe_top)
+    vdd_lo = max(st[0] + V4_M4_CAP for st in stripes_vdd)
+    vdd_hi = min(st[2] - V4_M4_CAP for st in stripes_vdd)
+    if x_bounds is not None:
+        vdd_lo = max(vdd_lo, x_bounds[0])
+        vdd_hi = min(vdd_hi, x_bounds[1])
+    vdd_ys = [round((st[1] + st[3]) / 2) for st in stripes_vdd]
+
+    for x_s, _ in spec.vss_mesh_columns:
+        near = min(max(x_s + 2 * TRACK_PITCH, int(vdd_lo)), int(vdd_hi))
+        lo_x = max(vdd_lo, near - reach_tracks * TRACK_PITCH)
+        hi_x = min(vdd_hi, near + reach_tracks * TRACK_PITCH)
+        placed_vdd: PinEscape | None = None
+        for cx in sorted(_tracks(lo_x, hi_x), key=lambda c: (abs(c - near), c)):
+            if cx in taken_m5:
+                continue
+            col_rect = (cx - h5, bottom, cx + h5, y_top)
+            if not _m5_clear(col_rect, _near_m5(m5, cx)):
+                continue
+            if not all(_v4_clear(cx, ty, v4) for ty in vdd_ys):
+                continue
+            placed_vdd = PinEscape(
+                "VDD",
+                cx,
+                vdd_ys[0],
+                None,
+                None,
+                bottom,
+                top=y_top,
+                extra_taps=tuple((ty, None, None) for ty in vdd_ys[1:]),
+            )
+            break
+        if placed_vdd is None:
+            raise ValueError(f"no free M5 mesh column for VDD near x={x_s}")
+        record(placed_vdd)
+
+    return mesh_routes
 
 
 def _m3_at(m3: list[Rect], x: float, y: float) -> Rect | None:
@@ -697,8 +855,8 @@ def plan_macro_pins(spec: RomDecoderSpec, cell: Any) -> list[PinEscape]:
     m3, m4, m5, m6, v4, v5 = (
         _rects(cell, layer) for layer in ("M3", "M4", "M5", "M6", "V4", "V5")
     )
-    (x_min, bottom), (x_max, _) = cell.get_bounding_box()
-    bottom = float(bottom)
+    (x_min, bottom), (x_max, y_top) = cell.get_bounding_box()
+    bottom, y_top = float(bottom), float(y_top)
     routes: list[PinEscape] = []
 
     pins = []
@@ -751,6 +909,22 @@ def plan_macro_pins(spec: RomDecoderSpec, cell: Any) -> list[PinEscape]:
     def take(route: PinEscape) -> None:
         routes.append(route)
         _add_route(route, m4, m5, m6, v4, v5, taken_m5)
+
+    if spec.m5_mesh:
+        routes += _plan_mesh_pins(
+            spec,
+            cell,
+            bottom,
+            y_top,
+            m4,
+            m5,
+            m6,
+            v4,
+            v5,
+            taken_m5,
+            reach_tracks=reach_tracks,
+            x_bounds=x_bounds,
+        )
 
     for x, y in spec.vss_strap_points:
         shape = _m3_at(m3, x, y)
@@ -810,6 +984,12 @@ def draw_macro_pins(spec: RomDecoderSpec, cell: Any) -> list[PinEscape]:
             box(cell, "M4", r.pad[0], r.track - h4, r.pad[1], r.track + h4)
         v4_x = r.stub_x if r.stub_x is not None else r.x
         box(cell, "V4", v4_x - h5, r.track - h5, v4_x + h5, r.track + h5)
+        for t_y, v3_x, t_pad in r.extra_taps:
+            if v3_x is not None:
+                assert t_pad is not None
+                box(cell, "V3", v3_x - HALF, t_y - h4, v3_x + HALF, t_y + h4)
+                box(cell, "M4", t_pad[0], t_y - h4, t_pad[1], t_y + h4)
+            box(cell, "V4", r.x - h5, t_y - h5, r.x + h5, t_y + h5)
         if r.m5_stub is not None and r.m6_track is not None and r.m6_pad is not None:
             assert r.stub_x is not None
             box(cell, "M5", *r.m5_stub)

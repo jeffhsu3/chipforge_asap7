@@ -309,6 +309,8 @@ def _latches(spec: RomDecoderSpec) -> list[Transistor]:
 def _controller(spec: RomDecoderSpec) -> list[Transistor]:
     cs = spec.control_row
     ports = {"CLK", "RESETN", "READY", "PRECHN", "EVAL", "SAMPLE", "VDD", "VSS"}
+    if spec.chip_enable:
+        ports.add("CE")
     if spec.selective_precharge:
         ports.add("PRECH_SELN")
     if spec.mux > 1:
@@ -438,6 +440,8 @@ def rom_macro_pins(spec: RomDecoderSpec) -> tuple[str, ...]:
         pins += [f"A<{i}>" for i in range(spec.address_bits)]
     if spec.control:
         pins += ["CLK", "RESETN"]
+        if spec.chip_enable:
+            pins.append("CE")
     names = spec.port_names
     return (*dict.fromkeys(names.get(p, p) for p in pins), "VDD", "VSS")
 
@@ -446,14 +450,16 @@ def rom_macro_ports(spec: RomDecoderSpec) -> tuple[str, ...]:
     """The macro's interface: what a design that places it connects.
 
     The address, then the timing the macro does not make itself -- ``CLK``
-    and ``RESETN`` with ``control``, otherwise ``PRECHN``, ``EVAL`` and
-    ``SAMPLE`` as far as it has them -- then the data: ``Q<b>`` with
-    ``sample``, the leaves' ``D<b>`` with only ``sense``, else the bitlines.
-    The replica bit is not data.
+    and ``RESETN`` (plus ``CE`` when ``chip_enable`` is enabled) with
+    ``control``, otherwise ``PRECHN``, ``EVAL`` and ``SAMPLE`` as far as it
+    has them -- then the data: ``Q<b>`` with ``sample``, the leaves' ``D<b>``
+    with only ``sense``, else the bitlines.  The replica bit is not data.
     """
     ports = [f"A<{i}>" for i in range(spec.address_bits)]
     if spec.control:
         ports += ["CLK", "RESETN"]
+        if spec.chip_enable:
+            ports.append("CE")
     else:
         ports += ["PRECHN"] if spec.sense else []
         ports += ["EVAL"] if spec.enable else []

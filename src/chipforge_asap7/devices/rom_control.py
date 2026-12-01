@@ -665,6 +665,7 @@ def controller_gates(
     sample_feedback: bool = False,
     selective_precharge: bool = False,
     prech_delay: int = 4,
+    chip_enable: bool = False,
 ) -> tuple[GateSpec, ...]:
     """The controller's gates in row order; the output drivers have `fingers` stripes.
 
@@ -673,6 +674,10 @@ def controller_gates(
     With `selective_precharge`, replaces the 9-gate drain path with the 18-gate
     selective-precharge FSM + even `prech_delay` tail timer driving
     ``PRECH_SELN`` while ``PRECHN`` serves strictly as ``AL_HOLD``.
+    With `chip_enable`, samples active-high ``CE`` synchronously via a static
+    NOR latch (on ``CLK`` rising when `edge` is True, or ``CLK`` falling when
+    `edge` is False) so mid-phase ``CE`` transitions can neither false-trigger
+    an inhibited cycle nor abort an active read.
     With `mux > 1`, appends the 1-of-`mux` ``YSEL<0..mux-1>`` decoder from ``AMUX<0..mux_bits-1>``."""
     mux_tail = _mux_gates(fingers, mux)
     drain = (
@@ -683,6 +688,27 @@ def controller_gates(
     if edge:
         start = "SAMPLE_ACKB" if sample_feedback else "SN"
         chain = [f"DL{i}" for i in range(done_delay - 1)] + ["DONE"]
+        if chip_enable:
+            return (
+                GateSpec("RN", "inv", ("RESETN",)),
+                GateSpec("CLKB", "inv", ("CLK",)),
+                GateSpec("CEB", "inv", ("CE",)),
+                GateSpec("CS", "nor3", ("CEB", "CLK", "RN")),
+                GateSpec("CR", "nor2", ("CE", "CLK")),
+                GateSpec("CEL", "nor3", ("CR", "CELB", "RN")),
+                GateSpec("CELB", "nor2", ("CS", "CEL")),
+                GateSpec("ARMED", "nor2", ("REQ", "ARMB")),
+                GateSpec("ARMB", "nor2", ("CLKB", "ARMED")),
+                GateSpec("SET", "nor3", ("CLKB", "ARMB", "CELB")),
+                GateSpec("REQB", "nor2", ("SET", "REQ")),
+                GateSpec("REQ", "nor3", ("RN", "DONE", "REQB")),
+                *drain,
+                *(
+                    GateSpec(out, "inv", (src,))
+                    for src, out in zip([start, *chain], chain, strict=False)
+                ),
+                *mux_tail,
+            )
         return (
             GateSpec("RN", "inv", ("RESETN",)),
             GateSpec("CLKB", "inv", ("CLK",)),
@@ -696,6 +722,19 @@ def controller_gates(
                 GateSpec(out, "inv", (src,))
                 for src, out in zip([start, *chain], chain, strict=False)
             ),
+            *mux_tail,
+        )
+    if chip_enable:
+        return (
+            GateSpec("RN", "inv", ("RESETN",)),
+            GateSpec("CLKB", "inv", ("CLK",)),
+            GateSpec("CEB", "inv", ("CE",)),
+            GateSpec("CS", "nor3", ("CEB", "CLKB", "RN")),
+            GateSpec("CR", "nor2", ("CE", "CLKB")),
+            GateSpec("CEL", "nor3", ("CR", "CELB", "RN")),
+            GateSpec("CELB", "nor2", ("CS", "CEL")),
+            GateSpec("REQ", "nor3", ("CLK", "RN", "CELB")),
+            *drain,
             *mux_tail,
         )
     return (
@@ -813,6 +852,10 @@ class RomControlSpec:
             leaving ``PRECHN`` strictly as ``AL_HOLD`` for the address latches.
         prech_delay: even number of inverters (``>= 2``) extending the
             selective-precharge tail after replica ``READY`` falls.
+        chip_enable: add active-high synchronous ``CE`` input pin, latched on
+            ``CLK`` rising (`edge=True`) or ``CLK`` falling (`edge=False`) via
+            a static NOR latch so ``CE=0`` inhibits ``REQ`` while mid-phase
+            ``CE`` toggles cannot false-trigger or abort a read.
     """
 
     fingers: int = 4
@@ -827,9 +870,12 @@ class RomControlSpec:
     sample_feedback: bool = False
     selective_precharge: bool = False
     prech_delay: int = 4
+    chip_enable: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "band_height", tuple(self.band_height))
+        if not isinstance(self.chip_enable, bool):
+            raise TypeError(f"chip_enable must be a bool, got {self.chip_enable!r}")
         if isinstance(self.mux, bool) or not isinstance(self.mux, int):
             raise TypeError(f"mux must be an integer, got {self.mux!r}")
         if self.mux not in VALID_MUX:
@@ -875,6 +921,7 @@ class RomControlSpec:
     def input_pins(self) -> tuple[str, ...]:
         return (
             *CONTROL_INPUTS,
+            *(("CE",) if self.chip_enable else ()),
             *(("SAMPLE_ACKB",) if self.sample_feedback else ()),
             *(f"AMUX<{i}>" for i in range(self.mux_bits)),
         )
@@ -940,9 +987,10 @@ class RomControlSpec:
         row_tag = "" if self.rows == 1 else f"_r{self.rows}"
         mux_tag = "" if self.mux == 1 else f"_m{self.mux}"
         sp_tag = f"_sp{self.prech_delay}" if self.selective_precharge else ""
+        ce_tag = "_ce" if self.chip_enable else ""
         return (
             f"rom_control{f'_edge{self.done_delay}' if self.edge else ''}{mux_tag}"
-            f"{'_ack' if self.sample_feedback else ''}{sp_tag}_f{self.fingers}_{self.n_fins}n{self.p_fins}p"
+            f"{'_ack' if self.sample_feedback else ''}{sp_tag}{ce_tag}_f{self.fingers}_{self.n_fins}n{self.p_fins}p"
             f"_h{self.band_height[0]}x{self.band_height[1]}{vt_tag}{row_tag}"
         )
 
@@ -957,6 +1005,7 @@ class RomControlSpec:
             sample_feedback=self.sample_feedback,
             selective_precharge=self.selective_precharge,
             prech_delay=self.prech_delay,
+            chip_enable=self.chip_enable,
         )
 
     @cached_property
@@ -1409,6 +1458,10 @@ def build_rom_control_row(
             g_hi = max(lv_g["n"], lv_g["p"]) + PAD
             y_lo = g_lo if y_lo is None else min(y_lo, g_lo)
             y_hi = g_hi if y_hi is None else max(y_hi, g_hi)
+        if spec.chip_enable and net in ("CLK", "RESETN", "CE") and net not in spec.placed_gates:
+            lv_lo = spec.row_levels(r_lo)
+            r_min_y = min(lv_lo["n"], lv_lo["p"]) - PAD
+            y_lo = r_min_y if y_lo is None else min(y_lo, r_min_y)
         if net in spec.top_pins or net in spec._top_m3_outputs:
             y_hi = spec.height - M3_EDGE
         assert y_lo is not None and y_hi is not None
