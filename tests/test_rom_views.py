@@ -845,3 +845,341 @@ def test_opensta_reads_estimated_and_measured_liberty_power_tables(
             # 0.047 pJ at 1 GHz = 4.70e-5 W; 20 nW leakage = 2.00e-8 W.
             assert internal_w == pytest.approx(4.70e-5, rel=0.05)
             assert leakage_w == pytest.approx(2.00e-8, rel=0.02)
+
+
+# ── Selective precharge views ────────────────────────────────────────────────
+def test_selective_precharge_timing_and_energy_estimate():
+    from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
+
+    # Flow-through: selective precharge adds t_sel_prech before EVAL (growing clk_q),
+    # grows with prech_delay, and reduces bitline dynamic energy & idle array leakage.
+    arr_small = RomArraySpec(128, 16, RomBitcellSpec(fins=1))
+    ft_global = RomDecoderSpec(
+        arr_small, mux=8, banks=2, flow_through=True, edge_pins=True
+    )
+    ft_sel = RomDecoderSpec(
+        arr_small,
+        mux=8,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        selective_precharge=True,
+    )
+    ft_sel_long = RomDecoderSpec(
+        arr_small,
+        mux=8,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        selective_precharge=True,
+        prech_delay=(ft_sel.prech_delay or 6) + 4,
+    )
+    eg, es, es_long = (
+        estimate_timing(ft_global),
+        estimate_timing(ft_sel),
+        estimate_timing(ft_sel_long),
+    )
+    assert es.clk_q > eg.clk_q
+    assert es_long.clk_q > es.clk_q
+    assert es_long.min_period > es.min_period
+    assert es.read_energy_pj < eg.read_energy_pj * 0.8
+    assert es.clk_energy_pj < eg.clk_energy_pj
+
+    # Large hero array: M=8 selective precharge cuts dynamic energy and array leakage strongly.
+    arr_hero = RomArraySpec(4096, 148, RomBitcellSpec(fins=1), strap_every=64)
+    hero_g = estimate_timing(
+        RomDecoderSpec(arr_hero, mux=8, banks=2, flow_through=True, edge_pins=True)
+    )
+    hero_s = estimate_timing(
+        RomDecoderSpec(
+            arr_hero,
+            mux=8,
+            banks=2,
+            flow_through=True,
+            edge_pins=True,
+            selective_precharge=True,
+        )
+    )
+    assert hero_s.read_energy_pj < hero_g.read_energy_pj * 0.65
+    assert hero_s.leakage_uw < hero_g.leakage_uw * 0.4
+    assert hero_s.at("fast").clk_q < hero_s.clk_q < hero_s.at("slow").clk_q
+    assert hero_s.at("slow").read_energy_pj < hero_s.read_energy_pj < hero_s.at("fast").read_energy_pj
+
+    # Two-phase registered (flow_through=False): selective precharge runs during CLK=0
+    # (growing min_low) and removes post-read global bitline recovery from min_high.
+    arr_reg = RomArraySpec(64, 16, RomBitcellSpec(fins=1))
+    reg_g = RomDecoderSpec(
+        arr_reg, mux=2, banks=2, register=True, edge_pins=True
+    )
+    reg_s = RomDecoderSpec(
+        arr_reg,
+        mux=2,
+        banks=2,
+        register=True,
+        edge_pins=True,
+        selective_precharge=True,
+    )
+    reg_s_long = RomDecoderSpec(
+        arr_reg,
+        mux=2,
+        banks=2,
+        register=True,
+        edge_pins=True,
+        selective_precharge=True,
+        prech_delay=(reg_s.prech_delay or 6) + 4,
+    )
+    erg, ers, ers_long = (
+        estimate_timing(reg_g),
+        estimate_timing(reg_s),
+        estimate_timing(reg_s_long),
+    )
+    assert ers.min_low > erg.min_low
+    assert ers.min_high < erg.min_high
+    assert ers.min_period == pytest.approx(ers.min_low + ers.min_high)
+    assert ers_long.min_low > ers.min_low
+    assert ers_long.min_high == pytest.approx(ers.min_high, rel=0.05)
+    assert ers.read_energy_pj < erg.read_energy_pj
+
+
+@pytest.mark.parametrize("flow_through", [True, False], ids=["flow_through", "register"])
+def test_selective_precharge_verilog_header_and_simulation(
+    flow_through, tmp_path, external_tool
+):
+    from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
+
+    arr = RomArraySpec(64, 16, RomBitcellSpec(fins=1))
+    sp_spec = RomDecoderSpec(
+        arr,
+        mux=2,
+        banks=2,
+        flow_through=flow_through,
+        register=not flow_through,
+        edge_pins=True,
+        selective_precharge=True,
+    )
+    gl_spec = RomDecoderSpec(
+        arr,
+        mux=2,
+        banks=2,
+        flow_through=flow_through,
+        register=not flow_through,
+        edge_pins=True,
+        selective_precharge=False,
+    )
+    sites = _sites(sp_spec)
+    sp_v = rom_macro_verilog(sp_spec, sites, "m_sp")
+    gl_v = rom_macro_verilog(gl_spec, sites, "m_gl")
+    header_sp = sp_v.splitlines()[0]
+    header_gl = gl_v.splitlines()[0]
+    assert f"selective-precharge (mux=2, prech_delay={sp_spec.prech_delay})" in header_sp
+    assert "selective-precharge" not in header_gl
+
+    external_tool(shutil.which("iverilog") is not None, "iverilog is not installed")
+    test_words = [0, 1, 31, 32, 33, 63]
+    if flow_through:
+        steps = [(0, 1, 0), (0, 0, 1)]
+        for addr in test_words:
+            steps += [(addr, 1, 1), (addr ^ 7, 1, 1), (addr ^ 7, 0, 1)]
+        q = _simulate(tmp_path, sp_v, "m_sp", steps, sp_spec)
+        for i, addr in enumerate(test_words):
+            assert q[2 + 3 * i : 5 + 3 * i] == [_word(sites, addr, 16)] * 3
+    else:
+        steps = [(0, 1, 1)]
+        for addr in test_words:
+            steps += [(addr, 0, 1), (addr ^ 7, 1, 1)]
+        q = _simulate(tmp_path, sp_v, "m_sp", steps, sp_spec)
+        for i, addr in enumerate(test_words):
+            assert q[1 + 2 * i + 1] == _word(sites, addr, 16)
+
+
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "banks", "flow_through"),
+    [
+        (64, 16, 2, 2, True),
+        (128, 16, 8, 2, True),
+        (64, 16, 2, 2, False),
+    ],
+    ids=["64x16_m2_b2_ft", "128x16_m8_b2_ft", "64x16_m2_b2_reg"],
+)
+def test_selective_precharge_views_opensta_and_openroad(
+    words, bits, mux, banks, flow_through, tmp_path, external_tool
+):
+    from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
+
+    spec = RomDecoderSpec(
+        array=RomArraySpec(words, bits, RomBitcellSpec(fins=1)),
+        mux=mux,
+        banks=banks,
+        flow_through=flow_through,
+        register=not flow_through,
+        edge_pins=True,
+        selective_precharge=True,
+    )
+    sites = [(w, b) for w in range(words) for b in range(bits) if (w + b) % 3 == 0]
+    _, top = _build(spec, sites)
+    views = rom_macro_views(spec, sites, top)
+    assert {
+        "macro.lef",
+        "macro.v",
+        "macro_tt.lib",
+        "macro_ff.lib",
+        "macro_ss.lib",
+    } == set(views)
+    assert f"selective-precharge (mux={mux}, prech_delay={spec.prech_delay})" in views["macro.v"]
+
+    openroad = shutil.which("openroad")
+    external_tool(openroad is not None, "openroad is not installed")
+    external_tool(TECH_LEF.exists(), f"no ASAP7 tech LEF at {TECH_LEF}")
+    lef_path = tmp_path / "macro.lef"
+    lef_path.write_text(views["macro.lef"])
+    or_script = tmp_path / "read_lef.tcl"
+    or_script.write_text(
+        f"read_lef {TECH_LEF}\nread_lef {lef_path}\n"
+        "foreach lib [[ord::get_db] getLibs] { foreach m [$lib getMasters] {\n"
+        '  puts "MASTER [$m getType] [llength [$m getMTerms]]" } }\nexit\n'
+    )
+    or_out = subprocess.run(
+        [openroad, "-no_init", "-no_splash", "-exit", str(or_script)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert f"MASTER BLOCK {len(rom_macro_ports(spec))}" in or_out
+    assert "ERROR" not in or_out
+
+    sta = shutil.which("sta")
+    external_tool(sta is not None, "OpenSTA is not installed")
+    ab = spec.address_bits
+    (tmp_path / "top.v").write_text(
+        f"module top(input clk, input rn, input [{ab - 1}:0] a, output [{bits - 1}:0] q);\n"
+        f"  {top.name} u (.A(a), .CLK(clk), .RESETN(rn), .Q(q));\nendmodule\n"
+    )
+    for suffix in ("tt", "ff", "ss"):
+        lib_path = tmp_path / f"macro_{suffix}.lib"
+        lib_path.write_text(views[f"macro_{suffix}.lib"])
+        in_edge = "" if flow_through else " -clock_fall"
+        check_cmd = (
+            "report_check_types -min_period -verbose"
+            if flow_through
+            else "report_check_types -min_pulse_width -verbose"
+        )
+        sta_script = tmp_path / f"sta_{suffix}.tcl"
+        sta_script.write_text(
+            f"read_liberty {lib_path}\n"
+            f"read_verilog {tmp_path / 'top.v'}\n"
+            "link_design top\n"
+            "create_clock -name c -period 2000 [get_ports clk]\n"
+            f"set_input_delay 20 -clock c{in_edge} [get_ports a]\n"
+            "set_output_delay 20 -clock c [get_ports q]\n"
+            "report_checks -to [get_ports q[0]] -format short\n"
+            "report_checks -from [get_ports a[0]] -format short\n"
+            f"{check_cmd}\n"
+            "set_power_activity -input -activity 0.5\n"
+            "report_power\n"
+        )
+        sta_out = subprocess.run(
+            [sta, "-no_init", "-exit", str(sta_script)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert "Warning" not in sta_out and "Error" not in sta_out, sta_out
+        assert "Endpoint: q[0]" in sta_out
+        assert "Startpoint: a[0]" in sta_out
+        macro_line = next(
+            line for line in sta_out.splitlines() if line.startswith("Macro")
+        )
+        parts = macro_line.split()
+        assert float(parts[1]) > 0 and float(parts[3]) > 0
+
+
+def test_selective_precharge_spice_measured_liberty_opensta(tmp_path, external_tool):
+    """SPICE-measured ``characterize`` + ``rom_macro_liberty`` + OpenSTA on
+    ``64x16 M=2 b=2 selective_precharge=True`` produces 0 warnings/errors."""
+    import json
+    from pathlib import Path
+
+    from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
+    from chipforge_asap7.devices.rom_timing import (
+        characterize,
+        load_report,
+        read_sites,
+    )
+    from chipforge_asap7.devices.spice import find_default_model_card
+
+    sta = shutil.which("sta")
+    ngspice = shutil.which("ngspice")
+    osdi = Path("build/brom_timing/model/BSIMCMG107.osdi")
+    external_tool(sta is not None, "OpenSTA is not installed")
+    external_tool(ngspice is not None, "ngspice is not installed")
+    external_tool(osdi.is_file(), "BSIMCMG107.osdi is not built")
+    external_tool(find_default_model_card() is not None, "ASAP7 model card not found")
+
+    spec = RomDecoderSpec(
+        RomArraySpec(64, 16, RomBitcellSpec(fins=1)),
+        mux=2,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        selective_precharge=True,
+    )
+    rep = characterize(
+        spec,
+        ("typical",),
+        osdi,
+        tmp_path / "char",
+        jobs=6,
+        resolution=20.0,
+    )
+    assert not rep["failed"], rep["failed"]
+    rep_path = tmp_path / "timing.json"
+    rep_path.write_text(json.dumps(rep, indent=2))
+    measured = load_report(rep_path, spec)
+    mc = measured["typical"]
+    assert mc.power_source == "measured"
+    assert mc.read_energy_pj is not None and mc.read_energy_pj > 0
+    assert mc.leakage_uw is not None and mc.leakage_uw > 0
+
+    sites = read_sites(spec)
+    _, top = _build(spec, sites)
+    views = rom_macro_views(spec, sites, top, timing=measured)
+    lib_text = views["macro_tt.lib"]
+    assert "Power/energy measured in BSIM-CMG SPICE" in lib_text
+    assert "power_lut_template (rom_q_power)" in lib_text
+    lib_path = tmp_path / "rom_tt.lib"
+    lib_path.write_text(lib_text)
+
+    ab = spec.address_bits
+    (tmp_path / "top.v").write_text(
+        f"module top(input clk, input rn, input [{ab - 1}:0] a, output [15:0] q);\n"
+        f"  {top.name} u (.A(a), .CLK(clk), .RESETN(rn), .Q(q));\nendmodule\n"
+    )
+    sta_script = tmp_path / "sta.tcl"
+    sta_script.write_text(
+        f"read_liberty {lib_path}\n"
+        f"read_verilog {tmp_path / 'top.v'}\n"
+        "link_design top\n"
+        "create_clock -name c -period 2000 [get_ports clk]\n"
+        "set_input_delay 20 -clock c [get_ports a]\n"
+        "set_output_delay 20 -clock c [get_ports q]\n"
+        "report_checks -to [get_ports q[0]] -format short\n"
+        "report_checks -from [get_ports a[0]] -format short\n"
+        "report_check_types -min_period -verbose\n"
+        "set_power_activity -input -activity 0.5\n"
+        "report_power\n"
+    )
+    sta_res = subprocess.run(
+        [sta, "-no_init", "-exit", str(sta_script)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    sta_out = sta_res.stdout + sta_res.stderr
+    assert "Warning" not in sta_out and "Error" not in sta_out, sta_out
+    assert "Endpoint: q[0]" in sta_out
+    assert "Startpoint: a[0]" in sta_out
+    macro_line = next(
+        line for line in sta_out.splitlines() if line.startswith("Macro")
+    )
+    parts = macro_line.split()
+    assert float(parts[1]) > 0 and float(parts[3]) > 0

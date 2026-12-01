@@ -10,6 +10,7 @@ instead under ``ASAP7_REQUIRE_TOOLS=1``.
 from __future__ import annotations
 
 import json
+import math
 import shutil
 from pathlib import Path
 
@@ -17,10 +18,14 @@ import pytest
 
 from chipforge_asap7.devices import RomArraySpec, RomBitcellSpec, RomDecoderSpec
 from chipforge_asap7.devices.rom_extraction import (
+    _DENSE_M3_RE,
+    _ROUTED_NET_RE,
     DEFAULT_STACK_CAP_FF_PER_UM,
     DISCREPANCY_THRESHOLD,
     NetParasitics,
+    _classify_net,
     _effective_resistance,
+    _pex_ladders,
     compare_macro_pex,
     extract_array_subblock_pex,
     extract_macro_parasitics,
@@ -199,6 +204,92 @@ def test_pex_ladders_routes_top_row_step0_to_bridge_node():
         assert gates == {f"{net}@BR"}, f"expected {net}@BR for top row 0, got {gates}"
 
 
+def test_selective_precharge_classification_and_pex_ladders():
+    """Verify selective-precharge net regexes, classification, and split ladders."""
+    spec = RomDecoderSpec(
+        RomArraySpec(256, 32, RomBitcellSpec(fins=1)),
+        mux=8,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        selective_precharge=True,
+    )
+    assert _DENSE_M3_RE.match("PRECH_SELN")
+    assert _ROUTED_NET_RE.match("PRECH_SELN")
+    assert _classify_net("PRECH_SELN", spec) == "lane_ctrl"
+    assert _classify_net("PRECHN", spec) == "lane_ctrl"
+
+    for row_net in (
+        "S_PRECH_SELL_R0",
+        "ST_PRECH_SELL_R2",
+        "S_PRECHNSA_R0",
+        "ST_PRECHNSA_R2",
+        "S_PRECHNL0_R0",
+        "ST_PRECHNL7_R2",
+    ):
+        assert _ROUTED_NET_RE.match(row_net), f"{row_net} not matched by _ROUTED_NET_RE"
+        assert _classify_net(row_net, spec) == "row_clock"
+
+    top_r0_leaf = next(p.leaf for p in spec.top_sense_lane.leaf_plan if p.row == 0)
+    top_bit = spec.bot_bits + top_r0_leaf
+    a, b = read_words(spec)
+    path = read_path(spec, [(a, top_bit)], (a, b), (top_bit,))
+    fake_pex = {
+        net: NetParasitics(
+            schematic_name=net,
+            layout_name=net,
+            net_class="lane_ctrl",
+            r_eff_ohm=1800.0,
+            r_bot_ohm=1200.0,
+            r_top_ohm=1800.0,
+            r_bridge_ohm=1200.0,
+            c_pex_ff=3.0,
+            c_bot_ff=0.8,
+            c_top_ff=0.8,
+            c_bridge_ff=1.4,
+            rext_count=40,
+            layer_length_um={"M3": 4.0, "M5": 6.5},
+        )
+        for net in ("PRECH_SELN", "SAMPLE", "YSEL<0>")
+    }
+    fake_pex["PRECHN"] = NetParasitics(
+        schematic_name="PRECHN",
+        layout_name="PRECHN",
+        net_class="lane_ctrl",
+        r_eff_ohm=820.0,
+        r_bot_ohm=None,
+        r_top_ohm=None,
+        r_bridge_ohm=None,
+        c_pex_ff=0.80,
+        c_bot_ff=None,
+        c_top_ff=None,
+        c_bridge_ff=None,
+        rext_count=16,
+        layer_length_um={"M2": 4.5},
+    )
+    rc, _, _ = _pex_ladders(spec, path, fake_pex)
+    rc_nodes = {n for _, na, nb, _ in rc for n in (na, nb)}
+    assert "PRECH_SELN@BR" in rc_nodes
+    assert "PRECH_SELN@T1" in rc_nodes
+    # PRECHN is strictly local AL_HOLD under selective_precharge (must not split)
+    assert "PRECHN@BR" not in rc_nodes
+    assert "PRECHN@T1" not in rc_nodes
+
+    deck, nodes = render_pex_deck(
+        spec,
+        path,
+        fake_pex,
+        Stimulus((a, b, a), edge=True),
+        CORNERS["typical"],
+        Path("bsim.osdi"),
+        [f"Q[{top_bit}]"],
+    )
+    assert len(nodes) == 1
+    assert any(line.startswith("RBR") for line in deck.splitlines())
+    assert any(line.startswith("CBR") for line in deck.splitlines())
+    assert any(line.startswith("RWT") for line in deck.splitlines())
+
+
 # ── Real KLayout LVS + KPEX + FasterCap + BSIM-CMG 107 SPICE tests ───────────
 def test_extract_macro_parasitics_single_and_dual_bank(tmp_path: Path, require_klayout):
     """Flat KLayout LVS + direct KPEX 2.5-D R + FasterCap-calibrated C on
@@ -251,6 +342,94 @@ def test_extract_macro_parasitics_single_and_dual_bank(tmp_path: Path, require_k
         assert br.top_r_eff_ohm > br.bridge_r_ohm
 
 
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "banks"),
+    [
+        (64, 16, 2, 2),
+        (128, 16, 8, 2),
+    ],
+)
+def test_extract_macro_parasitics_selective_precharge(
+    tmp_path: Path,
+    require_klayout,
+    words: int,
+    bits: int,
+    mux: int,
+    banks: int,
+):
+    """Flat KLayout LVS + KPEX 2.5-D R + FasterCap-calibrated C extraction on
+    selective-precharge dual-bank macros (``64x16 M=2 b=2`` and ``128x16 M=8 b=2``)."""
+    spec = RomDecoderSpec(
+        RomArraySpec(words, bits, RomBitcellSpec(fins=1)),
+        mux=mux,
+        banks=banks,
+        flow_through=True,
+        edge_pins=True,
+        selective_precharge=True,
+    )
+    lvs, pex, bridges, fins, rext = extract_macro_parasitics(
+        spec, tmp_path / f"{words}x{bits}_m{mux}_b{banks}_sp"
+    )
+    assert lvs.matched
+    assert fins == rom_macro_reference(spec, read_sites(spec), name_floating=True).fins
+    assert rext > 1000
+
+    # PRECHN (AL_HOLD) stays strictly local between controller and address latches
+    assert "PRECHN" in pex
+    prechn = pex["PRECHN"]
+    assert math.isfinite(prechn.r_eff_ohm) and prechn.r_eff_ohm > 0.0
+    assert math.isfinite(prechn.c_pex_ff) and prechn.c_pex_ff > 0.0
+    assert prechn.r_bot_ohm is None
+    assert prechn.r_top_ohm is None
+    assert prechn.r_bridge_ohm is None
+    assert "M5" not in prechn.layer_length_um
+
+    # PRECH_SELN is classified as lane_ctrl and spans both banks via 2-track M5 bridge
+    assert "PRECH_SELN" in pex
+    ps = pex["PRECH_SELN"]
+    assert ps.net_class == "lane_ctrl"
+    assert math.isfinite(ps.r_eff_ohm) and ps.r_eff_ohm > 0.0
+    assert math.isfinite(ps.c_pex_ff) and ps.c_pex_ff > 0.0
+    assert ps.r_bot_ohm is not None and ps.r_bot_ohm > 0.0
+    assert ps.r_top_ohm is not None and ps.r_top_ohm > 0.0
+    assert ps.r_bridge_ohm is not None and ps.r_bridge_ohm > 0.0
+
+    # Selective row-local clock nets are extracted, classified as row_clock, and finite
+    expected_row_nets = [
+        "S_PRECH_SELL_R0",
+        "ST_PRECH_SELL_R0",
+        "S_PRECHNSA_R0",
+        "ST_PRECHNSA_R0",
+        *(f"S_PRECHNL{w}_R0" for w in range(mux)),
+        *(f"ST_PRECHNL{w}_R0" for w in range(mux)),
+    ]
+    for rnet in expected_row_nets:
+        assert rnet in pex, f"missing selective row net {rnet}"
+        rp = pex[rnet]
+        assert rp.net_class == "row_clock"
+        assert math.isfinite(rp.r_eff_ohm) and rp.r_eff_ohm > 0.0
+        assert math.isfinite(rp.c_pex_ff) and rp.c_pex_ff > 0.0
+
+    # Dual-bank vertical M5 bridges cover PRECH_SELN, SAMPLE, YSEL<0..M-1> (not PRECHN)
+    by_net = {b.net: b for b in bridges}
+    expected_bridges = {"PRECH_SELN", "SAMPLE", *(f"YSEL<{w}>" for w in range(mux))}
+    assert set(by_net) == expected_bridges
+    assert "PRECHN" not in by_net
+
+    # PRECH_SELN bridge matches 2-track parallel M5 bridge expectation (same topology as SAMPLE/YSEL)
+    assert len(spec.bridge_m5_tracks["PRECH_SELN"]) == 2
+    br_ps = by_net["PRECH_SELN"]
+    br_smp = by_net["SAMPLE"]
+    br_y0 = by_net["YSEL<0>"]
+    decoder_h_um = spec.height / 1000.0
+    assert br_ps.m5_length_um > 2.0 * decoder_h_um
+    assert br_ps.m5_length_um == pytest.approx(br_y0.m5_length_um, rel=0.15)
+    assert br_ps.bridge_r_ohm > 100.0
+    assert br_ps.bridge_c_ff > 0.1
+    assert br_ps.top_r_eff_ohm > br_ps.bridge_r_ohm
+    assert 0.6 * br_smp.bridge_r_ohm <= br_ps.bridge_r_ohm <= 1.4 * br_smp.bridge_r_ohm
+
+
 def test_pex_vs_analytical_spice_both_banks_and_corners(
     tmp_path: Path, require_klayout, external_tool
 ):
@@ -291,6 +470,55 @@ def test_pex_vs_analytical_spice_both_banks_and_corners(
             f"clk_q_delta_pct={row.clk_q_delta_pct:+.2f}% exceeds 5%"
         )
         # Slow corner must be slower than typical under extracted RC as well
+    tt_max = max(
+        max(r.pex_clk_q_rise_ps, r.pex_clk_q_fall_ps)
+        for r in report.timing
+        if r.corner == "typical"
+    )
+    ss_max = max(
+        max(r.pex_clk_q_rise_ps, r.pex_clk_q_fall_ps)
+        for r in report.timing
+        if r.corner == "slow"
+    )
+    assert ss_max > tt_max
+
+
+def test_pex_vs_analytical_spice_selective_precharge(
+    tmp_path: Path, require_klayout, external_tool
+):
+    """Cross-branch post-layout PEX vs analytical BSIM-CMG 107 SPICE on
+    ``64x16 f1 M=2 b=2 selective_precharge=True`` across TT & SS and both banks."""
+    osdi = _require_spice(external_tool)
+    spec = RomDecoderSpec(
+        RomArraySpec(64, 16, RomBitcellSpec(fins=1)),
+        mux=2,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        selective_precharge=True,
+    )
+    report = compare_macro_pex(
+        spec,
+        tmp_path / "cmp_m2_b2_sp",
+        corners=("typical", "slow"),
+        osdi=osdi,
+        measure_min_period=False,
+        check_both_banks=True,
+        check_mux_ways=(0, 1),
+    )
+    assert report.lvs_matched
+    assert len(report.timing) == 8
+    assert {t.bank for t in report.timing} == {"bottom", "top"}
+    assert {t.corner for t in report.timing} == {"typical", "slow"}
+    assert {t.mux_way for t in report.timing} == {0, 1}
+    for row in report.timing:
+        assert row.analytical_passed
+        assert row.pex_passed, row.pex_errors
+        assert row.pex_clk_q_rise_ps > 0 and row.pex_clk_q_fall_ps > 0
+        assert abs(row.clk_q_delta_pct) < 5.0, (
+            f"{row.corner} {row.bank} way={row.mux_way}: "
+            f"clk_q_delta_pct={row.clk_q_delta_pct:+.2f}% exceeds 5%"
+        )
     tt_max = max(
         max(r.pex_clk_q_rise_ps, r.pex_clk_q_fall_ps)
         for r in report.timing

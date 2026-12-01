@@ -242,6 +242,8 @@ def build_hero_spec(
     fins: int = 2,
     strap_every: int = 16,
     vt: Literal["rvt", "lvt", "slvt", "sram"] = "rvt",
+    selective_precharge: bool = False,
+    prech_delay: int | None = None,
 ) -> RomDecoderSpec:
     """Build the drawn ``RomDecoderSpec`` for a hero NOR ROM geometry."""
     array = RomArraySpec(
@@ -256,6 +258,8 @@ def build_hero_spec(
         banks=banks,
         flow_through=True,
         edge_pins=True,
+        selective_precharge=selective_precharge,
+        prech_delay=prech_delay,
     )
 
 
@@ -1391,6 +1395,19 @@ def _apportion_integer_weights(total: int, capacities: Sequence[int]) -> list[in
     return floors
 
 
+def _resolve_unselected_density(
+    spec: RomDecoderSpec, unselected_density: float | None
+) -> float:
+    """Resolve ``unselected_density`` from ``spec.selective_precharge`` when ``None``."""
+    if unselected_density is None:
+        return 0.0 if spec.selective_precharge else 1.0
+    if not 0.0 <= unselected_density <= 1.0:
+        raise ValueError(
+            f"unselected_density must be in [0.0, 1.0], got {unselected_density}"
+        )
+    return float(unselected_density)
+
+
 def build_power_grid_mesh(
     spec: RomDecoderSpec,
     *,
@@ -1398,30 +1415,32 @@ def build_power_grid_mesh(
     pdn_tier: PdnTier = "m3_ring",
     active_tile: int | None = None,
     simultaneous_bits: int = 148,
-    unselected_density: float = 1.0,
+    unselected_density: float | None = None,
     m5_strap_pitch_um: float = 10.0,
     m5_strap_width_nm: float = 192.0,
 ) -> PowerGridMesh:
     """Build the distributed VSS + VDD R-C mesh directly from drawn ``RomDecoderSpec``.
 
-    In the drawn column-muxed NOR ROM (`rom_sense.py`), ``PRECHN`` precharges
-    all ``mux`` physical bitlines per logical bit, and the active wordline
-    turns on all ``(bits // banks) * mux`` physical bit rows in parallel:
+    In the drawn column-muxed NOR ROM (`rom_sense.py`), global precharge
+    (``spec.selective_precharge=False``) precharges all ``mux`` physical
+    bitlines per logical bit so an active wordline discharges up to
+    ``(bits // banks) * mux`` physical bitlines in parallel, whereas
+    ``spec.selective_precharge=True`` precharges only the 1 selected way:
 
-    - ``unselected_density = 1.0`` (default): worst-case all-``1`` physical
-      wordline (all ``simultaneous_bits * mux`` physical bitlines discharge).
+    - ``unselected_density = None`` (default): auto-resolves to ``0.0`` when
+      ``spec.selective_precharge=True`` and ``1.0`` when
+      ``spec.selective_precharge=False``.
+    - ``unselected_density = 1.0``: worst-case all-``1`` physical wordline
+      (all ``simultaneous_bits * mux`` physical bitlines discharge).
     - ``unselected_density = 0.5``: all-``1`` selected logical bits plus 50%
       programmed unselected mux ways (typical dense LLM weights).
-    - ``unselected_density = 0.0``: selected logical bits only (e.g., if
-      unselected mux ways are precharge-gated in Phase 2).
+    - ``unselected_density = 0.0``: selected logical bits only (selective
+      precharge).
 
     Sense-leaf ``D`` switching is always decoupled to the ``simultaneous_bits``
     selected logical leaves (unselected ways are isolated by off pass-NMOS).
     """
-    if not 0.0 <= unselected_density <= 1.0:
-        raise ValueError(
-            f"unselected_density must be in [0.0, 1.0], got {unselected_density}"
-        )
+    resolved_density = _resolve_unselected_density(spec, unselected_density)
     half = spec.half
     tiles = half.tiles
     t_sel = tiles // 2 if active_tile is None else active_tile
@@ -1628,10 +1647,10 @@ def build_power_grid_mesh(
     # Logical selected bits per bank (switching sense-leaf D outputs):
     logical_this_bank = max(1, -(-simultaneous_bits // spec.banks))
     # Physical discharging bitlines per bank on the active wordline:
-    # selected logical bits (all '1') + unselected_density * (mux - 1) * logical_this_bank
+    # selected logical bits (all '1') + resolved_density * (mux - 1) * logical_this_bank
     phys_this_bank = max(
         logical_this_bank,
-        round(logical_this_bank * (1.0 + unselected_density * (spec.mux - 1))),
+        round(logical_this_bank * (1.0 + resolved_density * (spec.mux - 1))),
     )
     total_phys_bits = phys_this_bank * spec.banks
     # Proportional to actual physical bit rows inside each strap group g:
@@ -1670,7 +1689,7 @@ def build_power_grid_mesh(
         pdn_tier=pdn_tier,
         simultaneous_logical_bits=simultaneous_bits,
         simultaneous_physical_bits=total_phys_bits,
-        unselected_density=unselected_density,
+        unselected_density=resolved_density,
         active_tile=t_sel,
         active_x_um=round(active_x_um, 3),
         macro_width_um=round(macro_w_um, 2),
@@ -1902,7 +1921,7 @@ def run_ir_drop_analysis(
     geometry_name: str,
     pdn_tier: PdnTier = "m3_ring",
     simultaneous_bits: int = 148,
-    unselected_density: float = 1.0,
+    unselected_density: float | None = None,
     active_tile: int | None = None,
     m5_strap_pitch_um: float = 10.0,
     m5_strap_width_nm: float = 192.0,
@@ -2020,7 +2039,7 @@ def run_ir_drop_analysis(
             pdn_tier=pdn_tier,
             simultaneous_bits=simultaneous_bits,
             simultaneous_physical_bits=mesh.simultaneous_physical_bits,
-            unselected_density=unselected_density,
+            unselected_density=mesh.unselected_density,
             macro_size_um=f"{mesh.macro_width_um:.1f}x{mesh.macro_height_um:.1f}",
             active_x_um=mesh.active_x_um,
             worst_vss_location=worst_loc,
@@ -2054,8 +2073,10 @@ def run_ir_drop_matrix(
     strap_everys: Sequence[int] = (16, 32, 64),
     pdn_tiers: Sequence[PdnTier] = ("edge_pins", "m3_ring", "m5_mesh"),
     simultaneous_bits: int = 148,
-    unselected_density: float = 1.0,
+    unselected_density: float | None = None,
     m5_strap_pitch_um: float = 10.0,
+    selective_precharge: bool = False,
+    prech_delay: int | None = None,
     osdi: Path | None = None,
     jobs: int = 4,
     ngspice: str = "ngspice",
@@ -2075,7 +2096,14 @@ def run_ir_drop_matrix(
         def one(idx_task: tuple[int, tuple[HeroGeometry, int, PdnTier]]) -> IrDropResult:
             idx, (g, s, tier) = idx_task
             spec = build_hero_spec(
-                g.words, g.bits, g.mux, g.banks, fins=cell_fins, strap_every=s
+                g.words,
+                g.bits,
+                g.mux,
+                g.banks,
+                fins=cell_fins,
+                strap_every=s,
+                selective_precharge=selective_precharge,
+                prech_delay=prech_delay,
             )
             return run_ir_drop_analysis(
                 spec,
@@ -2120,7 +2148,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=("edge_pins", "m3_ring", "m5_mesh"),
     )
     parser.add_argument("--simultaneous-bits", type=int, default=148)
-    parser.add_argument("--unselected-density", type=float, default=1.0)
+    parser.add_argument("--unselected-density", type=float, default=None)
+    parser.add_argument("--selective-precharge", action="store_true")
+    parser.add_argument("--prech-delay", type=int, default=None)
     parser.add_argument("--m5-strap-pitch-um", type=float, default=10.0)
     parser.add_argument("--jobs", type=int, default=6)
     parser.add_argument("--out", type=Path, default=None)
@@ -2187,6 +2217,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 simultaneous_bits=args.simultaneous_bits,
                 unselected_density=args.unselected_density,
                 m5_strap_pitch_um=args.m5_strap_pitch_um,
+                selective_precharge=args.selective_precharge,
+                prech_delay=args.prech_delay,
                 osdi=osdi,
                 jobs=args.jobs,
             )

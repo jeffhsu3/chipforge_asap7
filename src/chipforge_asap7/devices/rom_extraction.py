@@ -155,11 +155,11 @@ _STACK = {c.name: c for c in STACK_CONDUCTORS}
 #: BEOL metal layers included in external wire capacitance (excludes Gate/Local
 #: FEOL shapes whose intrinsic gate/diffusion capacitance is modeled in BSIM-CMG).
 _BEOL_CAP_METALS = frozenset({"M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9"})
-_DENSE_M3_RE = re.compile(r"^(?:PRECHN|SAMPLE|SAMPLE_ACKB|YSEL<\d+>)$")
+_DENSE_M3_RE = re.compile(r"^(?:PRECHN|PRECH_SELN|SAMPLE|SAMPLE_ACKB|YSEL<\d+>)$")
 _ROUTED_NET_RE = re.compile(
     r"^(?:WL<\d+>|BL[LR]T?<\d+>|PA<\d+>|PB<\d+>|ALN?<\d+>|A<\d+>|AN<\d+>|"
-    r"EVAL|PRECHN|SAMPLE|SAMPLE_ACKB|YSEL<\d+>|READY|CLK|RESETN|A\[\d+\]|Q\[\d+\]|"
-    r"ST?_(?:SAMPLE[BL]|PRECHN[BL]|YSEL[BL]\d+)_R\d+|"
+    r"EVAL|PRECHN|PRECH_SELN|SAMPLE|SAMPLE_ACKB|YSEL<\d+>|READY|CLK|RESETN|A\[\d+\]|Q\[\d+\]|"
+    r"ST?_(?:SAMPLE[BL]|PRECHN[BL]|PRECH_SELL|PRECHNSA|PRECHNL\d+|YSEL[BL]\d+)_R\d+|"
     r"ST?_(?:SAL|SAR)\d+|ST?_(?:SAL|SAR|D|DB)_B\d+|D\d+_\d+<\d+>)$"
 )
 
@@ -202,7 +202,7 @@ class NetParasitics:
 
 @dataclass(frozen=True)
 class BankBridgeParasitics:
-    """Isolated ``banks=2`` vertical M5 bridge parasitics (``PRECHN``, ``SAMPLE``, ``YSEL``)."""
+    """Isolated ``banks=2`` vertical M5 bridge parasitics (``PRECHN``/``PRECH_SELN``, ``SAMPLE``, ``YSEL``)."""
 
     net: str
     m5_length_um: float
@@ -608,10 +608,15 @@ def _classify_net(name: str, spec: RomDecoderSpec) -> str:
         return "decoder_M4"
     if name.startswith(("AL<", "ALN<", "A<", "AN<", "D")) or name == "EVAL":
         return "predecode_local"
-    if name in ("PRECHN", "SAMPLE", "SAMPLE_ACKB") or name.startswith("YSEL<"):
+    if name in ("PRECHN", "PRECH_SELN", "SAMPLE", "SAMPLE_ACKB") or name.startswith("YSEL<"):
         return "lane_ctrl"
     if name.startswith(("S_", "ST_")):
-        if "_SAMPLE" in name or "_PRECHN" in name or "_YSEL" in name:
+        if (
+            "_SAMPLE" in name
+            or "_PRECHN" in name
+            or "_PRECH_SELL" in name
+            or "_YSEL" in name
+        ):
             return "row_clock"
         if "_SAL" in name or "_SAR" in name:
             return "mux_sense_node"
@@ -804,10 +809,38 @@ def _net_driver_and_sinks(
         dst = [p[0] for p in port_nodes if p[0] not in src]
         return src, dst, dst, []
 
-    if sch_name in ("PRECHN", "SAMPLE") or sch_name.startswith("YSEL<"):
-        # Controller sits in the latch row just above cells.height
+    if sch_name == "PRECHN" and spec.selective_precharge:
+        # Under selective precharge, PRECHN is strictly local AL_HOLD between
+        # controller row 0 and the address-latch row in the central gap.
+        if spec.control:
+            x_drv = float(spec.control_pin_x("PRECHN"))
+            drv_ports = [p for p in port_nodes if p[3] in ("nSD", "pSD")] or port_nodes
+            src = [min(drv_ports, key=lambda p: abs(p[1] - x_drv))[0]]
+        else:
+            src = [min(port_nodes, key=lambda p: p[1])[0]]
+        dst = [p[0] for p in port_nodes if p[0] not in src]
+        return src, dst, dst, []
+
+    if sch_name in ("PRECHN", "PRECH_SELN", "SAMPLE") or sch_name.startswith("YSEL<"):
+        # Controller sits in the latch/control band above cells.height (between banks)
         y_ctrl = float(spec.latch_y) if spec.latch else y_split_bot
-        src = [min(port_nodes, key=lambda p: abs(p[2] - y_ctrl))[0]]
+        ctrl_ports = [
+            p for p in port_nodes if y_split_bot - 50 <= p[2] <= y_split_top + 50
+        ]
+        if ctrl_ports:
+            if spec.control:
+                x_drv = float(spec.control_pin_x(sch_name))
+                drv_ports = [p for p in ctrl_ports if p[3] in ("nSD", "pSD")] or ctrl_ports
+                src = [
+                    min(
+                        drv_ports,
+                        key=lambda p: abs(p[1] - x_drv) + abs(p[2] - y_ctrl),
+                    )[0]
+                ]
+            else:
+                src = [min(ctrl_ports, key=lambda p: abs(p[2] - y_ctrl))[0]]
+        else:
+            src = [min(port_nodes, key=lambda p: abs(p[2] - y_ctrl))[0]]
         bot = [p[0] for p in port_nodes if p[2] < y_split_bot]
         top = [p[0] for p in port_nodes if p[2] > y_split_top] if spec.banks == 2 else []
         dst = [p[0] for p in port_nodes if p[0] not in src]
@@ -1167,13 +1200,15 @@ def extract_macro_parasitics(
             c_analytical_ff=None if c_ana is None else round(c_ana, 4),
         )
 
-        if sch_n in bridge_set and ana is not None and r_top is not None and r_bot is not None:
+        if sch_n in bridge_set and r_top is not None and r_bot is not None:
             m5_um = lengths_um.get("M5", 0.0)
-            br_r = r_bridge or max(0.0, r_top - r_bot)
+            br_r = r_bridge if r_bridge is not None else max(0.0, r_top - r_bot)
             br_c = c_bridge or 0.0
             top_total_c = (c_top or 0.0) + br_c
-            r_delta = 100.0 * (r_top - ana[0]) / ana[0] if ana[0] > 0 else 0.0
-            c_delta = 100.0 * (top_total_c - ana[1]) / ana[1] if ana[1] > 0 else 0.0
+            ana_r = ana[0] if ana is not None else 0.0
+            ana_c = ana[1] if ana is not None else 0.0
+            r_delta = 100.0 * (r_top - ana_r) / ana_r if ana_r > 0 else 0.0
+            c_delta = 100.0 * (top_total_c - ana_c) / ana_c if ana_c > 0 else 0.0
             bridges.append(
                 BankBridgeParasitics(
                     net=sch_n,
@@ -1182,8 +1217,8 @@ def extract_macro_parasitics(
                     bridge_c_ff=round(br_c, 4),
                     bot_r_eff_ohm=round(r_bot, 3),
                     top_r_eff_ohm=round(r_top, 3),
-                    analytical_branch_r_ohm=round(ana[0], 3),
-                    analytical_branch_c_ff=round(ana[1], 4),
+                    analytical_branch_r_ohm=round(ana_r, 3),
+                    analytical_branch_c_ff=round(ana_c, 4),
                     top_r_delta_pct=round(r_delta, 1),
                     top_c_delta_pct=round(c_delta, 1),
                 )
@@ -1216,7 +1251,7 @@ def _pex_ladders(
         if p is None and ana is None:
             continue
         is_split = spec.banks == 2 and (
-            net.startswith(("WL<", "YSEL<")) or net in ("PRECHN", "SAMPLE")
+            net.startswith("WL<") or net in spec.bridge_nets
         )
         if p is not None:
             if is_split:
@@ -1342,6 +1377,7 @@ def render_pex_deck(
     *,
     q_nodeset: float | None = None,
     klu: bool = False,
+    rshunt: str = "1e10",
 ) -> tuple[str, list[str]]:
     """Render an ngspice BSIM-CMG 107 deck using KPEX+FasterCap extracted RC."""
     rc, devices, loads = _pex_ladders(spec, path, parasitics)
@@ -1356,8 +1392,11 @@ def render_pex_deck(
     }
     names.update(VSS="0", VDD="vdd")
     vdd = corner.vdd
-    options = ".options reltol=1e-3 abstol=1e-12 vntol=1e-6 method=gear rshunt=1e10"
-    if spec.sample_feedback:
+    fast_solver = spec.sample_feedback or spec.selective_precharge
+    options = (
+        f".options reltol=1e-3 abstol=1e-12 vntol=1e-6 method=gear rshunt={rshunt}"
+    )
+    if fast_solver:
         options += " itl4=100 bypass=0"
     if klu:
         options += " klu"
@@ -1374,6 +1413,17 @@ def render_pex_deck(
             f".nodeset v({names[f'Q[{b}]']})={q_nodeset * vdd:g}"
             for b in range(spec.array.bits)
             if q_nodeset is not None and f"Q[{b}]" in names
+        ),
+        *(
+            f".nodeset v({node})={vdd if net == 'C_PDONEN' else 0:g}"
+            for net, node in names.items()
+            if spec.selective_precharge
+            and q_nodeset is not None
+            and "@" not in net
+            and (
+                net.startswith(("S_SAL", "S_SAR", "ST_SAL", "ST_SAR"))
+                or net in ("C_PDONE", "C_PDONEN")
+            )
         ),
         f"VCLK {names['CLK']} 0 {_pwl(_clock(stimulus), vdd, stimulus.slew)}",
         f"VRESETN {names['RESETN']} 0 "
@@ -1450,10 +1500,16 @@ def simulate_pex(
     simulator = shutil.which("ngspice")
     if simulator is None:
         raise FileNotFoundError("ngspice was not found")
-    guesses = (0.0, 1.0) if spec.sample_feedback else (None, *Q_NODESETS)
-    klu = spec.sample_feedback and _supports_klu(simulator)
+    fast_solver = spec.sample_feedback or spec.selective_precharge
+    guesses = (0.0, 1.0) if fast_solver else (None, *Q_NODESETS)
+    klu_ok = fast_solver and _supports_klu(simulator)
+    attempts = [
+        *((q_nodeset, "1e10", klu_ok) for q_nodeset in guesses),
+        (guesses[0], "1e9", klu_ok),
+    ]
     done = None
-    for q_nodeset in guesses:
+    data: np.ndarray | None = None
+    for q_nodeset, rshunt, klu in attempts:
         deck, _ = render_pex_deck(
             spec,
             path,
@@ -1464,6 +1520,7 @@ def simulate_pex(
             watch,
             q_nodeset=q_nodeset,
             klu=klu,
+            rshunt=rshunt,
         )
         (out / "read.sp").write_text(deck)
         waveform.unlink(missing_ok=True)
@@ -1475,17 +1532,24 @@ def simulate_pex(
             text=True,
             timeout=timeout_s,
         )
-        (out / "read.log").write_text(done.stdout + done.stderr)
-        if not OPERATING_POINT_FAILED.search(done.stdout + done.stderr) and (
-            not spec.sample_feedback or "tran simulation(s) aborted" not in done.stderr
-        ):
+        combined = done.stdout + done.stderr
+        (out / "read.log").write_text(combined)
+        if OPERATING_POINT_FAILED.search(combined):
+            continue
+        if not fast_solver:
             break
+        if not done.returncode and waveform.is_file():
+            cand = np.loadtxt(waveform, skiprows=1)
+            if cand.ndim == 2 and cand[-1, 0] * 1e12 >= stimulus.stop - STOP_TOLERANCE_PS:
+                data = cand
+                break
     assert done is not None
     if done.returncode or not waveform.is_file():
         raise RuntimeError(
             f"ngspice PEX run failed (exit {done.returncode}); see {out}/read.log"
         )
-    data = np.loadtxt(waveform, skiprows=1)
+    if data is None:
+        data = np.loadtxt(waveform, skiprows=1)
     if data.ndim != 2 or data[-1, 0] * 1e12 < stimulus.stop - STOP_TOLERANCE_PS:
         raise RuntimeError(f"incomplete PEX transient; see {out}/read.log")
     traces = {name: data[:, i + 1] for i, name in enumerate(watch)}
@@ -1708,7 +1772,10 @@ def compare_macro_pex(
 
     # Flag >10% dual-bank M5 bridge discrepancies
     for br in bridges:
-        if abs(br.top_r_delta_pct) > DISCREPANCY_THRESHOLD * 100:
+        if (
+            br.analytical_branch_r_ohm > 0
+            and abs(br.top_r_delta_pct) > DISCREPANCY_THRESHOLD * 100
+        ):
             discrepancies.append(
                 Discrepancy(
                     category="bank_bridge_R",
@@ -1901,6 +1968,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--fins", type=int, default=1)
     parser.add_argument("--mux", type=int, default=1)
     parser.add_argument("--banks", type=int, default=1)
+    parser.add_argument("--selective-precharge", action="store_true")
+    parser.add_argument("--prech-delay", type=int, default=None)
     parser.add_argument("--out", type=Path, default=Path("/tmp/nor_rom_pex"))
     parser.add_argument("--corners", nargs="+", default=["typical", "slow"])
     parser.add_argument("--no-min-period", action="store_true")
@@ -1912,6 +1981,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         banks=args.banks,
         flow_through=True,
         edge_pins=True,
+        selective_precharge=args.selective_precharge,
+        prech_delay=args.prech_delay,
     )
     report = compare_macro_pex(
         spec,

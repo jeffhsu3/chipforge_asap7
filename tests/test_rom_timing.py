@@ -909,3 +909,325 @@ def test_block_static_leakage_matches_flat_macro_and_scales_across_corners(
             f"{cname}: block={leaks[cname]:.5f} uW vs flat={flat_uw:.5f} uW "
             f"({rel_err * 100:.2f}%)"
         )
+
+
+# ── Phase 3: Selective precharge RC, way-switch SPICE & steady-state power ───
+def test_selective_precharge_rc_ladders_and_global_invariance():
+    """Selective precharge routes PRECH_SELN across the lane + 2-track M5 bridge,
+    shortens PRECHN to local AL_HOLD M2, wires row PRECHNSA/PRECHNL*/PRECH_SELL,
+    and leaves selective_precharge=False 100% unchanged."""
+    from types import SimpleNamespace
+
+    from chipforge_asap7.devices.rom_timing import _bridge_rc
+
+    glob = RomDecoderSpec(
+        RomArraySpec(128, 16, RomBitcellSpec(fins=1), strap_every=64),
+        mux=8,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        selective_precharge=False,
+    )
+    sel = RomDecoderSpec(
+        RomArraySpec(128, 16, RomBitcellSpec(fins=1), strap_every=64),
+        mux=8,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        selective_precharge=True,
+    )
+
+    w_glob = wire_estimates(glob)
+    w_sel = wire_estimates(sel)
+    br_glob = _bridge_rc(glob)
+    br_sel = _bridge_rc(sel)
+
+    # Global precharge remains completely free of selective-precharge nets.
+    assert "PRECH_SELN" not in w_glob and "PRECH_SELN" not in br_glob
+    assert "PRECHN" in w_glob and "PRECHN" in br_glob
+    assert not any("PRECHNSA" in pat or "PRECH_SELL" in pat for pat in w_glob)
+
+    # Selective precharge adds PRECH_SELN (lane + 2-track M5 bridge) and shortens PRECHN.
+    assert "PRECH_SELN" in w_sel and "PRECH_SELN" in br_sel
+    assert "PRECHN" in w_sel and "PRECHN" not in br_sel
+    assert w_sel["PRECHN"][0] < w_glob["PRECHN"][0] * 0.60
+    assert w_sel["PRECHN"][1] < w_glob["PRECHN"][1] * 0.65
+    assert len(sel.bridge_m5_tracks["PRECH_SELN"]) == 2
+
+    # 2-track parallel M5 bridge on PRECH_SELN lowers R vs 1-track fallback.
+    single_proxy = SimpleNamespace(
+        banks=sel.banks,
+        top_cells=sel.top_cells,
+        top_array_y=sel.top_array_y,
+        y0=sel.y0,
+        sense=sel.sense,
+        sense_lane=sel.sense_lane,
+        top_sense_lane=sel.top_sense_lane,
+        cells=sel.cells,
+        effective_gap=sel.effective_gap,
+        bridge_nets=sel.bridge_nets,
+        bridge_m5_xs=sel.bridge_m5_xs,
+        control=sel.control,
+        control_pin_x=sel.control_pin_x,
+    )
+    br_sel_1 = _bridge_rc(single_proxy)
+    assert br_sel["PRECH_SELN"][0] < br_sel_1["PRECH_SELN"][0] * 0.85
+
+    # Check row-local selective precharge patterns and ladder node placement.
+    assert any("ST?_PRECHNSA_R" in pat and "ST?_PRECHNL" in pat for pat in w_sel)
+    assert any("ST?_PRECH_SELL_R" in pat for pat in w_sel)
+
+    path = read_path(sel, [(0, 0), (127, 8)], (0, 127), (0, 8))
+    rc, devices, _ = _ladders(sel, path)
+    rc_nodes = {n for _, a, b, _ in rc for n in (a, b)}
+    assert "PRECH_SELN@BR" in rc_nodes and "PRECH_SELN@T4" in rc_nodes
+    assert "PRECHN@BR" not in rc_nodes and "PRECHN@T1" not in rc_nodes
+    assert any(n.startswith("S_PRECHNSA_R") and "@4" in n for n in rc_nodes)
+    assert any(n.startswith("S_PRECHNL0_R") and "@4" in n for n in rc_nodes)
+    assert any(n.startswith("S_PRECH_SELL_R") and "@4" in n for n in rc_nodes)
+    assert any(n.startswith("ST_PRECHNSA_R") and "@4" in n for n in rc_nodes)
+    assert any(n.startswith("ST_PRECHNL0_R") and "@4" in n for n in rc_nodes)
+    assert any(n.startswith("ST_PRECH_SELL_R") and "@4" in n for n in rc_nodes)
+
+    # Address latches sit at the far end of local PRECHN (AL_HOLD); top lane sits on @T*.
+    assert any(d.name.startswith("MLA_") and d.gate == "PRECHN@4" for d in devices)
+    assert any(
+        d.name.startswith("MST_MPPB_R") and "@T" in d.gate for d in devices
+    )
+
+    # _energy_paths maps logical leaf index (not physical bit) on dual-bank registered mode.
+    from chipforge_asap7.devices.rom_timing import _energy_paths
+
+    sel_reg = RomDecoderSpec(
+        RomArraySpec(128, 16, RomBitcellSpec(fins=1), strap_every=64),
+        mux=8,
+        banks=2,
+        flow_through=False,
+        register=True,
+        edge_pins=True,
+        selective_precharge=True,
+    )
+    ep_reg = _energy_paths(sel_reg)
+    assert 0 <= ep_reg.bit_same < sel_reg.bot_bits
+
+
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "flow_through"),
+    [
+        (64, 16, 2, True),
+        (64, 16, 2, False),
+        (128, 16, 8, True),
+        (128, 16, 8, False),
+    ],
+    ids=["64x16_m2_ft", "64x16_m2_reg", "128x16_m8_ft", "128x16_m8_reg"],
+)
+def test_selective_precharge_four_cycle_way_switch_stress(
+    words: int, bits: int, mux: int, flow_through: bool, tmp_path: Path
+):
+    """4-cycle way-switch stress test (`way 0[1] -> way 1[0] -> way M-1[0] -> way 0[1]`)
+    across TT, FF, SS and both bottom & top banks."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    osdi = _spice()
+    spec = RomDecoderSpec(
+        RomArraySpec(words, bits, RomBitcellSpec(fins=1), strap_every=64),
+        mux=mux,
+        banks=2,
+        flow_through=flow_through,
+        register=not flow_through,
+        edge_pins=True,
+        selective_precharge=True,
+    )
+    wl_bits = spec.wl_address_bits
+    w0 = (0 << wl_bits) | 0
+    w1 = (1 << wl_bits) | 0
+    wm = ((mux - 1) << wl_bits) | (1 if mux > 2 else 0)
+    reads = (w0, w1, wm, w0)
+    wls = (0, 0, 1 if mux > 2 else 0, 0)
+    ways_seq = (0, 1, mux - 1, 0)
+    expected = (1, 0, 0, 1)
+    top_bit = spec.bot_bits
+
+    sites = [
+        (w, b)
+        for w in range(words)
+        for b in range(bits)
+        if not (b in (0, top_bit) and w in (w1, wm))
+    ]
+    path = read_path(spec, sites, reads, (0, top_bit))
+    wl_nets = sorted({f"WL<{wl}>" for wl in wls}) + sorted(
+        {f"WL<{wl}>@T4" for wl in wls}
+    )
+    watch = [
+        "Q[0]",
+        f"Q[{top_bit}]",
+        *wl_nets,
+        *(f"BLL<{w}>" for w in range(mux)),
+        *(f"BLLT<{w}>" for w in range(mux)),
+    ]
+
+    def _check_corner(cname: str) -> None:
+        corner = CORNERS[cname]
+        half_p = 1200.0 if cname == "slow" else 900.0
+        stim = Stimulus(reads, low=half_p, high=half_p, edge=flow_through)
+        w = simulate(spec, path, stim, corner, osdi, watch, tmp_path / cname)
+
+        for q_net in ("Q[0]", f"Q[{top_bit}]"):
+            assert read_errors(w, stim, expected, net=q_net) == [], (cname, q_net)
+            for k, want in enumerate(expected):
+                when = stim.stop if k + 1 == len(expected) else stim.rise(k + 1)
+                vq = w.at(q_net, when) / w.vdd
+                if want:
+                    assert vq >= 0.90, (cname, q_net, k, vq)
+                else:
+                    assert vq <= 0.10, (cname, q_net, k, vq)
+
+        for k, (wk, wl) in enumerate(zip(ways_seq, wls, strict=True)):
+            t0 = stim.rise(k) if flow_through else stim.fall(k)
+            t1 = stim.rise(k + 1) if flow_through else stim.fall(k + 1)
+            t_idle_end = (
+                t1 - stim.setup - stim.slew if k + 1 < len(reads) else stim.stop
+            )
+            t_wl = w.crossing(f"WL<{wl}>", t0, t1, rising=True, level=0.5)
+            t_wlt = w.crossing(f"WL<{wl}>@T4", t0, t1, rising=True, level=0.5)
+            assert t_wl is not None and t_wlt is not None, (cname, k)
+
+            # Selected BL<k> reaches >= 0.90 VDD before WL crosses 0.5 VDD.
+            assert w.at(f"BLL<{wk}>", t_wl) >= 0.90 * w.vdd, (cname, "bot", k)
+            assert w.at(f"BLLT<{wk}>", t_wlt) >= 0.90 * w.vdd, (cname, "top", k)
+
+            # Steady-state discharged unselected BL<j!=k> stays < 0.10 VDD.
+            mask = (w.time >= t0) & (w.time <= t_idle_end)
+            for j in range(mux):
+                if j == wk:
+                    continue
+                if w.at(f"BLL<{j}>", t0) < 0.10 * w.vdd:
+                    v_max = float(np.max(w.traces[f"BLL<{j}>"][mask])) / w.vdd
+                    assert v_max < 0.10, (cname, "bot", k, j, v_max)
+                if w.at(f"BLLT<{j}>", t0) < 0.10 * w.vdd:
+                    vt_max = float(np.max(w.traces[f"BLLT<{j}>"][mask])) / w.vdd
+                    assert vt_max < 0.10, (cname, "top", k, j, vt_max)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [pool.submit(_check_corner, c) for c in ("typical", "fast", "slow")]
+        for f in futs:
+            f.result()
+
+
+def test_selective_precharge_steady_state_energy_leakage_and_droop(tmp_path: Path):
+    """Steady-state `measure_energy` (with warm-up read), `measure_leakage`, and
+    `_droop` reflect selective precharge across muxed NOR ROMs."""
+    import random
+
+    osdi = _spice()
+    corner = CORNERS["typical"]
+
+    # 1. Flat vs reduced steady-state dynamic energy agreement on 32x8 M=2.
+    spec_m2 = RomDecoderSpec(
+        RomArraySpec(32, 8),
+        flow_through=True,
+        edge_pins=True,
+        mux=2,
+        selective_precharge=True,
+    )
+    e_m2 = measure_energy(
+        spec_m2,
+        corner,
+        osdi,
+        tmp_path / "m2_red",
+        low=800.0,
+        high=800.0,
+        loads_ff=(1.0,),
+        jobs=4,
+    )
+    assert e_m2.read_energy_0_pj < e_m2.read_energy_pj < e_m2.read_energy_1_pj
+    rng = random.Random(42)
+    rand_sites = [(w, b) for w in range(32) for b in range(8) if rng.random() < 0.5]
+    flat_devs = tuple(
+        d
+        for d in rom_macro_devices(spec_m2, rand_sites)
+        if not d.name.startswith(("MAL_ISO", "MAR_ISO", "MATL_ISO", "MATR_ISO"))
+        and not d.gate.endswith("_EDGE_G")
+    )
+    # Prepend warm-up read so flat macro also settles unselected ways before cycles 2..5.
+    flat_reads = (31, 0, 1, 31, 16, 3)
+    stim = Stimulus(
+        flat_reads, low=800.0, high=800.0, tail=800.0, max_step=2.0, edge=True
+    )
+    w_flat = simulate(
+        spec_m2,
+        ReadPath(flat_devs, (), 0),
+        stim,
+        corner,
+        osdi,
+        ("Q[0]", "i(vsupply)"),
+        tmp_path / "m2_flat",
+    )
+    flat_avg = float(np.mean(_cycle_energies_pj(w_flat, stim)[2:6]))
+    assert abs(e_m2.read_energy_pj - flat_avg) / flat_avg < 0.12
+
+    # 2. 128x16 f1 M=8 b=2 global vs selective steady-state energy & leakage.
+    glob_m8 = RomDecoderSpec(
+        RomArraySpec(128, 16, RomBitcellSpec(fins=1), strap_every=64),
+        mux=8,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        selective_precharge=False,
+    )
+    sel_m8 = RomDecoderSpec(
+        RomArraySpec(128, 16, RomBitcellSpec(fins=1), strap_every=64),
+        mux=8,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        selective_precharge=True,
+    )
+    e_glob = measure_energy(
+        glob_m8,
+        corner,
+        osdi,
+        tmp_path / "m8_glob_e",
+        low=900.0,
+        high=900.0,
+        loads_ff=(1.0,),
+        jobs=4,
+    )
+    e_sel = measure_energy(
+        sel_m8,
+        corner,
+        osdi,
+        tmp_path / "m8_sel_e",
+        low=900.0,
+        high=900.0,
+        loads_ff=(1.0,),
+        jobs=4,
+    )
+    assert e_sel.per_bit_energy_pj < e_glob.per_bit_energy_pj * 0.55
+    assert e_sel.read_energy_1_pj < e_glob.read_energy_1_pj * 0.70
+    assert e_sel.read_energy_pj < e_glob.read_energy_pj
+
+    leaks_sel = {
+        c: measure_leakage(sel_m8, CORNERS[c], osdi, tmp_path / f"lk_sel_{c}", jobs=4)
+        for c in ("typical", "fast", "slow")
+    }
+    leak_glob_tt = measure_leakage(
+        glob_m8, corner, osdi, tmp_path / "lk_glob_tt", jobs=4
+    )
+    assert 0 < leaks_sel["fast"] < leaks_sel["typical"] < leaks_sel["slow"]
+    assert leaks_sel["typical"] < leak_glob_tt
+
+    # 3. Registered selective-precharge _droop waits for precharge rise in CLK=0.
+    spec_reg = RomDecoderSpec(
+        RomArraySpec(64, 16),
+        control=True,
+        register=True,
+        edge_pins=True,
+        mux=2,
+        selective_precharge=True,
+    )
+    a_r, b_r = read_words(spec_reg)
+    path_reg = read_path(spec_reg, read_sites(spec_reg), (a_r, b_r), (0,))
+    slope, limit = _droop(spec_reg, path_reg, corner, osdi, tmp_path / "droop_sp", 600)
+    assert slope >= 0.0
+    assert limit is None or limit > 6000.0

@@ -380,9 +380,15 @@ def rom_macro_verilog(
         memory[word] |= 1 << bit
     if spec.flow_through:
         return _flow_through_verilog(spec, memory, name)
+    sp_note = (
+        f"selective-precharge (mux={spec.mux}, prech_delay={spec.prech_delay}), "
+        if spec.selective_precharge
+        else ""
+    )
     lines = [
         (
             f"// Behavioral model of {name}: {words} x {bits} NOR ROM, self-timed, "
+            f"{sp_note}"
             f"{'registered' if spec.register else 'latched'} output. "
             "Zero delay; no timing."
         ),
@@ -438,9 +444,15 @@ def _flow_through_verilog(spec: RomDecoderSpec, memory: list[int], name: str) ->
     gates would turn into a race.  ``CLK`` rising with ``RESETN`` high latches
     ``A``, and ``Q`` holds that word until the next read's."""
     words, bits, ab = spec.array.words, spec.array.bits, spec.address_bits
+    sp_note = (
+        f"selective-precharge (mux={spec.mux}, prech_delay={spec.prech_delay}), "
+        if spec.selective_precharge
+        else ""
+    )
     lines = [
         (
             f"// Behavioral model of {name}: {words} x {bits} NOR ROM, self-timed, "
+            f"{sp_note}"
             "flow-through output. Zero delay; no timing."
         ),
         f"module {name} (A, CLK, RESETN, Q);",
@@ -522,6 +534,12 @@ def estimate_timing(
     (``CLKB``, ``SET``, ``REQB``, ``REQ``), and ``Q`` follows the sample latch.
     Its ``min_period`` is the read, the latch's open time and the precharge;
     its pulses need only arm and set the latch.
+
+    With ``selective_precharge``, each read pulses ``PRECH_SELN`` to precharge
+    only the addressed column way (plus the ``prech_delay`` inverter tail)
+    before ``EVAL`` rises, and removes the post-read global bitline recovery
+    from ``min_period`` / ``min_high``; array bitline dynamic switching scales
+    from ``mux`` ways to ``1`` way.
     """
     _need(spec)
     model = model or LogicalEffortModel()
@@ -584,8 +602,9 @@ def estimate_timing(
     )
     slew = 2 * stage("Q[0]", q_um, OUTPUT_LOAD_FF)
     # CLK falls: REQ rises, PRECHN rises, the latches' clock closes.
+    prechn_um = spec.latch_row.width / 1000 if spec.selective_precharge else across_um
     closing = (
-        request + stage("C_EN") + stage("PRECHN", across_um) + stage("LA_CK", row_um)
+        request + stage("C_EN") + stage("PRECHN", prechn_um) + stage("LA_CK", row_um)
     )
     hold = closing
     # The address has to get through its latch and the decoder's lines, which
@@ -617,13 +636,45 @@ def estimate_timing(
     wl_rc = OHM_PER_UM["M3"] * wl_branch_um * wl_branch_cap / 2000
     decode = 2 * stage("DW0_N") + stage("WL<0>", wl_cap_um) + wl_rc
     capture = stage("READY", across_um) + stage("C_SN") + stage("SAMPLE", across_um)
-    read = request + evaluate + decode + discharge + capture
-    # CLK rises: SAMPLE falls, EVAL falls, PRECHN falls and the bitlines recover
-    # through the bitline precharge pFETs.
-    recover = tau * bitline_fF / (2 * (lane.p_fins or 4) * c_fin)
-    precharge = (
-        request + stage("C_SN") + stage("SAMPLE", across_um) + evaluate + recover
-    )
+    t_sel_prech = 0.0
+    if spec.selective_precharge:
+        # REQ rises -> AL_HOLD (PRECHN) closes address latches -> PRECH_SELN
+        # pulses the addressed column way + sense-amp nodes + replica -> replica
+        # READY falls + prech_delay inverter tail sets PDONE -> PRECH_SELN
+        # releases (break-before-make) before EVAL rises.
+        sel_p_fins = lane.row_spec(1).mux_p_fins or lane.p_fins or 4
+        sel_recover = tau * bitline_fF / (2 * sel_p_fins * c_fin)
+        t_sel_prech = (
+            stage("C_EN")
+            + stage("PRECHN", prechn_um)
+            + stage("C_PS_EN")
+            + stage("C_PS0")
+            + stage("PRECH_SELN", across_um)
+            + stage("S_PRECH_SELL_R0", row_um)
+            + stage("S_PRECHNL0_R0", row_um)
+            + sel_recover
+            + stage("READY", across_um)
+            + stage("C_READYN")
+            + stage("C_P_GO_N")
+            + (spec.prech_delay or 4) * stage("C_PL0")
+            + stage("C_P_SET")
+            + stage("C_PDONEN")
+            + stage("C_PDONE")
+            + stage("C_PS0")
+            + stage("PRECH_SELN", across_um)
+            + stage("C_PRECH_SEL")
+        )
+        read = request + t_sel_prech + evaluate + decode + discharge + capture
+        # Post-read drain only (SAMPLE falls, EVAL falls); no global bitline precharge.
+        precharge = request + stage("C_SN") + stage("SAMPLE", across_um) + evaluate
+    else:
+        read = request + evaluate + decode + discharge + capture
+        # CLK rises: SAMPLE falls, EVAL falls, PRECHN falls and the bitlines recover
+        # through the bitline precharge pFETs.
+        recover = tau * bitline_fF / (2 * (lane.p_fins or 4) * c_fin)
+        precharge = (
+            request + stage("C_SN") + stage("SAMPLE", across_um) + evaluate + recover
+        )
 
     def pin_cap(net: str, port: str) -> float:
         return load(net, columns.get(port, 0.0))
@@ -635,7 +686,7 @@ def estimate_timing(
         # inverters drive Q.
         edge = stage("C_CLKB") + stage("C_SET") + stage("C_REQB") + request
         through = stage("C_EV0") + stage("C_EVB") + stage("EVAL", across_um)
-        ft_read = edge + through + decode + discharge + capture
+        ft_read = edge + t_sel_prech + through + decode + discharge + capture
         clk_q = (
             ft_read
             + stage("S_SAMPLEL_R0", row_um)
@@ -644,7 +695,7 @@ def estimate_timing(
             + stage("Q[0]", q_um, OUTPUT_LOAD_FF)
         )
         hold = (
-            edge + stage("C_EN") + stage("PRECHN", across_um) + stage("LA_CK", row_um)
+            edge + stage("C_EN") + stage("PRECHN", prechn_um) + stage("LA_CK", row_um)
         )
         setup = line - (edge + through)
         done = spec.done_delay * stage("C_DL0") + request
@@ -684,26 +735,36 @@ def estimate_timing(
     )
     q_int_fF = load("Q[0]", q_um, 0.0)
     q_load_fF = q_int_fF + OUTPUT_LOAD_FF
+    bl_ways = 1.0 if spec.selective_precharge else float(spec.mux)
     bit_energy_fj = (
-        0.5 * spec.mux * bl_50_fF * vdd2
+        0.5 * bl_ways * bl_50_fF * vdd2
         + 0.5 * leaf_cap_fF * vdd2
         + 0.25 * q_load_fF * vdd2
     )
     wl_energy_fj = load("WL<0>", wl_cap_um) * vdd2
     replica_energy_fj = (bitline_fF + load("READY", across_um)) * vdd2
+    if spec.selective_precharge:
+        row_prech_cap_fF = (
+            load("S_PRECH_SELL_R0")
+            + load("S_PRECHNSA_R0", row_um)
+            + load("S_PRECHNL0_R0", row_um)
+        )
+        trunk_prech_cap_fF = load("PRECHN", prechn_um) + load("PRECH_SELN", across_um)
+    else:
+        row_prech_cap_fF = load("S_PRECHNB_R0", row_um) + load("S_PRECHNL_R0", row_um)
+        trunk_prech_cap_fF = load("PRECHN", across_um)
     row_cap_fF = (
         load("S_SAMPLEB_R0", row_um)
         + load("S_SAMPLEL_R0", row_um)
         + (
-            load("S_PRECHNB_R0", row_um)
-            + load("S_PRECHNL_R0", row_um)
+            row_prech_cap_fF
             + 2.0 * (load("S_YSELB0_R0", row_um) + load("S_YSELL0_R0", row_um))
             if spec.mux > 1
             else 0.0
         )
     )
     trunk_cap_fF = (
-        load("PRECHN", across_um)
+        trunk_prech_cap_fF
         + load("SAMPLE", across_um)
         + load("EVAL", across_um)
         + load("DW0_N")
@@ -725,7 +786,10 @@ def estimate_timing(
         read_energy_pj
         - spec.array.bits * (0.25 * OUTPUT_LOAD_FF * vdd2 + 0.5 * q_toggle_energy_fj) / 1000.0,
     )
-    prog_array_fins = (0.5 * spec.array.words * spec.array.bits + spec.wl_words) * fins
+    array_active_frac = 1.0 / spec.mux if spec.selective_precharge else 1.0
+    prog_array_fins = (
+        0.5 * array_active_frac * spec.array.words * spec.array.bits + spec.wl_words
+    ) * fins
     periph_fins = sum(d.fins for d in periphery if not d.gate.endswith("_EDGE_G"))
     leakage_uw = (
         prog_array_fins * _ARRAY_LEAK_UW_PER_FIN
@@ -839,7 +903,11 @@ def rom_macro_liberty(
             cell_leakage_line = f"    cell_leakage_power : {t.leakage_uw * 1000.0:.3f};\n"
         if t.clk_energy_pj > 0:
             clk_fj = t.clk_energy_pj * 1000.0
-            rise_frac = 0.9 if spec.flow_through else 0.5
+            rise_frac = (
+                0.9
+                if spec.flow_through
+                else (0.1 if spec.selective_precharge else 0.5)
+            )
             clk_power_block = (
                 "      internal_power() {\n"
                 + _power_scalar("rise_power", clk_fj * rise_frac, indent="        ")
@@ -903,7 +971,11 @@ def rom_macro_liberty(
             )
         if measured.clk_energy_pj is not None:
             clk_fj = measured.clk_energy_pj * 1000.0
-            rise_frac = 0.9 if spec.flow_through else 0.5
+            rise_frac = (
+                0.9
+                if spec.flow_through
+                else (0.1 if spec.selective_precharge else 0.5)
+            )
             clk_power_block = (
                 "      internal_power() {\n"
                 + _power_scalar("rise_power", clk_fj * rise_frac, indent="        ")

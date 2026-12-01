@@ -204,6 +204,63 @@ def test_power_grid_mesh_topology_and_strap_scaling() -> None:
     assert sum(nmp_nfs) == 74
 
 
+def test_selective_precharge_auto_unselected_density_and_hero_spec() -> None:
+    """``unselected_density=None`` auto-resolves to 0.0 (selective) or 1.0 (global)."""
+    sp_glob = build_hero_spec(4096, 148, 8, 2, fins=1, strap_every=16)
+    sp_sel = build_hero_spec(
+        4096, 148, 8, 2, fins=1, strap_every=16, selective_precharge=True
+    )
+    sp_sel_pd = build_hero_spec(
+        4096,
+        148,
+        8,
+        2,
+        fins=1,
+        strap_every=16,
+        selective_precharge=True,
+        prech_delay=16,
+    )
+    assert sp_glob.selective_precharge is False
+    assert sp_sel.selective_precharge is True
+    assert sp_sel.prech_delay is not None and sp_sel.prech_delay >= 2
+    assert sp_sel_pd.prech_delay == 16
+
+    m_glob = build_power_grid_mesh(
+        sp_glob, geometry_name="4096x148_m8_b2", pdn_tier="m5_mesh"
+    )
+    m_sel = build_power_grid_mesh(
+        sp_sel, geometry_name="4096x148_m8_b2", pdn_tier="m5_mesh"
+    )
+    assert m_glob.unselected_density == pytest.approx(1.0)
+    assert sum(pw for _, pw, _, _ in m_glob.vss_injection_nodes) == 592
+    assert m_glob.simultaneous_physical_bits == 1184
+
+    assert m_sel.unselected_density == pytest.approx(0.0)
+    assert sum(pw for _, pw, _, _ in m_sel.vss_injection_nodes) == 74
+    assert sum(sw for _, _, sw, _ in m_sel.vss_injection_nodes) == 74
+    assert m_sel.simultaneous_physical_bits == 148
+
+    # Explicit float override is still honored even when selective_precharge=True
+    m_sel_override = build_power_grid_mesh(
+        sp_sel,
+        geometry_name="4096x148_m8_b2",
+        pdn_tier="m5_mesh",
+        unselected_density=0.5,
+    )
+    assert m_sel_override.unselected_density == pytest.approx(0.5)
+    assert sum(pw for _, pw, _, _ in m_sel_override.vss_injection_nodes) == 333
+    assert m_sel_override.simultaneous_physical_bits == 666
+
+    with pytest.raises(ValueError):
+        build_power_grid_mesh(
+            sp_sel, geometry_name="4096x148_m8_b2", unselected_density=-0.1
+        )
+    with pytest.raises(ValueError):
+        build_power_grid_mesh(
+            sp_glob, geometry_name="4096x148_m8_b2", unselected_density=1.1
+        )
+
+
 # ── Real BSIM-CMG 107 SPICE smoke tests (fast, < 20s total) ───────────────────
 def test_spice_weak_drive_1fin_vs_2fin_mismatch(tmp_path: Path) -> None:
     """High-Vt shift slows weak-drive read; 2-fin beats 1-fin at same k*sigma."""
@@ -342,3 +399,45 @@ def test_spice_ir_drop_strap_every_and_m5_mesh(tmp_path: Path) -> None:
     assert r32_ring.delay_degradation_ps is not None and r32_ring.delay_degradation_ps > 0.0
     assert r32_m5.delay_degradation_ps is not None
     assert r32_m5.delay_degradation_ps < r32_ring.delay_degradation_ps
+
+
+def test_spice_ir_drop_selective_precharge_hero_4096x148(tmp_path: Path) -> None:
+    """Paired BSIM-CMG 107 global vs selective_precharge=True VSS IR-drop on
+    hero ``4096x148 f1 M=8 b=2`` (592 vs 74 discharging BLs/bank)."""
+    osdi = _require_spice()
+    corner = SIGNOFF_CORNERS["TT_0.70V_25C"]
+    sp_glob = build_hero_spec(4096, 148, 8, 2, fins=1, strap_every=16)
+    sp_sel = build_hero_spec(
+        4096, 148, 8, 2, fins=1, strap_every=16, selective_precharge=True
+    )
+
+    r_glob = run_ir_drop_analysis(
+        sp_glob,
+        corner,
+        geometry_name="4096x148_m8_b2",
+        pdn_tier="m5_mesh",
+        m5_strap_pitch_um=10.0,
+        osdi=osdi,
+        work_dir=tmp_path / "hero_glob",
+    )
+    r_sel = run_ir_drop_analysis(
+        sp_sel,
+        corner,
+        geometry_name="4096x148_m8_b2",
+        pdn_tier="m5_mesh",
+        m5_strap_pitch_um=10.0,
+        osdi=osdi,
+        work_dir=tmp_path / "hero_sel",
+    )
+
+    assert r_glob.unselected_density == pytest.approx(1.0)
+    assert r_glob.simultaneous_physical_bits == 1184
+    assert r_sel.unselected_density == pytest.approx(0.0)
+    assert r_sel.simultaneous_physical_bits == 148
+    # Selective precharge drops VSS bounce >3x and brings hero 4096x148 under 5% VDD
+    assert r_sel.peak_vss_bounce_mv < 0.35 * r_glob.peak_vss_bounce_mv
+    assert not r_glob.passed_5pct_ir
+    assert r_sel.passed_5pct_ir
+    assert r_glob.delay_degradation_ps is not None
+    assert r_sel.delay_degradation_ps is not None
+    assert r_sel.delay_degradation_ps < r_glob.delay_degradation_ps

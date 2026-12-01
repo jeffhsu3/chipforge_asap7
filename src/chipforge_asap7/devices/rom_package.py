@@ -55,6 +55,19 @@ _FLOW_THROUGH_INTERFACE = (
     "the bitlines precharge between reads; Q holds each word until the next "
     "read's arrives; RESETN active low; internal replica feedback"
 )
+_SELECTIVE_INTERFACE = (
+    "CLK falling closes the address latches, selectively precharges the "
+    "addressed column way (prech_delay={prech_delay}), and starts the read; "
+    "{output}; CLK high drains the read with prechargers off in standby; "
+    "RESETN active low; internal replica feedback"
+)
+_SELECTIVE_FLOW_THROUGH_INTERFACE = (
+    "CLK rising closes the address latches, selectively precharges the "
+    "addressed column way (prech_delay={prech_delay}), and starts a read "
+    "that ends itself; unselected bitlines remain discharged in standby; "
+    "Q holds each word until the next read's arrives; RESETN active low; "
+    "internal replica feedback"
+)
 
 
 def read_contract(spec: RomDecoderSpec) -> dict[str, Any] | None:
@@ -559,11 +572,20 @@ def write_rom_package(
     output = (
         "Q updates on CLK rising" if spec.register else "Q follows the sample latches"
     )
-    interface = (
-        _FLOW_THROUGH_INTERFACE
-        if spec.flow_through
-        else _INTERFACE.format(output=output)
-    )
+    if spec.selective_precharge:
+        interface = (
+            _SELECTIVE_FLOW_THROUGH_INTERFACE.format(prech_delay=spec.prech_delay)
+            if spec.flow_through
+            else _SELECTIVE_INTERFACE.format(
+                output=output, prech_delay=spec.prech_delay
+            )
+        )
+    else:
+        interface = (
+            _FLOW_THROUGH_INTERFACE
+            if spec.flow_through
+            else _INTERFACE.format(output=output)
+        )
     abstract = _write_abstract(
         spec,
         top,
@@ -623,6 +645,7 @@ def write_rom_package(
         },
         "pins": list(rom_macro_ports(spec)),
         "controller": "replica_feedback",
+        "precharge": "selective" if spec.selective_precharge else "global",
         "registered_output": spec.register or spec.flow_through,
         "layout": "nor_center_lane",
         # A narrow array may draw more straps than asked, for the lane's rows.

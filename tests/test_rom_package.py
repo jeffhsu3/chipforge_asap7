@@ -894,3 +894,136 @@ def test_package_forwards_estimated_and_measured_power_into_manifest(tmp_path: P
     tt_lib = (meas_out / "macro_tt.lib").read_text()
     assert "power_lut_template (rom_q_power)" in tt_lib
     assert "cell_leakage_power : 15.000;" in tt_lib
+
+
+# ── Selective precharge packaging ────────────────────────────────────────────
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "banks", "flow_through", "prech_delay", "expected_pd"),
+    [
+        (64, 16, 2, 2, True, None, 6),
+        (128, 16, 8, 2, True, 10, 10),
+        (64, 16, 2, 2, False, 8, 8),
+    ],
+    ids=["64x16_m2_b2_ft_auto", "128x16_m8_b2_ft_pd10", "64x16_m2_b2_reg_pd8"],
+)
+def test_selective_precharge_package_cli_manifest_and_abstract(
+    words: int,
+    bits: int,
+    mux: int,
+    banks: int,
+    flow_through: bool,
+    prech_delay: int | None,
+    expected_pd: int,
+    tmp_path: Path,
+):
+    img_a = [((w * 37 + 11) & ((1 << bits) - 1)) for w in range(words)]
+    img_b = [((w * 53 + 3) & ((1 << bits) - 1)) for w in range(words)]
+    p_a, p_b = tmp_path / "a.json", tmp_path / "b.json"
+    p_a.write_text(json.dumps(img_a))
+    p_b.write_text(json.dumps(img_b))
+    mode_flag = "--flow-through" if flow_through else "--register"
+    pd_flags = ["--prech-delay", str(prech_delay)] if prech_delay is not None else []
+    out_a, out_b = tmp_path / "pkg_a", tmp_path / "pkg_b"
+    for p_img, out in ((p_a, out_a), (p_b, out_b)):
+        main(
+            [
+                "--array.words", str(words), "--array.bits", str(bits),
+                "--mux", str(mux), "--banks", str(banks), mode_flag,
+                "--selective-precharge", *pd_flags,
+                "--words", str(p_img), "--package", str(out),
+            ]
+        )  # fmt: skip
+    ma = json.loads((out_a / "manifest.json").read_text())
+    mb = json.loads((out_b / "manifest.json").read_text())
+    assert ma["precharge"] == "selective"
+    assert ma["spec"]["selective_precharge"] is True
+    assert ma["spec"]["prech_delay"] == expected_pd
+    assert f"prech_delay={expected_pd}" in ma["interface"]
+    assert "selectively precharges" in ma["interface"]
+    assert f"_sp{expected_pd}" in ma["abstract"]["cell"]
+    assert f"_sp{expected_pd}" in ma["top_cell"]
+    assert (
+        ma["abstract"]["frozen_geometry_sha256"]
+        == mb["abstract"]["frozen_geometry_sha256"]
+    )
+    assert ma["abstract"]["lef_sha256"] == mb["abstract"]["lef_sha256"]
+    assert (out_a / "abstract.gds").read_bytes() == (out_b / "abstract.gds").read_bytes()
+    assert ma["read"]["contract"] == (
+        "edge_flow_through" if flow_through else "two_phase"
+    )
+    assert set(ma["artifacts"]["macro"]["liberty"]) == {"tt", "ff", "ss"}
+    for lib_name in ("macro_tt.lib", "macro_ff.lib", "macro_ss.lib"):
+        assert (out_a / lib_name).is_file()
+    verilog = (out_a / "macro.v").read_text()
+    assert f"selective-precharge (mux={mux}, prech_delay={expected_pd})" in verilog
+    assert ma["power"]["corners"]["typical"]["source"] == "estimated"
+    assert ma["power"]["corners"]["typical"]["read_energy_pj"] > 0
+
+
+def test_global_precharge_manifest_keeps_global_mode_and_interface(images):
+    _, (_, r), _ = images
+    assert r["precharge"] == "global"
+    assert r["spec"]["selective_precharge"] is False
+    assert r["spec"]["prech_delay"] is None
+    assert r["interface"].startswith("CLK high precharges;")
+
+
+def test_selective_precharge_package_drc_lvs_and_derived_abstract(
+    tmp_path: Path, require_klayout, external_tool
+):
+    from chipforge_asap7.devices.cli import write_gds
+    from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
+    from chipforge_asap7.devices.rom_package import _TIMESTAMP
+    from chipforge_asap7.verification.drc import find_gdscheck
+
+    try:
+        find_gdscheck()
+        found = True
+    except FileNotFoundError:
+        found = False
+    external_tool(found, "gdscheck is not installed (set GDSCHECK)")
+
+    spec = RomDecoderSpec(
+        array=RomArraySpec(64, 16, RomBitcellSpec(fins=1)),
+        mux=2,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        selective_precharge=True,
+    )
+    sites = [(w, b) for w in range(64) for b in range(16) if (w * 3 + b) % 5 == 0]
+    pkg_dir = tmp_path / "sp_pkg"
+    assert not write_rom_package(spec, sites, pkg_dir, drc=True, lvs=True)
+    manifest = json.loads((pkg_dir / "manifest.json").read_text())
+    macro = manifest["artifacts"]["macro"]
+    assert macro["drc"] == {}
+    assert macro["lvs"] == "passed"
+    assert macro["renamed_pins"] == macro["missing_pins"] == macro["extra_pins"] == []
+    _, fresh = write_gds(
+        lambda lib: build_rom(spec, (), name=spec.macro_name, lib=lib),
+        tmp_path / "fresh_abstract.gds",
+        timestamp=_TIMESTAMP,
+    )
+    assert (pkg_dir / "abstract.gds").read_bytes() == fresh.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("extra_flags", "error"),
+    [
+        (["--selective-precharge"], "mux > 1"),
+        (["--mux", "2", "--selective-precharge", "--prech-delay", "5"], "even integer >= 2"),
+    ],
+    ids=["mux1_rejected", "odd_prech_delay_rejected"],
+)
+def test_selective_precharge_cli_validation(
+    extra_flags: list[str], error: str, capsys, tmp_path: Path
+):
+    with pytest.raises(SystemExit) as caught:
+        main(
+            [
+                "--array.words", "64", "--array.bits", "16", "--flow-through",
+                *extra_flags, "--package", str(tmp_path / "out"),
+            ]
+        )  # fmt: skip
+    assert caught.value.code == 2
+    assert error in capsys.readouterr().err

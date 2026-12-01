@@ -334,6 +334,8 @@ def _bridge_rc(spec: RomDecoderSpec) -> dict[str, tuple[float, float, float, flo
     for net in spec.bridge_nets:
         if net == "PRECHN":
             lane_x = lane.prechn_x
+        elif net == "PRECH_SELN":
+            lane_x = lane.prech_seln_x
         elif net == "SAMPLE":
             lane_x = lane.sample_x
         else:
@@ -571,23 +573,50 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
     wl_r = array_um * _WL_OHM_PER_UM + 0.40 * gap_um * OHM_PER_UM["M3"] + 150.0
     wl_c = (array_um + gap_um) * STACK_CAP_FF_PER_UM["M3"] + 0.18
 
-    # Sense-lane control nets (PRECHN, SAMPLE, YSEL<*>) including horizontal
-    # channel distribution from controller to the lane M3 columns.
+    # Sense-lane control nets (PRECHN/PRECH_SELN, SAMPLE, YSEL<*>) including
+    # horizontal channel distribution from controller to the lane M3 columns.
     lane = spec.sense_lane
     ctrl_nets: dict[str, tuple[float, float]] = {}
-    dx_pre = abs(spec.control_pin_x("PRECHN") - lane.prechn_x) / 1000 if spec.control else 0.0
-    pre_segs: list[tuple[str, float]] = [("M2", dx_pre), ("M3_dense", array_um)]
-    pre_extra_ff = 0.35
-    if spec.mux == 1:
-        # Unbuffered mux=1 rows distribute PRECHN across every row on M2.
-        row_w_m1 = lane.row_spec(lane.leaves).width / 1000
-        pre_segs.append(("M2", row_w_m1))
-        pre_extra_ff += max(0, lane.rows - 1) * row_w_m1 * STACK_CAP_FF_PER_UM["M2"]
-    ctrl_nets["PRECHN"] = _stack_rc(
-        pre_segs,
-        extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3) + 90.0,
-        extra_ff=pre_extra_ff,
-    )
+    if spec.selective_precharge:
+        # PRECHN is strictly local AL_HOLD between controller row 0 and rom_latch.
+        dx_al = (
+            abs(
+                spec.control_pin_x("PRECHN")
+                - (spec.latch_x + spec.latch_row.prechn_x)
+            )
+            / 1000
+            if spec.control and spec.latch
+            else spec.latch_row.width / 1000
+        )
+        ctrl_nets["PRECHN"] = _stack_rc(
+            (("M2", max(0.2, dx_al)),),
+            extra_ohms=2 * (_R_V0 + _R_V1),
+            extra_ff=0.08,
+        )
+        dx_psel = (
+            abs(spec.control_pin_x("PRECH_SELN") - lane.prech_seln_x) / 1000
+            if spec.control
+            else 0.0
+        )
+        ctrl_nets["PRECH_SELN"] = _stack_rc(
+            (("M4", dx_psel), ("M3_dense", array_um), ("M2", 1.2)),
+            extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3) + 120.0,
+            extra_ff=0.35,
+        )
+    else:
+        dx_pre = abs(spec.control_pin_x("PRECHN") - lane.prechn_x) / 1000 if spec.control else 0.0
+        pre_segs: list[tuple[str, float]] = [("M2", dx_pre), ("M3_dense", array_um)]
+        pre_extra_ff = 0.35
+        if spec.mux == 1:
+            # Unbuffered mux=1 rows distribute PRECHN across every row on M2.
+            row_w_m1 = lane.row_spec(lane.leaves).width / 1000
+            pre_segs.append(("M2", row_w_m1))
+            pre_extra_ff += max(0, lane.rows - 1) * row_w_m1 * STACK_CAP_FF_PER_UM["M2"]
+        ctrl_nets["PRECHN"] = _stack_rc(
+            pre_segs,
+            extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3) + 90.0,
+            extra_ff=pre_extra_ff,
+        )
     if spec.sample:
         dx_smp = (
             abs(spec.control_pin_x("SAMPLE") - lane.sample_x) / 1000
@@ -694,14 +723,25 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
             extra_ohms=2 * (_R_V3 + _R_V4) + 80.0,
         )
 
+    row_long_pat = (
+        r"S_SAMPLE[BL]_R\d+|S_PRECHNL_R\d+|S_YSELL\d+_R\d+"
+        r"|ST_SAMPLE[BL]_R\d+|ST_PRECHNL_R\d+|ST_YSELL\d+_R\d+"
+    )
+    row_short_pat = (
+        r"S_PRECHNB_R\d+|S_YSELB\d+_R\d+|ST_PRECHNB_R\d+|ST_YSELB\d+_R\d+"
+    )
+    if spec.selective_precharge:
+        row_long_pat += r"|ST?_PRECHNSA_R\d+|ST?_PRECHNL\d+_R\d+"
+        row_short_pat += r"|ST?_PRECH_SELL_R\d+"
+
     return {
         **bitlines,
         **decoder,
         r"WL<\d+>": (wl_r, wl_c),
         **ctrl_nets,
         **fb_nets,
-        r"S_SAMPLE[BL]_R\d+|S_PRECHNL_R\d+|S_YSELL\d+_R\d+|ST_SAMPLE[BL]_R\d+|ST_PRECHNL_R\d+|ST_YSELL\d+_R\d+": row_long_rc,
-        r"S_PRECHNB_R\d+|S_YSELB\d+_R\d+|ST_PRECHNB_R\d+|ST_YSELB\d+_R\d+": row_short_rc,
+        row_long_pat: row_long_rc,
+        row_short_pat: row_short_rc,
         **mux_sa,
         r"READY": ready_rc,
         r"CLK|A\[\d+\]": _stack_rc((("M5", array_um + spec.height / 1000),)),
@@ -734,8 +774,10 @@ def _along(spec: RomDecoderSpec, d: Transistor, net: str) -> float:
             return 0.0
         side = word - half if word >= half else half - 1 - word
         return (side + 1) / half
-    if net in ("PRECHN", "SAMPLE") or net.startswith("YSEL<"):
+    if net in (spec.lane_prech_net, "SAMPLE") or net.startswith("YSEL<"):
         return _lane_row(spec, d)
+    if net == "PRECHN" and spec.selective_precharge:
+        return 1.0 if d.name.startswith("MLA_") else 0.0
     if net.startswith(("S_SAL", "S_SAR", "ST_SAL", "ST_SAR")):
         # Pass-NMOS drives from the mux block end (0.0); NAND2/precharge/keeper sit at the leaf (1.0).
         if "_MNM" in d.name:
@@ -747,12 +789,14 @@ def _along(spec: RomDecoderSpec, d: Transistor, net: str) -> float:
             "S_SAMPLEL",
             "S_PRECHNB",
             "S_PRECHNL",
+            "S_PRECHNSA",
             "S_YSELB",
             "S_YSELL",
             "ST_SAMPLEB",
             "ST_SAMPLEL",
             "ST_PRECHNB",
             "ST_PRECHNL",
+            "ST_PRECHNSA",
             "ST_YSELB",
             "ST_YSELL",
         )
@@ -801,7 +845,8 @@ def _ladders(
         {
             net
             for net in wired
-            if net.startswith(("WL<", "YSEL<")) or net in ("PRECHN", "SAMPLE")
+            if net.startswith(("WL<", "YSEL<"))
+            or net in (spec.lane_prech_net, "SAMPLE")
         }
         if spec.banks == 2
         else set()
@@ -989,7 +1034,7 @@ def render_deck(
     names.update(VSS="0", VDD="vdd")
     vdd = corner.vdd
     options = f".options reltol=1e-3 abstol=1e-12 vntol=1e-6 method=gear rshunt={rshunt}"
-    if spec.sample_feedback:
+    if spec.sample_feedback or spec.selective_precharge:
         # Resolve the remote clock's slow transitions at every Newton iteration.
         options += " itl4=100 bypass=0"
     if klu:
@@ -1004,6 +1049,17 @@ def render_deck(
             f".nodeset v({names[f'Q[{b}]']})={q_nodeset * vdd:g}"
             for b in range(spec.array.bits)
             if q_nodeset is not None and f"Q[{b}]" in names
+        ),
+        *(
+            f".nodeset v({node})={vdd if net == 'C_PDONEN' else 0:g}"
+            for net, node in names.items()
+            if spec.selective_precharge
+            and q_nodeset is not None
+            and "@" not in net
+            and (
+                net.startswith(("S_SAL", "S_SAR", "ST_SAL", "ST_SAR"))
+                or net in ("C_PDONE", "C_PDONEN")
+            )
         ),
         f"VCLK {names['CLK']} 0 {_pwl(_clock(stimulus), vdd, stimulus.slew)}",
         f"VRESETN {names['RESETN']} 0 "
@@ -1128,14 +1184,23 @@ def simulate(
         for d in path.devices
         for net in (d.drain, d.gate, d.source)
     )
+    fast_solver = spec.sample_feedback or spec.selective_precharge
     guesses = (
-        ((0.0, 1.0) if spec.sample_feedback else (None, *Q_NODESETS))
-        if has_q
-        else (None,)
+        (0.0, 1.0)
+        if spec.selective_precharge
+        else (
+            ((0.0, 1.0) if spec.sample_feedback else (None, *Q_NODESETS))
+            if has_q
+            else (None,)
+        )
     )
-    attempts = [(q_nodeset, "1e10") for q_nodeset in guesses] + [(guesses[0], "1e9")]
-    klu = spec.sample_feedback and _supports_klu(simulator)
-    for q_nodeset, rshunt in attempts:
+    klu_ok = fast_solver and _supports_klu(simulator)
+    attempts = [
+        *((q_nodeset, "1e10", klu_ok) for q_nodeset in guesses),
+        (guesses[0], "1e9", klu_ok),
+    ]
+    data: np.ndarray | None = None
+    for q_nodeset, rshunt, klu in attempts:
         deck, _ = render_deck(
             spec,
             path,
@@ -1158,16 +1223,23 @@ def simulate(
             text=True,
             timeout=timeout_s,
         )
-        (out / "read.log").write_text(done.stdout + done.stderr)
-        if not OPERATING_POINT_FAILED.search(done.stdout + done.stderr) and (
-            not spec.sample_feedback or "tran simulation(s) aborted" not in done.stderr
-        ):
+        combined_log = done.stdout + done.stderr
+        (out / "read.log").write_text(combined_log)
+        if OPERATING_POINT_FAILED.search(combined_log):
+            continue
+        if not fast_solver:
             break
+        if not done.returncode and waveform.is_file():
+            cand = np.loadtxt(waveform, skiprows=1)
+            if cand.ndim == 2 and cand[-1, 0] * 1e12 >= stimulus.stop - STOP_TOLERANCE_PS:
+                data = cand
+                break
     if done.returncode or not waveform.is_file():
         raise RuntimeError(
             f"ngspice failed (exit {done.returncode}); see {out}/read.log"
         )
-    data = np.loadtxt(waveform, skiprows=1)
+    if data is None:
+        data = np.loadtxt(waveform, skiprows=1)
     if data.ndim != 2 or data[-1, 0] * 1e12 < stimulus.stop - STOP_TOLERANCE_PS:
         raise RuntimeError(f"incomplete transient; see {out}/read.log")
     traces = {name: data[:, i + 1] for i, name in enumerate(watch)}
@@ -1387,9 +1459,9 @@ def _energy_paths(spec: RomDecoderSpec) -> _EnergyPaths:
     # Prefer a data bit already sharing a row with p0 so p1 adds zero row buffers.
     bit_same = next(
         (
-            p.bit
-            for p in lane.leaf_plan
-            if p.bit != lane.replica_leaf and p.row in base_bot_rows
+            leaf
+            for leaf, p in enumerate(lane.leaf_plan)
+            if leaf != lane.replica_leaf and p.row in base_bot_rows
         ),
         None,
     )
@@ -1415,9 +1487,9 @@ def _energy_paths(spec: RomDecoderSpec) -> _EnergyPaths:
     p1 = _read_path_from_devices(spec, every, (a, b), (bit_same,))
     bit_same2 = next(
         (
-            p.bit
-            for p in lane.leaf_plan
-            if p.bit not in (lane.replica_leaf, bit_same) and p.row == r0
+            leaf
+            for leaf, p in enumerate(lane.leaf_plan)
+            if leaf not in (lane.replica_leaf, bit_same) and p.row == r0
         ),
         None,
     )
@@ -1484,9 +1556,38 @@ def measure_energy(
     ep = energy_paths or _energy_paths(spec)
     if low is None or high is None:
         guess = estimate_timing(replace(spec, flow_through=False)).at(corner.name)
-        low = max(400.0, round(guess.min_low)) if low is None else low
-        high = max(400.0, round(guess.min_high)) if high is None else high
-    reads = (a, a, b, b, a)
+        if spec.selective_precharge:
+            if spec.flow_through:
+                ft_guess = estimate_timing(spec).at(corner.name)
+                half_p = max(
+                    600.0,
+                    round(
+                        max(ft_guess.min_period, guess.min_low + guess.min_high + 400.0)
+                        * 0.65
+                    ),
+                )
+                low = half_p if low is None else low
+                high = half_p if high is None else high
+            else:
+                low = (
+                    max(600.0, round((guess.min_low + guess.min_high) * 1.25 + 250.0))
+                    if low is None
+                    else low
+                )
+                high = max(400.0, round(guess.min_high)) if high is None else high
+        else:
+            low = max(400.0, round(guess.min_low)) if low is None else low
+            high = max(400.0, round(guess.min_high)) if high is None else high
+    if spec.selective_precharge:
+        # Prepend a warm-up all-1 read so unselected ways discharge to
+        # steady-state 0V before integrating cycles 2..5.
+        reads: tuple[int, ...] = (b, a, a, b, b, a)
+        expected_q: tuple[int, ...] = (1, 0, 0, 1, 1, 0)
+        k0 = 2
+    else:
+        reads = (a, a, b, b, a)
+        expected_q = (0, 0, 1, 1, 0)
+        k0 = 1
     base_stim = Stimulus(
         reads,
         low=low,
@@ -1519,7 +1620,7 @@ def measure_energy(
             wires=wires, timeout_s=timeout_s,
         )  # fmt: skip
         if q_net in watch:
-            errs = read_errors(w, stim, (0, 0, 1, 1, 0), net=q_net)
+            errs = read_errors(w, stim, expected_q, net=q_net)
             if errs:
                 raise RuntimeError(f"energy run {tag} read mismatch: {errs[0]}")
         return tag, _cycle_energies_pj(w, stim)
@@ -1536,11 +1637,12 @@ def measure_energy(
     e2 = results.get("p2")
     bits = spec.array.bits
 
-    # Extract per-cycle e_bit and e_row for cycles k = 1..4 (0->0, 0->1, 1->1, 1->0).
+    # Extract per-cycle e_bit and e_row for the 4 measured transitions
+    # (0->0, 0->1, 1->1, 1->0): cycles 1..4 (global) or 2..5 (selective).
     e_bit_nom: list[float] = []
     e_row: list[float] = []
     e_tot: list[float] = []
-    for k in range(1, 5):
+    for k in range(k0, k0 + 4):
         if ep.mode == "same_row":
             eb = e1_nom[k] - e0[k]
             er = max(0.0, e2[k] - e0[k]) if e2 is not None else 0.0
@@ -1568,9 +1670,9 @@ def measure_energy(
     for ld in all_loads:
         e1_ld = results[f"p1_{ld:g}"]
         if ep.mode == "split_row":
-            eb_ld = [(e1_ld[k] - e0[k]) - e_row[k - 1] for k in range(1, 5)]
+            eb_ld = [(e1_ld[k] - e0[k]) - e_row[k - k0] for k in range(k0, k0 + 4)]
         else:
-            eb_ld = [e1_ld[k] - e0[k] for k in range(1, 5)]
+            eb_ld = [e1_ld[k] - e0[k] for k in range(k0, k0 + 4)]
         q_rise_by_load[ld] = max(0.0, (eb_ld[1] - eb_ld[2]) * 1000.0 - ld * vdd2)
         q_fall_by_load[ld] = max(0.0, (eb_ld[3] - eb_ld[0]) * 1000.0)
 
@@ -1591,7 +1693,7 @@ def measure_energy(
         clk_energy_pj=clk_energy_pj,
         q_rise_energy_fj=q_rise_tuple,
         q_fall_energy_fj=q_fall_tuple,
-        shared_energy_pj=float(np.mean(e0[1:5])),
+        shared_energy_pj=float(np.mean(e0[k0 : k0 + 4])),
         per_bit_energy_pj=float(np.mean(e_bit_nom)),
         per_row_energy_pj=float(np.mean(e_row)),
     )
@@ -1754,7 +1856,15 @@ def measure_leakage(
             "MBC", "VDD", "VSS", "VSS", "VSS", f"nmos_{bc.vt}", GATE_WIDTH, bc.fins
         )
     ]
-    n_prog = ones_fraction * spec.array.words * spec.array.bits + spec.wl_words
+    if spec.selective_precharge:
+        # In steady-state post-read idle, only the 1 selected way per bit (1/M
+        # of array bitlines) and 1 non-discharged replica half sit at VDD.
+        n_prog = (
+            ones_fraction * spec.array.words * spec.array.bits / spec.mux
+            + 0.5 * spec.wl_words
+        )
+    else:
+        n_prog = ones_fraction * spec.array.words * spec.array.bits + spec.wl_words
 
     dec_all = remap(_decoder(spec))
     pa0, b0 = spec.lines(0)
@@ -1790,10 +1900,26 @@ def measure_leakage(
         "C_EN": 1.0,
         "C_SN": 1.0,
     }
+    if spec.selective_precharge:
+        ctrl_ns.update(
+            {
+                "PRECH_SELN": 1.0,
+                "C_PRECH_SEL": 0.0,
+                "C_PS_EN": 1.0,
+                "C_PS0": 0.0,
+                "C_PDONE": 0.0,
+                "C_PDONEN": 1.0,
+                "C_REQN": 1.0,
+                "C_P_SET": 0.0,
+                "C_EV0": 0.0,
+            }
+        )
 
     row0_devs = [d for d in lane_devs if re.match(r"^MS_\w+_R0$", d.name)]
     fixed_row = {
-        "PRECHN": 0.0,
+        ("PRECH_SELN" if spec.selective_precharge else "PRECHN"): (
+            1.0 if spec.selective_precharge else 0.0
+        ),
         "SAMPLE": 0.0,
         **{f"YSEL<{w}>": 0.0 for w in range(spec.mux)},
     }
@@ -1801,7 +1927,36 @@ def measure_leakage(
         len({p.row for p in spec.top_sense_lane.leaf_plan}) if spec.banks == 2 else 0
     )
 
-    def _leaf_fixed(row: int) -> dict[str, float]:
+    def _leaf_fixed(
+        row: int, leaf_idx: int = 0, val: float = 0.0, *, is_rep: bool = False
+    ) -> dict[str, float]:
+        if spec.selective_precharge:
+            phys_bits = (
+                [spec.replica_bit]
+                if is_rep
+                else [leaf_idx * spec.mux + w for w in range(spec.mux)]
+            )
+            sal_high = 0.0 if (is_rep or val > 0.5) else 1.0
+            bl_fixed: dict[str, float] = {
+                f"S_SAL{leaf_idx}": sal_high,
+                f"S_SAR{leaf_idx}": 1.0,
+            }
+            for w, pb in enumerate(phys_bits):
+                bl_fixed[f"BLL<{pb}>"] = sal_high if w == 0 else 0.0
+                bl_fixed[f"BLR<{pb}>"] = 1.0 if w == 0 else 0.0
+            return {
+                "PRECH_SELN": 1.0,
+                "SAMPLE": 0.0,
+                f"S_SAMPLEB_R{row}": 1.0,
+                f"S_SAMPLEL_R{row}": 0.0,
+                f"S_PRECH_SELL_R{row}": 0.0,
+                f"S_PRECHNSA_R{row}": 1.0,
+                **{f"S_PRECHNL{w}_R{row}": 1.0 for w in range(spec.mux)},
+                **{f"S_YSELB{w}_R{row}": 1.0 for w in range(spec.mux)},
+                **{f"S_YSELL{w}_R{row}": 0.0 for w in range(spec.mux)},
+                **{f"YSEL<{w}>": 0.0 for w in range(spec.mux)},
+                **bl_fixed,
+            }
         return {
             "PRECHN": 0.0,
             "SAMPLE": 0.0,
@@ -1821,12 +1976,17 @@ def measure_leakage(
             if is_rep
             else [leaf_idx * spec.mux + w for w in range(spec.mux)]
         )
-        for pb in phys_bits:
-            ns[f"BLL<{pb}>"] = 1.0
-            ns[f"BLR<{pb}>"] = 1.0
+        for w, pb in enumerate(phys_bits):
+            bl_val = 0.0 if (spec.selective_precharge and not is_rep and w > 0) else 1.0
+            ns[f"BLL<{pb}>"] = bl_val
+            ns[f"BLR<{pb}>"] = bl_val
         ns[f"S_SAL{leaf_idx}"] = 1.0
         ns[f"S_SAR{leaf_idx}"] = 1.0
-        ns["READY" if is_rep else f"D<{leaf_idx}>"] = 0.0
+        ns["READY" if is_rep else f"D<{leaf_idx}>"] = (
+            (1.0 if (is_rep or val > 0.5) else 0.0)
+            if spec.selective_precharge
+            else 0.0
+        )
         ns[f"S_LX{leaf_idx}"] = val
         ns[f"S_LY{leaf_idx}"] = 1.0 - val
         ns[f"S_LQ{leaf_idx}"] = val
@@ -1867,21 +2027,21 @@ def measure_leakage(
             "leaf_q0",
             0.5 * spec.array.bits,
             leaf0_devs,
-            _leaf_fixed(r0),
+            _leaf_fixed(r0, 0, 0.0),
             _leaf_ns(0, 0.0),
         ),
         (
             "leaf_q1",
             0.5 * spec.array.bits,
             leaf0_devs,
-            _leaf_fixed(r0),
+            _leaf_fixed(r0, 0, 1.0),
             _leaf_ns(0, 1.0),
         ),
         (
             "rep",
             1.0,
             rep_devs,
-            _leaf_fixed(rr),
+            _leaf_fixed(rr, rep, 0.0, is_rep=True),
             _leaf_ns(rep, 0.0, is_rep=True),
         ),
     ]
@@ -2177,8 +2337,13 @@ def _droop(
         now = w.at(net, end)
         slope = (w.at(net, middle) - now) / (end - middle)  # V/ps
         rate = max(rate, slope)
-        crossing = w.crossing(net, start, end, rising=False, level=DROOP_LIMIT)
-        if w.at(net, start) <= DROOP_LIMIT * w.vdd:
+        if spec.selective_precharge:
+            charged = w.crossing(net, start, middle, rising=True, level=0.8)
+            check_start = charged if charged is not None else middle
+        else:
+            check_start = start
+        crossing = w.crossing(net, check_start, end, rising=False, level=DROOP_LIMIT)
+        if w.at(net, check_start) <= DROOP_LIMIT * w.vdd:
             limits.append(0.0)
         elif crossing is not None:
             limits.append(crossing - start)
