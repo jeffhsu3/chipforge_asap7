@@ -126,6 +126,57 @@ CONFIGS: dict[str, dict[str, Any]] = {
         "chip_enable": True,
         "m5_mesh": True,
     },
+    "64x16_mux2_b2_ft_plvt_sk": {
+        "words": 64,
+        "bits": 16,
+        "flow_through": True,
+        "mux": 2,
+        "banks": 2,
+        "periph_vt": "lvt",
+        "skew_sense": True,
+    },
+    "64x16_mux2_b2_reg_sp_pslvt_sk": {
+        "words": 64,
+        "bits": 16,
+        "flow_through": False,
+        "register": True,
+        "keeper": True,
+        "mux": 2,
+        "banks": 2,
+        "selective_precharge": True,
+        "periph_vt": "slvt",
+        "skew_sense": True,
+    },
+    "128x16_mux8_b2_ft_plvt_sk": {
+        "words": 128,
+        "bits": 16,
+        "flow_through": True,
+        "mux": 8,
+        "banks": 2,
+        "periph_vt": "lvt",
+        "skew_sense": True,
+    },
+    "128x16_mux8_b2_ft_sp_pslvt_sk": {
+        "words": 128,
+        "bits": 16,
+        "flow_through": True,
+        "mux": 8,
+        "banks": 2,
+        "selective_precharge": True,
+        "periph_vt": "slvt",
+        "skew_sense": True,
+    },
+    "128x16_mux8_b2_reg_pslvt_sk": {
+        "words": 128,
+        "bits": 16,
+        "flow_through": False,
+        "register": True,
+        "keeper": True,
+        "mux": 8,
+        "banks": 2,
+        "periph_vt": "slvt",
+        "skew_sense": True,
+    },
 }
 
 
@@ -320,3 +371,45 @@ def test_chip_enable_and_m5_mesh_netlist_ports_and_device_invariance():
     assert {"C_CEB", "C_CS", "C_CR", "C_CEL", "C_CELB"} <= ctrl_nets
     split_nets = {n for d in rom_macro_devices(ce, sites) for n in d.split}
     assert {"C_CS_p1", "C_CS_p2", "C_CR_p1", "C_CEL_p1", "C_CEL_p2", "C_CELB_p1"} <= split_nets
+
+
+@pytest.mark.parametrize("vt", ["lvt", "slvt"])
+def test_periph_vt_and_skew_sense_cdl_device_models(vt: str):
+    spec = _spec(
+        128,
+        16,
+        flow_through=True,
+        mux=8,
+        banks=2,
+        selective_precharge=True,
+        periph_vt=vt,
+        skew_sense=True,
+    )
+    devs = rom_macro_devices(spec, _sites(spec))
+    arr_devs = [d for d in devs if d.name.startswith(("MAL_", "MAR_", "MATL_", "MATR_"))]
+    assert arr_devs and all(d.model == "nmos_rvt" for d in arr_devs)
+
+    pl_devs = [
+        d
+        for d in devs
+        if d.name.startswith(("MC_MP_PL", "MC_MN_PL", "MC_MP_PDLY_N_", "MC_MN_PDLY_N_"))
+    ]
+    assert pl_devs and all(d.model.endswith("_rvt") for d in pl_devs)
+
+    skew_n = [
+        d
+        for d in devs
+        if d.name.startswith(("MS_MNA_", "MS_MNB_", "MST_MNA_", "MST_MNB_"))
+    ]
+    skew_p = [
+        d
+        for d in devs
+        if d.name.startswith(("MS_MPA_", "MS_MPB_", "MST_MPA_", "MST_MPB_"))
+    ]
+    assert skew_n and all(d.model == "nmos_rvt" and d.fins == 4 for d in skew_n)
+    assert skew_p and all(d.model == f"pmos_{vt}" and d.fins == 12 for d in skew_p)
+
+    # All remaining peripheral devices (decoder, latches, controller non-PL, sense non-MNA/MNB) use periph_vt.
+    rvt_allowed = {d.name for d in (*arr_devs, *pl_devs, *skew_n)}
+    other = [d for d in devs if d.name not in rvt_allowed]
+    assert other and all(d.model.endswith(f"_{vt}") for d in other)

@@ -951,7 +951,8 @@ def test_a_read_option_turns_on_the_parts_it_stands_on():
 
 def test_control_takes_a_replica_bit():
     spec = _spec(16, 6, 2, control=True)
-    assert spec.cells.bits == 7 and spec.replica_bit == 6
+    assert spec.cells.bits == 7 and spec.replica_bit == 0
+    assert spec.sense_lane.replica_row == 0
     assert spec.sense_lane.d_net(6) == "READY"
     tracks = spec.latch_tracks
     assert (
@@ -1124,11 +1125,12 @@ def test_mux_spec_validation_and_site_mapping():
     assert spec.address_bits == 6
     assert spec.mux_bits == 2
     assert spec.phys_data_bits == 64
-    assert spec.replica_bit == 64
-    assert spec.map_site(0, 0) == (0, 0)
-    assert spec.map_site(16, 0) == (0, 1)
-    assert spec.map_site(47, 5) == (15, 22)
-    assert spec.map_site(63, 15) == (15, 63)
+    assert spec.replica_bit == 0
+    assert spec.sense_lane.replica_row == 0
+    assert spec.map_site(0, 0) == (0, 1)
+    assert spec.map_site(16, 0) == (0, 2)
+    assert spec.map_site(47, 5) == (15, 23)
+    assert spec.map_site(63, 15) == (15, 64)
 
 
 @pytest.mark.parametrize("mux", [2, 4])
@@ -1738,3 +1740,233 @@ def test_hero_4096x148_ce_selective_precharge_m5_mesh_drc(asap7_drc):
     library = _library()
     top = build_rom(spec, sites, lib=library)
     assert set(asap7_drc(library, top, tag=top.name)) == set()
+
+
+# ── Wave 1 clk_q Speedups: T0 Guard, T2-A SAMPLE Trim + Row-0 Replica, T2-B periph_vt, T2-C skew_sense ──
+def test_periph_vt_skew_sense_and_16k_selective_precharge_guard(tmp_path):
+    with pytest.raises(ValueError, match="periph_vt must be one of"):
+        RomDecoderSpec(RomArraySpec(64, 16), periph_vt="sram")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="skew_sense must be a bool"):
+        RomDecoderSpec(RomArraySpec(64, 16), skew_sense=1)  # type: ignore[arg-type]
+
+    # T0: 16K (half_words = 1024 > 512) selective_precharge=True is guarded cleanly.
+    arr_16k = RomArraySpec(16384, 148, RomBitcellSpec(fins=1), strap_every=64)
+    with pytest.raises(ValueError, match="28-stage cap"):
+        RomDecoderSpec(
+            arr_16k, mux=8, banks=2, flow_through=True, selective_precharge=True
+        )
+    with pytest.raises(ValueError, match="half_words=1024 > 512"):
+        RomDecoderSpec(
+            arr_16k,
+            mux=8,
+            banks=2,
+            flow_through=True,
+            selective_precharge=True,
+            prech_delay=28,
+        )
+
+    # Backwards-compatible defaults: periph_vt=None / "rvt", skew_sense=False.
+    base = RomDecoderSpec(
+        RomArraySpec(64, 16), mux=2, banks=2, flow_through=True, edge_pins=True
+    )
+    rvt_explicit = replace(base, periph_vt="rvt")
+    assert base.cell_name == rvt_explicit.cell_name
+    assert base.effective_periph_vt == "rvt"
+    assert base.effective_sample_fingers == 8
+    assert base.replica_bit == 0 and base.sense_lane.replica_row == 0
+
+    plvt = replace(base, periph_vt="lvt")
+    pslvt_sk = replace(base, periph_vt="slvt", skew_sense=True)
+    assert "_plvt" in plvt.cell_name and "_sk" not in plvt.cell_name
+    assert "_pslvt_sk" in pslvt_sk.cell_name
+    # Array bitcell stays strictly RVT while every peripheral block gets periph_vt.
+    assert pslvt_sk.array.bitcell.vt == "rvt"
+    assert pslvt_sk.cells.bitcell.vt == "rvt"
+    assert pslvt_sk.nand.vt == "slvt" and pslvt_sk.inverter.vt == "slvt"
+    assert pslvt_sk.latch_row.vt == "slvt" and pslvt_sk.control_row.vt == "slvt"
+    assert pslvt_sk.sense_lane.vt == "slvt" and pslvt_sk.top_sense_lane.vt == "slvt"
+    assert pslvt_sk.sense_lane.skew_sense and pslvt_sk.top_sense_lane.skew_sense
+
+    # size_rom_decoder preserves periph_vt and skew_sense.
+    sized = size_rom_decoder(pslvt_sk)
+    assert sized.spec.periph_vt == "slvt" and sized.spec.skew_sense is True
+
+    # CLI exposes --periph-vt and --skew-sense.
+    out = tmp_path / "rom_plvt_sk.gds"
+    main(
+        [
+            "--array.words",
+            "64",
+            "--array.bits",
+            "16",
+            "--mux",
+            "2",
+            "--banks",
+            "2",
+            "--flow-through",
+            "--periph-vt",
+            "lvt",
+            "--skew-sense",
+            "--out",
+            str(out),
+        ]
+    )
+    assert out.stat().st_size > 0
+
+
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "banks", "kwargs"),
+    [
+        (64, 16, 2, 2, {"flow_through": True, "periph_vt": "lvt", "skew_sense": True}),
+        (
+            64,
+            16,
+            2,
+            2,
+            {
+                "flow_through": False,
+                "register": True,
+                "keeper": True,
+                "selective_precharge": True,
+                "periph_vt": "slvt",
+                "skew_sense": True,
+            },
+        ),
+        (128, 16, 8, 2, {"flow_through": True, "periph_vt": "lvt", "skew_sense": True}),
+        (
+            128,
+            16,
+            8,
+            2,
+            {
+                "flow_through": True,
+                "selective_precharge": True,
+                "periph_vt": "slvt",
+                "skew_sense": True,
+            },
+        ),
+        (
+            128,
+            16,
+            8,
+            2,
+            {
+                "flow_through": False,
+                "register": True,
+                "keeper": True,
+                "periph_vt": "slvt",
+                "skew_sense": True,
+            },
+        ),
+        (
+            128,
+            16,
+            8,
+            2,
+            {
+                "flow_through": False,
+                "register": True,
+                "selective_precharge": True,
+                "periph_vt": "lvt",
+                "skew_sense": True,
+            },
+        ),
+    ],
+)
+def test_periph_vt_and_skew_sense_macro_drc_and_openroad_lef(
+    words, bits, mux, banks, kwargs, asap7_drc, tmp_path, external_tool
+):
+    import shutil
+    import subprocess
+
+    from test_rom_views import TECH_LEF
+
+    from chipforge_asap7.devices.rom_netlist import rom_macro_ports
+    from chipforge_asap7.devices.rom_views import rom_macro_views
+
+    spec = RomDecoderSpec(
+        RomArraySpec(words, bits),
+        mux=mux,
+        banks=banks,
+        edge_pins=True,
+        **kwargs,
+    )
+    assert spec.replica_bit == 0 and spec.sense_lane.replica_row == 0
+    sites = [
+        (w, b) for w in range(words) for b in range(bits) if (w * 5 + b * 3) % 7 < 3
+    ]
+    library = _library()
+    top = build_rom(spec, sites, lib=library)
+    assert set(asap7_drc(library, top, tag=top.name)) == set()
+
+    openroad = shutil.which("openroad")
+    external_tool(openroad is not None, "openroad is not installed")
+    external_tool(TECH_LEF.exists(), f"no ASAP7 tech LEF at {TECH_LEF}")
+    views = rom_macro_views(spec, sites, top)
+    lef_path = tmp_path / f"{top.name}.lef"
+    lef_path.write_text(views["macro.lef"])
+    script = tmp_path / "read.tcl"
+    script.write_text(
+        f"read_lef {TECH_LEF}\nread_lef {lef_path}\n"
+        "foreach lib [[ord::get_db] getLibs] { foreach m [$lib getMasters] {\n"
+        '  puts "MASTER [$m getType] [llength [$m getMTerms]]" } }\nexit\n'
+    )
+    out = subprocess.run(
+        [openroad, "-no_init", "-no_splash", "-exit", str(script)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert f"MASTER BLOCK {len(rom_macro_ports(spec))}" in out
+    assert "ERROR" not in out
+
+
+def test_hero_4096x148_plvt_skew_sense_drc_and_openroad_lef(
+    asap7_drc, tmp_path, external_tool
+):
+    import shutil
+    import subprocess
+
+    from test_rom_views import TECH_LEF
+
+    from chipforge_asap7.devices.rom_netlist import rom_macro_ports
+    from chipforge_asap7.devices.rom_views import rom_macro_views
+
+    arr = RomArraySpec(4096, 148, RomBitcellSpec(fins=1), strap_every=64)
+    spec = RomDecoderSpec(
+        arr,
+        mux=8,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        done_delay=None,
+        periph_vt="lvt",
+        skew_sense=True,
+    )
+    assert spec.replica_bit == 0 and spec.sense_lane.replica_row == 0
+    assert spec.effective_sample_fingers == 8
+    sites = [(0, 0), (4095, 147)]
+    library = _library()
+    top = build_rom(spec, sites, lib=library)
+    assert set(asap7_drc(library, top, tag=top.name)) == set()
+
+    openroad = shutil.which("openroad")
+    external_tool(openroad is not None, "openroad is not installed")
+    external_tool(TECH_LEF.exists(), f"no ASAP7 tech LEF at {TECH_LEF}")
+    views = rom_macro_views(spec, sites, top)
+    lef_path = tmp_path / "hero_4096x148_plvt_sk.lef"
+    lef_path.write_text(views["macro.lef"])
+    script = tmp_path / "read_hero_plvt_sk.tcl"
+    script.write_text(
+        f"read_lef {TECH_LEF}\nread_lef {lef_path}\n"
+        "foreach lib [[ord::get_db] getLibs] { foreach m [$lib getMasters] {\n"
+        '  puts "MASTER [$m getType] [llength [$m getMTerms]]" } }\nexit\n'
+    )
+    out = subprocess.run(
+        [openroad, "-no_init", "-no_splash", "-exit", str(script)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert f"MASTER BLOCK {len(rom_macro_ports(spec))}" in out
+    assert "ERROR" not in out

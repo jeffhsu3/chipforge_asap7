@@ -92,7 +92,7 @@ from typing import Any, Literal
 from ..layout.grid import FIN_PITCH, FIN_WIDTH, GATE_PITCH
 from ..layout.layers import box, require_gdspy
 from .cli import parse_spec, write_gds
-from .finfet import SD_BAR_WIDTH, SELECT_X_ENC
+from .finfet import SD_BAR_WIDTH, SELECT_X_ENC, VT_LAYERS
 from .row import RowBand, RowStack
 from .rowcell import (
     CAP,
@@ -215,8 +215,11 @@ class RomSenseRowSpec:
     keeper: bool = False
     mux: int = 1
     selective_precharge: bool = False
+    skew_sense: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.skew_sense, bool):
+            raise TypeError(f"skew_sense must be a bool, got {self.skew_sense!r}")
         if isinstance(self.mux, bool) or not isinstance(self.mux, int):
             raise TypeError(f"mux must be an integer, got {self.mux!r}")
         if self.mux not in VALID_MUX:
@@ -338,9 +341,10 @@ class RomSenseRowSpec:
         vt_tag = "" if self.vt == "rvt" else f"_{self.vt}"
         mux_tag = "" if self.mux == 1 else f"_m{self.mux}"
         sp_tag = "_sp" if self.selective_precharge else ""
+        sk_tag = "_sk" if self.skew_sense else ""
         return (
             f"rom_sense{'_q' if self.sample else ''}{'r' if self.register else ''}"
-            f"{'k' if self.keeper else ''}{mux_tag}{sp_tag}_x{self.leaves}"
+            f"{'k' if self.keeper else ''}{mux_tag}{sp_tag}{sk_tag}_x{self.leaves}"
             f"_{self.n_fins}n{self.p_fins}p"
             f"_h{self.band_height[0]}x{self.band_height[1]}{vt_tag}"
         )
@@ -659,14 +663,55 @@ class RomSenseRowSpec:
     def sample_buf_fins(self) -> tuple[int, int]:
         """``(in_fins, out_fins)`` of the per-row ``SAMPLE`` two-inverter buffer.
 
-        Unchanged for ``mux <= 2``; for ``mux >= 4`` tapers Stage 1 down to
-        3-4 fins to cut shared global ``SAMPLE`` M3/M5 load by 2.7-3x while
-        keeping full-strength Stage 2 drive on the exact same 3 columns.
+        Unchanged for ``mux <= 2``; for ``mux >= 4`` uses an 8-fin Stage-1
+        inverter (capped by ``n_fins``/``p_fins``) with full-strength Stage-2
+        drive so ``SAMPLE_FAR -> SAMPLEB -> SAMPLEL`` stays crisp (~65-75 ps).
         """
         if self.mux < 4:
             return self.n_fins, self.n_fins
-        in_f = min(self.n_fins, self.p_fins, 4 if self.mux >= 8 else 6)
+        in_f = min(self.n_fins, self.p_fins, 8)
         return in_f, self.n_fins
+
+    @property
+    def sense_n_fins(self) -> int:
+        """NMOS fin count of the central sense NAND2 (``MNA``/``MNB``).
+
+        When ``skew_sense=True``, tapers ``MNA``/``MNB`` to
+        ``min(n_fins, p_fins, max(2, p_fins // 3))`` inside the existing
+        n-band (``12p:4n`` on ``M=8``, 0% area) to raise the sense trip point.
+        """
+        if not self.skew_sense:
+            return self.n_fins
+        return min(self.n_fins, self.p_fins, max(2, self.p_fins // 3))
+
+    @property
+    def latch_tg_fins(self) -> tuple[int, int]:
+        """``(n_fins, p_fins)`` of the sample/register latch pass & feedback TG devices."""
+        if self.mux < 4:
+            return self.n_fins, self.p_fins
+        return min(self.n_fins, 4), min(self.p_fins, 4)
+
+    @property
+    def latch_inv_fins(self) -> tuple[int, int]:
+        """``(n_fins, p_fins)`` of the sample/register latch internal & output inverters."""
+        if self.mux < 8:
+            return self.n_fins, self.p_fins
+        return min(self.n_fins, 8), min(self.p_fins, 8)
+
+    @property
+    def has_mixed_vt(self) -> bool:
+        """True when skewed sense NAND2 NMOS ``MNA``/``MNB`` stay RVT in an LVT/SLVT row."""
+        return self.skew_sense and self.vt != "rvt"
+
+    def device_vt(self, device: str, flavor: str) -> str:
+        """Threshold flavor of transistor `device` (``MNA``/``MNB`` stay RVT when skewed)."""
+        if (
+            self.has_mixed_vt
+            and flavor == "n"
+            and device.startswith(("MNA", "MNB"))
+        ):
+            return "rvt"
+        return self.vt
 
     @property
     def prechn_buf_fins(self) -> tuple[int, int]:
@@ -774,7 +819,7 @@ class RomSenseRowSpec:
         ``BLR<k>``, ``D<k>``, ``Q<k>``, the NAND2's series node ``X<k>``, the
         sample latch's nodes ``LX<k>``/``LY<k>`` and, with ``register``, its
         output ``LQ<k>`` and the register latch's ``RX<k>``/``RY<k>``."""
-        n, p = self.n_fins, self.p_fins
+        p = self.p_fins
         bll, blr = (
             (f"SAL{k}", f"SAR{k}")
             if self.mux > 1
@@ -786,13 +831,14 @@ class RomSenseRowSpec:
             else ("PRECHNL" if self.mux > 1 else "PRECHN")
         )
         d, x = f"D<{k}>", f"X{k}"
+        sn = self.sense_n_fins
         devices = [
             (f"MPL{k}", bll, prechn, "VDD", "p", p),
             (f"MPR{k}", blr, prechn, "VDD", "p", p),
             (f"MPA{k}", d, bll, "VDD", "p", p),
             (f"MPB{k}", d, blr, "VDD", "p", p),
-            (f"MNA{k}", x, bll, "VSS", "n", n),
-            (f"MNB{k}", d, blr, x, "n", n),
+            (f"MNA{k}", x, bll, "VSS", "n", sn),
+            (f"MNB{k}", d, blr, x, "n", sn),
         ]
         if self.mux > 1:
             mn, mp = self.mux_n_fins, self.mux_p_fins
@@ -804,13 +850,18 @@ class RomSenseRowSpec:
                     devices.append((f"MNM{side_tag}{way}{k}", sa_net, f"YSELL{way}", bl_net, "n", mn))
         if self.sample:
             q = f"LQ{k}" if self.register else f"Q<{k}>"
+            inv_n, inv_p = self.latch_inv_fins
+            tg_n, tg_p = self.latch_tg_fins
             devices += _latch(
-                k, "", d, q, f"LX{k}", f"LY{k}", ("SAMPLEL", "SAMPLEB"), n, p
+                k, "", d, q, f"LX{k}", f"LY{k}", ("SAMPLEL", "SAMPLEB"),
+                inv_n, inv_p, tg_n=tg_n, tg_p=tg_p,
             )
         if self.register:
+            inv_n, inv_p = self.latch_inv_fins
+            tg_n, tg_p = self.latch_tg_fins
             devices += _latch(
                 k, "R", f"LQ{k}", f"Q<{k}>", f"RX{k}", f"RY{k}",
-                ("SAMPLEB", "SAMPLEL"), n, p,
+                ("SAMPLEB", "SAMPLEL"), inv_n, inv_p, tg_n=tg_n, tg_p=tg_p,
             )  # fmt: skip
         s = self.stack_depth
         k_fins = 1 if self.mux > 1 else p
@@ -851,10 +902,12 @@ class RomSenseRowSpec:
         lines = []
         for device, drain, gate, source, flavor, fins in self.devices:
             model = bands[flavor].spec
+            dev_vt = self.device_vt(device, flavor)
+            model_name = f"{'n' if flavor == 'n' else 'p'}mos_{dev_vt}"
             bulk = "VSS" if flavor == "n" else "VDD"
             if not unit_fins:
                 lines.append(
-                    f"{device} {drain} {gate} {source} {bulk} {model.model} "
+                    f"{device} {drain} {gate} {source} {bulk} {model_name} "
                     f"nfin={fins} l={model.gate_length}n nf=1 m=1"
                 )
                 continue
@@ -864,7 +917,7 @@ class RomSenseRowSpec:
                     for net in (drain, source)
                 )
                 lines.append(
-                    f"{device}_f{fin} {d} {gate} {s} {bulk} {model.model} "
+                    f"{device}_f{fin} {d} {gate} {s} {bulk} {model_name} "
                     f"L={model.gate_length}n W={FIN_WIDTH}n"
                 )
         return lines
@@ -908,17 +961,22 @@ def _latch(
     clocks: tuple[str, str],
     n: int,
     p: int,
+    *,
+    tg_n: int | None = None,
+    tg_p: int | None = None,
 ) -> list[tuple[str, str, str, str, str, int]]:
     """A TG latch, transparent while ``clocks[0]`` is high: its pass gates
     take ``d`` to ``x`` and its feedback gates ``q`` back to ``x``."""
     ck, ckb = clocks
+    tn = n if tg_n is None else tg_n
+    tp = p if tg_p is None else tg_p
     return [
         (f"M{tag}PI{k}", y, x, "VDD", "p", p),
         (f"M{tag}PO{k}", q, y, "VDD", "p", p),
-        (f"M{tag}PF{k}", q, ck, x, "p", p),
-        (f"M{tag}PT{k}", x, ckb, d, "p", p),
-        (f"M{tag}NT{k}", d, ck, x, "n", n),
-        (f"M{tag}NF{k}", x, ckb, q, "n", n),
+        (f"M{tag}PF{k}", q, ck, x, "p", tp),
+        (f"M{tag}PT{k}", x, ckb, d, "p", tp),
+        (f"M{tag}NT{k}", d, ck, x, "n", tn),
+        (f"M{tag}NF{k}", x, ckb, q, "n", tn),
         (f"M{tag}NO{k}", q, y, "VSS", "n", n),
         (f"M{tag}NI{k}", y, x, "VSS", "n", n),
     ]
@@ -947,7 +1005,24 @@ def build_rom_sense_row(
     lv = spec.levels
     top = height - M3_EDGE
 
-    draw_frame(cell, spec.stack, width, spec.vt)
+    if spec.has_mixed_vt:
+        draw_frame(cell, spec.stack, width, "rvt")
+        vt_layer = VT_LAYERS[spec.vt]
+        assert vt_layer is not None
+        # Entire p-band (including sense MPA/MPB) gets spec.vt; n-band gets
+        # spec.vt everywhere outside each leaf's MNA/MNB cutout [c0, c4].
+        box(cell, vt_layer, 0, seam, width, height)
+        if spec.sample or spec.mux > 1:
+            x_cur = 0
+            for k in range(spec.leaves):
+                x_cut0 = spec.leaf_x(k, 0)
+                if x_cut0 > x_cur:
+                    box(cell, vt_layer, x_cur, 0, x_cut0, seam)
+                x_cur = spec.leaf_x(k, 4)
+            if width > x_cur:
+                box(cell, vt_layer, x_cur, 0, width, seam)
+    else:
+        draw_frame(cell, spec.stack, width, spec.vt)
     draw_rails(cell, spec.stack, width)
     assert spec.leaf_x(0, 0) - ISLAND_OVERHANG >= SELECT_X_ENC
 
@@ -970,7 +1045,7 @@ def build_rom_sense_row(
             _sub_island(cell, p, c, spec.p_fins)
             if spec.keeper:
                 _draw_mux_keepers(cell, spec, k)
-        _sub_island(cell, n, c[1:4], spec.n_fins, contacted=[c[1], c[3]])
+        _sub_island(cell, n, c[1:4], spec.sense_n_fins, contacted=[c[1], c[3]])
         supply_contact(cell, p, c[1])
         supply_contact(cell, p, c[3])
         supply_contact(cell, n, c[1])
@@ -1371,43 +1446,53 @@ def _pad(cell: Any, band: RowBand, x: int) -> None:
     stack_to_m3(cell, x, y)
 
 
-def _tapered_buffer_island(
+def _stepped_island(
     cell: Any,
     band: RowBand,
     cols: list[int],
-    in_fins: int,
-    out_fins: int,
+    split_idx: int,
+    left_fins: int,
+    right_fins: int,
 ) -> None:
-    """Two-inverter island on 3 columns ``[out1, supply, out2]`` with stepped
-    ACTIVE ``in_fins`` on Stage 1 and ``out_fins`` on Stage 2 (0% area bloat)."""
-    if in_fins == out_fins:
-        _sub_island(cell, band, cols, in_fins)
+    """One diffusion island stepping from ``left_fins`` on ``cols[:split_idx+1]``
+    to ``right_fins`` on ``cols[split_idx:]`` (aligned to ``band``'s rail edge)."""
+    if left_fins == right_fins:
+        _sub_island(cell, band, cols, left_fins)
         return
     act_lo, act_hi = band.active_span
-    span_in = min(in_fins, band.fins) * FIN_PITCH
-    span_out = min(out_fins, band.fins) * FIN_PITCH
-    lo_in, hi_in = (
-        (act_lo, act_lo + span_in) if band.rail_below else (act_hi - span_in, act_hi)
+    span_l = min(left_fins, band.fins) * FIN_PITCH
+    span_r = min(right_fins, band.fins) * FIN_PITCH
+    lo_l, hi_l = (
+        (act_lo, act_lo + span_l) if band.rail_below else (act_hi - span_l, act_hi)
     )
-    lo_out, hi_out = (
-        (act_lo, act_lo + span_out) if band.rail_below else (act_hi - span_out, act_hi)
+    lo_r, hi_r = (
+        (act_lo, act_lo + span_r) if band.rail_below else (act_hi - span_r, act_hi)
     )
-    box(cell, "ACTIVE", cols[0] - ISLAND_OVERHANG, lo_in, cols[1] + ISLAND_OVERHANG, hi_in)
     box(
         cell,
         "ACTIVE",
-        cols[1] - ISLAND_OVERHANG,
-        lo_out,
-        cols[2] + ISLAND_OVERHANG,
-        hi_out,
+        cols[0] - ISLAND_OVERHANG,
+        lo_l,
+        cols[split_idx] + ISLAND_OVERHANG,
+        hi_l,
+    )
+    box(
+        cell,
+        "ACTIVE",
+        cols[split_idx] - ISLAND_OVERHANG,
+        lo_r,
+        cols[-1] + ISLAND_OVERHANG,
+        hi_r,
     )
     half_sd = SD_BAR_WIDTH / 2
     y_v = via_y(band)
-    for x, lo, hi in (
-        (cols[0], lo_in, hi_in),
-        (cols[1], min(lo_in, lo_out), max(hi_in, hi_out)),
-        (cols[2], lo_out, hi_out),
-    ):
+    for i, x in enumerate(cols):
+        if i < split_idx:
+            lo, hi = lo_l, hi_l
+        elif i > split_idx:
+            lo, hi = lo_r, hi_r
+        else:
+            lo, hi = min(lo_l, lo_r), max(hi_l, hi_r)
         box(cell, "SDT", x - half_sd, lo, x + half_sd, hi)
         box(
             cell,
@@ -1417,6 +1502,18 @@ def _tapered_buffer_island(
             x + half_sd,
             max(hi, y_v + HALF),
         )
+
+
+def _tapered_buffer_island(
+    cell: Any,
+    band: RowBand,
+    cols: list[int],
+    in_fins: int,
+    out_fins: int,
+) -> None:
+    """Two-inverter island on 3 columns ``[out1, supply, out2]`` with stepped
+    ACTIVE ``in_fins`` on Stage 1 and ``out_fins`` on Stage 2 (0% area bloat)."""
+    _stepped_island(cell, band, cols, 1, in_fins, out_fins)
 
 
 def _draw_row_buffer(
@@ -1598,8 +1695,12 @@ def _draw_latch(
     lv = {**spec.levels, **levels}
     seam = spec.stack.seam_y(0)
     g = [x + GATE_PITCH // 2 for x in c[:6]]
-    _sub_island(cell, p, c[0:5], spec.p_fins)
-    _sub_island(cell, n, c[2:7], spec.n_fins)
+    inv_n, inv_p = spec.latch_inv_fins
+    tg_n, tg_p = spec.latch_tg_fins
+    # p band: c[0..2] = MPI/MPO inverters (inv_p), c[2..4] = MPF/MPT TG (tg_p).
+    # n band: c[2..4] = MNT/MNF TG (tg_n), c[4..6] = MNO/MNI inverters (inv_n).
+    _stepped_island(cell, p, c[0:5], 2, inv_p, tg_p)
+    _stepped_island(cell, n, c[2:7], 2, tg_n, inv_n)
     supply_contact(cell, p, c[1])
     supply_contact(cell, n, c[5])
     for x in (c[0], c[2], c[3], c[4]):

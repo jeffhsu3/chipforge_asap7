@@ -70,7 +70,7 @@ from typing import Any, Literal
 from ..layout.grid import FIN_WIDTH, GATE_PITCH
 from ..layout.layers import box, require_gdspy
 from .cli import parse_spec, write_gds
-from .finfet import SELECT_X_ENC
+from .finfet import SELECT_X_ENC, VT_LAYERS
 from .rom_latch import LANDING_CLEAR, M3_EDGE
 from .rom_sense import VALID_MUX, _reach
 from .row import RowBand, RowStack
@@ -131,6 +131,7 @@ class GateSpec:
     kind: Literal["inv", "nor2", "nand2", "nand3", "nor3"]
     ins: tuple[str, ...]
     fingers: int = 1
+    vt: Literal["rvt", "lvt", "slvt", "sram"] | None = None
 
     @property
     def stripes(self) -> tuple[str, ...]:
@@ -201,22 +202,33 @@ def _has_supply_edge(gate: GateSpec, side: Literal["left", "right"], flip: bool)
     return bands["p"][idx] == "S" and bands["n"][idx] == "S"
 
 
-def _pack_row(gates: tuple[GateSpec, ...], row: int) -> tuple[list[PlacedGate], int]:
-    """Pack `gates` onto `row`, merging adjacent gates on shared ``("S", "S")`` columns.
+def _pack_row(
+    gates: tuple[GateSpec, ...],
+    row: int,
+    *,
+    default_vt: str = "rvt",
+) -> tuple[list[PlacedGate], int]:
+    """Pack `gates` onto `row`, merging adjacent same-Vt gates on shared ``("S", "S")`` columns.
 
     Gates start at column 1 so column 0 remains free of diffusion (holding
-    the left select enclosure and optionally an input pin M3).
+    the left select enclosure and optionally an input pin M3).  Gates with
+    different effective threshold flavors keep a 1-column diffusion gap so
+    ``LVT``/``SLVT`` implant markers maintain 46 nm ACTIVE enclosure and 17 nm
+    GATE extension cleanly.
     """
     placed: list[PlacedGate] = []
     if not gates:
         return placed, 1
     # Look ahead so the first gate of a pair flips its ("S", "S") edge right
-    # whenever the following gate can meet it with an ("S", "S") left edge.
+    # whenever the following same-Vt gate can meet it with an ("S", "S") left edge.
     for i, gate in enumerate(gates):
+        g_vt = gate.vt or default_vt
         nxt = gates[i + 1] if i + 1 < len(gates) else None
+        nxt_same_vt = nxt is not None and (nxt.vt or default_vt) == g_vt
         if not placed:
             flip = (
-                nxt is not None
+                nxt_same_vt
+                and nxt is not None
                 and not _has_supply_edge(gate, "right", False)
                 and _has_supply_edge(gate, "right", True)
                 and (
@@ -227,16 +239,18 @@ def _pack_row(gates: tuple[GateSpec, ...], row: int) -> tuple[list[PlacedGate], 
             placed.append(PlacedGate(gate, row, 1, flip))
             continue
         prev = placed[-1]
+        same_vt = (prev.gate.vt or default_vt) == g_vt
         prev_right_s = _has_supply_edge(prev.gate, "right", prev.flip_x)
-        if prev_right_s and _has_supply_edge(gate, "left", False):
+        if same_vt and prev_right_s and _has_supply_edge(gate, "left", False):
             # Merge onto prev's rightmost ("S", "S") column!
             placed.append(PlacedGate(gate, row, prev.end_column, False))
-        elif prev_right_s and _has_supply_edge(gate, "left", True):
+        elif same_vt and prev_right_s and _has_supply_edge(gate, "left", True):
             placed.append(PlacedGate(gate, row, prev.end_column, True))
         else:
             # New diffusion island after one gap column (ACTIVE.S.2A = 92 nm).
             flip = (
-                nxt is not None
+                nxt_same_vt
+                and nxt is not None
                 and not _has_supply_edge(gate, "right", False)
                 and _has_supply_edge(gate, "right", True)
                 and (
@@ -253,12 +267,14 @@ def _plan_slices(
     input_pins: tuple[str, ...],
     top_m3_outputs: tuple[str, ...],
     rows: int,
+    *,
+    default_vt: str = "rvt",
 ) -> tuple[dict[str, PlacedGate], dict[str, tuple[int, int, int]], int]:
     """Pack `slices` onto `rows` and allocate conflict-free vertical M3 risers."""
     placed: dict[str, PlacedGate] = {}
     row_widths: list[int] = []
     for r, row_gates in enumerate(slices):
-        pgs, width = _pack_row(row_gates, r)
+        pgs, width = _pack_row(row_gates, r, default_vt=default_vt)
         row_widths.append(width)
         for pg in pgs:
             placed[pg.gate.out] = pg
@@ -395,6 +411,7 @@ def _partition_gates(
     rows: int,
     *,
     feasible: Any = None,
+    default_vt: str = "rvt",
 ) -> list[tuple[GateSpec, ...]]:
     """Split `gates` into `rows` contiguous slices minimizing peak packed width.
 
@@ -416,7 +433,7 @@ def _partition_gates(
     def slice_width(i: int, j: int) -> int:
         key = (i, j)
         if key not in width_cache:
-            width_cache[key] = _pack_row(gates[i:j], 0)[1]
+            width_cache[key] = _pack_row(gates[i:j], 0, default_vt=default_vt)[1]
         return width_cache[key]
 
     # Exact DP: dp[r][j] = (max_width, sum_widths, split_i) for r rows covering gates[:j].
@@ -641,7 +658,7 @@ def auto_prech_delay(
     tail_ps = 2.0 * (2.6 + 0.50 * r_bl_kohm) * c_bl_ff
 
     # Fixed FSM + PRECH_SELN slew + predecoder/WL delay absorbs ~20 ps of short
-    # BL tails; each loaded inverter stage adds ~8 ps at SS 0.63 V, 125 °C.
+    # BL tails; each loaded RVT inverter stage adds ~8 ps at SS 0.63 V, 125 °C.
     stages = 4.0 + max(0.0, (tail_ps - 20.0) / 8.0)
     if banks == 2:
         # Dual-bank M5 bridge + top-lane skew: +2 stages for compact arrays
@@ -653,7 +670,14 @@ def auto_prech_delay(
     n = int(stages + 0.999)
     if n % 2 != 0:
         n += 1
-    return max(4, min(28, n))
+    if half_words > 512 or n > 28:
+        raise ValueError(
+            f"selective_precharge requires {n} delay stages (> 28-stage cap) "
+            f"for wl_words={wl_words} (half_words={half_words}, fins={fins}), "
+            f"which starves far-end M2 bitline precharge and fails read-0; "
+            f"use selective_precharge=False (global precharge)"
+        )
+    return max(4, n)
 
 
 def controller_gates(
@@ -666,24 +690,28 @@ def controller_gates(
     selective_precharge: bool = False,
     prech_delay: int = 4,
     chip_enable: bool = False,
+    sample_fingers: int | None = None,
 ) -> tuple[GateSpec, ...]:
-    """The controller's gates in row order; the output drivers have `fingers` stripes.
+    """The controller's gates in row order; the output drivers have `fingers` stripes
+    (and ``SAMPLE`` uses `sample_fingers` when given).
 
     With `edge`, ``REQ`` is latched from CLK's rising edge and reset by
     ``DONE``, `done_delay` inverters after ``SN`` or the far-row ``SAMPLE_ACKB``.
     With `selective_precharge`, replaces the 9-gate drain path with the 18-gate
-    selective-precharge FSM + even `prech_delay` tail timer driving
-    ``PRECH_SELN`` while ``PRECHN`` serves strictly as ``AL_HOLD``.
+    selective-precharge FSM + even `prech_delay` tail timer (strictly ``rvt``
+    so fast ``lvt``/``slvt`` periphery does not shorten the BL precharge pulse)
+    driving ``PRECH_SELN`` while ``PRECHN`` serves strictly as ``AL_HOLD``.
     With `chip_enable`, samples active-high ``CE`` synchronously via a static
     NOR latch (on ``CLK`` rising when `edge` is True, or ``CLK`` falling when
     `edge` is False) so mid-phase ``CE`` transitions can neither false-trigger
     an inhibited cycle nor abort an active read.
     With `mux > 1`, appends the 1-of-`mux` ``YSEL<0..mux-1>`` decoder from ``AMUX<0..mux_bits-1>``."""
+    s_fingers = fingers if sample_fingers is None else sample_fingers
     mux_tail = _mux_gates(fingers, mux)
     drain = (
-        _selective_drain_gates(fingers, prech_delay)
+        _selective_drain_gates(fingers, prech_delay, sample_fingers=s_fingers)
         if selective_precharge
-        else _drain_gates(fingers)
+        else _drain_gates(fingers, sample_fingers=s_fingers)
     )
     if edge:
         start = "SAMPLE_ACKB" if sample_feedback else "SN"
@@ -745,8 +773,11 @@ def controller_gates(
     )
 
 
-def _drain_gates(fingers: int) -> tuple[GateSpec, ...]:
+def _drain_gates(
+    fingers: int, *, sample_fingers: int | None = None
+) -> tuple[GateSpec, ...]:
     """``PRECHN``, ``EVAL`` and ``SAMPLE`` from ``REQ`` and ``READY``."""
+    s_fingers = fingers if sample_fingers is None else sample_fingers
     return (
         GateSpec("EN", "nor2", ("REQ", "EVAL")),
         GateSpec("PRECHN", "inv", ("EN",), fingers),
@@ -756,17 +787,22 @@ def _drain_gates(fingers: int) -> tuple[GateSpec, ...]:
         GateSpec("EVB", "inv", ("EV0",)),
         GateSpec("EVAL", "inv", ("EVB",), fingers),
         GateSpec("SN", "nand3", ("REQ", "EVAL", "READY")),
-        GateSpec("SAMPLE", "inv", ("SN",), fingers),
+        GateSpec("SAMPLE", "inv", ("SN",), s_fingers),
     )
 
 
-def _selective_drain_gates(fingers: int, prech_delay: int) -> tuple[GateSpec, ...]:
+def _selective_drain_gates(
+    fingers: int, prech_delay: int, *, sample_fingers: int | None = None
+) -> tuple[GateSpec, ...]:
     """Race-free selective precharge + drain FSM from ``REQ`` and ``READY``.
 
     ``PRECHN`` serves strictly as ``AL_HOLD`` (address-latch hold on row 0's
     top M2 track), while active-low ``PRECH_SELN`` pulses to precharge only the
     selected way + sense-amp nodes + replica before break-before-make ``EVAL``.
+    The ``PL0..PDLY_N`` tail inverter chain is pinned to ``vt="rvt"`` so fast
+    ``lvt``/``slvt`` controller periphery never shortens the BL precharge pulse.
     """
+    s_fingers = fingers if sample_fingers is None else sample_fingers
     pchain = [f"PL{i}" for i in range(prech_delay - 1)] + ["PDLY_N"]
     return (
         GateSpec("EN", "nor2", ("REQ", "EVAL")),
@@ -782,13 +818,13 @@ def _selective_drain_gates(fingers: int, prech_delay: int) -> tuple[GateSpec, ..
         GateSpec("EVAL", "inv", ("EVB",), fingers),
         GateSpec("ERN", "nor2", ("REQ", "SAMPLE")),
         GateSpec("SN", "nand3", ("REQ", "EVAL", "READY")),
-        GateSpec("SAMPLE", "inv", ("SN",), fingers),
+        GateSpec("SAMPLE", "inv", ("SN",), s_fingers),
         GateSpec("REQN", "inv", ("REQ",)),
         GateSpec("P_SET", "nor2", ("PDLY_N", "REQN")),
         GateSpec("READYN", "inv", ("READY",)),
         GateSpec("P_GO_N", "nand2", ("PRECH_SEL", "READYN")),
         *(
-            GateSpec(out, "inv", (src,))
+            GateSpec(out, "inv", (src,), vt="rvt")
             for src, out in zip(["P_GO_N", *pchain], pchain, strict=False)
         ),
     )
@@ -856,6 +892,8 @@ class RomControlSpec:
             ``CLK`` rising (`edge=True`) or ``CLK`` falling (`edge=False`) via
             a static NOR latch so ``CE=0`` inhibits ``REQ`` while mid-phase
             ``CE`` toggles cannot false-trigger or abort a read.
+        sample_fingers: stripes of the ``SAMPLE`` output driver; ``None`` uses
+            ``max(fingers, 8)`` when ``mux >= 4`` else ``fingers``.
     """
 
     fingers: int = 4
@@ -871,6 +909,7 @@ class RomControlSpec:
     selective_precharge: bool = False
     prech_delay: int = 4
     chip_enable: bool = False
+    sample_fingers: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "band_height", tuple(self.band_height))
@@ -901,6 +940,17 @@ class RomControlSpec:
             raise TypeError(f"fingers must be an integer, got {self.fingers!r}")
         if self.fingers < 1:
             raise ValueError(f"fingers must be >= 1, got {self.fingers}")
+        if self.sample_fingers is not None:
+            if isinstance(self.sample_fingers, bool) or not isinstance(
+                self.sample_fingers, int
+            ):
+                raise TypeError(
+                    f"sample_fingers must be an integer, got {self.sample_fingers!r}"
+                )
+            if self.sample_fingers < 1:
+                raise ValueError(
+                    f"sample_fingers must be >= 1, got {self.sample_fingers}"
+                )
         if isinstance(self.rows, bool) or not isinstance(self.rows, int):
             raise TypeError(f"rows must be an integer, got {self.rows!r}")
         if self.rows < 1:
@@ -912,6 +962,13 @@ class RomControlSpec:
                 f"the via rows; the seven M2 levels need {2 * LANDING_CLEAR + 6 * 36}"
             )
         self.row_net_levels  # noqa: B018 - fail early if any row's nets do not fit
+
+    @property
+    def effective_sample_fingers(self) -> int:
+        """Resolved finger count for the ``SAMPLE`` output driver."""
+        if self.sample_fingers is not None:
+            return self.sample_fingers
+        return max(self.fingers, 8) if self.mux >= 4 else self.fingers
 
     @property
     def mux_bits(self) -> int:
@@ -988,9 +1045,12 @@ class RomControlSpec:
         mux_tag = "" if self.mux == 1 else f"_m{self.mux}"
         sp_tag = f"_sp{self.prech_delay}" if self.selective_precharge else ""
         ce_tag = "_ce" if self.chip_enable else ""
+        sf = self.effective_sample_fingers
+        sf_tag = "" if sf == self.fingers else f"_sf{sf}"
         return (
             f"rom_control{f'_edge{self.done_delay}' if self.edge else ''}{mux_tag}"
-            f"{'_ack' if self.sample_feedback else ''}{sp_tag}{ce_tag}_f{self.fingers}_{self.n_fins}n{self.p_fins}p"
+            f"{'_ack' if self.sample_feedback else ''}{sp_tag}{ce_tag}_f{self.fingers}{sf_tag}"
+            f"_{self.n_fins}n{self.p_fins}p"
             f"_h{self.band_height[0]}x{self.band_height[1]}{vt_tag}{row_tag}"
         )
 
@@ -1006,7 +1066,28 @@ class RomControlSpec:
             selective_precharge=self.selective_precharge,
             prech_delay=self.prech_delay,
             chip_enable=self.chip_enable,
+            sample_fingers=self.effective_sample_fingers,
         )
+
+    @property
+    def has_mixed_vt(self) -> bool:
+        """True when selective-precharge ``PL*``/``PDLY_N`` stay RVT inside an LVT/SLVT controller."""
+        return self.vt != "rvt" and any(
+            (g.vt or self.vt) != self.vt for g in self.gates
+        )
+
+    @cached_property
+    def _gate_vt_map(self) -> dict[str, str]:
+        return {
+            g.out.replace("<", "").replace(">", ""): (g.vt or self.vt)
+            for g in self.gates
+        }
+
+    def device_vt(self, device: str, flavor: str = "n") -> str:
+        """Threshold flavor of transistor `device` (``PL*``/``PDLY_N`` stay ``rvt``)."""
+        _ = flavor
+        safe_out = device[3:].rsplit("_", 1)[0]
+        return self._gate_vt_map.get(safe_out, self.vt)
 
     @cached_property
     def _plan(
@@ -1025,22 +1106,29 @@ class RomControlSpec:
         input_pins = self.input_pins
         top_m3_outputs = self._top_m3_outputs
         rows = self.rows
+        default_vt = self.vt
         winning: list[
             tuple[dict[str, PlacedGate], dict[str, tuple[int, int, int]], int]
         ] = []
 
         def feasible(cand_slices: list[tuple[GateSpec, ...]]) -> bool:
-            plan = _plan_slices(cand_slices, input_pins, top_m3_outputs, rows)
+            plan = _plan_slices(
+                cand_slices, input_pins, top_m3_outputs, rows, default_vt=default_vt
+            )
             if _plan_fits_m2(plan[0], plan[1], rows):
                 winning.clear()
                 winning.append(plan)
                 return True
             return False
 
-        slices = _partition_gates(self.gates, rows, feasible=feasible)
+        slices = _partition_gates(
+            self.gates, rows, feasible=feasible, default_vt=default_vt
+        )
         if winning:
             return winning[0]
-        return _plan_slices(slices, input_pins, top_m3_outputs, rows)
+        return _plan_slices(
+            slices, input_pins, top_m3_outputs, rows, default_vt=default_vt
+        )
 
     @cached_property
     def placed_gates(self) -> dict[str, PlacedGate]:
@@ -1246,10 +1334,12 @@ class RomControlSpec:
         lines = []
         for device, drain, gate, source, flavor, fins in self.devices:
             model = self.bands[flavor].spec
+            dev_vt = self.device_vt(device, flavor)
+            model_name = f"{'n' if flavor == 'n' else 'p'}mos_{dev_vt}"
             bulk = "VSS" if flavor == "n" else "VDD"
             if not unit_fins:
                 lines.append(
-                    f"{device} {drain} {gate} {source} {bulk} {model.model} "
+                    f"{device} {drain} {gate} {source} {bulk} {model_name} "
                     f"nfin={fins} l={model.gate_length}n nf=1 m=1"
                 )
                 continue
@@ -1259,7 +1349,7 @@ class RomControlSpec:
                     for n in (drain, source)
                 )
                 lines.append(
-                    f"{device}_f{fin} {d} {gate} {s} {bulk} {model.model} "
+                    f"{device}_f{fin} {d} {gate} {s} {bulk} {model_name} "
                     f"L={model.gate_length}n W={FIN_WIDTH}n"
                 )
         return lines
@@ -1392,6 +1482,35 @@ def _draw_gate_wiring(
         gate_contact(cell, seam, run, run[0], _reach(lv[net_lv[net]], seam))
 
 
+def _draw_mixed_vt(cell: Any, spec: RomControlSpec) -> None:
+    """Draw ``spec.vt`` implant boxes on non-RVT gates only, keeping ``PL*``/``PDLY_N`` RVT."""
+    vt_layer = VT_LAYERS[spec.vt]
+    assert vt_layer is not None
+    for r in range(spec.rows):
+        y0, y1 = spec.stack.row_ys[r], spec.stack.row_ys[r + 1]
+        row_pgs = sorted(
+            (pg for pg in spec.placed_gates.values() if pg.row == r),
+            key=lambda pg: pg.column,
+        )
+        i = 0
+        n_pgs = len(row_pgs)
+        while i < n_pgs:
+            if (row_pgs[i].gate.vt or spec.vt) == "rvt":
+                i += 1
+                continue
+            j = i
+            while j + 1 < n_pgs and (row_pgs[j + 1].gate.vt or spec.vt) != "rvt":
+                j += 1
+            x_lo = 0 if i == 0 else spec.column_x(row_pgs[i].column - 1)
+            x_hi = (
+                spec.width
+                if j == n_pgs - 1
+                else spec.column_x(row_pgs[j].end_column + 1)
+            )
+            box(cell, vt_layer, x_lo, y0, x_hi, y1)
+            i = j + 1
+
+
 def build_rom_control_row(
     spec: RomControlSpec | None = None,
     *,
@@ -1408,7 +1527,11 @@ def build_rom_control_row(
         if lib is not None
         else gdspy.Cell(cell_name, exclude_from_current=True)
     )
-    draw_frame(cell, spec.stack, spec.width, spec.vt)
+    if spec.has_mixed_vt:
+        draw_frame(cell, spec.stack, spec.width, "rvt")
+        _draw_mixed_vt(cell, spec)
+    else:
+        draw_frame(cell, spec.stack, spec.width, spec.vt)
     draw_rails(cell, spec.stack, spec.width)
     assert spec.column_x(1) - ISLAND_OVERHANG >= SELECT_X_ENC
 

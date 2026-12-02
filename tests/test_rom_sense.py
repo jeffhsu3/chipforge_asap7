@@ -73,6 +73,14 @@ SPECS = [
     RomSenseRowSpec(leaves=2, n_fins=2, p_fins=2, mux=4, selective_precharge=True),
     RomSenseRowSpec(leaves=2, n_fins=2, p_fins=2, mux=8, selective_precharge=True),
     RomSenseRowSpec(leaves=2, n_fins=2, p_fins=2, sample=True, keeper=True, mux=4, selective_precharge=True),
+    RomSenseRowSpec(leaves=2, skew_sense=True),
+    RomSenseRowSpec(leaves=2, skew_sense=True, vt="lvt"),
+    RomSenseRowSpec(leaves=2, sample=True, skew_sense=True, vt="slvt"),
+    RomSenseRowSpec(leaves=2, sample=True, mux=4, skew_sense=True),
+    RomSenseRowSpec(leaves=2, sample=True, mux=8, skew_sense=True),
+    RomSenseRowSpec(leaves=2, sample=True, mux=8, skew_sense=True, vt="lvt"),
+    RomSenseRowSpec(leaves=2, sample=True, register=True, keeper=True, mux=8, skew_sense=True, vt="slvt"),
+    RomSenseRowSpec(leaves=2, sample=True, mux=8, selective_precharge=True, skew_sense=True, vt="slvt"),
 ]
 
 
@@ -311,15 +319,46 @@ def test_mux_row_buffers_are_tapered_and_mux_fins_capped():
     assert m2.prechn_buf_fins == (6, 6)
     assert m2.ysel_buf_fins == (6, 6)
     assert m2.sample_buf_fins == (6, 6)
+    assert m2.latch_tg_fins == (6, 6) and m2.latch_inv_fins == (6, 6)
     assert m2.mux_n_fins == 6 and m2.mux_p_fins == 6
     assert m4.prechn_buf_fins == (4, 8)
     assert m4.ysel_buf_fins == (4, 6)
-    assert m4.sample_buf_fins == (6, 8)
+    assert m4.sample_buf_fins == (8, 8)
+    assert m4.latch_tg_fins == (4, 4) and m4.latch_inv_fins == (8, 8)
     assert m4.mux_n_fins == 6 and m4.mux_p_fins == 6
     assert m8.prechn_buf_fins == (3, 12)
     assert m8.ysel_buf_fins == (3, 6)
-    assert m8.sample_buf_fins == (4, 12)
+    assert m8.sample_buf_fins == (8, 12)
+    assert m8.latch_tg_fins == (4, 4) and m8.latch_inv_fins == (8, 8)
     assert m8.mux_n_fins == 6 and m8.mux_p_fins == 6
+
+
+def test_skew_sense_fin_tapering_and_mixed_vt():
+    with pytest.raises(TypeError, match="skew_sense must be a bool"):
+        RomSenseRowSpec(skew_sense=1)  # type: ignore[arg-type]
+
+    for mux, expected_n in ((1, 2), (2, 2), (4, 2), (8, 4)):
+        base = RomSenseRowSpec(leaves=2, sample=True, mux=mux)
+        sk = RomSenseRowSpec(leaves=2, sample=True, mux=mux, skew_sense=True)
+        assert sk.width == base.width and sk.height == base.height
+        assert "_sk_" in sk.cell_name and "_sk_" not in base.cell_name
+        assert sk.sense_n_fins == expected_n
+        devs = {d[0]: d for d in sk.leaf_devices(0)}
+        assert devs["MNA0"][5] == expected_n and devs["MNB0"][5] == expected_n
+        assert devs["MPA0"][5] == sk.p_fins and devs["MPB0"][5] == sk.p_fins
+
+    # With vt="lvt"/"slvt", MNA/MNB stay nmos_rvt while MPA/MPB and rest use vt.
+    for vt in ("lvt", "slvt"):
+        sk_vt = RomSenseRowSpec(leaves=2, sample=True, mux=8, skew_sense=True, vt=vt)
+        assert sk_vt.has_mixed_vt
+        nl = sk_vt.netlist()
+        for dev, _, _, _, flavor, _ in sk_vt.devices:
+            is_sn = flavor == "n" and dev.startswith(("MNA", "MNB"))
+            expected = "rvt" if is_sn else vt
+            assert sk_vt.device_vt(dev, flavor) == expected
+            line = next(ln for ln in nl.splitlines() if ln.startswith(f"{dev} "))
+            mos = "nmos" if flavor == "n" else "pmos"
+            assert f" {mos}_{expected} " in line
 
 
 def test_swapped_mux_ysel_fails(tmp_path: Path, require_klayout):

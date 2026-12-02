@@ -139,6 +139,7 @@ def _cached_row_spec(
     keeper: bool,
     mux: int,
     selective_precharge: bool = False,
+    skew_sense: bool = False,
 ) -> RomSenseRowSpec:
     return RomSenseRowSpec(
         leaves=leaves,
@@ -151,6 +152,7 @@ def _cached_row_spec(
         keeper=keeper,
         mux=mux,
         selective_precharge=selective_precharge,
+        skew_sense=skew_sense,
     )
 
 
@@ -186,6 +188,7 @@ class RomLaneSpec:
     q_labels: bool = True
     mux: int = 1
     selective_precharge: bool = False
+    skew_sense: bool = False
     y_origin: int = 0
     array_y: int | None = None
     flip_bitlines: bool = False
@@ -241,6 +244,7 @@ class RomLaneSpec:
             self.keeper,
             self.mux,
             self.selective_precharge,
+            self.skew_sense,
         )
 
     @cached_property
@@ -561,7 +565,7 @@ class RomLaneSpec:
 
         row_cap = -(-self.logical_leaves // self.rows)
         for leaf in range(self.logical_data_bits):
-            phys_bits = [leaf * self.mux + w for w in range(self.mux)]
+            phys_bits = [self.phys_bit_of(leaf, w) for w in range(self.mux)]
             y_mid = (
                 self.bitline_y(phys_bits[0]) + self.bitline_y(phys_bits[-1])
             ) // 2
@@ -792,8 +796,16 @@ class RomLaneSpec:
                     reassigned.append((bit, row, slot, t, layer, pt))
             placed = reassigned
 
+        def _leaf_of(bit: int) -> int:
+            if self.replica:
+                return self.replica_leaf if bit == self.replica_bit else bit - 1
+            return bit
+
         return self._pack_lifts(
-            [(bit, bit, 0, r, slot, t, layer, pt) for bit, r, slot, t, layer, pt in placed]
+            [
+                (bit, _leaf_of(bit), 0, r, slot, t, layer, pt)
+                for bit, r, slot, t, layer, pt in placed
+            ]
         )
 
     @cached_property
@@ -814,11 +826,27 @@ class RomLaneSpec:
         return tuple(by_leaf[leaf] for leaf in range(self.logical_leaves))
 
     @property
+    def data_phys_offset(self) -> int:
+        """Physical bitline offset of logical data bit 0 in `half`.
+
+        When ``replica=True``, physical bit 0 sits at the bottom of the array
+        (``WL_far``, sense row 0) as the replica bitline so ``READY`` tracks
+        worst-case ``D<0>`` directly; data bitlines start at physical bit 1.
+        """
+        return 1 if self.replica else 0
+
+    def phys_bit_of(self, leaf: int, way: int = 0) -> int:
+        """Physical bitline index in `half` for logical `(leaf, way)`."""
+        if self.replica and leaf == self.replica_leaf:
+            return self.replica_bit
+        return self.data_phys_offset + leaf * self.mux + way
+
+    @property
     def replica_bit(self) -> int:
-        """The replica's physical bit in `half`: the half's last."""
+        """The replica's physical bit in `half`: bit 0 (bottom / ``WL_far``)."""
         if not self.replica:
             raise ValueError("this lane has no replica bit (replica=False)")
-        return self.half.bits - 1
+        return 0
 
     @property
     def replica_leaf(self) -> int:
@@ -826,6 +854,11 @@ class RomLaneSpec:
         if not self.replica:
             raise ValueError("this lane has no replica bit (replica=False)")
         return self.logical_data_bits
+
+    @property
+    def replica_row(self) -> int:
+        """Sense-lane row index hosting the replica leaf (row 0 / ``WL_far``)."""
+        return self.leaf_plan[self.replica_leaf].row
 
     @property
     def _plan_order(self) -> list[int]:
@@ -1037,6 +1070,7 @@ class RomLaneSpec:
         vt_tag = "" if self.vt == "rvt" else f"_{self.vt}"
         mux_tag = "" if self.mux == 1 else f"_m{self.mux}"
         sp_tag = "_sp" if self.selective_precharge else ""
+        sk_tag = "_sk" if self.skew_sense else ""
         bank_tag = ""
         if self.y_origin:
             bank_tag += f"_y{self.y_origin}"
@@ -1048,12 +1082,16 @@ class RomLaneSpec:
             bank_tag += f"_{self.bitline_names[0]}"
         return (
             f"rom_lane{'_q' if self.sample else ''}{'r' if self.register else ''}"
-            f"{'k' if self.keeper else ''}{mux_tag}{sp_tag}"
+            f"{'k' if self.keeper else ''}{mux_tag}{sp_tag}{sk_tag}"
             f"_{self.half.cell_name.removeprefix('rom_array_')}"
             f"_x{self.x_right}_{self.n_fins}n{self.p_fins}p"
             f"_h{self.band_height[0]}x{self.band_height[1]}{vt_tag}"
             f"{'' if self.q_labels else '_nq'}{bank_tag}"
         )
+
+    def device_vt(self, device: str, flavor: str) -> str:
+        """Threshold flavor of lane transistor `device` (``MNA``/``MNB`` stay RVT when skewed)."""
+        return self.row_spec(1).device_vt(device, flavor)
 
     # ── Netlist ───────────────────────────────────────────────────────────────
     def devices(self) -> list[tuple[str, str, str, str, str, int]]:
@@ -1086,8 +1124,9 @@ class RomLaneSpec:
                 },
             }
             if self.mux == 1:
-                rename["BLL<0>"] = f"{bll_name}<{leaf}>"
-                rename["BLR<0>"] = f"{blr_name}<{leaf}>"
+                phys_b = self.phys_bit_of(leaf)
+                rename["BLL<0>"] = f"{bll_name}<{phys_b}>"
+                rename["BLR<0>"] = f"{blr_name}<{phys_b}>"
             else:
                 rename["SAL0"] = f"SAL{leaf}"
                 rename["SAR0"] = f"SAR{leaf}"
@@ -1096,7 +1135,7 @@ class RomLaneSpec:
                 else:
                     rename["PRECHNL"] = f"PRECHNL_R{p.row}"
                 for way in range(self.mux):
-                    phys_b = self.replica_bit if is_rep else leaf * self.mux + way
+                    phys_b = self.phys_bit_of(leaf, way)
                     rename[f"BLL<0_{way}>"] = f"{bll_name}<{phys_b}>"
                     rename[f"BLR<0_{way}>"] = f"{blr_name}<{phys_b}>"
                     rename[f"YSELL{way}"] = f"YSELL{way}_R{p.row}"
@@ -1191,6 +1230,8 @@ class RomLaneSpec:
         lines = []
         for device, drain, gate, source, flavor, fins in self.devices():
             model = rs.bands[flavor].spec
+            dev_vt = self.device_vt(device, flavor)
+            model_name = f"{'n' if flavor == 'n' else 'p'}mos_{dev_vt}"
             bulk = "VSS" if flavor == "n" else "VDD"
             for fin in range(fins):
                 d, s = (
@@ -1200,7 +1241,7 @@ class RomLaneSpec:
                     for net in (drain, source)
                 )
                 lines.append(
-                    f"{device}_f{fin} {d} {gate} {s} {bulk} {model.model} "
+                    f"{device}_f{fin} {d} {gate} {s} {bulk} {model_name} "
                     f"L={model.gate_length}n W={FIN_WIDTH}n"
                 )
         return "\n".join(

@@ -109,6 +109,25 @@ SELECTIVE_SPECS = [
         prech_delay=28,
         vt="lvt",
     ),
+    RomControlSpec(
+        edge=True,
+        sample_feedback=True,
+        done_delay=5,
+        rows=2,
+        mux=8,
+        selective_precharge=True,
+        prech_delay=14,
+        vt="slvt",
+    ),
+    RomControlSpec(
+        edge=False,
+        rows=2,
+        mux=2,
+        selective_precharge=True,
+        prech_delay=6,
+        vt="slvt",
+        sample_fingers=8,
+    ),
 ]
 
 CE_SPECS = [
@@ -414,8 +433,7 @@ def test_auto_prech_delay_is_even_and_calibrated_to_geometry():
     mid_b2 = auto_prech_delay(words=4096, bits=148, mux=8, banks=2, fins=1)
     mid_b2_f2 = auto_prech_delay(words=4096, bits=148, mux=8, banks=2, fins=2)
     big_b2 = auto_prech_delay(words=8192, bits=148, mux=8, banks=2, fins=1)
-    huge_b2 = auto_prech_delay(words=16384, bits=148, mux=8, banks=2, fins=1)
-    for d in (small_b1, small_b2, mid_b1, mid_b2, mid_b2_f2, big_b2, huge_b2):
+    for d in (small_b1, small_b2, mid_b1, mid_b2, mid_b2_f2, big_b2):
         assert d >= 4 and d % 2 == 0 and d <= 28
     assert small_b1 == 4
     assert small_b2 == 6
@@ -423,7 +441,12 @@ def test_auto_prech_delay_is_even_and_calibrated_to_geometry():
     assert mid_b2 == 14  # +4 stages for dual-bank M5 bridge skew
     assert mid_b2_f2 > mid_b2
     assert 20 <= big_b2 <= 24
-    assert huge_b2 >= big_b2
+
+    # 16K (half_words=1024 > 512) exceeds the 28-stage cap and is guarded cleanly.
+    with pytest.raises(ValueError, match="28-stage cap"):
+        auto_prech_delay(words=16384, bits=148, mux=8, banks=2, fins=1)
+    with pytest.raises(ValueError, match="28-stage cap"):
+        auto_prech_delay(words=8192, bits=148, mux=4, banks=2, fins=1)
 
     # Also accepts a RomDecoderSpec-like object.
     mock_spec = SimpleNamespace(
@@ -439,6 +462,49 @@ def test_auto_prech_delay_is_even_and_calibrated_to_geometry():
         auto_prech_delay(words=128, bits=16, mux=2, banks=3)
     with pytest.raises(ValueError, match="positive integers"):
         auto_prech_delay(words=0, bits=16, mux=2, banks=1, fins=1)
+
+
+def test_sample_fingers_and_selective_precharge_rvt_delay_chain():
+    # Default sample_fingers widens to max(fingers, 8) on mux >= 4, keeps fingers on mux < 4.
+    m1 = RomControlSpec(mux=1)
+    m2 = RomControlSpec(mux=2)
+    m4 = RomControlSpec(mux=4, rows=2)
+    m8 = RomControlSpec(mux=8, rows=2)
+    assert m1.effective_sample_fingers == 4 and "_sf" not in m1.cell_name
+    assert m2.effective_sample_fingers == 4 and "_sf" not in m2.cell_name
+    assert m4.effective_sample_fingers == 8 and "_f4_sf8_" in m4.cell_name
+    assert m8.effective_sample_fingers == 8 and "_f4_sf8_" in m8.cell_name
+    m2_w = RomControlSpec(mux=2, rows=2, sample_fingers=8)
+    assert m2_w.effective_sample_fingers == 8 and "_f4_sf8_" in m2_w.cell_name
+    assert next(g for g in m2_w.gates if g.out == "SAMPLE").fingers == 8
+    assert next(g for g in m2_w.gates if g.out == "EVAL").fingers == 4
+    with pytest.raises(ValueError, match="sample_fingers must be >= 1"):
+        RomControlSpec(sample_fingers=0)
+    with pytest.raises(TypeError, match="sample_fingers must be an integer"):
+        RomControlSpec(sample_fingers=True)
+
+    # Selective-precharge PL0..PDLY_N delay chain stays strictly RVT inside LVT/SLVT controller.
+    for vt in ("lvt", "slvt"):
+        sp = RomControlSpec(
+            edge=True,
+            sample_feedback=True,
+            done_delay=5,
+            rows=2,
+            mux=4,
+            selective_precharge=True,
+            prech_delay=10,
+            vt=vt,
+        )
+        assert sp.has_mixed_vt
+        nl = sp.netlist()
+        for dev, *_ in sp.devices:
+            is_pl = dev.startswith(("MP_PL", "MN_PL", "MP_PDLY_N_", "MN_PDLY_N_"))
+            expected = "rvt" if is_pl else vt
+            assert sp.device_vt(dev) == expected
+            flavor = "pmos" if dev.startswith("MP_") else "nmos"
+            assert f"{dev} " in nl
+            line = next(ln for ln in nl.splitlines() if ln.startswith(f"{dev} "))
+            assert f" {flavor}_{expected} " in line
 
 
 def test_selective_precharge_validation_and_backwards_compat():

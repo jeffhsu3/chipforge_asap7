@@ -28,7 +28,7 @@ so that two blocks' local names cannot meet.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -151,6 +151,8 @@ def _rows(
     rename: dict[str, str],
     local: set[str],
     series: set[str],
+    *,
+    device_vt: Callable[[str, str], str] | None = None,
 ) -> list[Transistor]:
     """A row cell's ``(name, drain, gate, source, flavor, fins)`` on macro nets.
 
@@ -169,6 +171,11 @@ def _rows(
     out = []
     for device, drain, gate, source, flavor, fins in devices:
         band = bands[flavor].spec
+        model_name = (
+            f"{'n' if flavor == 'n' else 'p'}mos_{device_vt(device, flavor)}"
+            if device_vt is not None
+            else band.model
+        )
         bulk = "VSS" if flavor == "n" else "VDD"
         out.append(
             Transistor(
@@ -177,7 +184,7 @@ def _rows(
                 net(gate),
                 net(source),
                 bulk,
-                band.model,
+                model_name,
                 band.gate_length,
                 fins,
                 split & {net(drain), net(source)},
@@ -285,7 +292,15 @@ def _lane_block(lane: Any, prefix: str) -> list[Transistor]:
             n,
         )
     }
-    return _rows(devices, lane.row_spec(1).bands, prefix, {}, local, series)
+    return _rows(
+        devices,
+        lane.row_spec(1).bands,
+        prefix,
+        {},
+        local,
+        series,
+        device_vt=lane.device_vt,
+    )
 
 
 def _lane(spec: RomDecoderSpec) -> list[Transistor]:
@@ -329,6 +344,7 @@ def _controller(spec: RomDecoderSpec) -> list[Transistor]:
         rename,
         nets - ports - set(rename),
         set(cs.series_nodes),
+        device_vt=cs.device_vt,
     )
 
 

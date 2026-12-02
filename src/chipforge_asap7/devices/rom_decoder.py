@@ -510,6 +510,15 @@ class RomDecoderSpec:
             Turns on edge_pins.
         m5_mesh_pitch_um: target horizontal spacing in um between periodic
             over-array M5 supply strap pairs when ``m5_mesh=True``.
+        periph_vt: threshold flavor for all peripheral blocks (controller,
+            address latches, predecoder, WL drivers, sense lane) while keeping
+            the bitcell array strictly at ``array.bitcell.vt`` (``"rvt"``) and
+            selective-precharge ``PL*`` delay inverters ``"rvt"``.  ``None``
+            matches ``array.bitcell.vt`` for backwards compatibility.
+        skew_sense: taper the sense NAND2 NMOS ``MNA``/``MNB`` to
+            ``min(n_fins, p_fins, max(2, p_fins // 3))`` (``12p:4n`` on ``M=8``,
+            0% area) and keep ``MNA``/``MNB`` at ``"rvt"`` when ``periph_vt``
+            is ``"lvt"`` or ``"slvt"`` to raise the sense trip point.
     """
 
     array: RomArraySpec = field(default_factory=RomArraySpec)
@@ -546,8 +555,20 @@ class RomDecoderSpec:
     chip_enable: bool = False
     m5_mesh: bool = False
     m5_mesh_pitch_um: float = 10.0
+    periph_vt: Literal["rvt", "lvt", "slvt"] | None = None
+    skew_sense: bool = False
 
     def __post_init__(self) -> None:
+        if self.periph_vt is not None and (
+            not isinstance(self.periph_vt, str)
+            or self.periph_vt not in ("rvt", "lvt", "slvt")
+        ):
+            raise ValueError(
+                f"periph_vt must be one of ('rvt', 'lvt', 'slvt') or None, "
+                f"got {self.periph_vt!r}"
+            )
+        if not isinstance(self.skew_sense, bool):
+            raise TypeError(f"skew_sense must be a bool, got {self.skew_sense!r}")
         if not isinstance(self.chip_enable, bool):
             raise TypeError(f"chip_enable must be a bool, got {self.chip_enable!r}")
         if not isinstance(self.m5_mesh, bool):
@@ -592,8 +613,6 @@ class RomDecoderSpec:
             if getattr(self, part):
                 for need in needs:
                     object.__setattr__(self, need, True)
-        if self.selective_precharge and self.prech_delay is None:
-            object.__setattr__(self, "prech_delay", auto_prech_delay(self))
         if self.banks == 2:
             if not self.lane:
                 raise ValueError("dual-bank top+bottom layout requires lane=True")
@@ -618,6 +637,17 @@ class RomDecoderSpec:
                 f"the decoder needs a power-of-two wordline count >= interleave "
                 f"{k}; got {wl_words} ({words} words / mux {self.mux})"
             )
+        if self.selective_precharge:
+            half_words = max(1, wl_words // 2)
+            if self.prech_delay is None:
+                object.__setattr__(self, "prech_delay", auto_prech_delay(self))
+            elif half_words > 512 and self.prech_delay <= 28:
+                raise ValueError(
+                    f"selective_precharge with prech_delay={self.prech_delay} is "
+                    f"insufficient for wl_words={wl_words} (half_words={half_words} > 512): "
+                    f"far-end M2 bitline precharge exceeds the 28-stage cap and fails read-0; "
+                    f"use selective_precharge=False (global precharge)"
+                )
         if self.predecode and wl_words < 2 * k:
             raise ValueError(
                 f"predecoders need at least 2 * interleave = {2 * k} wordlines, so "
@@ -798,7 +828,8 @@ class RomDecoderSpec:
         way = word >> self.wl_address_bits
         if self.banks == 2 and bit >= self.bot_bits:
             return 1, wl, (bit - self.bot_bits) * self.mux + way
-        return 0, wl, bit * self.mux + way
+        offset = 1 if self.control else 0
+        return 0, wl, offset + bit * self.mux + way
 
     def map_site(self, word: int, bit: int) -> tuple[int, int]:
         """Map logical ``(word, bit)`` to physical ``(wl, phys_bit)`` within its bank."""
@@ -898,12 +929,24 @@ class RomDecoderSpec:
                 )
         return sizes
 
+    @property
+    def effective_periph_vt(self) -> Literal["rvt", "lvt", "slvt", "sram"]:
+        """Threshold flavor of peripheral blocks; array bitcells stay ``array.bitcell.vt``."""
+        return self.array.bitcell.vt if self.periph_vt is None else self.periph_vt
+
+    @property
+    def effective_sample_fingers(self) -> int:
+        """Resolved finger count for the controller's ``SAMPLE`` output driver."""
+        if self.banks == 2 or self.mux >= 4 or self.phys_data_bits >= 128:
+            return max(self.control_fingers, 8)
+        return self.control_fingers
+
     @cached_property
     def stack(self) -> RowStack:
         sizes = self.cell_fins if self.predecode else self.cell_fins[:2]
         return RowStack(
             rows=(tuple(max(self.rows[0][i], *(s[i] for s in sizes)) for i in (0, 1)),),
-            vt=self.array.bitcell.vt,
+            vt=self.effective_periph_vt,
         )
 
     @property
@@ -919,7 +962,7 @@ class RomDecoderSpec:
         return NandSpec(
             rows=(self.cell_fins[0],),
             fingers=self.nand_fingers,
-            vt=self.array.bitcell.vt,
+            vt=self.effective_periph_vt,
             band_height=self.band_height,
             rail_sources=self.band_height is not None,
         )
@@ -929,7 +972,7 @@ class RomDecoderSpec:
         return InverterSpec(
             rows=(self.cell_fins[1],),
             fingers=self.driver_fingers,
-            vt=self.array.bitcell.vt,
+            vt=self.effective_periph_vt,
             band_height=self.band_height,
             rail_sources=self.band_height is not None,
             output_tie_offset=-54 if self.driver_fingers > 2 else 0,
@@ -945,14 +988,14 @@ class RomDecoderSpec:
             NandSpec(
                 rows=(self.cell_fins[2],),
                 fingers=self.predecoder_nand_fingers,
-                vt=self.array.bitcell.vt,
+                vt=self.effective_periph_vt,
                 band_height=self.band_height,
                 rail_sources=self.band_height is not None,
             ),
             InverterSpec(
                 rows=(self.cell_fins[3],),
                 fingers=self.predecoder_driver_fingers,
-                vt=self.array.bitcell.vt,
+                vt=self.effective_periph_vt,
                 band_height=self.band_height,
                 rail_sources=self.band_height is not None,
                 output_tie_offset=-54 if self.predecoder_driver_fingers > 2 else 0,
@@ -1747,10 +1790,10 @@ class RomDecoderSpec:
 
     @property
     def replica_bit(self) -> int:
-        """The replica's physical bit row in the bottom bank, over its data bitlines."""
+        """The replica's physical bit row in the bottom bank (bit 0, ``WL_far``)."""
         if not self.control:
             raise ValueError("this ROM has no replica bit (control=False)")
-        return self.bot_phys_data_bits
+        return 0
 
     @cached_property
     def half_xs(self) -> tuple[int, ...]:
@@ -1901,7 +1944,9 @@ class RomDecoderSpec:
     # ── Address latches ──────────────────────────────────────────────────────
     @cached_property
     def latch_row(self) -> RomAddressLatchRowSpec:
-        return RomAddressLatchRowSpec(latches=self.address_bits)
+        return RomAddressLatchRowSpec(
+            latches=self.address_bits, vt=self.effective_periph_vt
+        )
 
     @cached_property
     def latch_y(self) -> int:
@@ -2491,6 +2536,7 @@ class RomDecoderSpec:
                         rows=ctrl_rows,
                         mux=self.mux,
                         chip_enable=self.chip_enable,
+                        sample_fingers=self.effective_sample_fingers,
                     )
                 except ValueError as exc:
                     last_err = exc
@@ -2517,6 +2563,7 @@ class RomDecoderSpec:
                     selective_precharge=True,
                     prech_delay=self.prech_delay,
                     chip_enable=self.chip_enable,
+                    sample_fingers=self.effective_sample_fingers,
                 )
             except ValueError as exc:
                 last_err = exc
@@ -2643,6 +2690,7 @@ class RomDecoderSpec:
         return RomLaneSpec(
             half,
             right_x=right_x,
+            vt=self.effective_periph_vt,
             sample=self.sample,
             register=self.register,
             keeper=self.keeper,
@@ -2650,6 +2698,7 @@ class RomDecoderSpec:
             q_labels=not self.edge_pins,
             mux=self.mux,
             selective_precharge=self.selective_precharge,
+            skew_sense=self.skew_sense,
         )
 
     def _top_lane_of(
@@ -2663,6 +2712,7 @@ class RomDecoderSpec:
         return RomLaneSpec(
             half,
             right_x=right_x,
+            vt=self.effective_periph_vt,
             sample=self.sample,
             register=self.register,
             keeper=self.keeper,
@@ -2670,6 +2720,7 @@ class RomDecoderSpec:
             q_labels=not self.edge_pins,
             mux=self.mux,
             selective_precharge=self.selective_precharge,
+            skew_sense=self.skew_sense,
             y_origin=y_origin,
             array_y=array_y,
             flip_bitlines=True,
@@ -2861,6 +2912,12 @@ class RomDecoderSpec:
                 if self.m5_mesh_pitch_um == 10.0
                 else f"_mesh{self.m5_mesh_pitch_um:g}".replace(".", "p")
             )
+        periph_vt_tag = (
+            ""
+            if self.periph_vt is None or self.periph_vt == self.array.bitcell.vt
+            else f"_p{self.periph_vt}"
+        )
+        skew_tag = "_sk" if self.skew_sense else ""
         return (
             f"rom_decoder_{self.array.cell_name.removeprefix('rom_array_')}"
             f"{'' if self.mux == 1 else f'_m{self.mux}'}"
@@ -2875,7 +2932,7 @@ class RomDecoderSpec:
             f"{f'_sp{self.prech_delay}' if self.selective_precharge else ''}"
             f"{'_ce' if self.chip_enable else ''}"
             f"{'_pins' if self.edge_pins else ''}"
-            f"{mesh_tag}{tag}"
+            f"{mesh_tag}{periph_vt_tag}{skew_tag}{tag}"
         )
 
 
