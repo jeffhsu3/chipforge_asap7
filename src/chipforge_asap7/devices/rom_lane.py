@@ -798,7 +798,11 @@ class RomLaneSpec:
 
         def _leaf_of(bit: int) -> int:
             if self.replica:
-                return self.replica_leaf if bit == self.replica_bit else bit - 1
+                return (
+                    self.replica_leaf
+                    if bit == self.replica_bit
+                    else bit - self.data_phys_offset
+                )
             return bit
 
         return self._pack_lifts(
@@ -829,11 +833,12 @@ class RomLaneSpec:
     def data_phys_offset(self) -> int:
         """Physical bitline offset of logical data bit 0 in `half`.
 
-        When ``replica=True``, physical bit 0 sits at the bottom of the array
-        (``WL_far``, sense row 0) as the replica bitline so ``READY`` tracks
-        worst-case ``D<0>`` directly; data bitlines start at physical bit 1.
+        Data bitlines occupy physical bits ``0 .. phys_data_bits - 1``; when
+        ``replica=True``, the replica bitline sits at the top of the bottom
+        half (``half.bits - 1``, nearest the controller) for minimal ``READY``
+        M5 wire RC.
         """
-        return 1 if self.replica else 0
+        return 0
 
     def phys_bit_of(self, leaf: int, way: int = 0) -> int:
         """Physical bitline index in `half` for logical `(leaf, way)`."""
@@ -843,10 +848,10 @@ class RomLaneSpec:
 
     @property
     def replica_bit(self) -> int:
-        """The replica's physical bit in `half`: bit 0 (bottom / ``WL_far``)."""
+        """The replica's physical bit in `half`: the last (top) bit, nearest the controller."""
         if not self.replica:
             raise ValueError("this lane has no replica bit (replica=False)")
-        return 0
+        return self.half.bits - 1
 
     @property
     def replica_leaf(self) -> int:
@@ -857,7 +862,7 @@ class RomLaneSpec:
 
     @property
     def replica_row(self) -> int:
-        """Sense-lane row index hosting the replica leaf (row 0 / ``WL_far``)."""
+        """Sense-lane row index hosting the replica leaf (top row, nearest controller)."""
         return self.leaf_plan[self.replica_leaf].row
 
     @property

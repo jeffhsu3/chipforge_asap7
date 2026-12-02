@@ -125,7 +125,8 @@ _KINDS: dict[str, tuple[tuple[str | None, ...], tuple[str | None, ...]]] = {
 
 @dataclass(frozen=True)
 class GateSpec:
-    """One static CMOS gate: ``out = kind(*ins)``; an ``inv`` has `fingers` stripes."""
+    """One static CMOS gate: ``out = kind(*ins)``; ``inv`` (any ``fingers``)
+    and ``nand3`` (``fingers=1`` or even) support multi-finger layouts."""
 
     out: str
     kind: Literal["inv", "nor2", "nand2", "nand3", "nor3"]
@@ -136,7 +137,15 @@ class GateSpec:
     @property
     def stripes(self) -> tuple[str, ...]:
         """The net on each poly stripe, left to right."""
-        return self.ins * self.fingers if self.kind == "inv" else self.ins
+        if self.kind == "inv":
+            return self.ins * self.fingers
+        if self.kind == "nand3" and self.fingers > 1:
+            if self.fingers % 2 != 0:
+                raise ValueError(
+                    f"multi-finger nand3 requires even fingers, got {self.fingers}"
+                )
+            return (*self.ins, *reversed(self.ins)) * (self.fingers // 2)
+        return self.ins
 
     @property
     def bands(self) -> dict[str, tuple[str | None, ...]]:
@@ -144,6 +153,15 @@ class GateSpec:
         if self.kind == "inv":
             cols = tuple("S" if i % 2 == 0 else "Y" for i in range(self.fingers + 1))
             return {"p": cols, "n": cols}
+        if self.kind == "nand3" and self.fingers > 1:
+            if self.fingers % 2 != 0:
+                raise ValueError(
+                    f"multi-finger nand3 requires even fingers, got {self.fingers}"
+                )
+            k = self.fingers // 2
+            p = ("S",) + ("Y", "S") * (3 * k)
+            n = ("S",) + (None, None, "Y", None, None, "S") * k
+            return {"p": p, "n": n}
         p, n = _KINDS[self.kind]
         return {"p": p, "n": n}
 
@@ -778,6 +796,7 @@ def _drain_gates(
 ) -> tuple[GateSpec, ...]:
     """``PRECHN``, ``EVAL`` and ``SAMPLE`` from ``REQ`` and ``READY``."""
     s_fingers = fingers if sample_fingers is None else sample_fingers
+    sn_fingers = 2 if s_fingers >= 8 else 1
     return (
         GateSpec("EN", "nor2", ("REQ", "EVAL")),
         GateSpec("PRECHN", "inv", ("EN",), fingers),
@@ -786,7 +805,7 @@ def _drain_gates(
         GateSpec("EV0", "nor2", ("ERN", "PN")),
         GateSpec("EVB", "inv", ("EV0",)),
         GateSpec("EVAL", "inv", ("EVB",), fingers),
-        GateSpec("SN", "nand3", ("REQ", "EVAL", "READY")),
+        GateSpec("SN", "nand3", ("REQ", "EVAL", "READY"), sn_fingers),
         GateSpec("SAMPLE", "inv", ("SN",), s_fingers),
     )
 
@@ -803,6 +822,7 @@ def _selective_drain_gates(
     ``lvt``/``slvt`` controller periphery never shortens the BL precharge pulse.
     """
     s_fingers = fingers if sample_fingers is None else sample_fingers
+    sn_fingers = 2 if s_fingers >= 8 else 1
     pchain = [f"PL{i}" for i in range(prech_delay - 1)] + ["PDLY_N"]
     return (
         GateSpec("EN", "nor2", ("REQ", "EVAL")),
@@ -817,7 +837,7 @@ def _selective_drain_gates(
         GateSpec("EVB", "inv", ("EV0",)),
         GateSpec("EVAL", "inv", ("EVB",), fingers),
         GateSpec("ERN", "nor2", ("REQ", "SAMPLE")),
-        GateSpec("SN", "nand3", ("REQ", "EVAL", "READY")),
+        GateSpec("SN", "nand3", ("REQ", "EVAL", "READY"), sn_fingers),
         GateSpec("SAMPLE", "inv", ("SN",), s_fingers),
         GateSpec("REQN", "inv", ("REQ",)),
         GateSpec("P_SET", "nor2", ("PDLY_N", "REQN")),

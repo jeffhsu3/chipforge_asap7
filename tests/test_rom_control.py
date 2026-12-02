@@ -474,8 +474,13 @@ def test_sample_fingers_and_selective_precharge_rvt_delay_chain():
     assert m2.effective_sample_fingers == 4 and "_sf" not in m2.cell_name
     assert m4.effective_sample_fingers == 8 and "_f4_sf8_" in m4.cell_name
     assert m8.effective_sample_fingers == 8 and "_f4_sf8_" in m8.cell_name
+    assert next(g for g in m1.gates if g.out == "SN").fingers == 1
+    assert next(g for g in m2.gates if g.out == "SN").fingers == 1
+    assert next(g for g in m4.gates if g.out == "SN").fingers == 2
+    assert next(g for g in m8.gates if g.out == "SN").fingers == 2
     m2_w = RomControlSpec(mux=2, rows=2, sample_fingers=8)
     assert m2_w.effective_sample_fingers == 8 and "_f4_sf8_" in m2_w.cell_name
+    assert next(g for g in m2_w.gates if g.out == "SN").fingers == 2
     assert next(g for g in m2_w.gates if g.out == "SAMPLE").fingers == 8
     assert next(g for g in m2_w.gates if g.out == "EVAL").fingers == 4
     with pytest.raises(ValueError, match="sample_fingers must be >= 1"):

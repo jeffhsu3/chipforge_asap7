@@ -663,13 +663,14 @@ class RomSenseRowSpec:
     def sample_buf_fins(self) -> tuple[int, int]:
         """``(in_fins, out_fins)`` of the per-row ``SAMPLE`` two-inverter buffer.
 
-        Unchanged for ``mux <= 2``; for ``mux >= 4`` uses an 8-fin Stage-1
-        inverter (capped by ``n_fins``/``p_fins``) with full-strength Stage-2
-        drive so ``SAMPLE_FAR -> SAMPLEB -> SAMPLEL`` stays crisp (~65-75 ps).
+        Unchanged for ``mux <= 2``; for ``mux >= 4`` keeps Stage 1 at 4 fins
+        (capped by ``n_fins``/``p_fins``) to minimize gate load on the shared
+        M3/M5 ``SAMPLE`` column while keeping full-strength Stage 2 drive on
+        the exact same 3 columns.
         """
         if self.mux < 4:
             return self.n_fins, self.n_fins
-        in_f = min(self.n_fins, self.p_fins, 8)
+        in_f = min(self.n_fins, self.p_fins, 4)
         return in_f, self.n_fins
 
     @property

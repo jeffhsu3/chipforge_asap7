@@ -57,6 +57,11 @@ def _install_chipforge_stubs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
         collateral: Any
         lane_cells: bool = False
         chip_enable: bool = False
+        output_reg: bool = False
+
+        @property
+        def read_latency(self) -> int:
+            return 2 if self.output_reg else 1
 
     registry: dict[str, Any] = {}
     cf = types.ModuleType("chipforge")
@@ -582,8 +587,14 @@ def test_nor_rom_interface_gracefully_handles_legacy_rom_macro_interface(
     nor_rom = importlib.import_module("chipforge_asap7.chipforge_backend.nor_rom")
     legacy_iface = nor_rom.asap7_nor_rom_interface(256, tmp_path)
     assert legacy_iface.rows_per_bank == 256
+    legacy_tp = nor_rom.asap7_nor_rom_interface(
+        256, tmp_path, read_mode="two_phase", output_reg=False
+    )
+    assert (legacy_tp.read, legacy_tp.addr_hold_edge) == ("two_phase", "fall")
     with pytest.raises(ValueError, match="chip_enable"):
         nor_rom.asap7_nor_rom_interface(256, tmp_path, chip_enable=True)
+    with pytest.raises(ValueError, match="output_reg"):
+        nor_rom.asap7_nor_rom_interface(256, tmp_path, output_reg=True)
 
 
 @requires_chipforge
@@ -907,6 +918,262 @@ def test_asap7_nor_rom_bank_script_end_to_end_chip_enable_selective_precharge(
         )
 
 
+def _find_osdi() -> Path:
+    import subprocess
+
+    rel = Path("build/brom_timing/model/BSIMCMG107.osdi")
+    local = Path(__file__).resolve().parents[1] / rel
+    if local.is_file():
+        return local
+    try:
+        common = subprocess.check_output(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=Path(__file__).resolve().parent,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        shared = Path(common).resolve().parent / rel
+        if shared.is_file():
+            return shared
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return local
+
+
+def test_nor_rom_two_phase_periph_vt_skew_sense_and_output_reg(monkeypatch, tmp_path):
+    nor_rom = _load_nor_rom(monkeypatch, tmp_path)
+
+    # Defaults stay backwards-compatible (edge_flow_through, RVT, skew_sense=False, output_reg=False).
+    spec_ft = nor_rom.nor_rom_spec(64, 16, column_mux=2, fins=1)
+    assert (
+        spec_ft.flow_through,
+        spec_ft.register,
+        spec_ft.keeper,
+        spec_ft.periph_vt,
+        spec_ft.skew_sense,
+    ) == (True, False, False, None, False)
+
+    # two_phase via read_mode or flow_through=False sets register=True and keeper=True.
+    spec_tp = nor_rom.nor_rom_spec(
+        4096,
+        148,
+        column_mux=8,
+        fins=1,
+        strap_every=64,
+        banks=2,
+        read_mode="two_phase",
+        selective_precharge=True,
+        periph_vt="lvt",
+        skew_sense=True,
+    )
+    assert (
+        spec_tp.flow_through,
+        spec_tp.register,
+        spec_tp.keeper,
+        spec_tp.edge_pins,
+        spec_tp.periph_vt,
+        spec_tp.skew_sense,
+    ) == (False, True, True, True, "lvt", True)
+    assert "_plvt_sk" in spec_tp.macro_name
+
+    spec_tp_ft_flag = nor_rom.nor_rom_spec(
+        64,
+        16,
+        column_mux=2,
+        fins=1,
+        flow_through=False,
+        periph_vt="slvt",
+        skew_sense=True,
+    )
+    assert (
+        spec_tp_ft_flag.flow_through,
+        spec_tp_ft_flag.register,
+        spec_tp_ft_flag.keeper,
+        spec_tp_ft_flag.periph_vt,
+        spec_tp_ft_flag.skew_sense,
+    ) == (False, True, True, "slvt", True)
+    assert "_pslvt_sk" in spec_tp_ft_flag.macro_name
+
+    # L-Unit naming stays untagged for defaults (including periph_vt="rvt") and
+    # appends deterministic suffixes for two_phase / periph_vt / skew_sense / output_reg.
+    assert (
+        nor_rom.nor_rom_lunit_name(
+            1024,
+            32,
+            read_mode="edge_flow_through",
+            periph_vt="rvt",
+            skew_sense=False,
+            output_reg=False,
+        )
+        == "LUnitNORROM_asap7_Macro_d1024_in32"
+    )
+    assert (
+        nor_rom.nor_rom_lunit_name(
+            4096,
+            32,
+            lanes=2,
+            column_mux=8,
+            fins=1,
+            strap_every=64,
+            banks=2,
+            selective_precharge=True,
+            chip_enable=True,
+            read_mode="two_phase",
+            periph_vt="lvt",
+            skew_sense=True,
+            output_reg=True,
+        )
+        == "LUnitNORROM_asap7_Macro_d4096_in32_mux8_f1_s64_b2_sp_ce_2p_plvt_sk_oreg_x2"
+    )
+
+    # Interface and backend registration unlock two_phase (addr_hold_edge="fall") + output_reg.
+    iface_tp = nor_rom.asap7_nor_rom_interface(
+        4096,
+        tmp_path,
+        lanes=2,
+        chip_enable=True,
+        read_mode="two_phase",
+        periph_vt="lvt",
+        skew_sense=True,
+        output_reg=True,
+    )
+    assert (iface_tp.read, iface_tp.addr_hold_edge) == ("two_phase", "fall")
+    assert iface_tp.chip_enable is True
+    assert iface_tp.output_reg is True
+    assert iface_tp.read_latency == 2
+
+    iface_tp_flag = nor_rom.asap7_nor_rom_interface(
+        1024, tmp_path, flow_through=False
+    )
+    assert (iface_tp_flag.read, iface_tp_flag.addr_hold_edge) == ("two_phase", "fall")
+    assert iface_tp_flag.output_reg is False
+
+    try:
+        reg_tp = nor_rom.register_asap7_nor_rom_backend(
+            1024,
+            tmp_path,
+            lanes=2,
+            chip_enable=True,
+            read_mode="two_phase",
+            periph_vt="lvt",
+            skew_sense=True,
+            output_reg=True,
+        )
+        assert (reg_tp.read, reg_tp.addr_hold_edge, reg_tp.output_reg) == (
+            "two_phase",
+            "fall",
+            True,
+        )
+    finally:
+        nor_rom.register_asap7_nor_rom_backend()
+
+    # Validation checks.
+    with pytest.raises(ValueError, match="conflicting"):
+        nor_rom.nor_rom_spec(64, 16, read_mode="two_phase", flow_through=True)
+    with pytest.raises(ValueError, match="conflicting"):
+        nor_rom.asap7_nor_rom_interface(64, read_mode="edge_flow_through", flow_through=False)
+    with pytest.raises(ValueError, match="read_mode"):
+        nor_rom.nor_rom_spec(64, 16, read_mode="async")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="periph_vt"):
+        nor_rom.nor_rom_spec(64, 16, periph_vt="ulvt")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="periph_vt"):
+        nor_rom.asap7_nor_rom_interface(64, periph_vt="ulvt")  # type: ignore[arg-type]
+    for bad_kw in ({"flow_through": 1}, {"skew_sense": "yes"}):
+        with pytest.raises(TypeError):
+            nor_rom.nor_rom_spec(64, 16, **bad_kw)  # type: ignore[arg-type]
+    for bad_kw in ({"flow_through": 1}, {"skew_sense": "yes"}, {"output_reg": 1}):
+        with pytest.raises(TypeError):
+            nor_rom.asap7_nor_rom_interface(64, **bad_kw)  # type: ignore[arg-type]
+
+
+@requires_chipforge
+def test_two_phase_periph_vt_skew_sense_and_output_reg_conformance(tmp_path: Path):
+    import json
+    import shutil
+
+    from chipforge.memory.rom_contract import (
+        MacroPins,
+        check_rom_liberty,
+        run_conformance,
+    )
+
+    from chipforge_asap7.chipforge_backend.nor_rom import (
+        asap7_nor_rom_interface,
+        nor_rom_spec,
+    )
+    from chipforge_asap7.devices.rom_package import sites_from_words, write_rom_package
+
+    if shutil.which("iverilog") is None or shutil.which("vvp") is None:
+        pytest.skip("needs iverilog and vvp")
+
+    words_n, bits = 64, 16
+    spec = nor_rom_spec(
+        words_n,
+        bits,
+        column_mux=2,
+        fins=1,
+        banks=2,
+        read_mode="two_phase",
+        selective_precharge=True,
+        chip_enable=True,
+        periph_vt="lvt",
+        skew_sense=True,
+    )
+    assert spec.register and spec.keeper and not spec.flow_through
+    words = [((w * 193 + 29) & ((1 << bits) - 1)) for w in range(words_n)]
+    pkg = tmp_path / "tp_lvt_sk"
+    assert not write_rom_package(spec, sites_from_words(words, spec), pkg)
+    manifest = json.loads((pkg / "manifest.json").read_text())
+    assert manifest["read"]["contract"] == "two_phase"
+    assert manifest["read"]["addr_hold_edge"] == "fall"
+    assert manifest["spec"]["periph_vt"] == "lvt"
+    assert manifest["spec"]["skew_sense"] is True
+
+    iface = asap7_nor_rom_interface(
+        words_n,
+        tmp_path,
+        read_mode="two_phase",
+        chip_enable=True,
+        selective_precharge=True,
+        periph_vt="lvt",
+        skew_sense=True,
+    )
+    assert (iface.read, iface.addr_hold_edge, iface.read_latency) == (
+        "two_phase",
+        "fall",
+        1,
+    )
+    iface_oreg = asap7_nor_rom_interface(
+        words_n,
+        tmp_path,
+        read_mode="two_phase",
+        chip_enable=True,
+        output_reg=True,
+    )
+    assert iface_oreg.output_reg is True and iface_oreg.read_latency == 2
+
+    for suffix in ("tt", "ff", "ss"):
+        lib_text = (pkg / f"macro_{suffix}.lib").read_text()
+        assert (
+            check_rom_liberty(
+                iface, lib_text, clock="CLK", addr="A", data="Q", chip_enable="CE"
+            )
+            == []
+        )
+
+    pins = MacroPins(
+        module=manifest["top_cell"],
+        addr="A",
+        data="Q",
+        clock="CLK",
+        reset="RESETN",
+        reset_active_low=True,
+        chip_enable="CE",
+    )
+    reads = [0, 63, 1, 32, 31, 31, 17, 48]
+    assert run_conformance(iface, pins, [pkg / "macro.v"], words, 6, bits, reads) == []
+
+
 @requires_chipforge
 def test_spice_measured_chip_enable_package_passes_opensta_liberty_and_conformance(
     tmp_path: Path,
@@ -941,7 +1208,7 @@ def test_spice_measured_chip_enable_package_passes_opensta_liberty_and_conforman
     ngspice = shutil.which("ngspice")
     iverilog = shutil.which("iverilog")
     vvp = shutil.which("vvp")
-    osdi = Path(__file__).resolve().parents[1] / "build/brom_timing/model/BSIMCMG107.osdi"
+    osdi = _find_osdi()
     if (
         sta is None
         or ngspice is None

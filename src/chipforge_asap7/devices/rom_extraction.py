@@ -41,7 +41,7 @@ import json
 import re
 import shutil
 import subprocess
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
@@ -853,9 +853,19 @@ def _net_driver_and_sinks(
         return src, dst, bot, top
 
     if sch_name == "READY":
-        # Replica leaf at bottom lane drives controller above cells.height
-        src = [min(port_nodes, key=lambda p: p[2])[0]]
-        dst = [max(port_nodes, key=lambda p: p[2])[0]]
+        # Replica leaf in bottom lane drives controller above cells.height.
+        rep_drv = [
+            p for p in port_nodes if p[2] < y_split_bot and p[3] in ("pSD", "nSD")
+        ]
+        ctrl_sinks = [
+            p for p in port_nodes if p[2] >= y_split_bot - 50 and p[3] == "Gate"
+        ]
+        src = [min(rep_drv or port_nodes, key=lambda p: p[2])[0]]
+        dst = (
+            [p[0] for p in ctrl_sinks]
+            if ctrl_sinks
+            else [max(port_nodes, key=lambda p: p[2])[0]]
+        )
         return src, dst, dst, []
 
     if sch_name in ("CLK", "CE") or sch_name.startswith(("A[", "Q[")):
@@ -1720,6 +1730,109 @@ def _measure_clk_q(
     return t_rise - (stimulus.rise(2) + settle), t_fall - (stimulus.rise(1) + settle)
 
 
+_BOT_ARRAY_RE = re.compile(r"^MA[LR]_W\d+_B(\d+)$")
+
+
+def _pex_read_path(
+    spec: RomDecoderSpec,
+    programmed: Iterable[tuple[int, int]],
+    words: Sequence[int],
+    bits: Sequence[int],
+) -> ReadPath:
+    """Reduce a macro to reads of ``words`` watching ``bits``, ensuring bottom-bank
+    data bitlines use ``lane.phys_bit_of(bit, way)`` even when upstream
+    ``rom_timing.read_path`` has not yet shifted by ``lane.data_phys_offset``."""
+    sites = list(programmed)
+    path = read_path(spec, sites, words, bits)
+    if not spec.control:
+        return path
+    lane = spec.sense_lane
+    if lane.data_phys_offset == 0:
+        return path
+    bot_bits = [b for b in bits if b < spec.bot_bits]
+    if not bot_bits:
+        return path
+    kept_wls = {w & (spec.wl_words - 1) for w in words}
+    expected_bot_phys = {
+        lane.phys_bit_of(b, way) for b in bot_bits for way in range(spec.mux)
+    } | {spec.replica_bit}
+    site_set = set(sites)
+    need_phys = {
+        lane.phys_bit_of(b, way)
+        for b in bot_bits
+        for wl in kept_wls
+        for way in range(spec.mux)
+        if ((way << spec.wl_address_bits) | wl, b) in site_set
+    }
+    kept_bot_phys = {
+        int(m[1]) for d in path.devices if (m := _BOT_ARRAY_RE.match(d.name))
+    }
+    if kept_bot_phys <= expected_bot_phys and need_phys <= kept_bot_phys:
+        return path
+
+    from .rom_netlist import rom_macro_devices
+    from .rom_timing import _ARRAY, _DECODER, _LEAF, _ROW
+
+    every = rom_macro_devices(spec, sites)
+    bot_leaves = set(bot_bits) | {lane.replica_leaf}
+    bot_rows = {lane.leaf_plan[leaf].row for leaf in bot_leaves}
+    if spec.sample_feedback:
+        bot_rows.add(lane.feedback_row)
+    top_leaves: set[int] = set()
+    top_phys_bits: set[int] = set()
+    top_rows: set[int] = set()
+    if spec.banks == 2:
+        top_lane = spec.top_sense_lane
+        top_leaves = {b - spec.bot_bits for b in bits if b >= spec.bot_bits}
+        top_phys_bits = {
+            top_lane.phys_bit_of(leaf, way)
+            for leaf in top_leaves
+            for way in range(spec.mux)
+        }
+        top_rows = {top_lane.leaf_plan[leaf].row for leaf in top_leaves}
+    lines = {f"WL<{wl}>" for wl in kept_wls}
+
+    def keep(d: Any) -> bool:
+        if match := _ARRAY.match(d.name):
+            is_top = match[1].startswith("T")
+            phys = int(match[2])
+            return d.gate in lines and phys in (
+                top_phys_bits if is_top else expected_bot_phys
+            )
+        if (
+            d.name.startswith(("MAL_ISO", "MAR_ISO", "MATL_ISO", "MATR_ISO"))
+            or d.gate.endswith("_EDGE_G")
+        ):
+            return False
+        if match := _DECODER.match(d.name):
+            return int(match[1]) in kept_wls
+        if match := _LEAF.match(d.name):
+            is_top = bool(match[1])
+            return int(match[2]) in (top_leaves if is_top else bot_leaves)
+        if match := _ROW.match(d.name):
+            is_top = bool(match[1])
+            return int(match[2]) in (top_rows if is_top else bot_rows)
+        return True
+
+    kept = tuple(d for d in every if keep(d))
+    live = {n for d in kept for n in (d.drain, d.gate, d.source)} - RAILS
+    fins: Counter[tuple[str, int, str, str]] = Counter()
+    for d in every:
+        if keep(d):
+            continue
+        if d.gate in live:
+            fins[d.model, d.length, d.gate, "gate"] += d.fins
+        for net, other in ((d.drain, d.source), (d.source, d.drain)):
+            if net in live:
+                kind = "leak" if other in RAILS else "cap"
+                fins[d.model, d.length, net, kind] += d.fins
+    loads = tuple(
+        Load(model, length, net, kind, count)
+        for (model, length, net, kind), count in sorted(fins.items())
+    )
+    return ReadPath(kept, loads, len(every) - len(kept))
+
+
 def _sites_for_bit_way(
     spec: RomDecoderSpec, bit: int, way: int
 ) -> tuple[list[tuple[int, int]], tuple[int, int, int], tuple[int, int, int]]:
@@ -1953,10 +2066,10 @@ def compare_macro_pex(
         lane = spec.top_sense_lane if bank == "top" else spec.sense_lane
         leaf = bit - spec.bot_bits if bank == "top" else bit
         for way in ways:
-            phys = leaf * spec.mux + way
+            phys = lane.phys_bit_of(leaf, way)
             bl_layer = next((p.layer for p in lane.plan if p.bit == phys), "M4")
             sites, reads, expected = _sites_for_bit_way(spec, bit, way)
-            path = read_path(spec, sites, (reads[0], reads[1]), (bit,))
+            path = _pex_read_path(spec, sites, (reads[0], reads[1]), (bit,))
             q_net = f"Q[{bit}]"
             for corner_name in corners:
                 corner = CORNERS[corner_name]
@@ -2175,6 +2288,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--chip-enable", action="store_true")
     parser.add_argument("--m5-mesh", action="store_true")
     parser.add_argument("--m5-mesh-pitch-um", type=float, default=10.0)
+    parser.add_argument(
+        "--periph-vt",
+        choices=("rvt", "lvt", "slvt"),
+        default=None,
+    )
+    parser.add_argument("--skew-sense", action="store_true")
     parser.add_argument("--out", type=Path, default=Path("/tmp/nor_rom_pex"))
     parser.add_argument("--corners", nargs="+", default=["typical", "slow"])
     parser.add_argument("--no-min-period", action="store_true")
@@ -2191,6 +2310,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         chip_enable=args.chip_enable,
         m5_mesh=args.m5_mesh,
         m5_mesh_pitch_um=args.m5_mesh_pitch_um,
+        periph_vt=args.periph_vt,
+        skew_sense=args.skew_sense,
     )
     report = compare_macro_pex(
         spec,

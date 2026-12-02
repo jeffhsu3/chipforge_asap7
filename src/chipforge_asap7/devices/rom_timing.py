@@ -197,9 +197,16 @@ def _read_path_from_devices(
     kept_wls = {w & (spec.wl_words - 1) for w in words}
     bot_leaves = {b for b in bits if b < spec.bot_bits} | {lane.replica_leaf}
     bot_phys_bits = {
-        b * spec.mux + way for b in bits if b < spec.bot_bits for way in range(spec.mux)
+        lane.phys_bit_of(b, way)
+        for b in bits
+        if b < spec.bot_bits
+        for way in range(spec.mux)
     } | {spec.replica_bit}
-    bot_rows = {lane.leaf_plan[leaf].row for leaf in bot_leaves} | set(extra_bot_rows)
+    bot_rows = (
+        {lane.leaf_plan[leaf].row for leaf in bot_leaves}
+        | {lane.replica_row}
+        | set(extra_bot_rows)
+    )
     if spec.sample_feedback:
         bot_rows.add(lane.feedback_row)
     top_leaves: set[int] = set()
@@ -209,7 +216,7 @@ def _read_path_from_devices(
         top_lane = spec.top_sense_lane
         top_leaves = {b - spec.bot_bits for b in bits if b >= spec.bot_bits}
         top_phys_bits = {
-            (b - spec.bot_bits) * spec.mux + way
+            top_lane.phys_bit_of(b - spec.bot_bits, way)
             for b in bits
             if b >= spec.bot_bits
             for way in range(spec.mux)
@@ -680,8 +687,13 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
         if (spec.control and lane.replica)
         else 0.0
     )
+    rdy_top_y = (
+        spec.channel_track_y["READY"]
+        if (spec.control and spec.latch and "READY" in spec.channel_track_y)
+        else spec.latch_y
+    )
     m5_rdy = (
-        max(0.9, (spec.latch_y - lane.ready_track) / 1000)
+        max(0.9, (rdy_top_y - lane.ready_track) / 1000)
         if (spec.control and lane.replica)
         else array_um
     )
@@ -835,8 +847,11 @@ def _along(spec: RomDecoderSpec, d: Transistor, net: str) -> float:
         )
     ):
         return 1.0 if _LEAF.match(d.name) else 0.0
-    if net in ("CLK", "CE") or net.startswith(("A[", "READY")):
+    if net in ("CLK", "CE") or net.startswith("A["):
         return 1.0
+    if net == "READY":
+        # Replica sense leaf drives READY at step 0; controller receives at step 4.
+        return 1.0 if d.name.startswith("MC_") else 0.0
     if net.startswith("Q["):
         return 0.0
     return 1.0 if d.gate == net else 0.0
@@ -1525,7 +1540,7 @@ def _energy_paths(spec: RomDecoderSpec) -> _EnergyPaths:
     a, b = read_words(spec)
     every = rom_macro_devices(spec, _energy_sites(spec))
     lane = spec.sense_lane
-    base_bot_rows = {lane.leaf_plan[lane.replica_leaf].row}
+    base_bot_rows = {lane.replica_row}
     if spec.sample_feedback:
         base_bot_rows.add(lane.feedback_row)
     bot_rows_all = {p.row for p in lane.leaf_plan}
@@ -1812,7 +1827,7 @@ def _op_block_nw(
     """DC operating-point static leakage of a single idle subcircuit, in nW."""
     if rshunts is None:
         rshunts = (
-            ("1e15", "1e10", "1e12")
+            ("1e15", "1e12", "1e11", "1e10")
             if corner.temperature_c < 0
             else ("1e15", "1e12", "1e10")
         )
@@ -1820,6 +1835,7 @@ def _op_block_nw(
     simulator = shutil.which("ngspice")
     if simulator is None:
         raise FileNotFoundError("ngspice was not found")
+    klu_modes = (False, True) if _supports_klu(simulator) else (False,)
     card = corner.model_card().read_text()
     models = sorted({d.model for d in devices})
     (out / "models.pm").write_text(
@@ -1855,60 +1871,64 @@ def _op_block_nw(
         print_vecs = ["i(vsupply)"]
         if subtract_shunt and internal_nodes:
             print_vecs += [f"v({node})" for node in internal_nodes]
-        for gmin in ("1e-14",):
-            deck = "\n".join(
-                [
-                    f"* NOR ROM idle leakage block at {corner.name}",
-                    ".include models.pm",
-                    f".temp {corner.temperature_c:g}",
-                    f".options reltol=1e-3 abstol=1e-12 vntol=1e-6 rshunt={rshunt} gmin={gmin}",
-                    f"Vsupply vdd 0 {vdd:g}",
-                    *body,
-                    ".control",
-                    "set num_threads=1",
-                    f"pre_osdi {_osdi_command_path(osdi)}",
-                    "op",
-                    "print " + " ".join(print_vecs),
-                    "quit",
-                    ".endc",
-                    ".end",
-                    "",
-                ]
-            )
-            (out / "op.sp").write_text(deck)
-            res = subprocess.run(
-                [simulator, "-b", "op.sp"],
-                cwd=out,
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-            )
-            (out / "op.log").write_text(res.stdout + res.stderr)
-            if (
-                res.returncode
-                or "aborted" in res.stderr
-                or OPERATING_POINT_FAILED.search(res.stdout + res.stderr)
-            ):
-                last_err = res.stderr[-300:]
-                continue
-            ivdd: float | None = None
-            v_sum = vdd
-            for line in res.stdout.splitlines():
-                if "=" not in line:
+        for use_klu in klu_modes:
+            for gmin in ("1e-14",):
+                ctrl_lines = ["set num_threads=1"]
+                if use_klu:
+                    ctrl_lines.append("option klu")
+                deck = "\n".join(
+                    [
+                        f"* NOR ROM idle leakage block at {corner.name}",
+                        ".include models.pm",
+                        f".temp {corner.temperature_c:g}",
+                        f".options reltol=1e-3 abstol=1e-12 vntol=1e-6 rshunt={rshunt} gmin={gmin}",
+                        f"Vsupply vdd 0 {vdd:g}",
+                        *body,
+                        ".control",
+                        *ctrl_lines,
+                        f"pre_osdi {_osdi_command_path(osdi)}",
+                        "op",
+                        "print " + " ".join(print_vecs),
+                        "quit",
+                        ".endc",
+                        ".end",
+                        "",
+                    ]
+                )
+                (out / "op.sp").write_text(deck)
+                res = subprocess.run(
+                    [simulator, "-b", "op.sp"],
+                    cwd=out,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s,
+                )
+                (out / "op.log").write_text(res.stdout + res.stderr)
+                if (
+                    res.returncode
+                    or "aborted" in res.stderr
+                    or OPERATING_POINT_FAILED.search(res.stdout + res.stderr)
+                ):
+                    last_err = res.stderr[-300:]
                     continue
-                lhs, rhs = line.split("=", 1)
-                lhs = lhs.strip()
-                rhs_tok = rhs.strip().split()[0]
-                if "nan" in rhs_tok.lower():
-                    continue
-                if lhs == "i(vsupply)":
-                    ivdd = float(rhs_tok)
-                elif subtract_shunt and lhs.startswith("v(n"):
-                    v_sum += max(0.0, float(rhs_tok))
-            if ivdd is not None:
-                i_shunt = (v_sum / rshunt_val) if subtract_shunt else 0.0
-                return max(0.0, (-ivdd - i_shunt) * vdd * 1e9)
+                ivdd: float | None = None
+                v_sum = vdd
+                for line in res.stdout.splitlines():
+                    if "=" not in line:
+                        continue
+                    lhs, rhs = line.split("=", 1)
+                    lhs = lhs.strip()
+                    rhs_tok = rhs.strip().split()[0]
+                    if "nan" in rhs_tok.lower():
+                        continue
+                    if lhs == "i(vsupply)":
+                        ivdd = float(rhs_tok)
+                    elif subtract_shunt and lhs.startswith("v(n"):
+                        v_sum += max(0.0, float(rhs_tok))
+                if ivdd is not None:
+                    i_shunt = (v_sum / rshunt_val) if subtract_shunt else 0.0
+                    return max(0.0, (-ivdd - i_shunt) * vdd * 1e9)
     raise RuntimeError(
         f"idle leakage OP failed at {corner.name} ({out.name}): {last_err}"
     )
@@ -1996,6 +2016,8 @@ def measure_leakage(
         "C_ARMED": 1.0,
         "C_ARMB": 0.0,
         "C_CLKB": 1.0 - clk_idle,
+        "C_RN": 0.0,
+        "C_ERN": 1.0,
         "C_EV0": 1.0,
         "C_EVB": 1.0,
         "C_EN": 1.0,
@@ -2022,11 +2044,15 @@ def measure_leakage(
                 "C_PDONEN": 1.0,
                 "C_REQN": 1.0,
                 "C_P_SET": 0.0,
+                "C_READYN": 1.0,
+                "C_P_GO_N": 1.0,
                 "C_EV0": 0.0,
             }
         )
 
-    row0_devs = [d for d in lane_devs if re.match(r"^MS_\w+_R0$", d.name)]
+    lane = spec.sense_lane
+    rep_row = lane.replica_row
+    row0_devs = [d for d in lane_devs if re.match(rf"^MS_\w+_R{rep_row}$", d.name)]
     fixed_row = {
         ("PRECH_SELN" if spec.selective_precharge else "PRECHN"): (
             1.0 if spec.selective_precharge else 0.0
@@ -2034,7 +2060,7 @@ def measure_leakage(
         "SAMPLE": 0.0,
         **{f"YSEL<{w}>": 0.0 for w in range(spec.mux)},
     }
-    total_rows = len({p.row for p in spec.sense_lane.leaf_plan}) + (
+    total_rows = len({p.row for p in lane.leaf_plan}) + (
         len({p.row for p in spec.top_sense_lane.leaf_plan}) if spec.banks == 2 else 0
     )
 
@@ -2045,7 +2071,7 @@ def measure_leakage(
             phys_bits = (
                 [spec.replica_bit]
                 if is_rep
-                else [leaf_idx * spec.mux + w for w in range(spec.mux)]
+                else [lane.phys_bit_of(leaf_idx, w) for w in range(spec.mux)]
             )
             sal_high = 0.0 if (is_rep or val > 0.5) else 1.0
             bl_fixed: dict[str, float] = {
@@ -2085,7 +2111,7 @@ def measure_leakage(
         phys_bits = (
             [spec.replica_bit]
             if is_rep
-            else [leaf_idx * spec.mux + w for w in range(spec.mux)]
+            else [lane.phys_bit_of(leaf_idx, w) for w in range(spec.mux)]
         )
         for w, pb in enumerate(phys_bits):
             bl_val = 0.0 if (spec.selective_precharge and not is_rep and w > 0) else 1.0
@@ -2106,10 +2132,10 @@ def measure_leakage(
         ns["S_Q_REPLICA" if is_rep else f"Q[{leaf_idx}]"] = val
         return ns
 
-    r0 = spec.sense_lane.leaf_plan[0].row
+    r0 = lane.leaf_plan[0].row
     leaf0_devs = [d for d in lane_devs if re.match(r"^MS_\w+_B0$", d.name)]
-    rep = spec.sense_lane.replica_leaf
-    rr = spec.sense_lane.leaf_plan[rep].row
+    rep = lane.replica_leaf
+    rr = lane.replica_row
     rep_devs = [d for d in lane_devs if re.match(rf"^MS_\w+_B{rep}$", d.name)]
 
     blocks: list[

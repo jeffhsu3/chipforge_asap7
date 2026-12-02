@@ -323,12 +323,12 @@ def test_mux_row_buffers_are_tapered_and_mux_fins_capped():
     assert m2.mux_n_fins == 6 and m2.mux_p_fins == 6
     assert m4.prechn_buf_fins == (4, 8)
     assert m4.ysel_buf_fins == (4, 6)
-    assert m4.sample_buf_fins == (8, 8)
+    assert m4.sample_buf_fins == (4, 8)
     assert m4.latch_tg_fins == (4, 4) and m4.latch_inv_fins == (8, 8)
     assert m4.mux_n_fins == 6 and m4.mux_p_fins == 6
     assert m8.prechn_buf_fins == (3, 12)
     assert m8.ysel_buf_fins == (3, 6)
-    assert m8.sample_buf_fins == (8, 12)
+    assert m8.sample_buf_fins == (4, 12)
     assert m8.latch_tg_fins == (4, 4) and m8.latch_inv_fins == (8, 8)
     assert m8.mux_n_fins == 6 and m8.mux_p_fins == 6
 

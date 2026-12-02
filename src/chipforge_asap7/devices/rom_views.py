@@ -79,6 +79,36 @@ _CORNER_PVT: dict[str, tuple[float, float, float, float]] = {
 #: Analytical TT (0.70V, 25C) BSIM-CMG RVT off-leakage per fin, in uW/fin.
 _ARRAY_LEAK_UW_PER_FIN = 17.75e-6
 _PERIPH_LEAK_UW_PER_FIN = 8.5e-6
+#: Effective transistor drive scaling relative to RVT (ASAP7 BSIM-CMG 107).
+#: Lower Vt raises I_on (reducing peripheral stage delay) while wire RC and
+#: RVT bitcell discharge remain unscaled, keeping estimates conservative vs SPICE.
+_VT_DRIVE_SCALE: dict[str, float] = {
+    "rvt": 1.0,
+    "lvt": 1.25,
+    "slvt": 1.45,
+    "sram": 0.80,
+}
+#: Analytical TT (0.70V, 25C) BSIM-CMG off-leakage scaling relative to RVT.
+_VT_LEAK_SCALE: dict[str, float] = {
+    "rvt": 1.0,
+    "lvt": 5.8,
+    "slvt": 55.0,
+    "sram": 0.5,
+}
+#: Conservative bitline-discharge scale when ``skew_sense=True`` raises the
+#: sense NAND2 trip point (keyed by ``spec.effective_periph_vt``).
+_SKEW_DISCHARGE_SCALE: dict[str, float] = {
+    "rvt": 0.93,
+    "lvt": 0.89,
+    "slvt": 0.85,
+    "sram": 0.95,
+}
+
+
+def _model_vt(model_name: str) -> str:
+    """Extract the Vt suffix (``rvt``/``lvt``/``slvt``/``sram``) from a BSIM model name."""
+    _, _, vt = model_name.partition("_")
+    return vt or "rvt"
 #: Multiplies every estimated delay: nothing here has been simulated.
 MARGIN = 1.5
 #: The loads a measured ``Q`` table is indexed by, in fF, as
@@ -564,10 +594,17 @@ def estimate_timing(
     its pulses need only arm and set the latch.
 
     With ``selective_precharge``, each read pulses ``PRECH_SELN`` to precharge
-    only the addressed column way (plus the ``prech_delay`` inverter tail)
+    only the addressed column way (plus the ``prech_delay`` RVT inverter tail)
     before ``EVAL`` rises, and removes the post-read global bitline recovery
     from ``min_period`` / ``min_high``; array bitline dynamic switching scales
     from ``mux`` ways to ``1`` way.
+
+    Transistor drive strength and idle leakage reflect each peripheral device's
+    threshold flavor (``periph_vt``: ``"rvt"``/``"lvt"``/``"slvt"``) while wire
+    RC, the RVT bitcell array and selective-precharge ``PL*`` delay chain stay
+    unscaled; ``skew_sense`` conservatively models the higher sense NAND2 trip
+    point on bitline discharge, and ``READY`` / ``SAMPLE`` wire lengths follow
+    the replica and sense-lane geometry.
     """
     _need(spec)
     model = model or LogicalEffortModel()
@@ -575,6 +612,9 @@ def estimate_timing(
     c_fin, tau = model.c_fin_fF, model.tau_ps
     gates, diffusion = Counter(), Counter()
     n_side, p_side = Counter(), Counter()
+    n_eff: Counter[str] = Counter()
+    p_eff: Counter[str] = Counter()
+    periph_leak_equiv = 0.0
     # Tally periphery devices directly and add the array's wordline gate load
     # analytically: no path below queries array bitline/floating drains or VSS,
     # avoiding constructing O(words * bits) bitcell Transistor objects.
@@ -590,40 +630,84 @@ def estimate_timing(
         gate = names.get(d.gate, d.gate) if names else d.gate
         drain = names.get(d.drain, d.drain) if names else d.drain
         source = names.get(d.source, d.source) if names else d.source
+        vt = _model_vt(d.model)
+        drive_scale = _VT_DRIVE_SCALE.get(vt, 1.0)
         gates[gate] += d.fins
-        side = n_side if d.model.startswith("n") else p_side
+        is_n = d.model.startswith("n")
+        side = n_side if is_n else p_side
+        eff = n_eff if is_n else p_eff
         diffusion[drain] += d.fins
         diffusion[source] += d.fins
         side[drain] += d.fins
         side[source] += d.fins
+        eff[drain] += d.fins * drive_scale
+        eff[source] += d.fins * drive_scale
+        if not d.gate.endswith("_EDGE_G"):
+            periph_leak_equiv += d.fins * _VT_LEAK_SCALE.get(vt, 1.0)
     wl_bits = spec.cells.bits + (spec.top_cells.bits if spec.banks == 2 else 0)
     wl_fins = wl_bits * spec.array.bitcell.fins
     for w in range(spec.wl_words):
         gates[f"WL<{w}>"] += wl_fins
 
     lane = spec.sense_lane
+    # The replica leaf consumes an extra READY track on its row, so another
+    # row may carry more leaves; pick the fullest row (tie-breaking toward row 0
+    # / WL_far) so S_SAMPLEB / S_SAMPLEL reflect the worst-loaded Q row.
+    worst_row = max(range(lane.rows), key=lambda r: (lane.row_leaves(r), -r))
     across_um = (lane.height + spec.right_x) / 1000
     row_um = spec.right_x / 1000
+    lane_row_um = lane.row_spec(lane.leaves).width / 1000
+    sample_um = (
+        lane.height
+        + (
+            spec.top_sense_lane.height + spec.top_array_y - spec.cells.height
+            if spec.banks == 2
+            else 0
+        )
+    ) / 1000
+    ready_um = (
+        (
+            abs(spec.latch_y - lane.ready_track)
+            + abs(spec.control_pin_x("READY") - lane.ready_x)
+        )
+        / 1000
+        if spec.control
+        else across_um
+    )
 
     def load(net: str, wire_um: float = 0.0, extra_fF: float = 0.0) -> float:
         cap = gates[net] * c_fin + DIFFUSION_RATIO * diffusion[net] * c_fin
         return cap + wire_um * model.wire_cap_fF_per_um + extra_fF
 
     def stage(net: str, wire_um: float = 0.0, extra_fF: float = 0.0) -> float:
-        drive = max(n_side[net], p_side[net], 1)
-        effort = load(net, wire_um, extra_fF) / (2 * drive * c_fin)
-        return tau * (effort + model.p_inv)
+        if n_eff[net] >= p_eff[net]:
+            phys = max(n_side[net], 1)
+            eff_drive = max(n_eff[net], 1.0)
+        else:
+            phys = max(p_side[net], 1)
+            eff_drive = max(p_eff[net], 1.0)
+        vt_mult = eff_drive / phys
+        effort = load(net, wire_um, extra_fF) / (2 * eff_drive * c_fin)
+        return tau * (effort + model.p_inv / vt_mult)
+
+    column = lane.height / 1000
+    sample_branch_cap = (
+        gates["SAMPLE"] * c_fin / spec.banks + column * model.wire_cap_fF_per_um
+    )
+    sample_col_rc = OHM_PER_UM["M3"] * column * sample_branch_cap / 2000
 
     q_um = max((um for pin, um in columns.items() if pin.startswith("Q[")), default=0)
     request = stage("C_REQ")
-    # CLK rises: REQ falls, SAMPLE falls, each row's SAMPLEB rises and its copy
-    # of SAMPLE falls, the register latch opens, and its two inverters drive Q.
+    # CLK rises: REQ falls, SAMPLE falls down the M3 column, each row's SAMPLEB
+    # rises and its copy of SAMPLE falls, the register latch opens, and its two
+    # inverters drive Q.
     clk_q = (
         request
         + stage("C_SN")
-        + stage("SAMPLE", across_um)
-        + stage("S_SAMPLEB_R0", row_um)
-        + stage("S_SAMPLEL_R0", row_um)
+        + stage("SAMPLE", sample_um)
+        + sample_col_rc
+        + stage(f"S_SAMPLEB_R{worst_row}", lane_row_um)
+        + stage(f"S_SAMPLEL_R{worst_row}", lane_row_um)
         + stage("S_RX0")
         + stage("S_RY0")
         + stage("Q[0]", q_um, OUTPUT_LOAD_FF)
@@ -642,16 +726,27 @@ def estimate_timing(
     setup = line - evaluate
 
     # The read: EVAL through the decoder to a wordline, a bit discharges the
-    # bitline, READY rises and SAMPLE opens.
+    # bitline, replica READY rises and SAMPLE opens.
     half = spec.half.words
     fins = spec.array.bitcell.fins
+    periph_drive = _VT_DRIVE_SCALE.get(spec.effective_periph_vt, 1.0)
+    array_drive = _VT_DRIVE_SCALE.get(spec.array.bitcell.vt, 1.0)
     bitline_fF = (
         half * fins * DIFFUSION_RATIO * c_fin + row_um * model.wire_cap_fF_per_um
     )
     mux_pass = (
-        tau * bitline_fF / (2 * (lane.n_fins or 4) * c_fin) if spec.mux > 1 else 0.0
+        tau * bitline_fF / (2 * (lane.n_fins or 4) * periph_drive * c_fin)
+        if spec.mux > 1
+        else 0.0
     )
-    discharge = tau * bitline_fF / (2 * fins * c_fin) + mux_pass
+    skew_scale = (
+        _SKEW_DISCHARGE_SCALE.get(spec.effective_periph_vt, 0.93)
+        if spec.skew_sense
+        else 1.0
+    )
+    discharge = (
+        tau * bitline_fF / (2 * fins * array_drive * c_fin) + mux_pass
+    ) * skew_scale
     wl_cap_um = (
         spec.cells.height + (spec.top_cells.height if spec.banks == 2 else 0)
     ) / 1000
@@ -663,25 +758,30 @@ def estimate_timing(
     wl_branch_cap = load("WL<0>", wl_cap_um) / spec.banks
     wl_rc = OHM_PER_UM["M3"] * wl_branch_um * wl_branch_cap / 2000
     decode = 2 * stage("DW0_N") + stage("WL<0>", wl_cap_um) + wl_rc
-    capture = stage("READY", across_um) + stage("C_SN") + stage("SAMPLE", across_um)
+    capture = (
+        stage("READY", ready_um)
+        + stage("C_SN")
+        + stage("SAMPLE", sample_um)
+        + sample_col_rc
+    )
     t_sel_prech = 0.0
     if spec.selective_precharge:
         # REQ rises -> AL_HOLD (PRECHN) closes address latches -> PRECH_SELN
         # pulses the addressed column way + sense-amp nodes + replica -> replica
-        # READY falls + prech_delay inverter tail sets PDONE -> PRECH_SELN
+        # READY falls + prech_delay RVT inverter tail sets PDONE -> PRECH_SELN
         # releases (break-before-make) before EVAL rises.
         sel_p_fins = lane.row_spec(1).mux_p_fins or lane.p_fins or 4
-        sel_recover = tau * bitline_fF / (2 * sel_p_fins * c_fin)
+        sel_recover = tau * bitline_fF / (2 * sel_p_fins * periph_drive * c_fin)
         t_sel_prech = (
             stage("C_EN")
             + stage("PRECHN", prechn_um)
             + stage("C_PS_EN")
             + stage("C_PS0")
-            + stage("PRECH_SELN", across_um)
-            + stage("S_PRECH_SELL_R0", row_um)
-            + stage("S_PRECHNL0_R0", row_um)
+            + stage("PRECH_SELN", sample_um)
+            + stage(f"S_PRECH_SELL_R{worst_row}", lane_row_um)
+            + stage(f"S_PRECHNL0_R{worst_row}", lane_row_um)
             + sel_recover
-            + stage("READY", across_um)
+            + stage("READY", ready_um)
             + stage("C_READYN")
             + stage("C_P_GO_N")
             + (spec.prech_delay or 4) * stage("C_PL0")
@@ -689,19 +789,19 @@ def estimate_timing(
             + stage("C_PDONEN")
             + stage("C_PDONE")
             + stage("C_PS0")
-            + stage("PRECH_SELN", across_um)
+            + stage("PRECH_SELN", sample_um)
             + stage("C_PRECH_SEL")
         )
         read = request + t_sel_prech + evaluate + decode + discharge + capture
         # Post-read drain only (SAMPLE falls, EVAL falls); no global bitline precharge.
-        precharge = request + stage("C_SN") + stage("SAMPLE", across_um) + evaluate
+        precharge = request + stage("C_SN") + stage("SAMPLE", sample_um) + evaluate
     else:
         read = request + evaluate + decode + discharge + capture
         # CLK rises: SAMPLE falls, EVAL falls, PRECHN falls and the bitlines recover
         # through the bitline precharge pFETs.
-        recover = tau * bitline_fF / (2 * (lane.p_fins or 4) * c_fin)
+        recover = tau * bitline_fF / (2 * (lane.p_fins or 4) * periph_drive * c_fin)
         precharge = (
-            request + stage("C_SN") + stage("SAMPLE", across_um) + evaluate + recover
+            request + stage("C_SN") + stage("SAMPLE", sample_um) + evaluate + recover
         )
 
     def pin_cap(net: str, port: str) -> float:
@@ -717,7 +817,8 @@ def estimate_timing(
         ft_read = edge + t_sel_prech + through + decode + discharge + capture
         clk_q = (
             ft_read
-            + stage("S_SAMPLEL_R0", row_um)
+            + stage(f"S_SAMPLEB_R{worst_row}", lane_row_um)
+            + stage(f"S_SAMPLEL_R{worst_row}", lane_row_um)
             + stage("S_LX0")
             + stage("S_LY0")
             + stage("Q[0]", q_um, OUTPUT_LOAD_FF)
@@ -730,17 +831,15 @@ def estimate_timing(
         min_period = ft_read + done + precharge
         if spec.sample_feedback:
             # The far receiver must switch and the acknowledgement must traverse
-            # the return wire in both directions of the handshake. Half the
-            # distributed column load contributes to its Elmore time constant.
-            column = lane.height / 1000
-            outward_rc = OHM_PER_UM["M3"] * column * load("SAMPLE", column) / 2000
+            # the return wire in both directions of the handshake. `ft_read`
+            # already includes the rising-edge `sample_col_rc`; add the return
+            # wire plus the falling-edge round trip to `min_period`.
             segments = spec.sample_return_segments
             length = sum(um for _, um in segments)
             ohms, ff = wire_rc(segments, model.wire_cap_fF_per_um)
             return_rc = ohms * ff / 2000
-            receiver = stage(lane.feedback_net, row_um + length)
-            min_period += 2 * (outward_rc + receiver + return_rc) + done
-            clk_q += outward_rc + receiver
+            receiver = stage(lane.feedback_net, lane_row_um + length)
+            min_period += sample_col_rc + 2 * (receiver + return_rc) + done
         # CLK low arms the latch (CLKB, ARMB, ARMED); CLK high sets it.
         min_low = stage("C_CLKB") + stage("C_ARMB") + stage("C_ARMED")
         min_high = edge
@@ -819,10 +918,10 @@ def estimate_timing(
     prog_array_fins = (
         0.5 * array_active_frac * spec.array.words * spec.array.bits + spec.wl_words
     ) * fins
-    periph_fins = sum(d.fins for d in periphery if not d.gate.endswith("_EDGE_G"))
+    array_vt_scale = _VT_LEAK_SCALE.get(spec.array.bitcell.vt, 1.0)
     leakage_uw = (
-        prog_array_fins * _ARRAY_LEAK_UW_PER_FIN
-        + periph_fins * _PERIPH_LEAK_UW_PER_FIN
+        prog_array_fins * _ARRAY_LEAK_UW_PER_FIN * array_vt_scale
+        + periph_leak_equiv * _PERIPH_LEAK_UW_PER_FIN
     )
 
     ce_cap: float | None = None

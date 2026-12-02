@@ -150,8 +150,10 @@ def _site_axes(spec: RomDecoderSpec) -> tuple[frozenset[float], frozenset[float]
         for x in spec.half_xs
         for word in range(half.words)
     )
+    bot_offset = spec.sense_lane.data_phys_offset if spec.sense else 0
     ys_list = [
-        round(half.site(0, bit)[1], 1) for bit in range(spec.bot_phys_data_bits)
+        round(half.site(0, bit)[1], 1)
+        for bit in range(bot_offset, bot_offset + spec.bot_phys_data_bits)
     ]
     if spec.banks == 2:
         top_half = spec.top_half

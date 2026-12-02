@@ -951,8 +951,8 @@ def test_a_read_option_turns_on_the_parts_it_stands_on():
 
 def test_control_takes_a_replica_bit():
     spec = _spec(16, 6, 2, control=True)
-    assert spec.cells.bits == 7 and spec.replica_bit == 0
-    assert spec.sense_lane.replica_row == 0
+    assert spec.cells.bits == 7 and spec.replica_bit == 6
+    assert spec.sense_lane.replica_row == spec.sense_lane.rows - 1
     assert spec.sense_lane.d_net(6) == "READY"
     tracks = spec.latch_tracks
     assert (
@@ -1125,12 +1125,12 @@ def test_mux_spec_validation_and_site_mapping():
     assert spec.address_bits == 6
     assert spec.mux_bits == 2
     assert spec.phys_data_bits == 64
-    assert spec.replica_bit == 0
-    assert spec.sense_lane.replica_row == 0
-    assert spec.map_site(0, 0) == (0, 1)
-    assert spec.map_site(16, 0) == (0, 2)
-    assert spec.map_site(47, 5) == (15, 23)
-    assert spec.map_site(63, 15) == (15, 64)
+    assert spec.replica_bit == 64
+    assert spec.sense_lane.replica_row == spec.sense_lane.rows - 1
+    assert spec.map_site(0, 0) == (0, 0)
+    assert spec.map_site(16, 0) == (0, 1)
+    assert spec.map_site(47, 5) == (15, 22)
+    assert spec.map_site(63, 15) == (15, 63)
 
 
 @pytest.mark.parametrize("mux", [2, 4])
@@ -1773,7 +1773,8 @@ def test_periph_vt_skew_sense_and_16k_selective_precharge_guard(tmp_path):
     assert base.cell_name == rvt_explicit.cell_name
     assert base.effective_periph_vt == "rvt"
     assert base.effective_sample_fingers == 8
-    assert base.replica_bit == 0 and base.sense_lane.replica_row == 0
+    assert base.replica_bit == base.bot_phys_data_bits
+    assert base.sense_lane.replica_row == base.sense_lane.rows - 1
 
     plvt = replace(base, periph_vt="lvt")
     pslvt_sk = replace(base, periph_vt="slvt", skew_sense=True)
@@ -1891,7 +1892,8 @@ def test_periph_vt_and_skew_sense_macro_drc_and_openroad_lef(
         edge_pins=True,
         **kwargs,
     )
-    assert spec.replica_bit == 0 and spec.sense_lane.replica_row == 0
+    assert spec.replica_bit == spec.bot_phys_data_bits
+    assert spec.sense_lane.replica_row == spec.sense_lane.rows - 1
     sites = [
         (w, b) for w in range(words) for b in range(bits) if (w * 5 + b * 3) % 7 < 3
     ]
@@ -1943,7 +1945,8 @@ def test_hero_4096x148_plvt_skew_sense_drc_and_openroad_lef(
         periph_vt="lvt",
         skew_sense=True,
     )
-    assert spec.replica_bit == 0 and spec.sense_lane.replica_row == 0
+    assert spec.replica_bit == spec.bot_phys_data_bits
+    assert spec.sense_lane.replica_row == spec.sense_lane.rows - 1
     assert spec.effective_sample_fingers == 8
     sites = [(0, 0), (4095, 147)]
     library = _library()

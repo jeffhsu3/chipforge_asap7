@@ -192,10 +192,10 @@ def test_replica_lane_matches_its_unit_fin_reference(tmp_path: Path, require_kla
 
 def test_ready_keeps_its_own_track_off_the_replicas():
     lane = RomLaneSpec(_half(64, 33), sample=True, replica=True)
-    assert lane.replica_bit == 0
-    assert lane.replica_row == 0
+    assert lane.replica_bit == 32
+    assert lane.replica_row == lane.rows - 1
     p = lane.plan[lane.replica_bit]
-    assert p.row == 0
+    assert p.row == lane.replica_row
     assert lane.ready_track in lane.tracks(p.row)
     assert lane.ready_track not in {q.track for q in lane.plan}
     assert abs(lane.ready_track - p.track) >= 96
@@ -671,7 +671,7 @@ def test_selective_precharge_lane_swapped_way_fails(tmp_path: Path, require_klay
 def test_skew_sense_and_periph_vt_lane_drc_and_lvs(
     mux, vt, selective_precharge, asap7_drc, tmp_path: Path, require_klayout
 ):
-    """Skewed-sense + LVT/SLVT lane keeps MNA/MNB RVT, replica at row 0, and passes DRC + LVS."""
+    """Skewed-sense + LVT/SLVT lane keeps MNA/MNB RVT, replica at top row, and passes DRC + LVS."""
     logical_bits = 8
     phys_bits = logical_bits * mux + 1
     half = _half(32, phys_bits, fins=1)
@@ -684,7 +684,7 @@ def test_skew_sense_and_periph_vt_lane_drc_and_lvs(
         selective_precharge=selective_precharge,
         skew_sense=True,
     )
-    assert lane.replica_bit == 0 and lane.replica_row == 0
+    assert lane.replica_bit == logical_bits * mux and lane.replica_row == lane.rows - 1
     assert f"_{vt}" in lane.cell_name and "_sk_" in lane.cell_name
     library = _library()
     cell = build_rom_lane(lane, lib=library)

@@ -13,12 +13,17 @@ which reads the bank's ``compiler``). Programming only adds V1s at the array's b
 sites. Unlike the B-ROM's V2/V3, V1 is also the periphery's via, so the compiler's
 ``frozen_geometry_sha256`` is what catches a periphery V1 changing.
 
-The pins match the B-ROM's, but the read is the edge flow-through read of
-docs/rom_macro_contract.md (``asap7-rom --flow-through``): CLK rising latches A and
-starts a read that times itself from a replica, Q takes the word before the next
-rise and holds it until the read after, and the bitlines precharge in between,
-whatever CLK does. Its limit is the period, not either phase: at typical, bare,
-1024x148 reads at 1078 ps, against 1496 ps for the two-phase read at 50% duty.
+The pins match the B-ROM's, and the compiler supports both clocked read
+contracts of docs/rom_macro_contract.md:
+
+- ``read_mode="edge_flow_through"`` (default, ``asap7-rom --flow-through``):
+  CLK rising latches A and starts a read that times itself from a replica, Q
+  takes the word before the next rise and holds it until the read after, and
+  the bitlines precharge in between.
+- ``read_mode="two_phase"`` (``asap7-rom --register --keeper``): CLK high
+  precharges, CLK falling latches A and evaluates during CLK low (with keepers
+  for hold immunity), and Q updates on CLK rising with a short ``CLK->Q``.
+
 RESETN must be released before the first read. The compiler's decoder needs a
 power-of-two word count, so depth comes from `nor_rom_depth`, not the 1-1.5-2
 catalog.
@@ -34,7 +39,7 @@ import inspect
 import json
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from chipforge.memory.rom_interface import (
     ROMCollateral,
@@ -54,6 +59,10 @@ ASAP7_NOR_ROM_ROOT = rom_macros_dir() / "asap7_nor_rom"
 NOR_ROM_WAYS = (1, 2, 4, 8)
 #: Supported vertical array bank counts (1 = bottom-only; 2 = top+bottom shared decoder).
 NOR_ROM_BANKS = (1, 2)
+#: Supported clocked read contracts for ASAP7 NOR ROM macros.
+NOR_ROM_READ_MODES = ("edge_flow_through", "two_phase")
+#: Supported peripheral transistor threshold flavors (bitcell array stays RVT).
+NOR_ROM_PERIPH_VTS = ("rvt", "lvt", "slvt")
 #: Default bitcell fin count, array strap interval, and bank count (kept untagged in macro names).
 NOR_ROM_DEFAULT_FINS = 2
 NOR_ROM_DEFAULT_STRAP_EVERY = 16
@@ -61,6 +70,12 @@ NOR_ROM_DEFAULT_BANKS = 1
 NOR_ROM_DEFAULT_CHIP_ENABLE = False
 NOR_ROM_DEFAULT_SELECTIVE_PRECHARGE = False
 NOR_ROM_DEFAULT_M5_MESH = False
+NOR_ROM_DEFAULT_READ_MODE: Literal["edge_flow_through", "two_phase"] = (
+    "edge_flow_through"
+)
+NOR_ROM_DEFAULT_PERIPH_VT: Literal["rvt", "lvt", "slvt"] | None = None
+NOR_ROM_DEFAULT_SKEW_SENSE = False
+NOR_ROM_DEFAULT_OUTPUT_REG = False
 #: The depths the compiler builds a clocked macro at (up to 16384 words at mux=8).
 NOR_ROM_MIN_WORDS = 16
 NOR_ROM_MAX_WORDS = 16384
@@ -68,11 +83,51 @@ NOR_ROM_MAX_WORDS = 16384
 NOR_ROM_MAX_SLICE_BITS = 280
 
 
+def _resolve_read_mode(
+    read_mode: Literal["edge_flow_through", "two_phase"] | None = None,
+    flow_through: bool | None = None,
+) -> Literal["edge_flow_through", "two_phase"]:
+    """Resolve ``read_mode`` / ``flow_through`` into a validated read contract."""
+    if flow_through is not None and not isinstance(flow_through, bool):
+        raise TypeError(
+            f"NOR ROM flow_through must be a bool or None, got {flow_through!r}"
+        )
+    if read_mode is not None:
+        if not isinstance(read_mode, str) or read_mode not in NOR_ROM_READ_MODES:
+            raise ValueError(
+                f"NOR ROM read_mode must be one of {NOR_ROM_READ_MODES}, "
+                f"got {read_mode!r}"
+            )
+        if flow_through is not None:
+            expected = "edge_flow_through" if flow_through else "two_phase"
+            if read_mode != expected:
+                raise ValueError(
+                    f"conflicting NOR ROM read_mode={read_mode!r} and "
+                    f"flow_through={flow_through!r}"
+                )
+        return read_mode  # type: ignore[return-value]
+    if flow_through is not None:
+        return "edge_flow_through" if flow_through else "two_phase"
+    return NOR_ROM_DEFAULT_READ_MODE
+
+
+def _validate_nor_rom_periph_vt(periph_vt: str | None) -> None:
+    if periph_vt is not None and (
+        not isinstance(periph_vt, str) or periph_vt not in NOR_ROM_PERIPH_VTS
+    ):
+        raise ValueError(
+            f"NOR ROM periph_vt must be one of {NOR_ROM_PERIPH_VTS} or None, "
+            f"got {periph_vt!r}"
+        )
+
+
 def _validate_nor_rom_bools(
     *,
     chip_enable: bool = NOR_ROM_DEFAULT_CHIP_ENABLE,
     selective_precharge: bool = NOR_ROM_DEFAULT_SELECTIVE_PRECHARGE,
     m5_mesh: bool = NOR_ROM_DEFAULT_M5_MESH,
+    skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
+    output_reg: bool = NOR_ROM_DEFAULT_OUTPUT_REG,
 ) -> None:
     if not isinstance(chip_enable, bool):
         raise TypeError(f"NOR ROM chip_enable must be a bool, got {chip_enable!r}")
@@ -82,6 +137,10 @@ def _validate_nor_rom_bools(
         )
     if not isinstance(m5_mesh, bool):
         raise TypeError(f"NOR ROM m5_mesh must be a bool, got {m5_mesh!r}")
+    if not isinstance(skew_sense, bool):
+        raise TypeError(f"NOR ROM skew_sense must be a bool, got {skew_sense!r}")
+    if not isinstance(output_reg, bool):
+        raise TypeError(f"NOR ROM output_reg must be a bool, got {output_reg!r}")
 
 
 def _validate_nor_rom_options(
@@ -93,12 +152,18 @@ def _validate_nor_rom_options(
     chip_enable: bool = NOR_ROM_DEFAULT_CHIP_ENABLE,
     selective_precharge: bool = NOR_ROM_DEFAULT_SELECTIVE_PRECHARGE,
     m5_mesh: bool = NOR_ROM_DEFAULT_M5_MESH,
+    periph_vt: Literal["rvt", "lvt", "slvt"] | None = NOR_ROM_DEFAULT_PERIPH_VT,
+    skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
+    output_reg: bool = NOR_ROM_DEFAULT_OUTPUT_REG,
 ) -> None:
     _validate_nor_rom_bools(
         chip_enable=chip_enable,
         selective_precharge=selective_precharge,
         m5_mesh=m5_mesh,
+        skew_sense=skew_sense,
+        output_reg=output_reg,
     )
+    _validate_nor_rom_periph_vt(periph_vt)
     if isinstance(column_mux, bool) or column_mux not in NOR_ROM_WAYS:
         raise ValueError(
             f"NOR ROM column mux must be one of {NOR_ROM_WAYS}, got {column_mux!r}"
@@ -151,13 +216,21 @@ def nor_rom_lunit_name(
     chip_enable: bool = NOR_ROM_DEFAULT_CHIP_ENABLE,
     selective_precharge: bool = NOR_ROM_DEFAULT_SELECTIVE_PRECHARGE,
     m5_mesh: bool = NOR_ROM_DEFAULT_M5_MESH,
+    read_mode: Literal["edge_flow_through", "two_phase"] | None = None,
+    flow_through: bool | None = None,
+    periph_vt: Literal["rvt", "lvt", "slvt"] | None = NOR_ROM_DEFAULT_PERIPH_VT,
+    skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
+    output_reg: bool = NOR_ROM_DEFAULT_OUTPUT_REG,
 ) -> str:
     """The name of the L-Unit macro hardened on a NOR ROM bank.
 
-    Default ``column_mux=1, fins=2, strap_every=16, banks=1`` keeps the legacy
-    untagged name; non-default high-density options (e.g. ``column_mux=2|4|8,
-    fins=1, strap_every=64, banks=2, selective_precharge=True, chip_enable=True,
-    m5_mesh=True``) append deterministic suffixes before any ``_x{lanes}``.
+    Default ``column_mux=1, fins=2, strap_every=16, banks=1,
+    read_mode="edge_flow_through"`` keeps the legacy untagged name; non-default
+    high-density and clk-to-Q options (e.g. ``column_mux=2|4|8, fins=1,
+    strap_every=64, banks=2, selective_precharge=True, chip_enable=True,
+    m5_mesh=True, read_mode="two_phase", periph_vt="lvt"|"slvt",
+    skew_sense=True, output_reg=True``) append deterministic suffixes before
+    any ``_x{lanes}``.
     """
     _validate_nor_rom_options(
         column_mux,
@@ -167,7 +240,11 @@ def nor_rom_lunit_name(
         chip_enable=chip_enable,
         selective_precharge=selective_precharge,
         m5_mesh=m5_mesh,
+        periph_vt=periph_vt,
+        skew_sense=skew_sense,
+        output_reg=output_reg,
     )
+    resolved_mode = _resolve_read_mode(read_mode, flow_through)
     name = f"LUnitNORROM_asap7_Macro_d{depth}_in{input_size}"
     if weight_width != 4:
         name += f"_w{weight_width}"
@@ -185,6 +262,14 @@ def nor_rom_lunit_name(
         name += "_ce"
     if m5_mesh:
         name += "_mesh"
+    if resolved_mode == "two_phase":
+        name += "_2p"
+    if periph_vt is not None and periph_vt != "rvt":
+        name += f"_p{periph_vt}"
+    if skew_sense:
+        name += "_sk"
+    if output_reg:
+        name += "_oreg"
     return name + (f"_x{lanes}" if lanes > 1 else "")
 
 
@@ -200,8 +285,17 @@ def nor_rom_spec(
     chip_enable: bool = NOR_ROM_DEFAULT_CHIP_ENABLE,
     selective_precharge: bool = NOR_ROM_DEFAULT_SELECTIVE_PRECHARGE,
     m5_mesh: bool = NOR_ROM_DEFAULT_M5_MESH,
+    read_mode: Literal["edge_flow_through", "two_phase"] | None = None,
+    flow_through: bool | None = None,
+    periph_vt: Literal["rvt", "lvt", "slvt"] | None = NOR_ROM_DEFAULT_PERIPH_VT,
+    skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
 ) -> RomDecoderSpec:
-    """Build the flow-through, edge-pinned `RomDecoderSpec` for one bank slice."""
+    """Build the edge-pinned `RomDecoderSpec` for one bank slice.
+
+    Defaults to ``read_mode="edge_flow_through"`` (``flow_through=True``).
+    With ``read_mode="two_phase"`` (or ``flow_through=False``), sets
+    ``flow_through=False, register=True, keeper=True`` for hold immunity.
+    """
     _validate_nor_rom_options(
         column_mux,
         fins,
@@ -210,7 +304,11 @@ def nor_rom_spec(
         chip_enable=chip_enable,
         selective_precharge=selective_precharge,
         m5_mesh=m5_mesh,
+        periph_vt=periph_vt,
+        skew_sense=skew_sense,
     )
+    resolved_mode = _resolve_read_mode(read_mode, flow_through)
+    is_flow_through = resolved_mode == "edge_flow_through"
     if words > NOR_ROM_MAX_WORDS:
         raise ValueError(
             f"{words} words exceed NOR_ROM_MAX_WORDS ({NOR_ROM_MAX_WORDS})"
@@ -230,13 +328,17 @@ def nor_rom_spec(
             bitcell=RomBitcellSpec(fins=fins),
         ),
         interleave=interleave,
-        flow_through=True,
+        flow_through=is_flow_through,
+        register=not is_flow_through,
+        keeper=not is_flow_through,
         edge_pins=True,
         mux=column_mux,
         banks=banks,
         chip_enable=chip_enable,
         selective_precharge=selective_precharge,
         m5_mesh=m5_mesh,
+        periph_vt=periph_vt,
+        skew_sense=skew_sense,
     )
 
 
@@ -257,11 +359,19 @@ def nor_rom_collateral(
     )
 
 
-def _interface_supports_chip_enable() -> bool:
+def _interface_supports_param(name: str) -> bool:
     try:
-        return "chip_enable" in inspect.signature(ROMMacroInterface).parameters
+        return name in inspect.signature(ROMMacroInterface).parameters
     except (TypeError, ValueError):
         return False
+
+
+def _interface_supports_chip_enable() -> bool:
+    return _interface_supports_param("chip_enable")
+
+
+def _interface_supports_output_reg() -> bool:
+    return _interface_supports_param("output_reg")
 
 
 def asap7_nor_rom_interface(
@@ -272,18 +382,32 @@ def asap7_nor_rom_interface(
     chip_enable: bool = NOR_ROM_DEFAULT_CHIP_ENABLE,
     selective_precharge: bool = NOR_ROM_DEFAULT_SELECTIVE_PRECHARGE,
     m5_mesh: bool = NOR_ROM_DEFAULT_M5_MESH,
+    read_mode: Literal["edge_flow_through", "two_phase"] | None = None,
+    flow_through: bool | None = None,
+    periph_vt: Literal["rvt", "lvt", "slvt"] | None = NOR_ROM_DEFAULT_PERIPH_VT,
+    skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
+    output_reg: bool = NOR_ROM_DEFAULT_OUTPUT_REG,
 ) -> ROMMacroInterface:
     """Interface for one NOR ROM bank of ``rows_per_bank`` words (one bank per lane
-    of a ``lanes``-lane L-Unit, each with its own cells)."""
+    of a ``lanes``-lane L-Unit, each with its own cells).
+
+    Supports both ``read_mode="edge_flow_through"`` (``addr_hold_edge="rise"``,
+    default) and ``read_mode="two_phase"`` (``addr_hold_edge="fall"``), plus
+    optional ``output_reg=True`` when supported by the installed ``chipforge``.
+    """
     _validate_nor_rom_bools(
         chip_enable=chip_enable,
         selective_precharge=selective_precharge,
         m5_mesh=m5_mesh,
+        skew_sense=skew_sense,
+        output_reg=output_reg,
     )
+    _validate_nor_rom_periph_vt(periph_vt)
+    resolved_mode = _resolve_read_mode(read_mode, flow_through)
+    addr_hold_edge = "rise" if resolved_mode == "edge_flow_through" else "fall"
     kwargs: dict[str, Any] = {
-        # CLK rising latches A and starts the read.
-        "read": "edge_flow_through",
-        "addr_hold_edge": "rise",
+        "read": resolved_mode,
+        "addr_hold_edge": addr_hold_edge,
         "reset": True,
         "in_macro_mux": True,
         "rows_per_bank": rows_per_bank,
@@ -295,6 +419,12 @@ def asap7_nor_rom_interface(
     elif chip_enable:
         raise ValueError(
             "installed chipforge ROMMacroInterface does not support chip_enable=True"
+        )
+    if _interface_supports_output_reg():
+        kwargs["output_reg"] = output_reg
+    elif output_reg:
+        raise ValueError(
+            "installed chipforge ROMMacroInterface does not support output_reg=True"
         )
     return ROMMacroInterface(**kwargs)
 
@@ -325,6 +455,11 @@ def register_asap7_nor_rom_backend(
     chip_enable: bool = NOR_ROM_DEFAULT_CHIP_ENABLE,
     selective_precharge: bool = NOR_ROM_DEFAULT_SELECTIVE_PRECHARGE,
     m5_mesh: bool = NOR_ROM_DEFAULT_M5_MESH,
+    read_mode: Literal["edge_flow_through", "two_phase"] | None = None,
+    flow_through: bool | None = None,
+    periph_vt: Literal["rvt", "lvt", "slvt"] | None = NOR_ROM_DEFAULT_PERIPH_VT,
+    skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
+    output_reg: bool = NOR_ROM_DEFAULT_OUTPUT_REG,
 ) -> ROMMacroInterface:
     """Register (or re-register) ``rom_macro_backend="asap7_nor_rom"``.
 
@@ -337,6 +472,11 @@ def register_asap7_nor_rom_backend(
         chip_enable=chip_enable,
         selective_precharge=selective_precharge,
         m5_mesh=m5_mesh,
+        read_mode=read_mode,
+        flow_through=flow_through,
+        periph_vt=periph_vt,
+        skew_sense=skew_sense,
+        output_reg=output_reg,
     )
     register_rom_macro_interface(ASAP7_NOR_ROM_BACKEND, interface)
     return interface

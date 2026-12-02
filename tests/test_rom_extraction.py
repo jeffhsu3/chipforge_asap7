@@ -27,6 +27,7 @@ from chipforge_asap7.devices.rom_extraction import (
     _effective_resistance,
     _net_driver_and_sinks,
     _pex_ladders,
+    _pex_read_path,
     compare_macro_pex,
     extract_array_subblock_pex,
     extract_macro_parasitics,
@@ -920,7 +921,7 @@ def test_pex_vs_analytical_spice_ce_selective_precharge_m5_mesh(
     # Also verify post-layout extracted-RC SPICE honors CE: 1 -> 0 -> 1 read inhibit
     sites = read_sites(spec)
     w_one, w_zero = read_words(spec)
-    path = read_path(spec, sites, (w_one, w_zero), (0,))
+    path = _pex_read_path(spec, sites, (w_one, w_zero), (0,))
     stim_ce = Stimulus(
         (w_one, w_zero, w_zero),
         low=600.0,
@@ -944,4 +945,206 @@ def test_pex_vs_analytical_spice_ce_selective_precharge_m5_mesh(
     assert wf_ce.at("Q[0]", stim_ce.rise(1)) > 0.8 * CORNERS["typical"].vdd
     assert wf_ce.at("Q[0]", stim_ce.rise(2)) > 0.8 * CORNERS["typical"].vdd
     assert wf_ce.at("Q[0]", stim_ce.stop) < 0.2 * CORNERS["typical"].vdd
+
+
+def test_row0_replica_ready_ports_read_path_and_periph_vt_skew_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Deterministic checks for row-0 replica physical bit mapping, ``READY``
+    driver/sink anchoring, ``_pex_read_path`` shifted bitlines, and
+    ``--periph-vt`` / ``--skew-sense`` CLI flags."""
+    spec = RomDecoderSpec(
+        RomArraySpec(64, 16, RomBitcellSpec(fins=1)),
+        mux=2,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        periph_vt="lvt",
+        skew_sense=True,
+    )
+    lane = spec.sense_lane
+    assert lane.replica_row == lane.rows - 1
+    assert spec.replica_bit == spec.bot_phys_data_bits
+    assert lane.data_phys_offset == 0
+    assert lane.phys_bit_of(0, 0) == 0
+    assert lane.phys_bit_of(0, 1) == 1
+    assert spec.top_sense_lane.phys_bit_of(0, 0) == 0
+
+    # READY anchors driver on replica nSD/pSD (< cells.height) and sinks on
+    # all controller Gate ports (>= cells.height - 50).
+    ready_ports = [
+        (1, 5100.0, float(spec.cells.height) - 420.0, "nSD"),
+        (2, 5100.0, float(spec.cells.height) - 70.0, "pSD"),
+        (3, 5100.0, float(spec.cells.height) - 200.0, "M3"),
+        (4, 5300.0, float(spec.cells.height) + 150.0, "Gate"),
+        (5, 5500.0, float(spec.cells.height) + 400.0, "Gate"),
+    ]
+    src, dst, bot, top = _net_driver_and_sinks("READY", spec, ready_ports)
+    assert src == [1]
+    assert dst == [4, 5]
+    assert bot == [4, 5]
+    assert top == []
+
+    # _pex_read_path keeps physical bitlines 0 & 1 (and replica) for bit 0.
+    sites = read_sites(spec)
+    a, b = read_words(spec)
+    path = _pex_read_path(spec, sites, (a, b), (0,))
+    kept_bot_bits = {
+        int(d.name.rsplit("_B", 1)[1])
+        for d in path.devices
+        if d.name.startswith(("MAL_W", "MAR_W"))
+    }
+    assert {0, 1, spec.replica_bit} <= kept_bot_bits
+    models = {d.model for d in path.devices}
+    assert {"nmos_rvt", "nmos_lvt", "pmos_lvt"} <= models
+
+    captured: dict[str, object] = {}
+
+    class _DummyReport:
+        def to_dict(self) -> dict[str, object]:
+            return {"ok": True}
+
+    def _fake_compare(s: RomDecoderSpec, out_dir: Path, **kwargs: object) -> _DummyReport:
+        captured["spec"] = s
+        captured["out_dir"] = out_dir
+        captured["kwargs"] = kwargs
+        return _DummyReport()
+
+    monkeypatch.setattr("chipforge_asap7.devices.rom_extraction.compare_macro_pex", _fake_compare)
+    rc_code = pex_main(
+        [
+            "--words",
+            "128",
+            "--bits",
+            "16",
+            "--mux",
+            "8",
+            "--banks",
+            "2",
+            "--periph-vt",
+            "lvt",
+            "--skew-sense",
+            "--no-min-period",
+            "--out",
+            str(tmp_path / "cli_lvt_sk"),
+        ]
+    )
+    assert rc_code == 0
+    cli_spec = captured["spec"]
+    assert isinstance(cli_spec, RomDecoderSpec)
+    assert cli_spec.periph_vt == "lvt"
+    assert cli_spec.skew_sense is True
+    assert "_plvt" in cli_spec.macro_name and "_sk" in cli_spec.macro_name
+
+
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "banks", "periph_vt", "selective_precharge"),
+    [
+        (64, 16, 2, 2, "lvt", False),
+        (64, 16, 2, 2, "slvt", True),
+        (128, 16, 8, 2, "lvt", False),
+    ],
+)
+def test_extract_and_pex_spice_periph_vt_skew_sense_row0_replica(
+    tmp_path: Path,
+    require_klayout,
+    external_tool,
+    words: int,
+    bits: int,
+    mux: int,
+    banks: int,
+    periph_vt: str,
+    selective_precharge: bool,
+):
+    """Flat KLayout LVS (mixed RVT/LVT/SLVT models) + KPEX 2.5-D R + FasterCap-
+    calibrated C + BSIM-CMG 107 PEX SPICE on ``64x16 f1 M=2 b=2`` and
+    ``128x16 f1 M=8 b=2`` with ``periph_vt`` and ``skew_sense=True``."""
+    import klayout.db as kdb
+
+    osdi = _require_spice(external_tool)
+    spec = RomDecoderSpec(
+        RomArraySpec(words, bits, RomBitcellSpec(fins=1)),
+        mux=mux,
+        banks=banks,
+        flow_through=True,
+        edge_pins=True,
+        selective_precharge=selective_precharge,
+        periph_vt=periph_vt,  # type: ignore[arg-type]
+        skew_sense=True,
+    )
+    assert spec.sense_lane.replica_row == spec.sense_lane.rows - 1
+    assert spec.replica_bit == spec.bot_phys_data_bits
+
+    tag = f"{words}x{bits}_m{mux}_b{banks}_{periph_vt}_sp{int(selective_precharge)}"
+    out = tmp_path / tag
+    lvs, pex, bridges, fins, rext = extract_macro_parasitics(spec, out / "pex")
+    assert lvs.matched
+    assert fins == rom_macro_reference(spec, read_sites(spec), name_floating=True).fins
+    assert rext > 1000
+
+    # Verify flat LVS extracted both RVT (array + skewed MNA/MNB) and peripheral VT models.
+    lvsdb = kdb.LayoutVsSchematic()
+    lvsdb.read(str(lvs.report))
+    circ = lvsdb.netlist().circuit_by_name(spec.macro_name)
+    dev_classes = {d.device_class().name for d in circ.each_device()}
+    assert {"nmos_rvt", f"nmos_{periph_vt}", f"pmos_{periph_vt}"} <= dev_classes
+    if selective_precharge:
+        # Selective-precharge PL* delay chain remains pinned to RVT.
+        assert "pmos_rvt" in dev_classes
+
+    # Top-row replica READY riser (short M5 span), data BL<0..>, replica BL<replica_bit>.
+    assert "READY" in pex and pex["READY"].net_class == "ready"
+    assert pex["READY"].r_eff_ohm > 0.0 and pex["READY"].c_pex_ff > 0.0
+    assert pex["READY"].layer_length_um.get("M5", 0.0) > 0.2
+    for net_name in (
+        "BLL<0>",
+        "BLR<0>",
+        f"BLL<{spec.replica_bit}>",
+        f"BLR<{spec.replica_bit}>",
+        "BLLT<0>",
+    ):
+        assert net_name in pex
+        assert pex[net_name].r_eff_ohm > 0.0 and pex[net_name].c_pex_ff > 0.0
+    misclassified = {
+        name: np_.net_class
+        for name, np_ in pex.items()
+        if np_.net_class == "other" and name != "RESETN"
+    }
+    assert misclassified == {}
+    assert len(bridges) >= mux + 2
+
+    # Run PEX SPICE read verification on bottom bank (shifted phys_bit_of) and top bank.
+    way_hi = mux - 1
+    for bit, bank, way in ((0, "bottom", 0), (0, "bottom", way_hi), (spec.bot_bits, "top", 0)):
+        wl_words = spec.wl_words
+        w_one = (way << spec.wl_address_bits) | 0
+        w_zero = (way << spec.wl_address_bits) | (wl_words - 1)
+        sites = [
+            (w, b)
+            for w in range(spec.array.words)
+            for b in range(spec.array.bits)
+            if not (b == bit and w == w_zero)
+        ]
+        path = _pex_read_path(spec, sites, (w_one, w_zero), (bit,))
+        q_net = f"Q[{bit}]"
+        stim = Stimulus(
+            (w_one, w_zero, w_one),
+            low=600.0,
+            high=600.0,
+            tail=600.0,
+            edge=True,
+        )
+        wf = simulate_pex(
+            spec,
+            path,
+            pex,
+            stim,
+            CORNERS["typical"],
+            osdi,
+            (q_net,),
+            out / "spice" / f"{bank}_b{bit}_w{way}",
+        )
+        assert wf.at(q_net, stim.rise(1)) > 0.8 * CORNERS["typical"].vdd
+        assert wf.at(q_net, stim.rise(2)) < 0.2 * CORNERS["typical"].vdd
+        assert wf.at(q_net, stim.stop) > 0.8 * CORNERS["typical"].vdd
 

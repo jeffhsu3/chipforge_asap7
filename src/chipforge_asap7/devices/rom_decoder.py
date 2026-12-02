@@ -828,7 +828,7 @@ class RomDecoderSpec:
         way = word >> self.wl_address_bits
         if self.banks == 2 and bit >= self.bot_bits:
             return 1, wl, (bit - self.bot_bits) * self.mux + way
-        offset = 1 if self.control else 0
+        offset = self.sense_lane.data_phys_offset if self.sense else 0
         return 0, wl, offset + bit * self.mux + way
 
     def map_site(self, word: int, bit: int) -> tuple[int, int]:
@@ -1790,10 +1790,10 @@ class RomDecoderSpec:
 
     @property
     def replica_bit(self) -> int:
-        """The replica's physical bit row in the bottom bank (bit 0, ``WL_far``)."""
+        """The replica's physical bit row in the bottom bank (top bit, nearest controller)."""
         if not self.control:
             raise ValueError("this ROM has no replica bit (control=False)")
-        return 0
+        return self.bot_phys_data_bits
 
     @cached_property
     def half_xs(self) -> tuple[int, ...]:

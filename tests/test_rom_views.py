@@ -48,9 +48,10 @@ def _find_tech_lef() -> Path:
     rel = Path("asap7sc7p5t_28/techlef_misc/asap7_tech_1x_201209.lef")
     if env := os.environ.get("ASAP7_TECH_LEF"):
         return Path(env)
-    sibling = Path(__file__).resolve().parents[2] / rel
-    if sibling.exists():
-        return sibling
+    repos_dir = Path(__file__).resolve().parents[2]
+    for candidate in (repos_dir / rel, repos_dir / "asap7" / rel):
+        if candidate.exists():
+            return candidate
     # Inside a git worktree, resolve the main checkout's sibling directory.
     try:
         common = subprocess.check_output(
@@ -59,12 +60,13 @@ def _find_tech_lef() -> Path:
             text=True,
             stderr=subprocess.DEVNULL,
         ).strip()
-        main_sibling = Path(common).resolve().parents[1] / rel
-        if main_sibling.exists():
-            return main_sibling
+        main_repos = Path(common).resolve().parents[1]
+        for candidate in (main_repos / rel, main_repos / "asap7" / rel):
+            if candidate.exists():
+                return candidate
     except (OSError, subprocess.CalledProcessError, IndexError):
         pass
-    return sibling
+    return repos_dir / rel
 
 
 def _find_osdi() -> Path:
@@ -1633,3 +1635,194 @@ def test_m5_mesh_lef_emits_multi_port_supply_straps_and_passes_openroad(
     assert "TERM VSS GROUND" in out
     assert "TERM CE SIGNAL 1" in out
     assert "ERROR" not in out
+
+
+# ── Wave 2C: T2-A/B/C timing estimates + periph_vt/skew_sense OpenSTA/OpenROAD ──
+def test_estimate_timing_reflects_periph_vt_skew_sense_and_t2a():
+    from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
+
+    arr_small = RomArraySpec(128, 16, RomBitcellSpec(fins=1))
+    for flow_through in (True, False):
+        kw = {
+            "mux": 8,
+            "banks": 2,
+            "flow_through": flow_through,
+            "register": not flow_through,
+            "keeper": not flow_through,
+            "edge_pins": True,
+        }
+        rvt = estimate_timing(RomDecoderSpec(arr_small, **kw))
+        lvt = estimate_timing(RomDecoderSpec(arr_small, periph_vt="lvt", **kw))
+        slvt = estimate_timing(RomDecoderSpec(arr_small, periph_vt="slvt", **kw))
+        rvt_sk = estimate_timing(RomDecoderSpec(arr_small, skew_sense=True, **kw))
+        lvt_sk = estimate_timing(
+            RomDecoderSpec(arr_small, periph_vt="lvt", skew_sense=True, **kw)
+        )
+        slvt_sk = estimate_timing(
+            RomDecoderSpec(arr_small, periph_vt="slvt", skew_sense=True, **kw)
+        )
+
+        # T2-B: lower peripheral Vt speeds up peripheral stages and scales leakage,
+        # while pin capacitances and dynamic read energy stay unchanged.
+        assert slvt.clk_q < lvt.clk_q < rvt.clk_q
+        assert slvt.min_period < lvt.min_period < rvt.min_period
+        assert rvt.leakage_uw < lvt.leakage_uw < slvt.leakage_uw
+        assert rvt.clk_cap == pytest.approx(lvt.clk_cap) == pytest.approx(slvt.clk_cap)
+        assert rvt.address_cap == pytest.approx(lvt.address_cap)
+        assert rvt.read_energy_pj == pytest.approx(lvt.read_energy_pj)
+
+        # T2-C: skew_sense speeds up bitline discharge (clk_q in FT, min_low in REG)
+        # and keeps MNA/MNB at RVT (slightly lower leakage than non-skewed LVT/SLVT).
+        assert rvt_sk.min_period < rvt.min_period
+        assert lvt_sk.min_period < lvt.min_period
+        assert slvt_sk.min_period < slvt.min_period
+        assert lvt_sk.leakage_uw < lvt.leakage_uw
+        assert slvt_sk.leakage_uw < slvt.leakage_uw
+        if flow_through:
+            assert rvt_sk.clk_q < rvt.clk_q
+            assert lvt_sk.clk_q < lvt.clk_q
+            assert slvt_sk.clk_q < slvt.clk_q
+        else:
+            assert slvt.min_low < lvt.min_low < rvt.min_low
+            assert slvt.min_high < lvt.min_high < rvt.min_high
+            assert rvt_sk.min_low < rvt.min_low
+            assert lvt_sk.min_low < lvt.min_low
+            assert lvt_sk.clk_q == pytest.approx(lvt.clk_q)
+
+    # Hero 4K array: array stays RVT (modest LVT leakage ratio) and SS delays stay
+    # strictly conservative vs BSIM-CMG 107 SPICE measurements.
+    arr_4k = RomArraySpec(4096, 148, RomBitcellSpec(fins=1), strap_every=64)
+    ft_rvt = estimate_timing(
+        RomDecoderSpec(arr_4k, mux=8, banks=2, flow_through=True, edge_pins=True)
+    )
+    ft_lvt_sk = estimate_timing(
+        RomDecoderSpec(
+            arr_4k,
+            mux=8,
+            banks=2,
+            flow_through=True,
+            edge_pins=True,
+            periph_vt="lvt",
+            skew_sense=True,
+        )
+    )
+    reg_rvt = estimate_timing(
+        RomDecoderSpec(
+            arr_4k, mux=8, banks=2, register=True, keeper=True, edge_pins=True
+        )
+    )
+    reg_lvt_sk = estimate_timing(
+        RomDecoderSpec(
+            arr_4k,
+            mux=8,
+            banks=2,
+            register=True,
+            keeper=True,
+            edge_pins=True,
+            periph_vt="lvt",
+            skew_sense=True,
+        )
+    )
+    assert 1.2 < ft_lvt_sk.leakage_uw / ft_rvt.leakage_uw < 2.5
+    assert ft_lvt_sk.at("slow").clk_q < ft_rvt.at("slow").clk_q
+    assert ft_lvt_sk.at("slow").clk_q > 1000.0
+    assert reg_lvt_sk.at("slow").clk_q < reg_rvt.at("slow").clk_q
+    assert reg_lvt_sk.at("slow").clk_q > 200.0
+    assert reg_lvt_sk.at("slow").min_low < reg_rvt.at("slow").min_low
+
+
+@pytest.mark.parametrize("flow_through", [True, False], ids=["flow_through", "two_phase"])
+def test_periph_vt_lvt_skew_sense_views_opensta_and_openroad(
+    flow_through: bool, tmp_path: Path, external_tool
+):
+    from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
+
+    words, bits = 128, 16
+    spec = RomDecoderSpec(
+        RomArraySpec(words, bits, RomBitcellSpec(fins=1)),
+        mux=8,
+        banks=2,
+        flow_through=flow_through,
+        register=not flow_through,
+        keeper=not flow_through,
+        edge_pins=True,
+        periph_vt="lvt",
+        skew_sense=True,
+    )
+    assert "_plvt_sk" in spec.macro_name
+    sites = [(w, b) for w in range(words) for b in range(bits) if (w + b) % 3 == 0]
+    _, top = _build(spec, sites)
+    views = rom_macro_views(spec, sites, top)
+    assert {
+        "macro.lef",
+        "macro.v",
+        "macro_tt.lib",
+        "macro_ff.lib",
+        "macro_ss.lib",
+    } == set(views)
+
+    openroad = shutil.which("openroad")
+    external_tool(openroad is not None, "openroad is not installed")
+    external_tool(TECH_LEF.exists(), f"no ASAP7 tech LEF at {TECH_LEF}")
+    lef_path = tmp_path / "macro.lef"
+    lef_path.write_text(views["macro.lef"])
+    or_script = tmp_path / "read_lef.tcl"
+    or_script.write_text(
+        f"read_lef {TECH_LEF}\nread_lef {lef_path}\n"
+        "foreach lib [[ord::get_db] getLibs] { foreach m [$lib getMasters] {\n"
+        '  puts "MASTER [$m getType] [llength [$m getMTerms]]" } }\nexit\n'
+    )
+    or_out = subprocess.run(
+        [openroad, "-no_init", "-no_splash", "-exit", str(or_script)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert f"MASTER BLOCK {len(rom_macro_ports(spec))}" in or_out
+    assert "ERROR" not in or_out
+
+    sta = shutil.which("sta")
+    external_tool(sta is not None, "OpenSTA is not installed")
+    ab = spec.address_bits
+    (tmp_path / "top.v").write_text(
+        f"module top(input clk, input rn, input [{ab - 1}:0] a, output [{bits - 1}:0] q);\n"
+        f"  {top.name} u (.A(a), .CLK(clk), .RESETN(rn), .Q(q));\nendmodule\n"
+    )
+    in_edge = "" if flow_through else " -clock_fall"
+    check_cmd = (
+        "report_check_types -min_period -verbose"
+        if flow_through
+        else "report_check_types -min_pulse_width -verbose"
+    )
+    for suffix in ("tt", "ff", "ss"):
+        lib_path = tmp_path / f"macro_{suffix}.lib"
+        lib_path.write_text(views[f"macro_{suffix}.lib"])
+        sta_script = tmp_path / f"sta_{suffix}.tcl"
+        sta_script.write_text(
+            f"read_liberty {lib_path}\n"
+            f"read_verilog {tmp_path / 'top.v'}\n"
+            "link_design top\n"
+            "create_clock -name c -period 2000 [get_ports clk]\n"
+            f"set_input_delay 20 -clock c{in_edge} [get_ports a]\n"
+            "set_output_delay 20 -clock c [get_ports q]\n"
+            "report_checks -to [get_ports q[0]] -format short\n"
+            "report_checks -from [get_ports a[0]] -format short\n"
+            f"{check_cmd}\n"
+            "set_power_activity -input -activity 0.5\n"
+            "report_power\n"
+        )
+        res = subprocess.run(
+            [sta, "-no_init", "-exit", str(sta_script)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        sta_out = res.stdout + res.stderr
+        assert "Warning" not in sta_out and "Error" not in sta_out, sta_out
+        assert "Endpoint: q[0]" in sta_out
+        assert "Startpoint: a[0]" in sta_out
+        macro_line = next(
+            line for line in sta_out.splitlines() if line.startswith("Macro")
+        )
+        parts = macro_line.split()
+        assert float(parts[1]) > 0 and float(parts[3]) > 0
