@@ -42,9 +42,11 @@ EXACT = ("M5",)
 #: Input pins on M4 (right edge) and DOUT pins on M5 (full drawn M5 output bar), um.
 INPUT_PIN_LAYER = "M4"
 OUTPUT_PIN_LAYER = "M5"
-#: Right-edge M4 input pin depth (µm) — spans multiple M5 tracks clear of the
-#: right-edge M5 VDD/VSS rails so routers have both horizontal M4 and VIA45 access.
-PIN_DEPTH = 0.240
+#: Right-edge M4 input pin depth (µm) — spans multiple open M5 track windows
+#: clear of both internal M5 risers and the right-edge M5 VDD/VSS rails so
+#: routers can stagger VIA45 drops across non-adjacent M5 tracks under ASAP7
+#: M4/M5 EOLKEEPOUT rules as well as escape horizontally on M4.
+PIN_DEPTH = 1.500
 _BUS = re.compile(r"^(\w+)<(\d+)>$")
 
 
