@@ -7,6 +7,7 @@ skips when ``sta`` is unavailable (``ASAP7_REQUIRE_TOOLS=1`` fails it).
 """
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -515,3 +516,119 @@ def test_pilot_liberty_passes_chipforge_check_rom_liberty():
         rom_contract.check_rom_liberty(iface, text, clock="CLK", addr="A", data="Q")
         == []
     )
+
+
+def test_setup_hold_cases_cover_all_address_bits_including_mux_and_dual_bank():
+    # Pilot 4x2 (2 bits) matches legacy TEST_CASES identically.
+    assert lc.setup_hold_cases(_spec()) == lc.TEST_CASES
+
+    # 128x16 m8 b2 has 7 address bits: A[0..2] column mux, A[3..4] CGEN offset,
+    # A[5] local block, A[6] dual-bank select MSB.
+    spec = BromSpec(
+        depth=128, bits=16, ways=8, fins=2, vt="rvt", registered_output=True, banks=2
+    )
+    cases = lc.setup_hold_cases(spec)
+    assert len(cases) == 2 * spec.address_bits == 14
+    for bit in range(spec.address_bits):
+        assert f"rise_b{bit}" in cases
+        assert f"fall_b{bit}" in cases
+        _, rseq = cases[f"rise_b{bit}"]
+        _, fseq = cases[f"fall_b{bit}"]
+        assert rseq[1] == 0 and rseq[2] == (1 << bit)
+        assert fseq[1] == (1 << bit) and fseq[2] == 0
+
+    cond = lc.TimingConditions(vdd=0.7, temperature_c=25, output_load_ff=1.0, slew_ps=5.0)
+    _, stim, _, seq = lc.schedule_setup_hold(
+        spec, cond, test_case="rise_b6", offset_ps=-15
+    )
+    assert seq == [0, 0, 64, 64, 64]
+    assert [t for t, v in stim["A[6]"] if t == 2200 - 15 and v == 1] == [2185]
+
+
+def test_render_macro_bench_supports_dual_bank_keeper_and_replica_share(tmp_path):
+    from chipforge_asap7.brom import ReplicaSpec
+
+    spec = BromSpec(
+        depth=32,
+        bits=4,
+        ways=2,
+        fins=2,
+        vt="rvt",
+        keeper_fins=1,
+        keeper_stack=2,
+        registered_output=True,
+        banks=2,
+    )
+    words = [i % 16 for i in range(spec.depth)]
+    cond = lc.TimingConditions(
+        vdd=0.7, temperature_c=25, output_load_ff=1.0, bitline_load_ff=0.5, slew_ps=5.0
+    )
+    initial, stim, stop_ps, _ = lc.schedule_default(spec, cond, reads=[0, 31, 0])
+    deck, signals = lc.render_macro_bench(
+        spec,
+        words,
+        cond,
+        str(tmp_path / "models.pm"),
+        tmp_path / "BSIMCMG107.osdi",
+        stim=stim,
+        initial=initial,
+        stop_ps=stop_ps,
+        klu=True,
+        replica=ReplicaSpec(share=2),
+    )
+    assert "BL_BOT<0>" in signals and "BL_TOP<0>" in signals
+    assert "BL<0>" not in signals
+    assert "CBLB0 " in deck and "CBLT0 " in deck
+    assert "klu" in deck
+
+
+def test_characterization_from_report_restores_energy_and_transitions():
+    report = {
+        "clk_to_q": {
+            f"{slew:g}:{load:g}": {"worst_ps": {"rise": 80.0, "fall": 70.0}}
+            for slew in INDEX_SLEWS_PS
+            for load in INDEX_LOADS_FF
+        },
+        "q_transition": {
+            f"{slew:g}:{load:g}": {"worst_ps": {"rise": 8.0, "fall": 6.5}}
+            for slew in INDEX_SLEWS_PS
+            for load in INDEX_LOADS_FF
+        },
+        "setup_ps_bound": 25.0,
+        "hold_ps_bound": 30.0,
+        "mpw_high_ps_bound": 280.0,
+        "mpw_low_ps_bound": 260.0,
+        "min_period_ps": 540.0,
+        "leakage_nw": 42.5,
+        "read_energy_pj": 0.18,
+        "clk_energy_pj": 0.12,
+        "q_toggle_energy_fj": 1.4,
+        "input_caps_ff": {"CLK": 0.8, "RESETN": 0.3, "A[0]": 0.1, "A[1]": 0.1},
+    }
+    ch = _characterization_from_report(report)
+    assert ch.q_transition is not None
+    assert ch.q_transition.value(5.0, 1.0, "rise") == 8.0
+    assert ch.min_period_ps == 540.0
+    assert ch.read_energy_pj == 0.18
+    assert ch.clk_energy_pj == 0.12
+    assert ch.q_toggle_energy_fj == 1.4
+    text = _render(ch)
+    assert "Dynamic internal_power: measured." in text
+    assert "Output transition tables: measured." in text
+
+
+def test_asap7_rom_cli_registers_brom_subcommands(capsys):
+    from chipforge_asap7 import cli
+
+    rom_table = cli.GROUPS["rom"][1]
+    assert isinstance(rom_table, dict)
+    for sub in ("brom", "brom-timing", "brom-reduced-timing", "brom-liberty", "brom-search"):
+        assert sub in rom_table
+    # `asap7 rom brom-search` dispatches to brom.__main__ with --search.
+    status = cli.main(["rom", "brom-search", "--depth", "64", "--word-bits", "16"])
+    assert status == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["format"] == "chipforge_asap7.brom_shape_search.v1"
+    assert payload["selected"]
+    assert payload["candidates"]
+

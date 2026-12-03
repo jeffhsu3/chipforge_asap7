@@ -183,6 +183,35 @@ def main(argv: list[str] | None = None) -> None:
         help="Characterization timing report JSON for Liberty views",
     )
     parser.add_argument(
+        "--characterize",
+        action="store_true",
+        help="Run scalable reduced-netlist BSIM-CMG SPICE characterization "
+        "across --corners and feed measured timing/energy/leakage into macro_*.lib",
+    )
+    parser.add_argument(
+        "--osdi",
+        type=Path,
+        default=None,
+        help="Path to BSIMCMG107.osdi for --characterize (auto-discovered if omitted)",
+    )
+    parser.add_argument(
+        "--characterize-jobs",
+        type=int,
+        default=6,
+        help="Parallel ngspice workers for --characterize (default 6)",
+    )
+    parser.add_argument(
+        "--characterize-resolution",
+        type=float,
+        default=10.0,
+        help="Bisection resolution in ps for --characterize (default 10)",
+    )
+    parser.add_argument(
+        "--no-wire-rc",
+        action="store_true",
+        help="Disable FasterCap-calibrated distributed wire RC ladders during --characterize",
+    )
+    parser.add_argument(
         "--corners",
         nargs="+",
         help="Liberty corners to emit (e.g. tt,ff,ss or typical fast slow)",
@@ -259,6 +288,13 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--pruned currently supports only --banks 1")
     if args.pruned and args.keeper_fins and args.ways != 1:
         parser.error("--pruned ways=4 uses gated tristate sense without bitline keeper")
+
+    if args.characterize and args.timing is not None:
+        parser.error("--characterize cannot be combined with --timing")
+    if args.characterize and args.pruned:
+        parser.error("--characterize currently requires --self-timed (not --pruned)")
+    if args.characterize and not (args.self_timed or args.search):
+        parser.error("--characterize requires --self-timed")
 
     has_words_file = args.words is not None or args.words_json is not None
     if args.words is not None and args.words_json is not None:
@@ -365,6 +401,28 @@ def main(argv: list[str] | None = None) -> None:
         if self_timed
         else None
     )
+    timing_path = args.timing
+    if args.characterize:
+        if not self_timed:
+            parser.error("--characterize requires --self-timed")
+        from .reduced_timing import characterize_brom
+
+        char_dir = args.out / "timing"
+        report = characterize_brom(
+            spec,
+            corners=corners,
+            osdi=args.osdi,
+            out=char_dir,
+            replica=replica,
+            sized_controls=args.sized_controls,
+            wire_rc_controls=args.wire_rc_controls,
+            wires=not args.no_wire_rc,
+            jobs=args.characterize_jobs,
+            resolution=args.characterize_resolution,
+        )
+        if report.get("failed"):
+            parser.error(f"--characterize failed on corners: {report['failed']}")
+        timing_path = char_dir / "timing.json"
     try:
         failed = write_brom_package(
             spec,
@@ -382,7 +440,7 @@ def main(argv: list[str] | None = None) -> None:
             drc=args.drc,
             lvs=args.lvs,
             flat_lvs=True,
-            timing=args.timing,
+            timing=timing_path,
             timing_report=args.timing_report,
             corners=corners,
             write_abstract=True,
@@ -393,8 +451,8 @@ def main(argv: list[str] | None = None) -> None:
     except (OSError, TypeError, ValueError) as exc:
         if args.timing_report is not None:
             parser.error(f"--timing-report {args.timing_report}: {exc}")
-        if args.timing is not None:
-            parser.error(f"--timing {args.timing}: {exc}")
+        if timing_path is not None:
+            parser.error(f"--timing {timing_path}: {exc}")
         parser.error(str(exc))
 
     manifest = json.loads((args.out / "manifest.json").read_text())

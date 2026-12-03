@@ -18,9 +18,43 @@ same code.
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import sys
 from collections.abc import Sequence
 from contextlib import contextmanager
+
+_ROM_GENERATORS: dict[str, tuple[str, str]] = {
+    "nor": ("chipforge_asap7.devices.rom_decoder", "NOR ROM array with its decoder"),
+    "brom": ("chipforge_asap7.brom.__main__", "programmed B-ROM macro and views"),
+    "brom-timing": ("chipforge_asap7.brom.timing", "B-ROM transistor-level timing"),
+    "brom-reduced-timing": (
+        "chipforge_asap7.brom.reduced_timing",
+        "B-ROM scalable reduced-netlist SPICE characterization (TT/FF/SS)",
+    ),
+    "brom-liberty": (
+        "chipforge_asap7.brom.liberty_characterization",
+        "B-ROM SPICE Liberty characterization",
+    ),
+    "brom-search": (
+        "chipforge_asap7.brom.__main__",
+        "search B-ROM macro shapes (ways, banks, fins, replica_share)",
+    ),
+    "nor-read": ("chipforge_asap7.devices.rom_read_spice", "NOR ROM read transient bench"),
+    "nor-address-search": (
+        "chipforge_asap7.devices.rom_address_search",
+        "search the NOR ROM decoder for its slowest address step",
+    ),
+}
+if importlib.util.find_spec("chipforge_asap7.brom.extraction") is not None:
+    _ROM_GENERATORS["brom-pex"] = (
+        "chipforge_asap7.brom.extraction",
+        "B-ROM post-layout PEX extraction",
+    )
+
+#: Extra leading argv injected for generator aliases routed through a shared module.
+_PREFIX_ARGS: dict[tuple[str, str], list[str]] = {
+    ("rom", "brom-search"): ["--search"],
+}
 
 #: group -> (help, {generator: (module, help)}). A group whose table is a
 #: module string has no generators of its own: its arguments go to that module.
@@ -57,16 +91,7 @@ GROUPS: dict[str, tuple[str, dict[str, tuple[str, str]] | str]] = {
     ),
     "rom": (
         "ROM macros: the NOR ROM and the B-ROM",
-        {
-            "nor": ("chipforge_asap7.devices.rom_decoder", "NOR ROM array with its decoder"),
-            "brom": ("chipforge_asap7.brom.__main__", "programmed B-ROM macro and views"),
-            "brom-timing": ("chipforge_asap7.brom.timing", "B-ROM transistor-level timing"),
-            "nor-read": ("chipforge_asap7.devices.rom_read_spice", "NOR ROM read transient bench"),
-            "nor-address-search": (
-                "chipforge_asap7.devices.rom_address_search",
-                "search the NOR ROM decoder for its slowest address step",
-            ),
-        },
+        _ROM_GENERATORS,
     ),
     "verify": ("LVS, PEX and model validation", "chipforge_asap7.verification.__main__"),
     "reduce": ("shrink a GDS to a minimal DRC reproducer", "chipforge_asap7.verification.reduce"),
@@ -117,4 +142,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         message = f"asap7 {group}: unknown generator {name!r}"
         print(_usage(f"asap7 {group}", table, message), end="", file=sys.stderr)
         return 2
+    prefix = _PREFIX_ARGS.get((group, name), [])
+    if prefix and not any(tok in ("-h", "--help") for tok in rest):
+        rest = [*prefix, *rest]
     return _run(table[name][0], f"asap7 {group} {name}", rest)
