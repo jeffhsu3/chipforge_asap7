@@ -212,20 +212,35 @@ def _drop_shorted(cdl: str) -> str:
     return "\n".join([*(line for block in out.values() for line in block), *outside]) + "\n"
 
 
+#: Maximum vectors per ngspice ``.save`` / ``wrdata`` command (avoids ``too many args`` at WL=32/64).
+_SAVE_CHUNK = 400
+
+
+def _watch_chunks(watch: Sequence[str]) -> list[list[str]]:
+    return [list(watch[i : i + _SAVE_CHUNK]) for i in range(0, len(watch), _SAVE_CHUNK)] or [[]]
+
+
+def _waveform_names(n_chunks: int) -> list[str]:
+    return ["waveform.dat"] if n_chunks == 1 else [f"waveform_{i}.dat" for i in range(n_chunks)]
+
+
 def render_deck(
     spec: MacroSpec, cycles: Sequence[Cycle], corner: RomCorner, osdi: Path, period: float, netlist: str,
-    *, slew: float = 0.02, max_step_ps: float = 2.0, wire_estimates: bool = True,
+    *, slew: float = 0.02, max_step_ps: float = 2.0, wire_estimates: bool = True, klu: bool = False,
 ) -> tuple[str, list[str]]:  # fmt: skip
     """`wire_estimates` adds the bitlines' and wordlines' estimated wire
     capacitance, for a netlist (the schematic) that carries none."""
     vdd = corner.vdd
     wire = bitline_ff(spec.column) if wire_estimates else 0.0
+    options = ".options reltol=1e-3 abstol=1e-12 vntol=1e-6 chgtol=1e-16 trtol=3 method=gear rshunt=1e10"
+    if klu:
+        options += " klu"
     lines = [
         f"* {spec.name} at the {corner.name} corner, {period:g} ns",
         ".include models.pm",
         netlist,
         f".temp {corner.temperature_c:g}",
-        ".options reltol=1e-3 abstol=1e-12 vntol=1e-6 chgtol=1e-16 trtol=3 method=gear rshunt=1e10",
+        options,
         f"Vsupply vdd 0 {vdd:g}",
         "Xm " + " ".join("vdd" if p == "VDD" else "0" if p == "VSS" else _node(p) for p in macro_pins(spec))
         + f" {spec.name}",
@@ -263,8 +278,10 @@ def render_deck(
     watch += [f"xm.{n}" for n in ("prechn", "wlen", "sample", "sae", "wrena", "rblr")]
     watch += [f"xm.{_node(wordline_net(h, s, i))}" for h in spec.halves for s in SIDES for i in range(spec.wordlines)]
     watch += [f"{_cell(spec, a, b)}.{n}" for a in range(spec.words) for b in range(spec.bits) for n in ("q", "qb")]
-    vectors = " ".join(f"v({w})" for w in watch)
+    chunks = _watch_chunks(watch)
+    wf_names = _waveform_names(len(chunks))
     stop = (len(cycles) + 1.5) * period
+    lines += [f".save {' '.join(f'v({w})' for w in chunk)}" for chunk in chunks]
     lines += [
         ".control",
         "set num_threads=1",
@@ -272,9 +289,8 @@ def render_deck(
         "set wr_singlescale",
         "set wr_vecnames",
         "set numdgt=7",
-        f"save {vectors}",
         f"tran {max_step_ps:g}p {stop:g}n 0 {max_step_ps:g}p",
-        f"wrdata waveform.dat {vectors}",
+        *(f"wrdata {name} {' '.join(f'v({w})' for w in chunk)}" for name, chunk in zip(wf_names, chunks, strict=True)),
         "quit",
         ".endc",
         ".end",
@@ -286,7 +302,7 @@ def render_deck(
 def run_macro_bench(
     spec: MacroSpec, corner: RomCorner, osdi: Path, out: Path, *,
     cycles: Sequence[Cycle] | None = None, period: float = 2.0, timeout_s: float = 7200,
-    extraction: tuple[Path, Path] | None = None, max_step_ps: float = 2.0,
+    extraction: tuple[Path, Path] | None = None, max_step_ps: float = 2.0, klu: bool = False,
 ) -> MacroResult:  # fmt: skip
     """Simulate `cycles` at `period` ns and check every read, write and cell.
 
@@ -307,24 +323,30 @@ def run_macro_bench(
     card = corner.model_card().read_text()
     (out / "models.pm").write_text("\n".join(translate_asap7_model(card, m) for m in sorted(models)))
     deck, watch = render_deck(spec, cycles, corner, osdi, period, netlist, wire_estimates=estimates,
-                              max_step_ps=max_step_ps)  # fmt: skip
+                              max_step_ps=max_step_ps, klu=klu)  # fmt: skip
     (out / "macro.sp").write_text(deck)
     simulator = shutil.which("ngspice")
     if simulator is None:
         raise FileNotFoundError("ngspice was not found")
-    waveform = out / "waveform.dat"
-    waveform.unlink(missing_ok=True)
+    chunks = _watch_chunks(watch)
+    waveforms = [out / name for name in _waveform_names(len(chunks))]
+    for wf in waveforms:
+        wf.unlink(missing_ok=True)
     done = subprocess.run([simulator, "-b", "macro.sp"], cwd=out, capture_output=True, text=True,
                           timeout=timeout_s, check=False)  # fmt: skip
     (out / "macro.log").write_text(done.stdout + done.stderr)
-    if not waveform.is_file():
-        raise RuntimeError(f"ngspice wrote no waveform; see {out / 'macro.log'}")
-    data = np.loadtxt(waveform, skiprows=1)
-    time = data[:, 0] * 1e9
+    missing = [wf for wf in waveforms if not wf.is_file()]
+    if missing:
+        raise RuntimeError(f"ngspice wrote no waveform ({missing[0].name}); see {out / 'macro.log'}")
+    tables = [np.loadtxt(wf, skiprows=1) for wf in waveforms]
+    time = tables[0][:, 0] * 1e9
     stop = (len(cycles) + 1.5) * period
     if time[-1] < stop - 1e-3:
         raise RuntimeError(f"ngspice stopped at {time[-1]:.3f} of {stop:g} ns; see {out / 'macro.log'}")
-    trace = {w: data[:, j + 1] for j, w in enumerate(watch)}
+    trace: dict[str, np.ndarray] = {}
+    for table, chunk in zip(tables, chunks, strict=True):
+        for j, w in enumerate(chunk):
+            trace[w] = table[:, j + 1]
     half = corner.vdd / 2
 
     def at(net: str, t: float) -> float:
@@ -388,6 +410,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--extraction", choices=("none", "r", "rc"), default="none",
                         help="simulate the post-layout netlist: resistance, or resistance and capacitance")  # fmt: skip
     parser.add_argument("--max-step-ps", type=float, default=2.0)
+    parser.add_argument("--klu", action="store_true", help="use KLU linear solver")
     args = parser.parse_args(argv)
     spec = MacroSpec(args.wordlines, args.bits)
     osdi = default_osdi(args.out)
@@ -404,7 +427,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     report, failed = {}, False
     for name in args.corners:
         result = run_macro_bench(spec, CORNERS[name], osdi, args.out / f"{name}_{args.period:g}ns{tag}",
-                                 period=args.period, extraction=pex, max_step_ps=args.max_step_ps)  # fmt: skip
+                                 period=args.period, extraction=pex, max_step_ps=args.max_step_ps,
+                                 klu=args.klu)  # fmt: skip
         report[name] = asdict(result)
         failed |= not result.passed
         print(f"{name} {args.period:g} ns: {'pass' if result.passed else 'FAIL'}; CLK->DOUT {result.clk_to_dout_ps}; "

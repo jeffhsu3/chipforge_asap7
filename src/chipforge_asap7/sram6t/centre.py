@@ -63,7 +63,7 @@ from ..layout.transform import edge_boundary, rect, require_gdstk
 from ..sram1r1w.band import _row_cdl, _to_um, band_foot
 from ..sram1r1w.strips import _via_cells
 from .array import half_geometry
-from .band import SIDES, _labels, _strip_net, rank_layout_row
+from .band import SIDES, _labels, _strip_net, rank_band_height, rank_layout_row
 from .cells import CellLibrary
 from .column import ColumnSpec, build_column, column_pins, io_spec
 from .control_end import ControlEnd, Target, _snap_track, build_control_end
@@ -200,8 +200,9 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
     sel, sel_r = _labels(strips, "SEL"), _labels(strips, "SEL_R")
     xs = [sel[k] for k in sorted(sel)]
     _, _, strip_end, _ = edge_boundary(next(r.cell for r in strips.references))
+    bands = rank_band_height(spec)
     rows = {
-        side: rank_layout_row(spec, side, xs, x_left, centre - 0.027, outer, RANK_BANDS, strip_end)
+        side: rank_layout_row(spec, side, xs, x_left, centre - 0.027, outer, bands, strip_end)
         for side in SIDES
     }
     row_cells = {side: _to_um(r, library, r.name) for side, r in rows.items()}

@@ -261,6 +261,12 @@ CORNERS = {
     "ff": CornerTiming("ff_0p77v_m40c", 172.0, 1000.0, 10.0),
     "ss": CornerTiming("ss_0p63v_125c", 324.0, 1000.0, 25.0, 45.0),
 }
+#: From the drawn-replica `macro_bench` at 512 words x 2 bits (WL=64, 1.5 ns).
+CORNERS_WL64 = {
+    "tt": CornerTiming("tt_0p70v_25c", 263.0, 1000.0, 15.0),
+    "ff": CornerTiming("ff_0p77v_m40c", 196.0, 1000.0, 10.0),
+    "ss": CornerTiming("ss_0p63v_125c", 373.0, 1500.0, 25.0, 45.0),
+}
 MARGIN = 1.25
 INPUT_CAP, CLK_CAP = 0.8, 4.0
 SETUP = 30.0
@@ -286,7 +292,9 @@ def _constraints(setup: float, hold: float, indent: str) -> str:
 
 def macro_liberty(spec: MacroSpec, corner: str, area_um2: float) -> str:
     """The macro's Liberty at `corner` (``tt``, ``ff`` or ``ss``): estimated."""
-    t = CORNERS[corner]
+    table = CORNERS_WL64 if spec.wordlines >= 64 else CORNERS
+    bench_ref = "512x2" if spec.wordlines >= 64 else "64x2"
+    t = table[corner]
     a, b, name = spec.address_bits, spec.bits, spec.name
     setup, hold = SETUP, MARGIN * t.hold
     clk_dout, slew = MARGIN * t.clk_dout, MARGIN * t.slew
@@ -331,7 +339,7 @@ def macro_liberty(spec: MacroSpec, corner: str, area_um2: float) -> str:
     )
     return (
         f"/* {name}: ASAP7 6T 1RW SRAM, {corner} corner.  ESTIMATED, NOT CHARACTERIZED:\n"
-        f" * from the drawn-replica bench at 64x2 (docs/sram_6t.md), margin {MARGIN:g};\n"
+        f" * from the drawn-replica bench at {bench_ref} (docs/sram_6t.md), margin {MARGIN:g};\n"
         " * pin capacitances are estimates (chipforge_asap7.sram6t.views). */\n"
         f"library({name}_{t.library}) {{\n"
         "  technology (cmos);\n  delay_model : table_lookup;\n"
@@ -403,7 +411,7 @@ def main(argv: list[str] | None = None) -> int:
         "--wordlines",
         type=int,
         default=32,
-        help="4, 8, 16, or 32 word slots per side (8*wordlines words total)",
+        help="4, 8, 16, 32, or 64 word slots per side (8*wordlines words total)",
     )
     parser.add_argument("--bits", type=int, default=64)
     parser.add_argument("--output-dir", type=Path, default=Path("."))

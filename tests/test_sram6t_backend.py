@@ -28,7 +28,7 @@ from chipforge_asap7.chipforge_backend.sram6t import (  # noqa: E402
 from chipforge_asap7.sram6t.periphery import MacroSpec  # noqa: E402
 from chipforge_asap7.sram6t.views import macro_verilog  # noqa: E402
 
-SHAPES = [(32, 8), (64, 16), (128, 32), (256, 64), (1024, 128), (58104, 128)]
+SHAPES = [(32, 8), (64, 16), (128, 32), (256, 64), (512, 64), (1024, 128), (58104, 128)]
 
 
 def test_importing_package_registers_asap7_sram6t_provider():
@@ -39,6 +39,10 @@ def test_importing_package_registers_asap7_sram6t_provider():
     sram = provider.create_sram(256, 128)
     assert isinstance(sram, Asap7Sram6tBanked)
     assert sram.macro_names == ["sram6t_256x64"]
+    sram512 = provider.create_sram(1024, 128)
+    assert isinstance(sram512, Asap7Sram6tBanked)
+    assert sram512.macro_names == ["sram6t_512x64"]
+    assert sram512.plan.banks == 2
     mb = provider.create_multibank_sram(512, 128, num_banks=2)
     assert isinstance(mb, Asap7Sram6tMultiBank)
     assert mb.macro_names == ["sram6t_256x64"]
@@ -62,11 +66,12 @@ def test_plan_and_grid_invariants(depth, bits):
 
 def test_behavioral_banked_1rw_contract():
     """Verify 1-cycle synchronous read, bank selection, and DOUT hold across writes/idle."""
-    depth, bits = 300, 48
+    depth, bits = 600, 48
     dut = Asap7Sram6tBanked(depth, bits, behavioral=True)
+    assert dut.plan.words == 512 and dut.plan.banks == 2
     ref: dict[int, int] = {}
     rng = random.Random(7)
-    addrs = sorted(set(rng.sample(range(depth), 32) + [0, 255, 256, depth - 1]))
+    addrs = sorted(set(rng.sample(range(depth), 32) + [0, 511, 512, depth - 1]))
 
     def tb():
         # Write every address first.
@@ -100,8 +105,9 @@ def test_verilog_models_keep_1rw_contract(tmp_path: Path):
         pytest.skip("needs iverilog")
     from migen.fhdl.verilog import convert
 
-    depth, bits = 300, 48
+    depth, bits = 600, 48
     mem = Asap7Sram6tBanked(depth, bits)
+    assert mem.plan.words == 512 and mem.plan.banks == 2
     ios = {mem.cs, mem.we, mem.adr, mem.dat_w, mem.dat_r}
     (tmp_path / "dut.v").write_text(str(convert(mem, ios=ios, name="dut")))
     models = [
@@ -134,7 +140,7 @@ def test_verilog_models_keep_1rw_contract(tmp_path: Path):
         f"  for (i = 0; i < {mem.depth}; i = i + 1) known[i] = 0;",
         "  @(negedge clk) rst = 0;",
     ]
-    span = rng.sample(range(depth), 40) + [0, 255, 256, depth - 1]
+    span = rng.sample(range(depth), 40) + [0, 511, 512, depth - 1]
     for _ in range(300):
         addr = rng.choice(span)
         w = int(rng.random() < 0.5)
@@ -193,3 +199,32 @@ def test_real_write_views_sram6t_64x8(tmp_path: Path):
     tt = paths["tt"].read_text()
     assert "cell(sram6t_64x8)" in tt
     assert "bus(ADDR)" in tt and "bus(DIN)" in tt and "bus(DOUT)" in tt
+
+
+def test_real_write_views_sram6t_512x64(tmp_path: Path):
+    """Draw real `sram6t_512x64` (WL=64) GDS/CDL/LEF/Verilog/Liberty."""
+    paths = macro_views("sram6t_512x64", root=tmp_path, build=True)
+    for key in ("gds", "cdl", "lef", "v", "tt", "ff", "ss"):
+        assert paths[key].is_file() and paths[key].stat().st_size > 0
+    lef = paths["lef"].read_text()
+    assert "MACRO sram6t_512x64" in lef
+    for pin in (
+        "CLK",
+        "CEB",
+        "WEB",
+        "ADDR[0]",
+        "ADDR[8]",
+        "DIN[0]",
+        "DIN[63]",
+        "DOUT[0]",
+        "DOUT[63]",
+        "VDD",
+        "VSS",
+    ):
+        assert f"PIN {pin}" in lef
+    tt = paths["tt"].read_text()
+    assert "cell(sram6t_512x64)" in tt
+    assert "512x2" in tt
+    assert '"328.75"' in tt
+    ss = paths["ss"].read_text()
+    assert '"466.25"' in ss

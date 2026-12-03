@@ -194,12 +194,15 @@ class GateRowSpec:
     n_fins: int = 4
     p_fins: int = 4
     band_height: tuple[int, int] = (243, 243)
+    m2_levels: int = LEVELS
     vt: Literal["rvt", "lvt", "slvt", "sram"] = "rvt"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "gates", tuple(self.gates))
         object.__setattr__(self, "band_height", tuple(self.band_height))
         object.__setattr__(self, "at", tuple(self.at))
+        if self.m2_levels < 1:
+            raise ValueError(f"m2_levels must be positive, got {self.m2_levels}")
         outs = [g.out for g in self.gates]
         if len(set(outs)) != len(outs):
             raise ValueError("two gates drive one net")
@@ -223,9 +226,9 @@ class GateRowSpec:
                     raise ValueError(f"{gate.out} at column {column} overlaps")
                 end = column + gate.columns + 1
         lv = self.levels
-        if lv[LEVELS - 1] > lv["p"] - LANDING_CLEAR:
+        if lv[self.m2_levels - 1] > lv["p"] - LANDING_CLEAR:
             raise ValueError(
-                f"bands of {self.band_height} nm leave no room for {LEVELS} M2 levels"
+                f"bands of {self.band_height} nm leave no room for {self.m2_levels} M2 levels"
             )
 
     # ── Rows ──────────────────────────────────────────────────────────────────
@@ -253,7 +256,7 @@ class GateRowSpec:
         """Y of the via rows (``"n"``, ``"p"``) and of the M2 levels 0 up."""
         y_n, y_p = via_y(self.bands["n"]), via_y(self.bands["p"])
         first = y_n + LANDING_CLEAR
-        return {"n": y_n, "p": y_p, **{i: first + 36 * i for i in range(LEVELS)}}
+        return {"n": y_n, "p": y_p, **{i: first + 36 * i for i in range(self.m2_levels)}}
 
     # ── Columns ───────────────────────────────────────────────────────────────
     @property
@@ -396,8 +399,8 @@ class GateRowSpec:
         `right` nets the next.  Raises if they do not fit, which only the
         layout needs."""
         edge = (*self.left, *self.right)
-        fixed = {net: LEVELS - 1 - i for i, net in enumerate(edge)}
-        return assign_levels(self.spans, LEVELS, fixed=fixed)
+        fixed = {net: self.m2_levels - 1 - i for i, net in enumerate(edge)}
+        return assign_levels(self.spans, self.m2_levels, fixed=fixed)
 
     @property
     def pin_positions(self) -> dict[str, tuple[str, tuple[float, float]]]:

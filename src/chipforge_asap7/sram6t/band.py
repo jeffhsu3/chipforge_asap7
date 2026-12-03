@@ -36,9 +36,10 @@ their own (the right row's prefixed ``R_``), as are each half's and side's
 The band's height and where it sits keep both halves' strips on the M4
 tracks, as the 1R1W core's do (`rank_bands`, `band_foot`).
 
-A row's M2 levels hold the literals of up to 32 word slots a side (three
-address bits, or two predecoded groups with the side in one); more need the
-rank's literals on other layers, as the 1R1W core's do.
+A row's M2 levels hold the literals of up to 64 word slots a side (up to
+32 in the standard 7-level 243 nm band, and 64 using 9 M2 levels in a 324 nm
+band with `(2, 3)` predecoding); more need the rank's literals on other
+layers, as the 1R1W core's do.
 
 Units are um.
 """
@@ -50,21 +51,67 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from ..devices.gate_row import Gate, GateRowSpec
+from ..devices.rom_control import LEVELS
 from ..layout.layers import LAYERS
 from ..layout.transform import edge_boundary, rect, require_gdstk
-from ..sram1r1w.band import COLUMN, STUB_PITCH, _row_cdl, _to_um, band_foot, rank_bands
+from ..sram1r1w.band import COLUMN, MIN_BAND, STUB_PITCH, _row_cdl, _to_um, band_foot
 from .cells import CellLibrary
 from .column import ColumnSpec, build_column
 from .periphery import MacroSpec, rank_row, wordline_net
 from .strips import build_strips, strips_netlist, strips_pins
 
-__all__ = ["WordlineCore", "build_wordline_core", "rank_layout_row"]
+__all__ = [
+    "WordlineCore",
+    "build_wordline_core",
+    "rank_band_height",
+    "rank_layout_row",
+    "rank_m2_levels",
+]
 
 M2 = LAYERS["M2"]["layer"]
 M3 = LAYERS["M3"]["layer"]
 BOUNDARY = LAYERS["BOUNDARY"]["layer"]
 PIN_TEXTTYPE = 251
 SIDES = ("L", "R")
+#: Largest M2 level count a single rank row supports (8 literals + 1 local PSN track).
+MAX_RANK_M2_LEVELS = 9
+#: Minimum band height (nm) per M2 level count (fin-pitch multiples).
+_BAND_FOR_LEVELS = {7: MIN_BAND, 8: 270, 9: 324}
+
+
+def rank_m2_levels(spec: MacroSpec) -> int:
+    """M2 tracks needed by one side's rank row (7 for WL<=32, 9 for WL=64)."""
+    gates = [g for pair in _side_gates(spec, "L") for g in pair]
+    used = {n for g in gates for n in g.ins} - {g.out for g in gates}
+    has_local = any(len(pair) > 1 for pair in _side_gates(spec, "L"))
+    return max(LEVELS, len(used) + (1 if has_local else 0))
+
+
+def rank_band_height(spec: MacroSpec) -> tuple[int, int]:
+    """Minimum symmetric ``(n_band, p_band)`` (nm) for `spec`'s rank rows."""
+    lv = rank_m2_levels(spec)
+    if lv > MAX_RANK_M2_LEVELS:
+        # Let rank_layout_row raise the canonical NotImplementedError.
+        return (MIN_BAND, MIN_BAND)
+    b = _BAND_FOR_LEVELS[lv]
+    return (b, b)
+
+
+def _rank_bands_for(pair_height: float, min_band: int) -> tuple[int, int]:
+    """``(n, p)`` bands >= `min_band` (nm, fin pitches) keeping mirrored strips on M4 tracks."""
+    p_nm = round(pair_height * 1000)
+    want = (-2 * p_nm - 24) % 48
+    sizes = range(min_band, min_band + 27 * 16, 27)
+    fits = [
+        (n + p, abs(n - p), n, p)
+        for n in sizes
+        for p in sizes
+        if (2 * (n + p)) % 48 == want
+    ]
+    if not fits:
+        raise ValueError(f"no rank rows keep a {p_nm} nm pair on its tracks")
+    _, _, n, p = min(fits)
+    return n, p
 
 
 def _side_gates(spec: MacroSpec, side: str) -> list[list[Gate]]:
@@ -131,6 +178,12 @@ def rank_layout_row(
     width = round((x_right - x_left) / COLUMN)
     if abs(x_left + width * COLUMN - x_right) > 1e-6:
         raise ValueError("the row's ends are not whole columns apart")
+    m2_levels = rank_m2_levels(spec)
+    if m2_levels > MAX_RANK_M2_LEVELS:
+        raise NotImplementedError(
+            f"{len(used)} literals do not fit the rank row's M2 levels "
+            f"({spec.wordlines} word slots a side; up to 64 do)"
+        )
     row = replace(
         base,
         gates=tuple(gates),
@@ -141,6 +194,7 @@ def rank_layout_row(
         span=width - 1,
         tap=True,
         band_height=bands,
+        m2_levels=m2_levels,
         name=f"{base.name}_{side.lower()}",
     )
     try:
@@ -148,7 +202,7 @@ def rank_layout_row(
     except KeyError:
         raise NotImplementedError(
             f"{len(used)} literals do not fit the rank row's M2 levels "
-            f"({spec.wordlines} word slots a side; up to 32 do)"
+            f"({spec.wordlines} word slots a side; up to 64 do)"
         ) from None
     if row.columns != width - 1:
         raise RuntimeError(f"no room for the {side} rank row's tap")
@@ -217,7 +271,7 @@ def build_wordline_core(spec: MacroSpec, cells: CellLibrary) -> WordlineCore:
     _, _, width, _ = edge_boundary(column)
     centre = width / 2
     foot = band_foot(ph)
-    bands = rank_bands(ph)
+    bands = _rank_bands_for(ph, rank_band_height(spec)[0])
     outer = "n" if spec.slice.rails[0][1] == "VSS" else "p"
     sel = _labels(strips, "SEL")
     sel_r = _labels(strips, "SEL_R")

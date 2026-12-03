@@ -2,11 +2,12 @@
 single-port ``SRAMProvider`` contract (``chipforge.memory.factory``), registered
 as ``"asap7_sram6t"``.
 
-One drawn macro holds ``32``, ``64``, ``128``, or ``256`` words (4, 8, 16, or 32
-word slots per side of the split sense spine) with up to 64 bits at 256 words
-(32 bits at 128 words, 16 bits at 32/64 words).  Larger memories tile evenly in
-width slices and depth banks, matching ``sram1r1w``'s banking discipline with
-one-hot ``CEB`` bank gating and a 1-cycle synchronous read contract.
+One drawn macro holds ``32``, ``64``, ``128``, ``256``, or ``512`` words (4, 8,
+16, 32, or 64 word slots per side of the split sense spine) with up to 64 bits
+at 256/512 words (32 bits at 128 words, 16 bits at 32/64 words).  Larger
+memories tile evenly in width slices and depth banks, matching ``sram1r1w``'s
+banking discipline with one-hot ``CEB`` bank gating and a 1-cycle synchronous
+read contract.
 """
 
 from __future__ import annotations
@@ -38,10 +39,10 @@ __all__ = [
 ]
 
 ASAP7_SRAM6T_BACKEND = "asap7_sram6t"
-#: Drawn split-6T word depths (8 * wordlines for wordlines in 4, 8, 16, 32).
-MACRO_WORDS = (32, 64, 128, 256)
-#: Maximum bits per drawn macro at each depth (matches `dse_mimi.plan_asap7_sram6t`).
-MAX_BITS_BY_WORDS = {32: 16, 64: 16, 128: 32, 256: 64}
+#: Drawn split-6T word depths (8 * wordlines for wordlines in 4, 8, 16, 32, 64).
+MACRO_WORDS = (32, 64, 128, 256, 512)
+#: Maximum bits per drawn macro at each depth.
+MAX_BITS_BY_WORDS = {32: 16, 64: 16, 128: 32, 256: 64, 512: 64}
 #: Narrowest valid split-6T macro: one bit per half word.
 MIN_BITS = 2
 

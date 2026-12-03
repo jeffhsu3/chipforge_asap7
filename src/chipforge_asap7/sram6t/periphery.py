@@ -342,6 +342,13 @@ def _group_line(group: int, value: int) -> str:
     return f"G{group}[{value}]"
 
 
+def _rank_groups(bits: int) -> tuple[int, ...]:
+    """Predecode group widths, smallest first so the top side bit sits in the
+    largest group (e.g. ``(2, 3)`` at 5 upper bits -> 4 + 4 = 8 literals per
+    rank row instead of 8 + 2 = 10)."""
+    return tuple(reversed(_groups(bits)))
+
+
 def _select_name(side: str, net: str, row: int) -> str:
     return f"{net}{'' if side == 'L' else '_R'}[{row}]"
 
@@ -367,7 +374,7 @@ def select_row(spec: MacroSpec) -> GateRowSpec:
     if spec.upper_bits > RANK_BITS:
         loads = spec.slices  # rank gates on each group line, at least
         start = 4
-        for g, width in enumerate(_groups(spec.upper_bits)):
+        for g, width in enumerate(_rank_groups(spec.upper_bits)):
             for v in range(1 << width):
                 lits = tuple(_lit(start + b, v >> b & 1) for b in range(width))
                 line = _group_line(g, v)
@@ -399,7 +406,7 @@ def rank_row(spec: MacroSpec) -> GateRowSpec:
             ins = tuple(_lit(4 + b, v >> b & 1) for b in range(u))
         else:
             ins_list, shift = [], 0
-            for g, width in enumerate(_groups(u)):
+            for g, width in enumerate(_rank_groups(u)):
                 ins_list.append(_group_line(g, v >> shift & ((1 << width) - 1)))
                 shift += width
             ins = tuple(ins_list)

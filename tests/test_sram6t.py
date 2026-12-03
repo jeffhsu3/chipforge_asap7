@@ -233,7 +233,7 @@ def _settle(devices, inputs):
     raise AssertionError("the logic did not settle")
 
 
-@pytest.mark.parametrize("wordlines", [4, 8, 16, 32, 128])
+@pytest.mark.parametrize("wordlines", [4, 8, 16, 32, 64, 128])
 def test_the_decoder_selects_one_side_one_row_and_one_wordline(wordlines):
     """From the latched address: the addressed side's select row and one wordline
     in each half on that side; nothing on the other side, and no wordline without
@@ -403,15 +403,18 @@ def test_the_rank_lines_meet_both_halves_strips(cells):
     assert {"WLU[0]", "WLU_R[7]", "WLL[0]", "WLL_R[7]", "B_U[0]", "B_L_R[3]"} <= labels
 
 
-def test_the_rank_takes_up_to_32_word_slots_a_side(cells):
+def test_the_rank_takes_up_to_64_word_slots_a_side(cells):
     from chipforge_asap7.sram6t.band import build_wordline_core
     from chipforge_asap7.sram6t.periphery import MacroSpec
 
+    core = build_wordline_core(MacroSpec(64, 2), cells)
+    assert core.rows["L"].m2_levels == 9
+    assert len(core.rows["L"].right) == 8
     with pytest.raises(NotImplementedError, match="M2 levels"):
-        build_wordline_core(MacroSpec(64, 2), cells)
+        build_wordline_core(MacroSpec(128, 2), cells)
 
 
-@pytest.mark.parametrize("wordlines", [4, 16])
+@pytest.mark.parametrize("wordlines", [4, 16, 64])
 def test_the_wordline_core_matches_its_netlist(tmp_path: Path, require_klayout, wordlines):
     from chipforge_asap7.sram6t.band import build_wordline_core
     from chipforge_asap7.sram6t.periphery import MacroSpec
@@ -507,7 +510,7 @@ def test_the_centre_band_hands_each_column_line_to_its_edges(cells):
         assert [(layer, round(x_right - x, 2)) for layer, x, _ in at[net]] == [(40, 0.04)], net
 
 
-@pytest.mark.parametrize(("wordlines", "bits"), [(8, 2), (16, 32)])
+@pytest.mark.parametrize(("wordlines", "bits"), [(8, 2), (16, 32), (64, 2)])
 def test_the_centre_band_matches_its_netlist(tmp_path: Path, require_klayout, wordlines, bits):
     from chipforge_asap7.sram6t.centre import build_centre_band
     from chipforge_asap7.sram6t.periphery import MacroSpec
@@ -603,6 +606,32 @@ X2 VSS VSS fill
     assert out[-1] == ".END"
 
 
+def test_macro_bench_render_deck_chunks_saves_at_wl64(tmp_path: Path):
+    from chipforge_asap7.devices.rom_timing import CORNERS
+    from chipforge_asap7.sram6t.macro_bench import _SAVE_CHUNK, Cycle, render_deck
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+
+    spec = MacroSpec(64, 2)
+    deck, watch = render_deck(
+        spec,
+        (Cycle(write=5, data=0b10), Cycle(read=5)),
+        CORNERS["typical"],
+        tmp_path / "m.osdi",
+        1.5,
+        "* netlist",
+        klu=True,
+    )
+    lines = deck.splitlines()
+    saves = [ln for ln in lines if ln.startswith(".save ")]
+    wrdatas = [ln for ln in lines if ln.startswith("wrdata ")]
+    assert len(watch) > _SAVE_CHUNK
+    assert len(saves) == len(wrdatas) > 1
+    assert all(len(ln.split()) - 1 <= _SAVE_CHUNK for ln in saves)
+    assert sum(len(ln.split()) - 1 for ln in saves) == len(watch)
+    assert sum(len(ln.split()) - 2 for ln in wrdatas) == len(watch)
+    assert any(ln.startswith(".options ") and " klu" in ln for ln in lines)
+
+
 def test_the_replica_column_matches_its_netlist(tmp_path: Path, require_klayout):
     from chipforge_asap7.sram6t.column import column_pins
     from chipforge_asap7.sram6t.periphery import MacroSpec
@@ -659,7 +688,7 @@ def test_jogs_keep_the_m4_rules_between_neighbouring_tracks():
         pack_jogs([("c", (297, 513), [0])], [line])
 
 
-@pytest.mark.parametrize(("wordlines", "bits"), [(8, 3)])
+@pytest.mark.parametrize(("wordlines", "bits"), [(8, 3), (64, 3)])
 def test_the_macro_matches_its_netlist(tmp_path: Path, require_klayout, wordlines, bits):
     """The band and both stacks, the lower one bit shorter."""
     from chipforge_asap7.sram6t.macro import build_macro
@@ -752,7 +781,7 @@ def test_each_dout_leaves_its_half_at_the_far_edge():
     assert y1 - y0 == pytest.approx(macro.band.top - macro.band.bottom + 2 * (0.648 + 2 * 1.08))
 
 
-@pytest.mark.parametrize(("wordlines", "bits"), [(4, 2), (8, 3)])
+@pytest.mark.parametrize(("wordlines", "bits"), [(4, 2), (8, 3), (64, 2)])
 def test_the_metal_joins_each_supply_into_one_net_at_the_m5_straps(wordlines, bits):
     """Every VDD and VSS label in the macro sits on one piece of metal per net
     (M1 up, vias included), and the M5 straps are the supplies' pins."""
@@ -782,7 +811,7 @@ def test_the_metal_joins_each_supply_into_one_net_at_the_m5_straps(wordlines, bi
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize(("wordlines", "bits"), [(4, 2), (32, 2), (16, 32)])
+@pytest.mark.parametrize(("wordlines", "bits"), [(4, 2), (32, 2), (64, 2), (16, 32)])
 def test_the_macro_adds_no_drc_finding_to_its_columns(tmp_path: Path, external_tool, wordlines, bits):
     """The categories are the columns' own tile findings, less M4.AUX: every
     spine draws its M4 on the macro's tracks, in its column's phase, and every
