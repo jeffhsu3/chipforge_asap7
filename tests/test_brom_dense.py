@@ -151,6 +151,7 @@ def test_dense_shape_matrix(depth, bits, ways, tmp_path, asap7_drc, require_klay
         tmp_path / "lvs",
         cell_name=top.name,
         merge_fin_diffusion=True,
+        flat=True,
         timeout=1800,
     )
     assert result.matched, result.log.read_text()
@@ -210,7 +211,12 @@ def test_mixed_fin_fused_readout(
     lib.write_gds(str(gds))
     ref.write_text(c.lvs_reference())
     result = run_lvs(
-        gds, ref, tmp_path / "lvs", cell_name=top.name, merge_fin_diffusion=True
+        gds,
+        ref,
+        tmp_path / "lvs",
+        cell_name=top.name,
+        merge_fin_diffusion=True,
+        flat=True,
     )
     assert result.matched, result.log.read_text()
 
@@ -335,6 +341,7 @@ def test_mid_tap_2048x16_dense_macro_drc_and_lvs(tmp_path, asap7_drc, require_kl
         tmp_path / "lvs",
         cell_name=top.name,
         merge_fin_diffusion=True,
+        flat=True,
         timeout=1800,
     )
     assert result.matched, result.log.read_text()
@@ -344,17 +351,19 @@ def test_mid_tap_2048x16_dense_macro_drc_and_lvs(tmp_path, asap7_drc, require_kl
 
 
 @pytest.mark.parametrize(
-    "depth,bits,ways,self_timed",
+    "depth,bits,ways,banks,self_timed,auto_size",
     [
-        (64, 16, 4, False),
-        (64, 16, 4, True),
-        (128, 16, 8, False),
+        (64, 16, 4, 2, False, False),
+        (64, 16, 4, 2, True, False),
+        (128, 16, 8, 2, False, False),
+        (128, 16, 8, 2, True, False),
+        (64, 8, 8, 1, True, True),
     ],
 )
 def test_dual_bank_dense_macro_drc_and_lvs(
-    depth, bits, ways, self_timed, tmp_path, asap7_drc, require_klayout
+    depth, bits, ways, banks, self_timed, auto_size, tmp_path, asap7_drc, require_klayout
 ):
-    from chipforge_asap7.brom import ReplicaSpec
+    from chipforge_asap7.brom import ReplicaSpec, auto_guard_pairs
     from chipforge_asap7.verification.lvs import run_lvs
     from chipforge_asap7.verification.lvs_report import summarize_lvsdb
 
@@ -362,18 +371,27 @@ def test_dual_bank_dense_macro_drc_and_lvs(
         depth,
         bits,
         ways=ways,
-        banks=2,
+        banks=banks,
         registered_output=self_timed,
+        auto_size=auto_size,
     )
     mask = (1 << bits) - 1
     words = [((i * 2654435761) ^ (i << 3) ^ 0x5A5A) & mask for i in range(depth)]
+    rep = (
+        ReplicaSpec(
+            guard_pairs=auto_guard_pairs(spec) if auto_size else 4,
+            share=4,
+        )
+        if self_timed
+        else None
+    )
     c = (
-        self_timed_macro_circuit(spec, words, replica=ReplicaSpec(share=4))
+        self_timed_macro_circuit(spec, words, replica=rep)
         if self_timed
         else macro_circuit(spec, words)
     )
     top, plan = dense_macro_layout(c)
-    assert plan["banks"] == 2
+    assert plan["banks"] == banks
     verify_dense_routes(top, plan["checkpoints"])
     lib = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
     lib.add(top)
@@ -388,6 +406,7 @@ def test_dual_bank_dense_macro_drc_and_lvs(
         tmp_path / "lvs_dual",
         cell_name=top.name,
         merge_fin_diffusion=True,
+        flat=True,
         timeout=1800,
     )
     assert result.matched, result.log.read_text()

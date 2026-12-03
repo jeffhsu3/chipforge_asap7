@@ -1454,4 +1454,507 @@ def test_packaged_brom_passes_chipforge_liberty_and_iverilog_conformance(
     )
 
 
+def test_brom_backend_p2_parity_kwargs_wrappers_and_liberty(monkeypatch, tmp_path):
+    brom = _load_brom(monkeypatch, tmp_path)
+
+    # Defaults stay backwards-compatible (two_phase, untagged names, registered_output=True).
+    spec_def = brom.brom_spec(64, 16, ways=4)
+    assert (
+        spec_def.ways,
+        spec_def.banks,
+        spec_def.read_mode,
+        spec_def.registered_output,
+        spec_def.chip_enable,
+        spec_def.selective_precharge,
+        spec_def.m5_mesh,
+        spec_def.periph_vt,
+        spec_def.auto_size,
+        spec_def.keeper_fins,
+    ) == (4, 1, "two_phase", True, False, False, False, None, False, 0)
+
+    # Full P2 spec via edge_flow_through automatically omits registered_output.
+    spec_ft = brom.brom_spec(
+        1024,
+        148,
+        ways=4,
+        banks=2,
+        fins=2,
+        keeper_fins=1,
+        replica_share=4,
+        read_mode="edge_flow_through",
+        chip_enable=True,
+        selective_precharge=True,
+        m5_mesh=True,
+        periph_vt="lvt",
+        auto_size=True,
+    )
+    assert (
+        spec_ft.ways,
+        spec_ft.banks,
+        spec_ft.read_mode,
+        spec_ft.registered_output,
+        spec_ft.chip_enable,
+        spec_ft.selective_precharge,
+        spec_ft.m5_mesh,
+        spec_ft.periph_vt,
+        spec_ft.auto_size,
+        spec_ft.keeper_fins,
+    ) == (4, 2, "edge_flow_through", False, True, True, True, "lvt", True, 1)
+
+    # Full P2 two_phase spec keeps registered_output=True.
+    spec_tp = brom.brom_spec(
+        1024,
+        148,
+        column_mux=8,
+        banks=2,
+        read_mode="two_phase",
+        chip_enable=True,
+        selective_precharge=True,
+        m5_mesh=True,
+        periph_vt="slvt",
+        auto_size=True,
+        keeper_fins=1,
+    )
+    assert spec_tp.registered_output is True and spec_tp.read_mode == "two_phase"
+
+    # L-Unit naming stays untagged for defaults (including periph_vt="rvt") and
+    # appends deterministic P2 suffixes before _x{lanes}.
+    assert (
+        brom.brom_lunit_name(
+            1024,
+            32,
+            read_mode="two_phase",
+            periph_vt="rvt",
+            chip_enable=False,
+            selective_precharge=False,
+            m5_mesh=False,
+            auto_size=False,
+            output_reg=False,
+            keeper_fins=0,
+        )
+        == "LUnitBROM_asap7_Macro_d1024_in32"
+    )
+    assert (
+        brom.brom_lunit_name(
+            4096,
+            32,
+            lanes=2,
+            ways=8,
+            banks=2,
+            fins=1,
+            replica_share=4,
+            keeper_fins=1,
+            selective_precharge=True,
+            chip_enable=True,
+            m5_mesh=True,
+            read_mode="edge_flow_through",
+            periph_vt="lvt",
+            auto_size=True,
+            output_reg=True,
+        )
+        == "LUnitBROM_asap7_Macro_d4096_in32_mux8_b2_f1_rs4_k1_sp_ce_mesh_ft_plvt_sz_oreg_x2"
+    )
+
+    # Interface & backend registration support read_mode, chip_enable, output_reg, and P2 kwargs.
+    iface_def = brom.asap7_brom_interface(256, tmp_path)
+    assert (
+        iface_def.read,
+        iface_def.addr_hold_edge,
+        iface_def.chip_enable,
+        iface_def.output_reg,
+        iface_def.read_latency,
+    ) == ("two_phase", "fall", False, False, 1)
+
+    iface_ft = brom.asap7_brom_interface(
+        256,
+        tmp_path,
+        lanes=2,
+        read_mode="edge_flow_through",
+        chip_enable=True,
+        output_reg=True,
+        periph_vt="lvt",
+        selective_precharge=True,
+        m5_mesh=True,
+        auto_size=True,
+        banks=2,
+        ways=4,
+        replica_share=4,
+        keeper_fins=1,
+    )
+    assert (
+        iface_ft.read,
+        iface_ft.addr_hold_edge,
+        iface_ft.chip_enable,
+        iface_ft.output_reg,
+        iface_ft.read_latency,
+        iface_ft.lane_cells,
+    ) == ("edge_flow_through", "rise", True, True, 2, True)
+
+    try:
+        reg_iface = brom.register_asap7_brom_backend(
+            256,
+            tmp_path,
+            lanes=2,
+            read_mode="edge_flow_through",
+            chip_enable=True,
+            output_reg=True,
+            periph_vt="lvt",
+            selective_precharge=True,
+            m5_mesh=True,
+            auto_size=True,
+            banks=2,
+            ways=4,
+            replica_share=4,
+            keeper_fins=1,
+        )
+        assert (
+            reg_iface.read,
+            reg_iface.addr_hold_edge,
+            reg_iface.chip_enable,
+            reg_iface.output_reg,
+        ) == ("edge_flow_through", "rise", True, True)
+    finally:
+        brom.register_asap7_brom_backend()
+
+    # Wrapper & blackbox Verilog emit CE and output_reg cleanly for both modes.
+    plain_w = brom.wrapper_verilog("ROM_FULL_16x6", ("c0",), 4, 6, 6)
+    assert "input ce," not in plain_w and ".CE(" not in plain_w
+    ce_w = brom.wrapper_verilog("ROM_FULL_16x6", ("c0",), 4, 6, 6, chip_enable=True)
+    assert "input ce," in ce_w and ".CE(ce)" in ce_w
+    ce_bb = brom.blackbox_verilog(("c0",), 4, 6, chip_enable=True)
+    assert "input CE," in ce_bb
+    plain_bb = brom.blackbox_verilog(("c0",), 4, 6)
+    assert "input CE," not in plain_bb
+
+    oreg_tp = brom.wrapper_verilog(
+        "ROM_FULL_16x6",
+        ("c0",),
+        4,
+        6,
+        6,
+        chip_enable=True,
+        output_reg=True,
+        read_mode="two_phase",
+    )
+    assert "reg ce_eval;" in oreg_tp and "always @(negedge clk)" in oreg_tp
+    assert "reg [5:0] read_data_q;" in oreg_tp
+    oreg_ft = brom.wrapper_verilog(
+        "ROM_FULL_16x6",
+        ("c0",),
+        4,
+        6,
+        6,
+        chip_enable=True,
+        output_reg=True,
+        read_mode="edge_flow_through",
+    )
+    assert "reg ce_eval;" not in oreg_ft and "reg ce_q;" in oreg_ft
+    assert "reg [5:0] read_data_q;" in oreg_ft
+
+    # liberty_text supports edge_flow_through + chip_enable + full P2 kwargs.
+    ft_lib = brom.liberty_text(
+        ("c0", "c1"),
+        6,
+        16,
+        "typical",
+        250.0,
+        ways=4,
+        banks=2,
+        read_mode="edge_flow_through",
+        chip_enable=True,
+        selective_precharge=True,
+        m5_mesh=True,
+        periph_vt="lvt",
+        auto_size=True,
+        replica_share=4,
+    )
+    assert "library(c0_tt)" in ft_lib and "cell(c0)" in ft_lib and "cell(c1)" in ft_lib
+    assert "pin(CE)" in ft_lib
+    assert "timing_type : setup_rising;" in ft_lib
+    assert "timing_type : hold_rising;" in ft_lib
+    assert "min_period :" in ft_lib
+
+    # Validation checks.
+    with pytest.raises(ValueError, match="conflicting"):
+        brom.brom_spec(64, 16, column_mux=2, ways=4)
+    with pytest.raises(ValueError, match="selective_precharge"):
+        brom.brom_spec(64, 16, ways=1, selective_precharge=True)
+    with pytest.raises(ValueError, match="selective_precharge"):
+        brom.asap7_brom_interface(64, ways=1, selective_precharge=True)
+    with pytest.raises(ValueError, match="edge_flow_through"):
+        brom.brom_spec(64, 16, read_mode="edge_flow_through", registered_output=True)
+    with pytest.raises(ValueError, match="read_mode"):
+        brom.brom_spec(64, 16, read_mode="async")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="periph_vt"):
+        brom.brom_spec(64, 16, periph_vt="ulvt")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="pruned"):
+        brom.brom_spec(64, 16, ways=4, pruned=True, m5_mesh=True)
+    for bad_kw in (
+        {"chip_enable": 1},
+        {"selective_precharge": "yes"},
+        {"m5_mesh": None},
+        {"auto_size": 1},
+    ):
+        with pytest.raises(TypeError):
+            brom.brom_spec(64, 16, ways=4, **bad_kw)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            brom.asap7_brom_interface(64, **bad_kw)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        brom.asap7_brom_interface(64, output_reg=1)  # type: ignore[arg-type]
+
+
+def test_brom_interface_gracefully_handles_legacy_rom_macro_interface(
+    monkeypatch, tmp_path
+):
+    _install_chipforge_stubs(monkeypatch, tmp_path)
+
+    @dataclass(frozen=True)
+    class _LegacyROMMacroInterface:
+        read: str
+        addr_hold_edge: str
+        reset: bool
+        in_macro_mux: bool
+        rows_per_bank: int
+        collateral: Any
+        lane_cells: bool = False
+
+    monkeypatch.setattr(
+        sys.modules["chipforge.memory.rom_interface"],
+        "ROMMacroInterface",
+        _LegacyROMMacroInterface,
+    )
+    brom = importlib.import_module("chipforge_asap7.chipforge_backend.brom")
+    legacy_tp = brom.asap7_brom_interface(256, tmp_path)
+    assert (legacy_tp.read, legacy_tp.addr_hold_edge, legacy_tp.rows_per_bank) == (
+        "two_phase",
+        "fall",
+        256,
+    )
+    legacy_ft = brom.asap7_brom_interface(
+        256, tmp_path, read_mode="edge_flow_through", output_reg=False
+    )
+    assert (legacy_ft.read, legacy_ft.addr_hold_edge) == ("edge_flow_through", "rise")
+    with pytest.raises(ValueError, match="chip_enable"):
+        brom.asap7_brom_interface(256, tmp_path, chip_enable=True)
+    with pytest.raises(ValueError, match="output_reg"):
+        brom.asap7_brom_interface(256, tmp_path, output_reg=True)
+
+
+@requires_chipforge
+@pytest.mark.parametrize(
+    "read_mode", ["two_phase", "edge_flow_through"], ids=["two_phase", "edge_flow_through"]
+)
+def test_packaged_p2_brom_passes_chipforge_liberty_and_iverilog_conformance(
+    read_mode: str, tmp_path: Path
+):
+    """End-to-end cross-repo B-ROM conformance for full P2 stack
+    (two_phase + edge_flow_through, chip_enable, m5_mesh, auto_size,
+    periph_vt='lvt', selective_precharge, banks=2, ways=4):
+    - check_rom_liberty() across tt/ff/ss (packaged, bank_liberty, liberty_text)
+    - iverilog run_conformance() on macro.v, CE wrapper.v, and CE+output_reg wrapper.v
+    """
+    import json
+    import shutil
+
+    from chipforge.memory.rom_contract import (
+        MacroPins,
+        check_rom_liberty,
+        run_conformance,
+    )
+    from chipforge.memory.rom_interface import ROMMacroInterface
+
+    from chipforge_asap7.brom import ReplicaSpec, auto_guard_pairs, write_brom_package
+    from chipforge_asap7.chipforge_backend.brom import (
+        asap7_brom_interface,
+        bank_liberty,
+        blackbox_verilog,
+        brom_spec,
+        liberty_text,
+        wrapper_verilog,
+    )
+
+    if shutil.which("iverilog") is None or shutil.which("vvp") is None:
+        pytest.skip("needs iverilog and vvp")
+
+    depth, bits, ways, banks = 64, 16, 4, 2
+    spec = brom_spec(
+        depth,
+        bits,
+        ways=ways,
+        banks=banks,
+        fins=2,
+        read_mode=read_mode,
+        chip_enable=True,
+        m5_mesh=True,
+        auto_size=True,
+        periph_vt="lvt",
+        selective_precharge=True,
+    )
+    assert spec.registered_output is (read_mode == "two_phase")
+    words = [((w * 193 + 29) & ((1 << bits) - 1)) for w in range(depth)]
+    pkg = tmp_path / f"brom_p2_{read_mode}"
+    rep = ReplicaSpec(guard_pairs=auto_guard_pairs(spec), extra_blocks=1, share=4)
+    assert not write_brom_package(spec, words, pkg, replica=rep, write_abstract=False)
+    manifest = json.loads((pkg / "manifest.json").read_text())
+    expected_hold = "rise" if read_mode == "edge_flow_through" else "fall"
+    assert manifest["read"] == {
+        "contract": read_mode,
+        "latency": 1,
+        "addr_hold_edge": expected_hold,
+        "reset": {"pin": "RESETN", "active": "low"},
+        "chip_enable": {"pin": "CE", "active": "high"},
+    }
+    assert manifest["periph_vt"] == "lvt"
+    assert manifest["selective_precharge"] is True
+    assert manifest["auto_size"] is True
+    assert manifest["m5_mesh"] is not None
+
+    iface = asap7_brom_interface(
+        depth // ways,
+        tmp_path,
+        read_mode=read_mode,
+        chip_enable=True,
+        periph_vt="lvt",
+        selective_precharge=True,
+        m5_mesh=True,
+        auto_size=True,
+        banks=banks,
+        ways=ways,
+        replica_share=4,
+    )
+    assert (iface.read, iface.addr_hold_edge, iface.chip_enable) == (
+        read_mode,
+        expected_hold,
+        True,
+    )
+    ab = spec.address_bits
+    top_cell = manifest["top_cell"]
+
+    # 1. Packaged 3-corner Liberty, bank_liberty(), and liberty_text() all pass check_rom_liberty().
+    for corner, suffix in (("typical", "tt"), ("fast", "ff"), ("slow", "ss")):
+        lib_text = (pkg / f"macro_{suffix}.lib").read_text()
+        assert (
+            check_rom_liberty(
+                iface, lib_text, clock="CLK", addr="A", data="Q", chip_enable="CE"
+            )
+            == []
+        )
+        bank_lib = bank_liberty(lib_text, top_cell, (f"{top_cell}_s0", f"{top_cell}_s1"))
+        assert (
+            check_rom_liberty(
+                iface, bank_lib, clock="CLK", addr="A", data="Q", chip_enable="CE"
+            )
+            == []
+        )
+        direct_lib = liberty_text(
+            ("brom_s0", "brom_s1"),
+            ab,
+            bits,
+            corner,
+            100.0,
+            ways=ways,
+            banks=banks,
+            read_mode=read_mode,
+            chip_enable=True,
+            periph_vt="lvt",
+            selective_precharge=True,
+            m5_mesh=True,
+            auto_size=True,
+            replica_share=4,
+        )
+        assert (
+            check_rom_liberty(
+                iface, direct_lib, clock="CLK", addr="A", data="Q", chip_enable="CE"
+            )
+            == []
+        )
+
+    reads = [0, depth - 1, 1, 32, 31, 31, 17, 48]
+
+    # 2. Packaged macro.v passes iverilog run_conformance() (and fails on corrupted words).
+    pins = MacroPins(
+        module=top_cell,
+        addr="A",
+        data="Q",
+        clock="CLK",
+        reset="RESETN",
+        reset_active_low=True,
+        chip_enable="CE",
+    )
+    assert run_conformance(iface, pins, [pkg / "macro.v"], words, ab, bits, reads) == []
+    assert run_conformance(
+        iface, pins, [pkg / "macro.v"], [w ^ 1 for w in words], ab, bits, reads
+    )
+
+    # 3. CE wrapper_verilog + macro.v passes iverilog run_conformance() (and blackbox has CE).
+    bb = blackbox_verilog((top_cell,), ab, bits, chip_enable=True)
+    assert "input CE," in bb
+    wrap_v = tmp_path / f"p2_{read_mode}_wrapper.v"
+    wrap_v.write_text(
+        wrapper_verilog(
+            "ROM_FULL_P2",
+            (top_cell,),
+            ab,
+            bits,
+            bits,
+            chip_enable=True,
+            read_mode=read_mode,
+        )
+    )
+    wpins = MacroPins(
+        module="ROM_FULL_P2",
+        addr="addr",
+        data="read_data",
+        clock="clk",
+        reset="rst",
+        reset_active_low=False,
+        chip_enable="ce",
+    )
+    assert (
+        run_conformance(
+            iface, wpins, [wrap_v, pkg / "macro.v"], words, ab, bits, reads
+        )
+        == []
+    )
+
+    # 4. CE + output_reg wrapper_verilog passes latency=2 iverilog run_conformance().
+    wrap_oreg_v = tmp_path / f"p2_{read_mode}_oreg_wrapper.v"
+    wrap_oreg_v.write_text(
+        wrapper_verilog(
+            "ROM_FULL_P2_OREG",
+            (top_cell,),
+            ab,
+            bits,
+            bits,
+            chip_enable=True,
+            output_reg=True,
+            read_mode=read_mode,
+        )
+    )
+    iface_lat2 = ROMMacroInterface(
+        read=read_mode,
+        addr_hold_edge=expected_hold,
+        reset=True,
+        chip_enable=True,
+        in_macro_mux=True,
+        rows_per_bank=depth // ways,
+        latency=2,
+    )
+    wpins_oreg = MacroPins(
+        module="ROM_FULL_P2_OREG",
+        addr="addr",
+        data="read_data",
+        clock="clk",
+        reset="rst",
+        reset_active_low=False,
+        chip_enable="ce",
+    )
+    assert (
+        run_conformance(
+            iface_lat2, wpins_oreg, [wrap_oreg_v, pkg / "macro.v"], words, ab, bits, reads
+        )
+        == []
+    )
+
+
 

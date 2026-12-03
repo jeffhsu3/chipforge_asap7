@@ -9,7 +9,7 @@ from pathlib import Path
 from . import BromSpec, ReplicaSpec, auto_guard_pairs
 from .dense_macro import dense_macro_layout
 from .package import words_from_pattern, write_brom_package
-from .search import search_brom_shapes
+from .search import BROM_SEARCH_OBJECTIVES, search_brom_shapes
 from .views import macro_lef, normalize_corner
 
 
@@ -39,6 +39,18 @@ def _parse_int_list(values: list[str] | None) -> tuple[int, ...] | None:
             tok = token.strip()
             if tok:
                 out.append(int(tok))
+    return tuple(out) if out else None
+
+
+def _parse_str_list(values: list[str] | None) -> tuple[str, ...] | None:
+    if not values:
+        return None
+    out: list[str] = []
+    for item in values:
+        for token in item.split(","):
+            tok = token.strip()
+            if tok:
+                out.append(tok)
     return tuple(out) if out else None
 
 
@@ -289,6 +301,42 @@ def main(argv: list[str] | None = None) -> None:
         help="Replica SAMPLE receiver shares to explore with --search",
     )
     parser.add_argument(
+        "--search-objective",
+        choices=BROM_SEARCH_OBJECTIVES,
+        default="area",
+        help="Multi-objective ranking criterion for --search (default: area)",
+    )
+    parser.add_argument(
+        "--search-corner",
+        default="typical",
+        help="Analytical timing/power corner for --search (tt/ff/ss/typical/fast/slow)",
+    )
+    parser.add_argument(
+        "--search-read-modes",
+        nargs="+",
+        help="Read modes to explore with --search (e.g. two_phase,edge_flow_through)",
+    )
+    parser.add_argument(
+        "--search-periph-vts",
+        nargs="+",
+        help="Peripheral Vt flavors to explore with --search (e.g. rvt,lvt,slvt)",
+    )
+    parser.add_argument(
+        "--search-selective-precharge",
+        action="store_true",
+        help="Explore both global and way-gated selective_precharge with --search",
+    )
+    parser.add_argument(
+        "--search-auto-size",
+        action="store_true",
+        help="Explore both default and FasterCap auto_size with --search",
+    )
+    parser.add_argument(
+        "--search-m5-mesh",
+        action="store_true",
+        help="Explore both standard and m5_mesh supply grids with --search",
+    )
+    parser.add_argument(
         "--search-report",
         type=Path,
         help="Optional path to write --search JSON report",
@@ -384,46 +432,67 @@ def main(argv: list[str] | None = None) -> None:
     replica_share = 1 if args.replica_share is None else args.replica_share
     self_timed = args.self_timed
     registered_output = args.registered_output
+    periph_vt = args.periph_vt
+    read_mode = args.read_mode
+    selective_precharge = args.selective_precharge
+    m5_mesh = args.m5_mesh
+    auto_size = args.auto_size
 
     if args.search:
         depth = len(words) if words is not None else args.depth
         if depth is None:
             parser.error("--search requires --depth or a words JSON file")
         use_st = (not args.pruned) if (not args.self_timed and not args.clocked) else args.self_timed
-        use_reg = (
-            False
-            if args.read_mode == "edge_flow_through"
-            else ((use_st and not args.pruned) if not args.registered_output else True)
-        )
         try:
             s_ways = _parse_int_list(args.search_ways) or (1, 2, 4, 8)
             s_banks = _parse_int_list(args.search_banks) or (1, 2)
             s_fins = _parse_int_list(args.search_fins) or (args.fins,)
             s_shares = _parse_int_list(args.search_replica_shares)
+            s_read_modes = _parse_str_list(args.search_read_modes) or (args.read_mode,)
+            raw_pvts = _parse_str_list(args.search_periph_vts)
+            s_periph_vts: tuple[str | None, ...] = (
+                tuple(None if v.lower() == "none" else v for v in raw_pvts)
+                if raw_pvts is not None
+                else (args.periph_vt,)
+            )
+            s_sp = (False, True) if args.search_selective_precharge else (args.selective_precharge,)
+            s_sz = (False, True) if args.search_auto_size else (args.auto_size,)
+            s_mesh = (False, True) if args.search_m5_mesh else (args.m5_mesh,)
+            s_corner = normalize_corner(args.search_corner)
         except ValueError as exc:
-            parser.error(f"invalid --search-* integer list: {exc}")
-        search = search_brom_shapes(
-            depth,
-            args.bits,
-            ways=s_ways,
-            banks=s_banks,
-            fins=s_fins,
-            replica_shares=s_shares,
-            vt=args.vt,
-            keeper_fins=args.keeper_fins,
-            keeper_stack=args.keeper_stack,
-            self_timed=use_st,
-            registered_output=use_reg,
-            pruned=args.pruned,
-            replica_guard_pairs=(
-                4 if args.replica_guard_pairs is None else args.replica_guard_pairs
-            ),
-            replica_extra_blocks=(
-                1 if args.replica_extra_blocks is None else args.replica_extra_blocks
-            ),
-            verify_layout=args.verify_layout,
-            words=words,
-        )
+            parser.error(f"invalid --search-* option: {exc}")
+        use_reg: bool | None = True if args.registered_output else None
+        try:
+            search = search_brom_shapes(
+                depth,
+                args.bits,
+                ways=s_ways,
+                banks=s_banks,
+                fins=s_fins,
+                replica_shares=s_shares,
+                vt=args.vt,
+                keeper_fins=args.keeper_fins,
+                keeper_stack=args.keeper_stack,
+                self_timed=use_st,
+                registered_output=use_reg,
+                pruned=args.pruned,
+                replica_guard_pairs=args.replica_guard_pairs,
+                replica_extra_blocks=(
+                    1 if args.replica_extra_blocks is None else args.replica_extra_blocks
+                ),
+                read_modes=s_read_modes,
+                periph_vts=s_periph_vts,
+                selective_precharges=s_sp,
+                auto_sizes=s_sz,
+                m5_meshes=s_mesh,
+                chip_enable=args.chip_enable,
+                objective=args.search_objective,
+                corner=s_corner,
+                verify_layout=args.verify_layout,
+                words=words,
+            )
+        except (TypeError, ValueError) as exc:
+            parser.error(f"--search: {exc}")
         search_payload = json.dumps(search.report(), indent=2) + "\n"
         if args.search_report is not None:
             args.search_report.parent.mkdir(parents=True, exist_ok=True)
@@ -444,6 +513,11 @@ def main(argv: list[str] | None = None) -> None:
         replica_share = best.metrics.replica_share
         self_timed = best.metrics.self_timed
         registered_output = best.metrics.registered_output
+        periph_vt = best.metrics.periph_vt
+        read_mode = best.metrics.read_mode
+        selective_precharge = best.metrics.selective_precharge
+        m5_mesh = best.metrics.m5_mesh
+        auto_size = best.metrics.auto_size
     else:
         if words is None:
             if args.pattern is None:
@@ -463,13 +537,13 @@ def main(argv: list[str] | None = None) -> None:
             args.keeper_stack,
             registered_output,
             banks,
-            periph_vt=args.periph_vt,
+            periph_vt=periph_vt,
             chip_enable=args.chip_enable,
-            read_mode=args.read_mode,
-            selective_precharge=args.selective_precharge,
-            m5_mesh=args.m5_mesh,
+            read_mode=read_mode,
+            selective_precharge=selective_precharge,
+            m5_mesh=m5_mesh,
             m5_mesh_pitch_um=args.m5_mesh_pitch_um,
-            auto_size=args.auto_size,
+            auto_size=auto_size,
         )
     except (TypeError, ValueError) as exc:
         parser.error(str(exc))
