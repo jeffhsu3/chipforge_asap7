@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 
+from ..devices.finfet import VT_LAYERS
 from ..devices.row import RowStack
 from ..devices.row_support import RowSupportSpec, build_row_support
 from ..devices.rowcell import box, draw_frame, draw_rails, label, square
@@ -555,12 +556,42 @@ def build_dense_bank(
         # odd number of gate pitches, then 108 nm fillers. A tap needs a
         # filler on either side to enclose the adjacent logic diffusion with
         # the correct implant polarity.
+        ordered_row = sorted(row, key=lambda item: item[1])
         cursor, gaps = 0, []
-        for a, b in sorted((x, x + u.plan.width) for u, x in row):
+        for u, a in ordered_row:
+            b = a + u.plan.width
             if a > cursor:
                 gaps.append((cursor, a))
             cursor = max(cursor, b)
         gaps.append((cursor, row_width + 108))
+        # When a bank mixes Vt flavors (e.g., periph_vt="lvt"/"slvt" with an
+        # "rvt" selective-precharge delay chain), extend non-RVT VT implant
+        # boxes by 54 nm into any adjacent gap beside a shareable diffusion
+        # edge (e < 54) so LVT/SLVT.ACTIVE.EN.1 (46 nm past ±8 nm ACTIVE) holds.
+        if len(unit_vts) > 1:
+            for idx_u, (unit, ux) in enumerate(ordered_row):
+                vt_layer = VT_LAYERS.get(unit.vt)
+                if not vt_layer or unit.vt == support_vt:
+                    continue
+                uw = unit.plan.width
+                if any(e < 54 for _, e, _, _ in unit.plan.edges[0]):
+                    prev_same = (
+                        idx_u > 0
+                        and ordered_row[idx_u - 1][1]
+                        + ordered_row[idx_u - 1][0].plan.width
+                        == ux
+                        and ordered_row[idx_u - 1][0].vt == unit.vt
+                    )
+                    if not prev_same and ux >= 54:
+                        box(top, vt_layer, ux - 54, y, ux, y + 432)
+                if any(e < 54 for _, e, _, _ in unit.plan.edges[1]):
+                    next_same = (
+                        idx_u + 1 < len(ordered_row)
+                        and ordered_row[idx_u + 1][1] == ux + uw
+                        and ordered_row[idx_u + 1][0].vt == unit.vt
+                    )
+                    if not next_same:
+                        box(top, vt_layer, ux + uw, y, ux + uw + 54, y + 432)
         for a, b in gaps:
             if (b - a) % 108:
                 top.add(gdspy.CellReference(spacer, (a, origin), x_reflection=flip))

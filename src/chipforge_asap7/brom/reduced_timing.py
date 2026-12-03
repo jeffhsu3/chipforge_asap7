@@ -62,7 +62,7 @@ from ..verification.stack import STACK_CONDUCTORS
 from .circuit import Circuit, Device
 from .compiler import BromSpec
 from .distribution import size_control_distribution
-from .replica import ReplicaSpec, self_timed_macro_circuit
+from .replica import ReplicaSpec, default_replica_spec, self_timed_macro_circuit
 from .selector import array_height, default_selector_plan
 from .views import (
     LIBERTY_LOADS_FF,
@@ -105,6 +105,7 @@ __all__ = [
     "search_limit",
     "setup_hold_address_pairs",
     "simulate",
+    "verify_selective_precharge_way_switch",
     "wire_estimates",
     "worst_words",
 ]
@@ -317,7 +318,9 @@ def build_macro_circuit(
     """Construct the exact self-timed B-ROM :class:`Circuit` for ``spec``."""
     if sized_controls and wire_rc_controls:
         raise ValueError("sized_controls and wire_rc_controls are mutually exclusive")
-    c = self_timed_macro_circuit(spec, words, replica=replica or ReplicaSpec())
+    c = self_timed_macro_circuit(
+        spec, words, replica=replica or default_replica_spec(spec)
+    )
     if wire_rc_controls:
         size_wire_rc_distribution(c)
     elif sized_controls:
@@ -393,7 +396,9 @@ _READOUT_RE = re.compile(r"^readout_(\d+)$")
 _MUX_RE = re.compile(r"^output_mux(?:_lo|_hi)?_(\d+)$")
 _LATCH_RE = re.compile(r"^output_latch_(\d+)$")
 _REG_BIT_RE = re.compile(r"^register_(?:master|slave)_(\d+)$")
-_RX_RE = re.compile(r"^sample_receiver_\w+_(\d+)$")
+_QDRV_RE = re.compile(r"^q_driver_(\d+)(?:_\d+)?$")
+_REG_TILE_RE = re.compile(r"^register_t(\d+)_")
+_RX_RE = re.compile(r"^sample_receiver_\w+?_(\d+)(?:_\w+)?$")
 _JOIN_RE = re.compile(r"^sample_closed_join_(\d+)$")
 _DIST_BLK_RE = re.compile(r"^distribution_(?:L?C<(\d+),\d+>|SELB<(\d+)>)_")
 _CAND_BLK_RE = re.compile(r"^L?C<(\d+),(\d+)>$")
@@ -423,6 +428,7 @@ def _reduce_circuit(
     watched_bits: Sequence[int],
     *,
     keep_extra_rx: Iterable[int] = (),
+    keep_extra_reg_tiles: Iterable[int] = (),
     keep_all_cgen: bool = False,
     cand_cols: Iterable[int] | None = None,
 ) -> ReadPath:
@@ -468,6 +474,13 @@ def _reduce_circuit(
         for lg in bank["latch_groups"]:
             if (m := _LATCH_RE.match(lg)) and int(m[1]) in watched_bits_set:
                 kept_rx_indices.add(idx)
+
+    # Identify which tiled output-register clock interlocks stay live (if tiled).
+    kept_reg_tiles: set[int] = set(keep_extra_reg_tiles)
+    if c.output_register and c.output_register.get("tiles"):
+        for tile in c.output_register["tiles"]:
+            if watched_bits_set & set(tile["bits"]):
+                kept_reg_tiles.add(int(tile["tile"]))
 
     # Walk the binary AND2 sample_closed_join tree bottom-up so the root
     # closure_join stays driven through the exact real tree depth.
@@ -619,6 +632,10 @@ def _reduce_circuit(
             return int(m[1]) in watched_bits_set
         if m := _REG_BIT_RE.match(gname):
             return int(m[1]) in watched_bits_set
+        if m := _QDRV_RE.match(gname):
+            return int(m[1]) in watched_bits_set
+        if m := _REG_TILE_RE.match(gname):
+            return int(m[1]) in kept_reg_tiles
         if m := _RX_RE.match(gname):
             return int(m[1]) in kept_rx_indices
         if _JOIN_RE.match(gname):
@@ -764,7 +781,7 @@ def wire_estimates(
     cap_table = dict(BROM_WIRE_C_FF_PER_UM)
     if wire_cap_ff_per_um is not None:
         cap_table.update(wire_cap_ff_per_um)
-    rep = replica or ReplicaSpec()
+    rep = replica or default_replica_spec(spec)
     plan = default_selector_plan(spec.fins, spec.vt)
     bl_blocks = spec.replica_blocks
     top_blocks = spec.top_blocks
@@ -784,88 +801,153 @@ def wire_estimates(
     # On banks == 1 the periphery sits at the bottom macro edge; on banks == 2
     # external pins escape vertically across the bottom half-array on M5.
     pin_ext_um = (bl_bot_um if spec.banks == 2 else 0.0) + 0.55
-    cgen_lane_um = 3.2 if spec.left_columns > 0 else 1.8
 
     out: dict[str, tuple[float, float]] = {}
 
-    # 1. Bitlines (vertical M3 at 108 nm pitch + bank entry stub + V0..V2 vias).
-    bl_via_r = 2 * (_R_V0 + _R_V1 + _R_V2)
-    if spec.banks == 2:
-        out[r"BL_BOT<\d+>"] = _stack_rc(
-            (("M3_bl", bl_bot_um), ("M2", 0.35), ("M3", 0.35)),
+    # 1. Bitlines (vertical M3 at 108 nm pitch + bank-entry M5/M4/M3 drop + V0..V2 vias).
+    # Scale bank-entry bitline capacitance with the M3_bl override factor so
+    # FasterCap bitline coupon sweeps propagate consistently across bitline nets.
+    bl_via_r = 2 * (_R_V0 + _R_V1 + _R_V2) + _R_V3 + _R_V4
+    bl_bank_drop_um = min(bank_h_um * 0.40, 2.2)
+    bl_entry_ohms = bl_via_r + 160.0
+    bl_scale = cap_table["M3_bl"] / BROM_WIRE_C_FF_PER_UM["M3_bl"]
+
+    def _bl_rc(
+        bl_um: float,
+        drop_scale: float,
+        m4_um: float,
+        m3_um: float,
+        m2_um: float,
+        extra_ohms: float,
+        extra_ff: float,
+    ) -> tuple[float, float]:
+        r_bl, c_bl = _stack_rc((("M3_bl", bl_um),), cap_table)
+        r_ent, c_ent = _stack_rc(
+            (
+                ("M5", bl_bank_drop_um * drop_scale),
+                ("M4", m4_um),
+                ("M3", m3_um),
+                ("M2", m2_um),
+            ),
             cap_table,
-            extra_ohms=bl_via_r + 20.0,
+            extra_ohms=extra_ohms,
+            extra_ff=extra_ff,
         )
-        out[r"BL_TOP<\d+>"] = _stack_rc(
-            (("M3_bl", bl_top_um), ("M2", 0.35), ("M3", 0.35)),
-            cap_table,
-            extra_ohms=bl_via_r + 20.0,
+        return r_bl + r_ent, c_bl + c_ent * bl_scale
+
+    if spec.banks == 2:
+        out[r"BL_BOT<\d+>"] = _bl_rc(
+            bl_bot_um, 1.0, 1.10, 1.20, 0.50, bl_entry_ohms + 120.0, 0.22
+        )
+        out[r"BL_TOP<\d+>"] = _bl_rc(
+            bl_top_um, 0.7, 0.90, 0.90, 0.40, bl_entry_ohms, 0.14
         )
     else:
-        out[r"BL<\d+>"] = _stack_rc(
-            (("M3_bl", bl_bot_um), ("M2", 0.35), ("M3", 0.35)),
-            cap_table,
-            extra_ohms=bl_via_r + 20.0,
+        out[r"BL<\d+>"] = _bl_rc(
+            bl_bot_um, 0.7, 0.90, 0.90, 0.40, bl_entry_ohms, 0.14
         )
-    out[r"RBL"] = _stack_rc(
-        (("M3_bl", rep_bl_um), ("M2", 0.35), ("M3", 0.35)),
-        cap_table,
-        extra_ohms=bl_via_r + 20.0,
+    out[r"RBL"] = _bl_rc(
+        rep_bl_um, 1.0, 1.20, 1.20, 0.50, bl_entry_ohms + 100.0, 0.20
     )
 
     # 2. Candidate rails C<b,k> (right half) and LC<b,k> (left half): exact
-    # layer (M2 for k=0..7, M4 for k=8..15) from SelectorPlan.tracks[k].
+    # layer (M2 for k=0..7, M4 for k=8..15) from SelectorPlan.tracks[k], plus
+    # CGEN-lane trunk and per-column selector-gate M3/M2 drops.
     m2_ks = "|".join(str(k) for k in range(1, 16) if plan.tracks[k][0] == "M2")
     m4_ks = "|".join(str(k) for k in range(1, 16) if plan.tracks[k][0] == "M4")
     cand_via_m2 = 2 * (_R_V0 + _R_V1) + _R_V2
     cand_via_m4 = 2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3)
+    right_cols = max(1, spec.columns - spec.left_columns)
+    left_cols = max(1, spec.left_columns)
+    per_cand_col_ff = 0.025
     if m2_ks:
         out[rf"C<\d+,({m2_ks})>"] = _stack_rc(
-            (("M2", right_um), ("M4", 0.60)),
+            (("M2", right_um + 1.2), ("M4", 1.20), ("M6", 2.2)),
             cap_table,
-            extra_ohms=cand_via_m2,
+            extra_ohms=cand_via_m2 + 60.0,
+            extra_ff=right_cols * per_cand_col_ff,
         )
         if spec.left_columns > 0:
             out[rf"LC<\d+,({m2_ks})>"] = _stack_rc(
-                (("M2", left_um), ("M4", 0.60)),
+                (("M2", left_um + 1.2), ("M4", 1.20), ("M6", 2.2)),
                 cap_table,
-                extra_ohms=cand_via_m2,
+                extra_ohms=cand_via_m2 + 60.0,
+                extra_ff=left_cols * per_cand_col_ff,
             )
     if m4_ks:
         out[rf"C<\d+,({m4_ks})>"] = _stack_rc(
-            (("M4", right_um), ("M3", 0.45)),
+            (("M4", right_um + 2.4), ("M3", 1.20)),
             cap_table,
             extra_ohms=cand_via_m4,
+            extra_ff=right_cols * per_cand_col_ff + 0.35,
         )
         if spec.left_columns > 0:
             out[rf"LC<\d+,({m4_ks})>"] = _stack_rc(
-                (("M4", left_um), ("M3", 0.45)),
+                (("M4", left_um + 2.4), ("M3", 1.20)),
                 cap_table,
                 extra_ohms=cand_via_m4,
+                extra_ff=left_cols * per_cand_col_ff + 0.35,
             )
-    # Replica candidate RC<last,15> carries half_columns loads on M4 + local stub.
+    # Replica candidate RC<last,15> runs horizontally across the central bank on
+    # M6 to n_rep_loads parallel replica_candidate_load cells (M1..M5 vertical
+    # drops add capacitance in parallel, not series path resistance).
+    n_rep_loads = max(1, (max(spec.half_columns - 1, 0) + 7) // 8)
+    rc_m6_um = 0.70 * half_um + 1.5
     out[r"RC<\d+,15>"] = _stack_rc(
-        (("M4", half_um), ("M3", 0.45)),
+        (
+            ("M6", rc_m6_um),
+            ("M5", 1.20),
+            ("M4", 1.00),
+            ("M3", 1.00),
+        ),
         cap_table,
-        extra_ohms=cand_via_m4,
+        extra_ohms=cand_via_m4 + 2 * (_R_V4 + _R_V5) + 120.0,
+        extra_ff=n_rep_loads * 0.56 + 0.45,
     )
 
     # 3. Vertical spine risers: GB<1..14>, EVH*, BLK_L*, and horizontal SELB<b>.
+    # GB<1..14> fans out from central gb_generator into up to (banks * sides)
+    # parallel vertical M3 risers: series path R is ONE riser, total C sums all.
     riser_um = bl_bot_um
+    sides = 2 if spec.left_columns > 0 else 1
     out[r"GB<\d+>"] = _stack_rc(
-        (("M3_gb", riser_um), ("M4", 0.90)),
+        (
+            ("M3_gb", riser_um + 1.0),
+            ("M4", 3.0),
+            ("M5", 3.0),
+        ),
         cap_table,
-        extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3),
+        extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3 + _R_V4) + 100.0,
+        extra_ff=(
+            max(0, spec.banks * sides - 1) * riser_um * cap_table["M3_gb"]
+            + 4.0 * cap_table["M4"]
+            + 4.0 * cap_table["M5"]
+            + 0.45
+        ),
     )
     out[r"EVH(?:_BOT|_TOP)?<\d+>|BLK_L<\d+>"] = _stack_rc(
-        (("M5", riser_um), ("M3", 0.50), ("M4", 0.60)),
+        (("M5", riser_um + 1.2), ("M3", 0.80), ("M4", 1.20)),
         cap_table,
         extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3 + _R_V4),
+        extra_ff=0.30,
     )
+    # SELB<b> crosses the CGEN lane on M2 (constant ~4.8 um per side) with 15
+    # parallel M3 cell taps per side (plus short M5 riser when replica_blocks <= 2).
+    selb_bank_riser_um = 1.8 if spec.replica_blocks <= 2 else 0.0
     out[r"SELB<\d+>"] = _stack_rc(
-        (("M4", cgen_lane_um), ("M2", 0.50)),
+        (
+            ("M2", 4.80),
+            ("M3", 0.50),
+            ("M5", selb_bank_riser_um),
+        ),
         cap_table,
-        extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3),
+        extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3 + _R_V4) + 120.0,
+        extra_ff=(
+            (sides - 1) * 4.80 * cap_table["M2"]
+            + sides * 1.80 * cap_table["M3"]
+            + 1.70 * cap_table["M1"]
+            + 0.40
+        ),
     )
 
     # 4. Global periphery control trunks across the central/bottom bank.
@@ -888,20 +970,51 @@ def wire_estimates(
         + 0.22 * cap_table["M5"]
     )
     n_sample_rx = max(1, ceil(spec.bits / rep.share))
-    out[r"PRECHN"] = _stack_rc(
-        (("M6", 0.65 * bank_w_um), ("M5", 0.50), ("M4", 0.40), ("M3", 0.40)),
-        cap_table,
-        extra_ohms=m6_via + 60.0,
-        extra_ff=(
-            0.35 * bank_w_um * cap_table["M6"]
-            + spec.banks * spec.columns * per_col_prechn_ff
-            + 1.50
-        ),
-    )
+    if spec.selective_precharge:
+        # In selective-precharge mode, PRECHN serves only address latches +
+        # controller + PRECHN_FAR, while each PRECHN_W<w> drives 1/ways of BLs.
+        out[r"PRECHN"] = _stack_rc(
+            (("M6", 0.50 * bank_w_um), ("M5", 0.45), ("M4", 0.40), ("M3", 0.40)),
+            cap_table,
+            extra_ohms=m6_via + 35.0,
+            extra_ff=(
+                0.25 * bank_w_um * cap_table["M6"]
+                + spec.address_bits * per_bit_drop_ff
+                + 0.35
+            ),
+        )
+        out[r"PRECHN_W<\d+>"] = _stack_rc(
+            (("M6", 0.65 * bank_w_um), ("M5", 0.50), ("M4", 0.40), ("M3", 0.40)),
+            cap_table,
+            extra_ohms=m6_via + 45.0,
+            extra_ff=(
+                0.35 * bank_w_um * cap_table["M6"]
+                + spec.banks * spec.bits * per_col_prechn_ff
+                + 0.35
+            ),
+        )
+        out[r"PRECH_SELN?|PRECH_H<\d+>"] = _stack_rc(
+            (("M6", 0.25 * bank_w_um + 0.80), ("M5", 2.00), ("M4", 1.20), ("M3", 1.00)),
+            cap_table,
+            extra_ohms=m6_via + 25.0,
+            extra_ff=0.50,
+        )
+    else:
+        out[r"PRECHN"] = _stack_rc(
+            (("M6", 0.65 * bank_w_um), ("M5", 0.50), ("M4", 0.40), ("M3", 0.40)),
+            cap_table,
+            extra_ohms=m6_via + 60.0,
+            extra_ff=(
+                0.35 * bank_w_um * cap_table["M6"]
+                + spec.banks * spec.columns * per_col_prechn_ff
+                + 1.50
+            ),
+        )
     out[r"EVAL(?:_BOT|_TOP)?"] = _stack_rc(
-        (("M4", 0.5 * bank_w_um), ("M3", bank_h_um * 0.3)),
+        (("M5", 3.50), ("M4", 2.00), ("M3", 1.20)),
         cap_table,
         extra_ohms=ctrl_via + 20.0,
+        extra_ff=0.80,
     )
     out[r"SAMPLE"] = _stack_rc(
         (("M6", 0.60 * bank_w_um), ("M5", 0.45), ("M4", 0.35), ("M3", 0.35)),
@@ -914,42 +1027,91 @@ def wire_estimates(
         ),
     )
     out[r"CSEL(?:_B|_H)?<\d+>"] = _stack_rc(
-        (("M4", (0.55 if spec.banks == 2 else 1.0) * bank_w_um), ("M3", 0.50)),
+        (("M6", (0.55 if spec.banks == 2 else 0.70) * bank_w_um), ("M5", 0.50), ("M4", 0.60), ("M3", 0.50)),
         cap_table,
-        extra_ohms=ctrl_via + 20.0,
+        extra_ohms=m6_via + 30.0,
+        extra_ff=spec.bits * 0.14 + 0.35,
     )
     out[r"PRECHN_FAR|READ_READY|SAMPLE_CLOSED|CANDIDATE_BUSY"] = _stack_rc(
-        (("M4", 0.45 * bank_w_um), ("M3", 0.40)),
+        (("M5", 1.20), ("M4", 0.70), ("M3", 1.00)),
         cap_table,
         extra_ohms=ctrl_via,
+        extra_ff=0.15,
+    )
+    # Local bank datapath & replica-chain hops (DOUT, RDOUT, RVALID, evaluate).
+    out[r"DOUT<\d+>|RDOUT|RVALID|evaluate"] = _stack_rc(
+        (("M5", 0.60), ("M4", 1.20), ("M3", 1.00)),
+        cap_table,
+        extra_ohms=ctrl_via + 40.0,
+        extra_ff=0.20,
     )
 
     # 5. Output register clock & interlock rails (if registered_output).
     if spec.registered_output:
-        # Center-driven M6 horizontal trunk (~0.55 * reg_span_um series path,
-        # ~0.95 * reg_span_um total M6 capacitance) + per-bit vertical M5->M1 drops.
-        # Tiny 1-2 bit pilot macros pack the register controller (~2.0 um) and
-        # output latches (~0.6 um/bit) adjacently on one row rather than spanning
-        # the 10 um minimum bank width floor.
         reg_span_um = (
             min(bank_w_um, 2.0 + 0.6 * spec.bits) if spec.bits <= 2 else bank_w_um
         )
-        out[r"REG_(?:M|MB|S|SB)"] = _stack_rc(
-            (("M6", 0.55 * reg_span_um), ("M5", 0.35), ("M4", 0.35), ("M3", 0.30)),
+        n_reg_tiles = 1
+        tile_bits = spec.bits
+        if spec.auto_size:
+            from .sizing import size_brom
+
+            sz = size_brom(spec, replica_share=rep.share)
+            n_reg_tiles = max(1, sz.reg_tiles)
+            tile_bits = min(spec.bits, sz.reg_group_bits) if sz.reg_group_bits else spec.bits
+        reg_extra_ff = 0.65 if spec.auto_size else 0.25
+        if n_reg_tiles >= 2:
+            # Global REG_CLK_TREE trunk feeds n_reg_tiles local interlocks;
+            # each tile's REG_M/MB/S/SB spans only reg_span_um / n_reg_tiles!
+            out[r"REG_CLK_TREE"] = _stack_rc(
+                (("M6", 0.55 * reg_span_um), ("M5", 0.35), ("M4", 0.35), ("M3", 0.30)),
+                cap_table,
+                extra_ohms=m6_via + 35.0,
+                extra_ff=(
+                    0.40 * reg_span_um * cap_table["M6"]
+                    + n_reg_tiles * per_bit_drop_ff
+                    + 0.25
+                ),
+            )
+            tile_span_um = reg_span_um / n_reg_tiles
+            out[r"REG_(?:M|MB|S|SB)_T<\d+>"] = _stack_rc(
+                (("M6", 0.55 * tile_span_um), ("M5", 0.35), ("M4", 0.35), ("M3", 0.30)),
+                cap_table,
+                extra_ohms=m6_via + 25.0,
+                extra_ff=(
+                    0.40 * tile_span_um * cap_table["M6"]
+                    + tile_bits * per_bit_drop_ff
+                    + 0.25
+                ),
+            )
+            out[r"REG_(?:CLK_B|(?:CLKB|M_OFF|M_CLOSED|S_OFF|S_CLOSED)_T<\d+>)"] = _stack_rc(
+                (("M5", 0.45), ("M4", 0.40), ("M3", 0.45)),
+                cap_table,
+                extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2),
+                extra_ff=0.06,
+            )
+        else:
+            out[r"REG_(?:M|MB|S|SB)"] = _stack_rc(
+                (("M6", 0.55 * reg_span_um), ("M5", 0.35), ("M4", 0.35), ("M3", 0.30)),
+                cap_table,
+                extra_ohms=m6_via + 40.0,
+                extra_ff=(
+                    0.40 * reg_span_um * cap_table["M6"]
+                    + spec.bits * per_bit_drop_ff
+                    + reg_extra_ff
+                ),
+            )
+            out[r"REG_(?:CLKB|M_OFF|M_CLOSED|S_OFF|S_CLOSED)"] = _stack_rc(
+                (("M5", 0.45), ("M4", 0.40), ("M3", 0.45)),
+                cap_table,
+                extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2),
+                extra_ff=0.06,
+            )
+        out[r"REG_CLK"] = _stack_rc(
+            (("M5", 0.80), ("M4", 1.10), ("M3", 0.90)),
             cap_table,
-            extra_ohms=m6_via + 40.0,
-            extra_ff=(
-                0.40 * reg_span_um * cap_table["M6"]
-                + spec.bits * per_bit_drop_ff
-                + 0.25
-            ),
-        )
-        # Local M3..M5 register clock-interlock hops.
-        out[r"REG_(?:CLKB|M_OFF|M_CLOSED|S_OFF|S_CLOSED)"] = _stack_rc(
-            (("M5", 0.45), ("M4", 0.40), ("M3", 0.45)),
-            cap_table,
-            extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2),
-            extra_ff=0.06,
+            extra_ohms=ctrl_via + 40.0,
+            extra_ff=0.25,
         )
 
     # 6. Top-level macro pins (M5 vertical pin escape + local M3/M4 entry).
@@ -960,17 +1122,17 @@ def wire_estimates(
         extra_ohms=pin_via,
         extra_ff=0.12,
     )
-    out[r"RESETN|A\[\d+\]"] = _stack_rc(
+    out[r"RESETN|CE|A\[\d+\]"] = _stack_rc(
         (("M5", pin_ext_um + 0.40), ("M4", 0.30), ("M3", 0.40)),
         cap_table,
         extra_ohms=pin_via,
         extra_ff=0.08,
     )
     out[r"Q\[\d+\]"] = _stack_rc(
-        (("M5", pin_ext_um), ("M3", 0.30)),
+        (("M5", pin_ext_um + 0.30), ("M4", 0.40), ("M3", 0.50)),
         cap_table,
         extra_ohms=pin_via - _R_V4,
-        extra_ff=0.08,
+        extra_ff=0.12,
     )
     return out
 
@@ -1025,27 +1187,32 @@ def _along(spec: BromSpec, path: ReadPath, d: Device, net: str) -> float:
         if gname.startswith("replica_"):
             return 1.0
         return 0.5
+    if net.startswith("PRECHN_W<"):
+        return 0.0 if gname.startswith("prech_way_") else 0.5
     if net == "SAMPLE":
         if gname.startswith("controller_"):
             return 0.0
         return 1.0 if gname.startswith("sample_receiver_") else 0.5
-    if net in ("REG_M", "REG_MB", "REG_S", "REG_SB"):
-        if gname in (
-            "register_master_enable",
-            "register_master_complement",
-            "register_slave_enable",
-            "register_slave_complement",
+    if net == "REG_CLK_TREE":
+        return 0.0 if gname.startswith("register_clk_tree") else 0.75
+    if net in ("REG_M", "REG_MB", "REG_S", "REG_SB") or net.startswith(
+        ("REG_M_T<", "REG_MB_T<", "REG_S_T<", "REG_SB_T<")
+    ):
+        if gname.endswith(
+            (
+                "master_enable",
+                "master_complement",
+                "slave_enable",
+                "slave_complement",
+            )
         ):
             return 0.0
-        if gname in (
-            "register_master_off",
-            "register_master_closed",
-            "register_slave_off",
-            "register_slave_closed",
+        if gname.endswith(
+            ("master_off", "master_closed", "slave_off", "slave_closed")
         ):
             return 1.0
         return 0.5
-    if net in ("CLK", "RESETN") or net.startswith("A["):
+    if net in ("CLK", "RESETN", "CE") or net.startswith("A["):
         return 1.0
     if net.startswith("Q["):
         return 0.0
@@ -1281,19 +1448,25 @@ def idle_nodesets(
     resetn_init: int = 0,
     addr_init: int = 0,
     q_init: int = 0,
+    ce_init: int = 1,
 ) -> dict[str, int]:
     """Compute a legal, contention-free idle-state Boolean guess for every live net.
 
     Runs on the reduced ``ReadPath`` (hundreds of devices, <2 ms even for
-    ``16384x148`` macros).
+    ``16384x148`` macros). Supports ``two_phase`` (``CLK=1`` idle),
+    ``edge_flow_through`` (``CLK=0`` idle), ``chip_enable``, ``selective_precharge``
+    (unprecharged bitlines seeded to ``0``), and tiled output registers.
     """
+    is_ft = spec.read_mode == "edge_flow_through"
     fixed: dict[str, int] = {
         "VDD": 1,
         "VSS": 0,
-        "CLK": 1,
+        "CLK": 0 if is_ft else 1,
         "RESETN": int(bool(resetn_init)),
         **{f"A[{i}]": (addr_init >> i) & 1 for i in range(spec.address_bits)},
     }
+    if spec.chip_enable:
+        fixed["CE"] = int(bool(ce_init))
     values: dict[str, int] = dict(fixed)
     q_bit = int(bool(q_init))
     for storage, qb, q in path.latch_triples:
@@ -1302,7 +1475,16 @@ def idle_nodesets(
         values[q] = q_bit
 
     terminals = {n for d in path.devices for n in d.nodes[:3]}
+    if spec.selective_precharge:
+        # In selective-precharge idle, all PRECHN_W<w> = 1 (PMOS off) and
+        # unprecharged bitlines rest discharged at 0V.
+        for net in terminals:
+            if net == "RBL" or net.startswith(("BL<", "BL_BOT<", "BL_TOP<")):
+                values[net] = 0
     controls = {"PRECHN", "SAMPLE", "REG_M", "REG_S", *path.sample_enables}
+    for net in terminals:
+        if net.startswith(("REG_M_T<", "REG_S_T<", "PRECH_SEL")):
+            controls.add(net)
     complements: list[tuple[str, str]] = []
     pmos_by_out_gate = {
         (d.nodes[0], d.nodes[1])
@@ -1356,15 +1538,16 @@ def idle_nodesets(
 class Stimulus:
     """Self-timed B-ROM read sequence; all times in ps.
 
-    ``CLK`` idles high (precharge). Each read ``k`` pulls ``CLK`` low at
-    ``fall(k)`` for ``low`` ps (triggering internal replica-timed evaluation and
-    ``SAMPLE``), then rises at ``rise(k)`` for ``high`` ps (launching ``Q`` on
-    ``registered_output=True`` and completing precharge recovery).
+    - ``two_phase`` (``edge_flow_through=False``): ``CLK`` idles high (precharge).
+      Each read ``k`` pulls ``CLK`` low at ``fall(k)`` for ``low`` ps, then rises
+      at ``rise(k)`` for ``high`` ps.
+    - ``edge_flow_through=True``: ``CLK`` idles low. Each read ``k`` pulls ``CLK``
+      high at ``rise(k)`` for ``high`` ps (launching a self-ending read whose ``Q``
+      holds in the sample latches), then falls at ``fall(k)`` for ``low`` ps.
 
-    ``setup`` / ``hold`` move the address transitions around ``fall(k)``:
-    - ``A`` transitions to ``reads[k]`` at ``fall(k) + slew/2 - setup - slew/2``.
-    - When ``hold`` is given, ``A`` transitions to its bitwise complement
-      ``mask ^ reads[k]`` at ``fall(k) + slew/2 + hold - slew/2``.
+    ``setup`` / ``hold`` move the address transitions around ``launch(k)``; when
+    ``ce_values`` is set, ``CE`` transitions around ``launch(k)`` with
+    ``ce_setup`` / ``ce_hold``.
     """
 
     reads: tuple[int, ...]
@@ -1378,25 +1561,36 @@ class Stimulus:
     tail: float = 0.0
     startup_offset: float = 0.0
     startup_ramp: float = 0.0
+    edge_flow_through: bool = False
+    ce_values: tuple[int, ...] | None = None
+    ce_setup: float | None = None
+    ce_hold: float | None = None
 
     @property
     def first_fall(self) -> float:
-        eff_setup = max(self.setup, 0.0)
+        eff_setup = max(self.setup, self.ce_setup or 0.0, 0.0)
         if self.startup_ramp > 0.0:
             return self.startup_offset + max(self.high, 400.0) + eff_setup + 80.0
-        # DC OP starts in settled precharge idle (CLK=1, PRECHN=0, BL=VDD);
-        # release RESETN at 40 ps and launch the first read cleanly after setup.
+        # DC OP starts in settled idle; release RESETN at 40 ps and launch cleanly.
         return self.startup_offset + max(200.0, 2.0 * eff_setup + 120.0)
 
     def fall(self, read: int) -> float:
+        if self.edge_flow_through:
+            return self.rise(read) + self.high
         return self.first_fall + read * (self.low + self.high)
 
     def rise(self, read: int) -> float:
+        if self.edge_flow_through:
+            return self.first_fall + read * (self.high + self.low)
         return self.fall(read) + self.low
+
+    def launch(self, read: int) -> float:
+        """Active clock edge starting read ``read`` (fall for two_phase, rise for FT)."""
+        return self.rise(read) if self.edge_flow_through else self.fall(read)
 
     @property
     def stop(self) -> float:
-        return self.fall(len(self.reads)) + 20.0 + self.tail
+        return self.launch(len(self.reads)) + 20.0 + self.tail
 
 
 def _pwl(points: list[tuple[float, int]], vdd: float, slew: float) -> str:
@@ -1417,6 +1611,11 @@ def _pwl(points: list[tuple[float, int]], vdd: float, slew: float) -> str:
 
 
 def _clock_points(s: Stimulus) -> list[tuple[float, int]]:
+    if s.edge_flow_through:
+        pts = [(0.0, 0)]
+        for k in range(len(s.reads)):
+            pts += [(s.rise(k), 1), (s.fall(k), 0)]
+        return pts
     pts = [(0.0, 1)]
     for k in range(len(s.reads)):
         pts += [(s.fall(k), 0), (s.rise(k), 1)]
@@ -1429,10 +1628,24 @@ def _address_points(s: Stimulus, bit: int) -> list[tuple[float, int]]:
 
     pts = [(0.0, val(0))]
     for k in range(len(s.reads)):
-        centre = s.fall(k) + s.slew / 2.0
+        centre = s.launch(k) + s.slew / 2.0
         pts.append((max(0.0, centre - s.setup - s.slew / 2.0), val(k)))
         if s.hold is not None:
             pts.append((max(0.0, centre + s.hold - s.slew / 2.0), 1 - val(k)))
+    return pts
+
+
+def _ce_points(s: Stimulus) -> list[tuple[float, int]]:
+    if s.ce_values is None:
+        return [(0.0, 1)]
+    su = s.setup if s.ce_setup is None else s.ce_setup
+    pts = [(0.0, int(bool(s.ce_values[0])))]
+    for k, raw_val in enumerate(s.ce_values):
+        v = int(bool(raw_val))
+        centre = s.launch(k) + s.slew / 2.0
+        pts.append((max(0.0, centre - su - s.slew / 2.0), v))
+        if s.ce_hold is not None:
+            pts.append((max(0.0, centre + s.ce_hold - s.slew / 2.0), 1 - v))
     return pts
 
 
@@ -1467,6 +1680,8 @@ def render_deck(
     nets |= {load.net for load in loads}
     nets |= {net for _, a, b, _ in rc for net in (a, b)}
     nets |= {"VDD", "VSS", "CLK", "RESETN"}
+    if spec.chip_enable:
+        nets.add("CE")
     nets |= {f"A[{i}]" for i in range(spec.address_bits)}
     names = {net: f"n{i}" for i, net in enumerate(sorted(nets))}
     pins = {
@@ -1517,6 +1732,15 @@ def render_deck(
         f"VRESETN {names['RESETN']} 0 "
         + _pwl([(0.0, 0), (reset_release, 1)], vdd, stimulus.slew)
     )
+    if spec.chip_enable:
+        ce_pts = _ce_points(stimulus)
+        if ramped:
+            ce_pts = [
+                (0.0, 0),
+                (max(stimulus.startup_ramp + 20.0, 40.0), ce_pts[0][1]),
+                *ce_pts[1:],
+            ]
+        lines.append(f"VCE {names['CE']} 0 {_pwl(ce_pts, vdd, stimulus.slew)}")
     for bit in range(spec.address_bits):
         pts = _address_points(stimulus, bit)
         if ramped:
@@ -1658,9 +1882,17 @@ def simulate(
         raise FileNotFoundError("ngspice was not found")
 
     klu_ok = _supports_klu(simulator)
+    is_ft = spec.read_mode == "edge_flow_through"
+    if stimulus.edge_flow_through != is_ft:
+        stimulus = replace(stimulus, edge_flow_through=is_ft)
     addr0 = stimulus.reads[0] if stimulus.reads else 0
-    ns0 = idle_nodesets(spec, path, resetn_init=0, addr_init=addr0, q_init=0)
-    ns1 = idle_nodesets(spec, path, resetn_init=0, addr_init=addr0, q_init=1)
+    ce0 = int(bool(stimulus.ce_values[0])) if stimulus.ce_values else 1
+    ns0 = idle_nodesets(
+        spec, path, resetn_init=0, addr_init=addr0, q_init=0, ce_init=ce0
+    )
+    ns1 = idle_nodesets(
+        spec, path, resetn_init=0, addr_init=addr0, q_init=1, ce_init=ce0
+    )
 
     # Multi-stage solver cascade: deterministic nodesets -> tighter step (1.0p)
     # on cold FF or timestep-too-small -> progressive rshunt -> ramped startup.
@@ -1775,6 +2007,9 @@ class EnergyMeasurement:
     shared_energy_pj: float
     per_bit_energy_pj: float
     per_rx_energy_pj: float
+    per_reg_tile_energy_pj: float = 0.0
+    ce_idle_energy_pj: float | None = None
+    ce_idle_energy_pct: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1812,6 +2047,12 @@ class CornerTiming:
     clk_cap: float | None = None
     resetn_cap: float | None = None
     address_cap: float | None = None
+    ce_cap: float | None = None
+    ce_setup: float | None = None
+    ce_hold: float | None = None
+    ce_idle_energy_pj: float | None = None
+    ce_idle_energy_pct: float | None = None
+    sp_way_switch_passed: bool | None = None
 
 
 def read_errors(
@@ -1820,19 +2061,23 @@ def read_errors(
     expected: Sequence[int],
     *,
     registered_output: bool = True,
+    edge_flow_through: bool | None = None,
     net: str = "Q[0]",
 ) -> list[str]:
     """Verify ``net`` captures every expected bit across ``stimulus.reads``.
 
+    - For ``edge_flow_through=True``: read ``k`` launches on ``rise(k)`` and
+      holds in the sample latches until ``rise(k + 1)`` (or ``stop``).
     - For ``registered_output=True``: read ``k`` launches onto ``Q`` at
       ``rise(k)`` and must be valid by ``rise(k + 1)`` (or ``stop`` for the last).
-    - For ``registered_output=False``: read ``k`` updates ``Q`` during ``CLK``
+    - For unregistered ``two_phase``: read ``k`` updates ``Q`` during ``CLK``
       low and must be valid at ``rise(k)`` (before the next read).
     """
+    is_ft = stimulus.edge_flow_through if edge_flow_through is None else bool(edge_flow_through)
     errors: list[str] = []
     swing = LEVEL_TOLERANCE * w.vdd
     for k, want in enumerate(expected):
-        if registered_output:
+        if is_ft or registered_output:
             last = k + 1 == len(expected)
             when = stimulus.stop if last else stimulus.rise(k + 1)
         else:
@@ -1883,10 +2128,12 @@ def _edge(
 @dataclass(frozen=True)
 class _EnergyPaths:
     p0: ReadPath
+    p0_tile: ReadPath | None
     p1: ReadPath
     p2: ReadPath | None
     p0_all_cgen: ReadPath
     n_data_rx: int
+    n_reg_tiles: int
     share: int
     bit0: int
     bit1: int | None
@@ -1896,7 +2143,8 @@ def _energy_words(spec: BromSpec) -> list[int]:
     """Words for dynamic energy: ``a=0`` all-0, ``b=depth-1`` all-1, 50% unselected ways.
 
     Ensures that averaged across the 4 measured transitions ``(0->0, 0->1, 1->1, 1->0)``,
-    exactly 50% of all ``ways`` bitlines per bit discharge for every ``ways in {1,2,4,8}``.
+    exactly 50% of all ``ways`` bitlines per bit discharge for every ``ways in {1,2,4,8}``
+    (and with ``selective_precharge=True``, only the single selected way swings!).
     """
     mask = (1 << spec.bits) - 1
     words = [mask if (w % 2) else 0 for w in range(spec.depth)]
@@ -1925,7 +2173,7 @@ def _build_energy_paths(
     sized_controls: bool = False,
     wire_rc_controls: bool = False,
 ) -> _EnergyPaths:
-    rep = replica or ReplicaSpec()
+    rep = replica or default_replica_spec(spec)
     a, b = read_words(spec)
     words = _energy_words(spec)
     c = build_macro_circuit(
@@ -1936,12 +2184,28 @@ def _build_energy_paths(
         wire_rc_controls=wire_rc_controls,
     )
     n_data_rx = (spec.bits + rep.share - 1) // rep.share
-    use_p2 = rep.share > 1 and spec.bits >= 2
+    n_reg_tiles = (
+        len(c.output_register["tiles"])
+        if c.output_register and c.output_register.get("tiles")
+        else 0
+    )
+    use_p2 = (rep.share > 1 or n_reg_tiles >= 2) and spec.bits >= 2
     shared_cand_cols = tuple(range((2 if use_p2 else 1) * spec.ways))
-    # Keep identical lean candidate CGEN on p0/p1/p2 so per-bit subtraction is
+    # Keep identical lean candidate CGEN on p0/p0_tile/p1/p2 so per-bit subtraction is
     # fast and exact; capture the remaining active-block CGEN rails once via
     # a short 2-cycle p0_all_cgen run!
     p0 = _reduce_circuit(spec, c, (a, b), (), keep_all_cgen=False, cand_cols=shared_cand_cols)
+    p0_tile: ReadPath | None = None
+    if n_reg_tiles >= 2:
+        p0_tile = _reduce_circuit(
+            spec,
+            c,
+            (a, b),
+            (),
+            keep_extra_reg_tiles=(0,),
+            keep_all_cgen=False,
+            cand_cols=shared_cand_cols,
+        )
     p1 = _reduce_circuit(spec, c, (a, b), (0,), keep_all_cgen=False, cand_cols=shared_cand_cols)
     p0_all_cgen = _reduce_circuit(spec, c, (a, b), (), keep_all_cgen=True)
     p2: ReadPath | None = None
@@ -1956,17 +2220,24 @@ def _build_energy_paths(
             keep_all_cgen=False,
             cand_cols=shared_cand_cols,
         )
-    return _EnergyPaths(p0, p1, p2, p0_all_cgen, n_data_rx, rep.share, 0, bit1)
+    return _EnergyPaths(p0, p0_tile, p1, p2, p0_all_cgen, n_data_rx, n_reg_tiles, rep.share, 0, bit1)
 
 
-def _cycle_energies_pj(w: Waveforms, stimulus: Stimulus) -> list[float]:
-    """Integrate ``-I(Vsupply) * VDD`` over each read cycle ``[fall(k), fall(k+1)]`` in pJ."""
+def _cycle_energies_pj(
+    w: Waveforms, stimulus: Stimulus, *, dynamic_only: bool = False
+) -> list[float]:
+    """Integrate ``-I(Vsupply) * VDD`` over each read cycle ``[launch(k), launch(k+1)]`` in pJ.
+
+    When ``dynamic_only=True`` (used for ``CE=0`` disabled-read characterization),
+    subtracts the quiescent DC leakage floor measured over the quiet final 20%
+    of each cycle so 125 C static leakage is not double-counted as switching energy.
+    """
     t = w.time
     p = -w.traces["i(vsupply)"] * w.vdd
     energies: list[float] = []
     for k in range(len(stimulus.reads)):
-        t0 = stimulus.fall(k)
-        t1 = stimulus.fall(k + 1)
+        t0 = stimulus.launch(k)
+        t1 = stimulus.launch(k + 1)
         inside = (t > t0) & (t < t1)
         ts = np.concatenate(([t0], t[inside], [t1]))
         ps = np.concatenate(
@@ -1976,6 +2247,11 @@ def _cycle_energies_pj(w: Waveforms, stimulus: Stimulus) -> list[float]:
                 [float(np.interp(t1, t, p))],
             )
         )
+        if dynamic_only:
+            t_quiet = t0 + 0.80 * (t1 - t0)
+            q_mask = ts >= t_quiet
+            p_quiet = float(np.median(ps[q_mask])) if np.any(q_mask) else 0.0
+            ps = np.maximum(0.0, ps - p_quiet)
         energies.append(float(np.trapezoid(ps, ts)))
     return energies
 
@@ -2006,9 +2282,11 @@ def measure_energy(
     cycles 1..4 (50% bitline activity, 50% Q toggle, 50% address toggle) on the
     lean reduced netlist, plus a short 2-cycle ``(a, b)`` differential capturing
     the remaining active-block CGEN rails:
-    ``E_total = E_shared + bits * E_bit + n_data_rx * E_rx``.
+    ``E_total = E_shared + bits * E_bit + n_data_rx * E_rx + n_reg_tiles * E_tile``.
+    When ``spec.chip_enable=True``, also measures ``CE=0`` disabled-read energy.
     """
-    rep = replica or ReplicaSpec()
+    rep = replica or default_replica_spec(spec)
+    is_ft = spec.read_mode == "edge_flow_through"
     a, b = read_words(spec)
     ep = energy_paths or _build_energy_paths(
         spec,
@@ -2018,8 +2296,13 @@ def measure_energy(
     )
     if low is None or high is None:
         est = estimate_timing(spec, corner.name, self_timed=True, replica=rep)
-        low = max(350.0, round(est.min_low * 0.75)) if low is None else low
-        high = max(350.0, round(est.min_high * 0.75)) if high is None else high
+        if is_ft:
+            half_p = max(350.0, round(est.min_period * 0.45))
+            low = half_p if low is None else low
+            high = half_p if high is None else high
+        else:
+            low = max(350.0, round(est.min_low * 0.75)) if low is None else low
+            high = max(350.0, round(est.min_high * 0.75)) if high is None else high
 
     reads = (a, a, b, b, a)
     expected = (0, 0, 1, 1, 0)
@@ -2030,26 +2313,70 @@ def measure_energy(
         load_ff=load_ff,
         max_step=1.5,
         tail=0.0,
+        edge_flow_through=is_ft,
     )
-    cgen_stim = Stimulus((a, b), low=low, high=high, load_ff=0.0, max_step=1.5, tail=0.0)
+    cgen_stim = Stimulus(
+        (a, b),
+        low=low,
+        high=high,
+        load_ff=0.0,
+        max_step=1.5,
+        tail=0.0,
+        edge_flow_through=is_ft,
+    )
     all_loads = list(dict.fromkeys([*loads_ff, load_ff]))
     q_net = f"Q[{ep.bit0}]"
 
-    tasks: list[tuple[str, ReadPath, Stimulus, tuple[str, ...]]] = [
-        ("p0", ep.p0, replace(base_stim, load_ff=0.0), ("CLK", "i(vsupply)")),
-        ("p0_cgen", ep.p0_all_cgen, cgen_stim, ("CLK", "i(vsupply)")),
+    tasks: list[tuple[str, ReadPath, Stimulus, tuple[str, ...], tuple[int, ...] | None]] = [
+        ("p0", ep.p0, replace(base_stim, load_ff=0.0), ("CLK", "i(vsupply)"), None),
+        ("p0_cgen", ep.p0_all_cgen, cgen_stim, ("CLK", "i(vsupply)"), None),
     ]
+    if ep.p0_tile is not None:
+        tasks.append(
+            ("p0_tile", ep.p0_tile, replace(base_stim, load_ff=0.0), ("CLK", "i(vsupply)"), None)
+        )
     for ld in all_loads:
         tasks.append(
-            (f"p1_{ld:g}", ep.p1, replace(base_stim, load_ff=ld), (q_net, "i(vsupply)"))
+            (f"p1_{ld:g}", ep.p1, replace(base_stim, load_ff=ld), (q_net, "i(vsupply)"), expected)
         )
     if ep.p2 is not None:
-        tasks.append(("p2", ep.p2, replace(base_stim, load_ff=load_ff), (q_net, "i(vsupply)")))
+        tasks.append(
+            ("p2", ep.p2, replace(base_stim, load_ff=load_ff), (q_net, "i(vsupply)"), expected)
+        )
+    if spec.chip_enable:
+        idle_stim = replace(
+            base_stim,
+            reads=(a, a, a, a, a),
+            load_ff=load_ff,
+            ce_values=(1, 0, 0, 0, 0),
+        )
+        # Cycle 0 reads `a` (0) with CE=1; cycles 1..4 toggle CLK with CE=0 and
+        # steady address while holding Q=0 (clock-gated disabled-read dynamic energy).
+        tasks.append(
+            ("p0_ce0", ep.p0, replace(idle_stim, load_ff=0.0), ("CLK", "i(vsupply)"), None)
+        )
+        if ep.p0_tile is not None:
+            tasks.append(
+                (
+                    "p0_tile_ce0",
+                    ep.p0_tile,
+                    replace(idle_stim, load_ff=0.0),
+                    ("CLK", "i(vsupply)"),
+                    None,
+                )
+            )
+        tasks.append(
+            ("p1_ce0", ep.p1, idle_stim, (q_net, "i(vsupply)"), (0, 0, 0, 0, 0))
+        )
+        if ep.p2 is not None:
+            tasks.append(
+                ("p2_ce0", ep.p2, idle_stim, (q_net, "i(vsupply)"), (0, 0, 0, 0, 0))
+            )
 
     def _run_one(
-        item: tuple[str, ReadPath, Stimulus, tuple[str, ...]],
+        item: tuple[str, ReadPath, Stimulus, tuple[str, ...], tuple[int, ...] | None],
     ) -> tuple[str, list[float]]:
-        tag, rpath, stim, watch = item
+        tag, rpath, stim, watch, exp_seq = item
         w = simulate(
             spec,
             rpath,
@@ -2063,13 +2390,18 @@ def measure_energy(
             wire_cap_ff_per_um=wire_cap_ff_per_um,
             timeout_s=timeout_s,
         )
-        if q_net in watch:
+        if exp_seq is not None and q_net in watch:
             errs = read_errors(
-                w, stim, expected, registered_output=spec.registered_output, net=q_net
+                w,
+                stim,
+                exp_seq,
+                registered_output=spec.registered_output,
+                edge_flow_through=is_ft,
+                net=q_net,
             )
             if errs:
                 raise RuntimeError(f"energy run {tag} read mismatch: {errs[0]}")
-        return tag, _cycle_energies_pj(w, stim)
+        return tag, _cycle_energies_pj(w, stim, dynamic_only=tag.endswith("_ce0"))
 
     if _pool is not None:
         futs = [_pool.submit(_run_one, item) for item in tasks]
@@ -2079,6 +2411,7 @@ def measure_energy(
             results = dict(pool.map(_run_one, tasks))
 
     e0 = results["p0"]
+    e0_tile = results.get("p0_tile")
     # p0 cycle 1 reads `a` (0) and cycle 2 reads `b` (1); p0_cgen cycles 0,1 read (a, b).
     e_cgen_extra = max(
         0.0,
@@ -2090,19 +2423,28 @@ def measure_energy(
 
     e_bit_nom: list[float] = []
     e_rx: list[float] = []
+    e_tile: list[float] = []
     e_tot: list[float] = []
     for k in range(1, 5):
         e_shared_k = e0[k] + e_cgen_extra
+        et = max(0.0, e0_tile[k] - e0[k]) if e0_tile is not None else 0.0
+        e0_ref = e0_tile[k] if e0_tile is not None else e0[k]
         if ep.p2 is not None and e2 is not None:
-            eb = max(0.0, e2[k] - e1_nom[k])
-            er = max(0.0, (e1_nom[k] - e0[k]) - eb)
-            tot = e_shared_k + bits * eb + ep.n_data_rx * er
+            if ep.share > 1:
+                eb = max(0.0, e2[k] - e1_nom[k])
+                er = max(0.0, (e1_nom[k] - e0_ref) - eb)
+            else:
+                # share == 1 with tiled registers: bit 1 adds 1 bit + 1 rx inside tile 0.
+                eb = max(0.0, e2[k] - e1_nom[k])
+                er = 0.0
+            tot = e_shared_k + bits * eb + ep.n_data_rx * er + ep.n_reg_tiles * et
         else:
-            eb = max(0.0, e1_nom[k] - e0[k])
+            eb = max(0.0, e1_nom[k] - e0_ref)
             er = 0.0
-            tot = e_shared_k + bits * eb
+            tot = e_shared_k + bits * eb + ep.n_reg_tiles * et
         e_bit_nom.append(eb)
         e_rx.append(er)
+        e_tile.append(et)
         e_tot.append(tot)
 
     # Indices 0..3 correspond to (0->0, 0->1, 1->1, 1->0).
@@ -2116,10 +2458,14 @@ def measure_energy(
     q_fall_by_load: dict[float, float] = {}
     for ld in all_loads:
         e1_ld = results[f"p1_{ld:g}"]
-        if ep.p2 is not None:
-            eb_ld = [max(0.0, (e1_ld[k] - e0[k]) - e_rx[k - 1]) for k in range(1, 5)]
-        else:
-            eb_ld = [max(0.0, e1_ld[k] - e0[k]) for k in range(1, 5)]
+        eb_ld = [
+            max(
+                0.0,
+                (e1_ld[k] - (e0_tile[k] if e0_tile is not None else e0[k]))
+                - e_rx[k - 1],
+            )
+            for k in range(1, 5)
+        ]
         q_rise_by_load[ld] = max(0.0, (eb_ld[1] - eb_ld[2]) * 1000.0 - ld * vdd2)
         q_fall_by_load[ld] = max(0.0, (eb_ld[3] - eb_ld[0]) * 1000.0)
 
@@ -2131,6 +2477,42 @@ def measure_energy(
         0.25 * bits * (q_rise_by_load[load_ff] + q_fall_by_load[load_ff]) / 1000.0
     )
     clk_energy_pj = max(0.0, read_energy_pj - ext_q_avg_pj - int_q_avg_pj)
+
+    ce_idle_pj: float | None = None
+    ce_idle_pct: float | None = None
+    if spec.chip_enable and "p0_ce0" in results and "p1_ce0" in results:
+        e0_idle = results["p0_ce0"]
+        e0_tile_idle = results.get("p0_tile_ce0")
+        e1_idle = results["p1_ce0"]
+        e2_idle = results.get("p2_ce0")
+        idle_cycles: list[float] = []
+        for k in range(1, 5):
+            et_i = (
+                max(0.0, e0_tile_idle[k] - e0_idle[k])
+                if e0_tile_idle is not None
+                else 0.0
+            )
+            e0_ref_i = e0_tile_idle[k] if e0_tile_idle is not None else e0_idle[k]
+            if ep.p2 is not None and e2_idle is not None:
+                if ep.share > 1:
+                    eb_i = max(0.0, e2_idle[k] - e1_idle[k])
+                    erx_i = max(0.0, (e1_idle[k] - e0_ref_i) - eb_i)
+                else:
+                    eb_i = max(0.0, e2_idle[k] - e1_idle[k])
+                    erx_i = 0.0
+            else:
+                eb_i = max(0.0, e1_idle[k] - e0_ref_i)
+                erx_i = 0.0
+            idle_cycles.append(
+                e0_idle[k]
+                + ep.n_reg_tiles * et_i
+                + ep.n_data_rx * erx_i
+                + bits * eb_i
+            )
+        ce_idle_pj = max(0.0, float(np.mean(idle_cycles)))
+        ce_idle_pct = (
+            100.0 * ce_idle_pj / read_energy_pj if read_energy_pj > 0.0 else 0.0
+        )
 
     return EnergyMeasurement(
         read_energy_pj=read_energy_pj,
@@ -2144,6 +2526,9 @@ def measure_energy(
         shared_energy_pj=float(np.mean(e0[1:5])) + e_cgen_extra,
         per_bit_energy_pj=float(np.mean(e_bit_nom)),
         per_rx_energy_pj=float(np.mean(e_rx)),
+        per_reg_tile_energy_pj=float(np.mean(e_tile)),
+        ce_idle_energy_pj=ce_idle_pj,
+        ce_idle_energy_pct=ce_idle_pct,
     )
 
 
@@ -2278,13 +2663,14 @@ def _op_block_nw(
 
 
 def _idle_state_for_leakage(spec: BromSpec, c: Circuit, *, q_init: int) -> dict[str, int]:
-    """Compute exact idle Boolean levels (``CLK=1, RESETN=1, A[*]=0``) for every non-array net.
+    """Compute exact idle Boolean levels (``RESETN=1, A[*]=0``) for every non-array net.
 
     First resolves the self-timed controller from its unique reset state
     (``RESETN=0``), then releases ``RESETN=1`` with data output latches and
     registers seeded to ``q_init`` so both ``Q=0`` and ``Q=1`` idle states
     have contention-free deterministic levels on every gate input.
     """
+    is_ft = spec.read_mode == "edge_flow_through"
     by_name = {d.name: d for d in c.devices}
     all_triples = tuple(
         (by_name[ms[0]].nodes[0], by_name[ms[2]].nodes[0], by_name[ms[4]].nodes[0])
@@ -2313,14 +2699,16 @@ def _idle_state_for_leakage(spec: BromSpec, c: Circuit, *, q_init: int) -> dict[
         device_group_of={},
         circuit_name=c.name,
     )
-    s0 = idle_nodesets(spec, rp, resetn_init=0, addr_init=0, q_init=0)
+    s0 = idle_nodesets(spec, rp, resetn_init=0, addr_init=0, q_init=0, ce_init=0)
     fixed: dict[str, int] = {
         "VDD": 1,
         "VSS": 0,
-        "CLK": 1,
+        "CLK": 0 if is_ft else 1,
         "RESETN": 1,
         **{f"A[{i}]": 0 for i in range(spec.address_bits)},
     }
+    if spec.chip_enable:
+        fixed["CE"] = 0
     values: dict[str, int] = dict(s0)
     values.update(fixed)
     q_bit = int(bool(q_init))
@@ -2380,10 +2768,10 @@ def measure_leakage(
     the entire macro (collapsing even a 336k-device ``4096x148 m8`` macro into
     ~35 tiny decoupled DC ``.op`` blocks), and sums exact weighted ``I(VDD)``
     together with the array NMOS transistors (averaged 50/50 over ``Q=0/1``).
-    Converges cleanly across ``TT``, cold ``FF (-40 C)``, and hot ``SS`` in
-    under ~1.5 s with <1% error vs full-netlist DC ``.op``.
+    With ``selective_precharge=True``, unselected bitlines sit discharged at 0V
+    in standby, scaling array NMOS off-leakage by ``1 / ways``.
     """
-    rep = replica or ReplicaSpec()
+    rep = replica or default_replica_spec(spec)
     c = (
         circuit
         if circuit is not None
@@ -2408,6 +2796,8 @@ def measure_leakage(
         "RESETN",
         *(f"A[{i}]" for i in range(spec.address_bits)),
     }
+    if spec.chip_enable:
+        fixed_pins.add("CE")
     non_arr = [d for d in c.devices if d.name not in c.array.device_names]
     ds_nets = {
         n
@@ -2510,8 +2900,10 @@ def measure_leakage(
         ]
     ] = Counter()
 
-    # Array transistors: every selector/iso device sits at Vds=VDD (BL precharged),
-    # Vgs=0 (all candidates C<b,k>=0 and VSS=0), Vbs=0 in idle.
+    # Array transistors: without selective_precharge, every selector/iso device
+    # sits at Vds=VDD (BL precharged), Vgs=0, Vbs=0 in idle. With
+    # selective_precharge=True, unselected ways sit discharged at Vds=0V, so
+    # only 1/ways of array bitlines see Vds=VDD in steady-state standby.
     arr_sample = next(
         (d for d in c.devices if d.name in c.array.device_names), None
     )
@@ -2532,7 +2924,8 @@ def measure_leakage(
             ),
             (),
         )
-        sig_counts[arr_sig] += float(len(c.array.device_names))
+        arr_active_frac = (1.0 / spec.ways) if spec.selective_precharge else 1.0
+        sig_counts[arr_sig] += float(len(c.array.device_names)) * arr_active_frac
 
     for devs in comps.values():
         s0 = _canon_ccc(devs, idle0)
@@ -2678,10 +3071,21 @@ def measure_input_caps(
     wire_cap_ff_per_um: Mapping[str, float] | None = None,
     timeout_s: float = 300.0,
 ) -> dict[str, float]:
-    """Measure ``CLK``, ``RESETN``, and ``A[0]`` input capacitances (fF) via charge integral."""
+    """Measure ``CLK``, ``RESETN``, ``A[0]``, and optional ``CE`` input caps (fF)."""
+    is_ft = spec.read_mode == "edge_flow_through"
     a, b = read_words(spec)
-    stim = Stimulus((a, b), low=160.0, high=160.0, setup=50.0, max_step=1.0)
-    watch = ("CLK", "RESETN", "A[0]", "i(vclk)", "i(vresetn)", "i(va0)")
+    stim = Stimulus(
+        (a, b),
+        low=160.0,
+        high=160.0,
+        setup=50.0,
+        max_step=1.0,
+        edge_flow_through=is_ft,
+        ce_values=(0, 1) if spec.chip_enable else None,
+    )
+    watch: list[str] = ["CLK", "RESETN", "A[0]", "i(vclk)", "i(vresetn)", "i(va0)"]
+    if spec.chip_enable:
+        watch.extend(("CE", "i(vce)"))
     w = simulate(
         spec,
         path,
@@ -2696,9 +3100,9 @@ def measure_input_caps(
         timeout_s=timeout_s,
     )
     t_end = float(w.time[-1])
-    t_clk = w.crossing("CLK", 0.0, t_end, rising=False) or stim.fall(0)
+    t_clk = w.crossing("CLK", 0.0, t_end, rising=is_ft) or stim.launch(0)
     t_rst = w.crossing("RESETN", 0.0, t_end, rising=True) or 40.0
-    t_a0 = w.crossing("A[0]", t_clk, t_end, rising=True) or (stim.fall(1) - stim.setup)
+    t_a0 = w.crossing("A[0]", t_clk, t_end, rising=True) or (stim.launch(1) - stim.setup)
 
     def _cap_ff(src_vec: str, t_edge: float) -> float:
         t0 = max(0.0, t_edge - 5.0)
@@ -2714,11 +3118,15 @@ def measure_input_caps(
         q_pc = float(np.trapezoid(is_, ts))
         return round(max(0.0, q_pc / corner.vdd * 1000.0), 4)
 
-    return {
+    caps = {
         "CLK": _cap_ff("i(vclk)", t_clk),
         "RESETN": _cap_ff("i(vresetn)", t_rst),
         "A[0]": _cap_ff("i(va0)", t_a0),
     }
+    if spec.chip_enable:
+        t_ce = w.crossing("CE", t_clk, t_end, rising=True) or (stim.launch(1) - stim.setup)
+        caps["CE"] = _cap_ff("i(vce)", t_ce)
+    return caps
 
 
 # ── Droop & full corner characterization ─────────────────────────────────────
@@ -2737,15 +3145,20 @@ def _droop(
     """Worst-case bitline droop (mV/ns) and extrapolated ``max_low`` (ps).
 
     Because the self-timed B-ROM completes evaluation and releases ``EVAL``
-    internally once ``READ_READY`` fires, holding ``CLK`` low leaves bitlines
-    held at their post-evaluation state; measuring the unselected high bitline
-    of the ``0``-word over ``DROOP_LOW_PS`` captures any leakage droop.
+    internally once ``READ_READY`` fires, holding the read phase leaves the
+    selected 0-word bitline high while every unselected block's selector and
+    isolation NMOS leak on it; measuring over ``DROOP_LOW_PS`` captures droop.
     """
+    is_ft = spec.read_mode == "edge_flow_through"
     _, b = read_words(spec)
     _, _, way = spec.decode(b)
     bl_prefix = "BL_TOP" if spec.banks == 2 else "BL"
     bl_net = f"{bl_prefix}<{way}>"
-    stim = Stimulus((b,), low=DROOP_LOW_PS, high=800.0, max_step=1.5)
+    stim = (
+        Stimulus((b,), low=800.0, high=DROOP_LOW_PS, max_step=1.5, edge_flow_through=True)
+        if is_ft
+        else Stimulus((b,), low=DROOP_LOW_PS, high=800.0, max_step=1.5)
+    )
     w = simulate(
         spec,
         path,
@@ -2759,22 +3172,99 @@ def _droop(
         wire_cap_ff_per_um=wire_cap_ff_per_um,
         timeout_s=timeout_s,
     )
-    start = stim.fall(0)
+    start = stim.launch(0)
+    # In selective_precharge, wait until the precharge pulse has charged BL high.
+    obs_start = start + (300.0 if spec.selective_precharge else 0.0)
     middle = start + DROOP_LOW_PS / 2.0
     end = start + DROOP_LOW_PS
     now = w.at(bl_net, end)
     slope = max(0.0, (w.at(bl_net, middle) - now) / (end - middle))  # V/ps
     rate_mv_per_ns = slope * 1e6
-    crossing = w.crossing(bl_net, start, end, rising=False, level=DROOP_LIMIT)
-    if w.at(bl_net, start) <= DROOP_LIMIT * w.vdd:
+    crossing = w.crossing(bl_net, obs_start, end, rising=False, level=DROOP_LIMIT)
+    if w.at(bl_net, obs_start) <= DROOP_LIMIT * w.vdd:
         max_low: float | None = 0.0
     elif crossing is not None:
-        max_low = crossing - start
+        max_low = crossing - obs_start
     elif rate_mv_per_ns >= HELD_MV_PER_NS:
         max_low = DROOP_LOW_PS + max(0.0, now - DROOP_LIMIT * w.vdd) / slope
     else:
         max_low = None
     return rate_mv_per_ns, max_low
+
+
+def verify_selective_precharge_way_switch(
+    spec: BromSpec,
+    corner: BromCorner,
+    osdi: Path,
+    out: Path,
+    *,
+    replica: ReplicaSpec | None = None,
+    sized_controls: bool = False,
+    wire_rc_controls: bool = False,
+    low: float = 1200.0,
+    high: float = 1200.0,
+    wires: bool = True,
+    wire_cap_ff_per_um: Mapping[str, float] | None = None,
+    timeout_s: float = 600.0,
+) -> list[str]:
+    """4-cycle back-to-back distinct way-switch stress test for ``selective_precharge``.
+
+    Exercises 4 consecutive reads across distinct column ways (``0 -> 1 -> 2 -> 3``
+    on ``ways >= 4``, or ``0 -> 1 -> 0 -> 1`` on ``ways == 2``) toggling
+    ``Q[0] = (1, 0, 1, 0)`` across bottom/top blocks so every cycle must freshly
+    precharge a different addressed way from 0V without corrupting ``Q``.
+    """
+    rep = replica or default_replica_spec(spec)
+    is_ft = spec.read_mode == "edge_flow_through"
+    last_row_base = (spec.depth // spec.ways - 1) * spec.ways
+    addrs = (
+        0,
+        min(1, spec.ways - 1),
+        last_row_base + (2 % spec.ways),
+        last_row_base + (3 % spec.ways),
+    )
+    expected = (1, 0, 1, 0)
+    words = [0] * spec.depth
+    for addr, val in zip(addrs, expected, strict=True):
+        words[addr] = 1 if val else 0
+    c = build_macro_circuit(
+        spec,
+        words,
+        replica=rep,
+        sized_controls=sized_controls,
+        wire_rc_controls=wire_rc_controls,
+    )
+    rp = _reduce_circuit(spec, c, addrs, (0,))
+    stim = Stimulus(
+        addrs,
+        low=low,
+        high=high,
+        setup=120.0,
+        max_step=1.5,
+        tail=max(high, 400.0),
+        edge_flow_through=is_ft,
+    )
+    w = simulate(
+        spec,
+        rp,
+        stim,
+        corner,
+        osdi,
+        ("Q[0]",),
+        out,
+        wires=wires,
+        replica=rep,
+        wire_cap_ff_per_um=wire_cap_ff_per_um,
+        timeout_s=timeout_s,
+    )
+    return read_errors(
+        w,
+        stim,
+        expected,
+        registered_output=spec.registered_output,
+        edge_flow_through=is_ft,
+        net="Q[0]",
+    )
 
 
 def characterize_corner(
@@ -2801,16 +3291,18 @@ def characterize_corner(
 
     Covers:
     - ``clk_q_rise``, ``clk_q_fall``, ``q_rise_slew``, ``q_fall_slew`` at all
-      ``LOADS_FF``,
+      ``LOADS_FF`` (supporting ``two_phase`` and ``edge_flow_through``),
     - ``setup`` and ``hold`` toggling ALL address bits ``A[0..ab-1]`` in BOTH
       polarities (``0->1`` via ``path_rise`` and ``1->0`` via ``path_fall``),
     - ``min_low``, ``min_high``, and ``min_period``,
     - ``droop`` / ``max_low``,
-    - dynamic read energy (:func:`measure_energy`),
+    - dynamic read energy (:func:`measure_energy`, including ``CE=0`` idle energy),
     - Kirchhoff block-decomposed static DC leakage (:func:`measure_leakage`),
-    - input pin capacitances (:func:`measure_input_caps`).
+    - input pin capacitances (:func:`measure_input_caps`, including ``CE``),
+    - optional ``CE`` setup/hold and ``selective_precharge`` 4-cycle way-switch check.
     """
-    rep = replica or ReplicaSpec()
+    rep = replica or default_replica_spec(spec)
+    is_ft = spec.read_mode == "edge_flow_through"
     a, b = read_words(spec)
 
     if path_rise is None:
@@ -2865,7 +3357,11 @@ def characterize_corner(
         try:
             w = run_path(rpath, stimulus)
             return not read_errors(
-                w, stimulus, exp, registered_output=spec.registered_output
+                w,
+                stimulus,
+                exp,
+                registered_output=spec.registered_output,
+                edge_flow_through=is_ft,
             )
         except (RuntimeError, subprocess.TimeoutExpired):
             aborted.append(stimulus)
@@ -2875,24 +3371,60 @@ def characterize_corner(
     # from the measured READ_READY / PRECHN probe crossings so large macros
     # do not waste transient steps on conservative analytical margins.
     est = estimate_timing(spec, corner.name, self_timed=True, replica=rep)
-    low = max(300.0, round(est.min_low * 0.55))
-    high = max(300.0, round(est.min_high * 0.55))
+    if is_ft:
+        half_est = max(400.0, round(est.min_period * 0.55))
+        low, high = half_est, half_est
+    else:
+        low = max(300.0, round(est.min_low * 0.55))
+        high = max(300.0, round(est.min_high * 0.55))
     coarse_step = 1.0 if corner.temperature_c < 0 else 2.0
     probe_rdy_ps: float | None = None
     probe_pre_ps: float | None = None
     for _ in range(6):
-        probe = Stimulus(reads_rise, low=low, high=high, setup=120.0, max_step=coarse_step)
+        probe = Stimulus(
+            reads_rise,
+            low=low,
+            high=high,
+            setup=120.0,
+            max_step=coarse_step,
+            edge_flow_through=is_ft,
+        )
         try:
             w_probe = run_path(path_rise, probe, ("Q[0]", "READ_READY", "PRECHN"))
             if not read_errors(
-                w_probe, probe, expected, registered_output=spec.registered_output
+                w_probe,
+                probe,
+                expected,
+                registered_output=spec.registered_output,
+                edge_flow_through=is_ft,
+            ) and good_path(
+                path_fall, replace(probe, reads=reads_sh_fall), expected_sh
             ):
-                rdy = w_probe.crossing("READ_READY", probe.fall(0), probe.rise(0), rising=True)
-                pre = w_probe.crossing("PRECHN", probe.rise(0), probe.fall(1), rising=False)
-                if rdy is not None:
-                    probe_rdy_ps = max(0.0, rdy - probe.fall(0))
-                if pre is not None:
-                    probe_pre_ps = max(0.0, pre - probe.rise(0))
+                if is_ft:
+                    rdy = w_probe.crossing(
+                        "READ_READY", probe.rise(0), probe.rise(1), rising=True
+                    )
+                    pre = w_probe.crossing(
+                        "PRECHN",
+                        rdy if rdy is not None else probe.rise(0),
+                        probe.rise(1),
+                        rising=False,
+                    )
+                    if rdy is not None:
+                        probe_rdy_ps = max(0.0, rdy - probe.rise(0))
+                    if pre is not None:
+                        probe_pre_ps = max(0.0, pre - probe.rise(0))
+                else:
+                    rdy = w_probe.crossing(
+                        "READ_READY", probe.fall(0), probe.rise(0), rising=True
+                    )
+                    pre = w_probe.crossing(
+                        "PRECHN", probe.rise(0), probe.fall(1), rising=False
+                    )
+                    if rdy is not None:
+                        probe_rdy_ps = max(0.0, rdy - probe.fall(0))
+                    if pre is not None:
+                        probe_pre_ps = max(0.0, pre - probe.rise(0))
                 break
         except (RuntimeError, subprocess.TimeoutExpired):
             aborted.append(probe)
@@ -2902,22 +3434,64 @@ def characterize_corner(
             f"no B-ROM read succeeded at {corner.name} corner up to CLK low={low:g} ps"
         )
 
-    # If the analytical probe was much wider than actual SPICE timing, tighten
-    # the working cycle once so all downstream sweeps & energy runs stay fast.
+    # Tighten working cycle once from measured probe crossings so sweeps stay fast.
     if probe_rdy_ps is not None and probe_pre_ps is not None:
-        tight_low = min(low, max(300.0, round(probe_rdy_ps * 1.45 + 120.0)))
-        tight_high = min(high, max(300.0, round(probe_pre_ps * 1.45 + 120.0)))
-        if tight_low < low * 0.85 or tight_high < high * 0.85:
-            tight_stim = Stimulus(
-                reads_rise, low=tight_low, high=tight_high, setup=120.0, max_step=coarse_step
-            )
-            if good_path(path_rise, tight_stim, expected):
-                low, high = tight_low, tight_high
+        if is_ft:
+            tight_half = min(low, max(350.0, round(0.5 * (probe_pre_ps * 1.45 + 160.0))))
+            if tight_half < low * 0.85:
+                tight_stim = Stimulus(
+                    reads_rise,
+                    low=tight_half,
+                    high=tight_half,
+                    setup=120.0,
+                    max_step=coarse_step,
+                    edge_flow_through=True,
+                )
+                if good_path(path_rise, tight_stim, expected) and good_path(
+                    path_fall, replace(tight_stim, reads=reads_sh_fall), expected_sh
+                ):
+                    low, high = tight_half, tight_half
+        else:
+            tight_low = min(low, max(300.0, round(probe_rdy_ps * 1.45 + 120.0)))
+            tight_high = min(high, max(300.0, round(probe_pre_ps * 1.45 + 120.0)))
+            if tight_low < low * 0.85 or tight_high < high * 0.85:
+                tight_stim = Stimulus(
+                    reads_rise,
+                    low=tight_low,
+                    high=tight_high,
+                    setup=120.0,
+                    max_step=coarse_step,
+                )
+                if good_path(path_rise, tight_stim, expected) and good_path(
+                    path_fall, replace(tight_stim, reads=reads_sh_fall), expected_sh
+                ):
+                    low, high = tight_low, tight_high
 
-    base_rise = Stimulus(reads_rise, low=low, high=high, setup=120.0, max_step=coarse_step)
-    base_sh_rise = Stimulus(reads_sh_rise, low=low, high=high, setup=120.0, max_step=coarse_step)
-    base_sh_fall = Stimulus(reads_sh_fall, low=low, high=high, setup=120.0, max_step=coarse_step)
-    # 2 points/round (ternary search) minimizes total CPU work while 9 parallel
+    base_rise = Stimulus(
+        reads_rise,
+        low=low,
+        high=high,
+        setup=120.0,
+        max_step=coarse_step,
+        edge_flow_through=is_ft,
+    )
+    base_sh_rise = Stimulus(
+        reads_sh_rise,
+        low=low,
+        high=high,
+        setup=120.0,
+        max_step=coarse_step,
+        edge_flow_through=is_ft,
+    )
+    base_sh_fall = Stimulus(
+        reads_sh_fall,
+        low=low,
+        high=high,
+        setup=120.0,
+        max_step=coarse_step,
+        edge_flow_through=is_ft,
+    )
+    # 2 points/round (ternary search) minimizes total CPU work while parallel
     # tasks across corners keep all workers busy.
     search_points = 2
 
@@ -2926,11 +3500,13 @@ def characterize_corner(
     try:
 
         def many_for(
-            rpath: ReadPath, make: Callable[[float], Stimulus]
+            rpath: ReadPath,
+            make: Callable[[float], Stimulus],
+            exp_seq: Sequence[int] = expected_sh,
         ) -> Callable[[Sequence[float]], list[bool]]:
             def passes(values: Sequence[float]) -> list[bool]:
                 futs = [
-                    sim_pool.submit(good_path, rpath, make(v), expected_sh)
+                    sim_pool.submit(good_path, rpath, make(v), exp_seq)
                     for v in values
                 ]
                 return [f.result() for f in futs]
@@ -2962,12 +3538,16 @@ def characterize_corner(
             )
             w = run_path(path_rise, stim)
             errs = read_errors(
-                w, stim, expected, registered_output=spec.registered_output
+                w,
+                stim,
+                expected,
+                registered_output=spec.registered_output,
+                edge_flow_through=is_ft,
             )
             if errs:
                 raise RuntimeError(f"clk_q at {load:g} fF failed: {errs[0]}")
             settle = stim.slew / 2.0
-            if spec.registered_output:
+            if is_ft or spec.registered_output:
                 fall = _edge(w, stim.rise(1) + settle, stim.rise(2), rising=False)
                 rise = _edge(w, stim.rise(2) + settle, stim.stop, rising=True)
             else:
@@ -2997,7 +3577,6 @@ def characterize_corner(
         def find_hold() -> float:
             make_r = lambda h: replace(base_sh_rise, hold=h)
             make_f = lambda h: replace(base_sh_fall, hold=h)
-            # Bracket tightly first ([0, min(low/2, 240)]), expanding only if needed.
             hi_try = min(low / 2.0, 240.0)
             f0r = sim_pool.submit(good_path, path_rise, make_r(0.0), expected_sh)
             f0f = sim_pool.submit(good_path, path_fall, make_f(0.0), expected_sh)
@@ -3018,7 +3597,51 @@ def characterize_corner(
                     )
             return _search_both_polarities(make_r, make_f, 0.0, hi)
 
+        def find_ce_setup_hold() -> tuple[float | None, float | None]:
+            if not spec.chip_enable:
+                return None, None
+            ce_reads = (a, b, b)
+            ce_vals = (1, 0, 1)
+            ce_exp = (1, 1, 0)
+            base_ce = replace(base_rise, reads=ce_reads, ce_values=ce_vals)
+            su_lo, su_hi = -80.0, max(base_rise.setup, 150.0)
+            fn_su = many_for(
+                path_rise,
+                lambda s: replace(base_ce, ce_setup=s),
+                exp_seq=ce_exp,
+            )
+            if fn_su([su_lo])[0]:
+                ce_su = su_lo
+            else:
+                ce_su = search_limit(
+                    fn_su, su_lo, su_hi, points=search_points, resolution=resolution
+                )
+            h_hi = min(low / 2.0, 200.0)
+            fn_h = many_for(
+                path_rise,
+                lambda h: replace(base_ce, ce_hold=h),
+                exp_seq=ce_exp,
+            )
+            if fn_h([0.0])[0]:
+                ce_h = 0.0
+            else:
+                if not fn_h([h_hi])[0]:
+                    h_hi = low * 0.85
+                ce_h = search_limit(
+                    fn_h, 0.0, h_hi, points=search_points, resolution=resolution
+                )
+            return round(ce_su, 2), round(ce_h, 2)
+
         def find_min_low() -> float:
+            if is_ft:
+                # CLK low pulse only needs to re-arm the rising-edge pulse FSM.
+                fn = many_for(
+                    path_rise,
+                    lambda v: replace(base_sh_rise, low=v, high=max(high, low + high - v)),
+                )
+                return search_limit(
+                    fn, base_sh_rise.slew, low, points=search_points, resolution=resolution
+                )
             fn = many_for(path_rise, lambda v: replace(base_sh_rise, low=v))
             lo_bound = base_sh_rise.slew
             if probe_rdy_ps is not None:
@@ -3028,6 +3651,17 @@ def characterize_corner(
             return search_limit(fn, lo_bound, low, points=search_points, resolution=resolution)
 
         def find_min_high() -> float:
+            if is_ft:
+                # CLK high pulse only needs to fire the rising-edge pulse latch.
+                fn = many_for(
+                    path_rise,
+                    lambda v: replace(
+                        base_sh_rise, high=v, low=max(low, low + high - v)
+                    ),
+                )
+                return search_limit(
+                    fn, base_sh_rise.slew, high, points=search_points, resolution=resolution
+                )
             fn = many_for(
                 path_rise, lambda v: replace(base_sh_rise, high=v, tail=max(0.0, 350.0 - v))
             )
@@ -3037,6 +3671,45 @@ def characterize_corner(
                 if cand_lo < high - resolution and not fn([cand_lo])[0]:
                     lo_bound = cand_lo
             return search_limit(fn, lo_bound, high, points=search_points, resolution=resolution)
+
+        def find_ft_min_period() -> float | None:
+            if not is_ft:
+                return None
+            # Bisect full cycle period T = high + low (50% duty) directly!
+            hi_t = low + high
+            lo_t = max(2.0 * base_sh_rise.slew, (probe_rdy_ps or 0.0) * 0.8)
+            fn = many_for(
+                path_rise,
+                lambda t: replace(
+                    base_sh_rise, high=0.5 * t, low=0.5 * t, tail=max(0.0, 350.0 - 0.5 * t)
+                ),
+            )
+            if lo_t >= hi_t - resolution or fn([lo_t])[0]:
+                lo_t = 2.0 * base_sh_rise.slew
+            return search_limit(fn, lo_t, hi_t, points=search_points, resolution=resolution)
+
+        def find_sp_way_switch() -> bool | None:
+            if not spec.selective_precharge:
+                return None
+            errs = verify_selective_precharge_way_switch(
+                spec,
+                corner,
+                osdi,
+                out / "sp_way_switch",
+                replica=rep,
+                sized_controls=sized_controls,
+                wire_rc_controls=wire_rc_controls,
+                low=low,
+                high=high,
+                wires=wires,
+                wire_cap_ff_per_um=wire_cap_ff_per_um,
+                timeout_s=timeout_s,
+            )
+            if errs:
+                raise RuntimeError(
+                    f"selective_precharge 4-cycle way-switch failed at {corner.name}: {errs[0]}"
+                )
+            return True
 
         def find_droop() -> tuple[float, float | None]:
             return sim_pool.submit(
@@ -3100,12 +3773,15 @@ def characterize_corner(
                 timeout_s=timeout_s,
             ).result()
 
-        with ThreadPoolExecutor(max_workers=9) as orch:
+        with ThreadPoolExecutor(max_workers=12) as orch:
             f_edges = orch.submit(find_edges)
             f_setup = orch.submit(find_setup)
             f_hold = orch.submit(find_hold)
+            f_ce = orch.submit(find_ce_setup_hold)
             f_min_low = orch.submit(find_min_low)
             f_min_high = orch.submit(find_min_high)
+            f_ft_period = orch.submit(find_ft_min_period)
+            f_sp = orch.submit(find_sp_way_switch)
             f_droop = orch.submit(find_droop)
             f_energy = orch.submit(find_energy)
             f_leakage = orch.submit(find_leakage)
@@ -3114,8 +3790,11 @@ def characterize_corner(
             edges = f_edges.result()
             setup = f_setup.result()
             hold = f_hold.result()
+            ce_setup, ce_hold = f_ce.result()
             min_low = f_min_low.result()
             min_high = f_min_high.result()
+            ft_period = f_ft_period.result()
+            sp_ok = f_sp.result()
             droop, max_low = f_droop.result()
             energy = f_energy.result()
             leakage_uw = f_leakage.result()
@@ -3124,7 +3803,10 @@ def characterize_corner(
         if own_pool:
             sim_pool.shutdown(wait=True)
 
-    min_period = round(min_low + min_high, 2)
+    min_period = round(
+        max(ft_period, min_low + min_high) if ft_period is not None else (min_low + min_high),
+        2,
+    )
     active_power_mw = energy.read_energy_pj / min_period * 1000.0 + leakage_uw * 1e-3
     return CornerTiming(
         clk_q_rise=tuple(round(e[0][0], 2) for e in edges),
@@ -3154,6 +3836,16 @@ def characterize_corner(
         clk_cap=caps.get("CLK"),
         resetn_cap=caps.get("RESETN"),
         address_cap=caps.get("A[0]"),
+        ce_cap=caps.get("CE"),
+        ce_setup=ce_setup,
+        ce_hold=ce_hold,
+        ce_idle_energy_pj=(
+            None if energy.ce_idle_energy_pj is None else round(energy.ce_idle_energy_pj, 4)
+        ),
+        ce_idle_energy_pct=(
+            None if energy.ce_idle_energy_pct is None else round(energy.ce_idle_energy_pct, 2)
+        ),
+        sp_way_switch_passed=sp_ok,
     )
 
 
@@ -3166,7 +3858,7 @@ def circuit_digest(
     path: ReadPath | None = None,
 ) -> str:
     """Stable SHA-256 of the characterized reduced circuit + loads."""
-    rep = replica or ReplicaSpec()
+    rep = replica or default_replica_spec(spec)
     a, b = read_words(spec)
     rp = path or read_path(
         spec,
@@ -3212,7 +3904,7 @@ def characterize_brom(
     :func:`chipforge_asap7.brom.package.load_timing_report` and
     :func:`chipforge_asap7.brom.views.brom_macro_liberty`.
     """
-    rep = replica or ReplicaSpec()
+    rep = replica or default_replica_spec(spec)
     out_dir = Path(out) if out is not None else Path("build/brom_reduced_timing")
     out_dir.mkdir(parents=True, exist_ok=True)
     osdi_path = default_osdi(out_dir / "_osdi") if osdi is None else Path(osdi).resolve()
@@ -3367,7 +4059,8 @@ def compare_pex_timing(
     if not self_timed:
         raise ValueError("compare_pex_timing requires self_timed=True")
 
-    rep = replica or ReplicaSpec()
+    rep = replica or default_replica_spec(spec)
+    is_ft = spec.read_mode == "edge_flow_through"
     root = Path(out_dir) if out_dir is not None else Path("build/brom_pex_compare")
     root.mkdir(parents=True, exist_ok=True)
     osdi_path = default_osdi(root / "_osdi") if osdi is None else Path(osdi).resolve()
@@ -3403,8 +4096,12 @@ def compare_pex_timing(
         c, use_pex = task
         tag = "pex" if use_pex else "ana"
         est = estimate_timing(spec, c.name, self_timed=True, replica=rep)
-        low = max(500.0, round(est.min_low * 1.15))
-        high = max(500.0, round(est.min_high * 1.15))
+        if is_ft:
+            half_p = max(500.0, round(est.min_period * 0.65))
+            low, high = half_p, half_p
+        else:
+            low = max(500.0, round(est.min_low * 1.15))
+            high = max(500.0, round(est.min_high * 1.15))
         errs: list[str] = []
         rise_ps: float | None = None
         fall_ps: float | None = None
@@ -3416,6 +4113,7 @@ def compare_pex_timing(
                 load_ff=load_ff,
                 max_step=1.0,
                 tail=max(high, 400.0),
+                edge_flow_through=is_ft,
             )
             w = simulate(
                 spec,
@@ -3436,10 +4134,11 @@ def compare_pex_timing(
                 stim,
                 (1, 0, 1),
                 registered_output=spec.registered_output,
+                edge_flow_through=is_ft,
                 net=q_net,
             )
             settle = stim.slew / 2.0
-            if spec.registered_output:
+            if is_ft or spec.registered_output:
                 fall_ps, _ = _edge(w, stim.rise(1) + settle, stim.rise(2), rising=False, net=q_net)
                 rise_ps, _ = _edge(w, stim.rise(2) + settle, stim.stop, rising=True, net=q_net)
             else:
@@ -3522,10 +4221,19 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--banks", type=int, choices=(1, 2), default=1)
     p.add_argument("--fins", type=int, choices=(1, 2, 3), default=2)
     p.add_argument("--vt", choices=("rvt", "lvt", "slvt", "sram"), default="rvt")
+    p.add_argument("--periph-vt", choices=("rvt", "lvt", "slvt"), default=None)
+    p.add_argument("--chip-enable", action="store_true")
+    p.add_argument(
+        "--read-mode", choices=("two_phase", "edge_flow_through"), default="two_phase"
+    )
+    p.add_argument("--selective-precharge", action="store_true")
+    p.add_argument("--m5-mesh", action="store_true")
+    p.add_argument("--m5-mesh-pitch-um", type=float, default=10.0)
+    p.add_argument("--auto-size", action="store_true")
     p.add_argument("--keeper-fins", type=int, choices=(0, 1, 2, 3), default=0)
     p.add_argument("--keeper-stack", type=int, choices=(1, 2, 3, 4), default=2)
     p.add_argument("--unregistered", action="store_true", help="Characterize unregistered output")
-    p.add_argument("--replica-guard-pairs", type=int, default=4)
+    p.add_argument("--replica-guard-pairs", type=int, default=None)
     p.add_argument("--replica-extra-blocks", type=int, default=1)
     p.add_argument("--replica-share", type=int, default=1)
     p.add_argument("--sized-controls", action="store_true")
@@ -3539,6 +4247,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--timeout-s", type=float, default=600.0)
     args = p.parse_args(argv)
 
+    reg_out = False if args.read_mode == "edge_flow_through" else (not args.unregistered)
     spec = BromSpec(
         depth=args.depth,
         bits=args.bits,
@@ -3547,11 +4256,23 @@ def main(argv: Sequence[str] | None = None) -> None:
         vt=args.vt,
         keeper_fins=args.keeper_fins,
         keeper_stack=args.keeper_stack,
-        registered_output=not args.unregistered,
+        registered_output=reg_out,
         banks=args.banks,
+        periph_vt=args.periph_vt,
+        chip_enable=args.chip_enable,
+        read_mode=args.read_mode,
+        selective_precharge=args.selective_precharge,
+        m5_mesh=args.m5_mesh,
+        m5_mesh_pitch_um=args.m5_mesh_pitch_um,
+        auto_size=args.auto_size,
     )
+    base_rep = default_replica_spec(spec, share=args.replica_share)
     rep = ReplicaSpec(
-        guard_pairs=args.replica_guard_pairs,
+        guard_pairs=(
+            base_rep.guard_pairs
+            if args.replica_guard_pairs is None
+            else args.replica_guard_pairs
+        ),
         extra_blocks=args.replica_extra_blocks,
         share=args.replica_share,
     )

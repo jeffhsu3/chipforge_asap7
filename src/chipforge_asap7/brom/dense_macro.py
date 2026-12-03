@@ -1,5 +1,6 @@
 """Central-CGEN/bottom-decoder assembly using dense CMOS cells."""
 
+import math
 from collections import defaultdict
 from dataclasses import replace
 
@@ -24,6 +25,7 @@ from .dense_cgen import (
     dual_lane_slots,
     dual_pair_aliases,
     dual_pair_cell,
+    dual_pair_devices_from_circuit,
     m4,
     spine_nand_aliases,
     spine_nand_cell,
@@ -153,48 +155,84 @@ def _add_predecode_raw(c, bits, count):
     return [term(n, v) for v in range(count)]
 
 
-def _add_gb_generator(c, a0, a1):
+def _add_gb_generator(c, a0, a1, *, gb_fins=None):
     """Compact active-low ``GB<1..14> = ~G<1..14>`` generator in the bottom bank."""
     n0, n1 = c.node(), c.node()
     c.inv(a0, n0)
     c.inv(a1, n1)
-    c.nand(n1, n0, "GB<1>")
-    c.nand(n1, a0, "GB<2>")
-    c.inv(n1, "GB<3>")
-    c.nand(a1, n0, "GB<4>")
-    c.inv(n0, "GB<5>")
-    c.aoi22(a1, n0, n1, a0, "GB<6>")
-    c.nor(n1, n0, "GB<7>")
-    c.or2(n1, n0, "GB<8>")
-    c.inv("GB<6>", "GB<9>")
-    c.inv(a0, "GB<10>")
-    c.nor(n1, a0, "GB<11>")
-    c.inv(a1, "GB<12>")
-    c.nor(a1, n0, "GB<13>")
-    c.and2(n1, n0, "GB<14>")
+    if gb_fins is None or gb_fins <= c.n.fins:
+        c.nand(n1, n0, "GB<1>")
+        c.nand(n1, a0, "GB<2>")
+        c.inv(n1, "GB<3>")
+        c.nand(a1, n0, "GB<4>")
+        c.inv(n0, "GB<5>")
+        c.aoi22(a1, n0, n1, a0, "GB<6>")
+        c.nor(n1, n0, "GB<7>")
+        c.or2(n1, n0, "GB<8>")
+        c.inv("GB<6>", "GB<9>")
+        c.inv(a0, "GB<10>")
+        c.nor(n1, a0, "GB<11>")
+        c.inv(a1, "GB<12>")
+        c.nor(a1, n0, "GB<13>")
+        c.and2(n1, n0, "GB<14>")
+        return
+
+    from .sizing import add_sized_and2, add_sized_inv, add_sized_or2
+
+    pre_f = min(4, max(c.n.fins, gb_fins // 2))
+
+    def buf_gb(raw_net, k):
+        mid = c.node()
+        add_sized_inv(c, raw_net, mid, pre_f, f"gb_pre_{k}")
+        add_sized_inv(c, mid, f"GB<{k}>", gb_fins, f"gb_drv_{k}")
+
+    # Direct single-stage or 2-stage outputs: upsize their final inverter directly.
+    add_sized_inv(c, n1, "GB<3>", gb_fins, "gb_drv_3")
+    add_sized_inv(c, n0, "GB<5>", gb_fins, "gb_drv_5")
+    add_sized_inv(c, a0, "GB<10>", gb_fins, "gb_drv_10")
+    add_sized_inv(c, a1, "GB<12>", gb_fins, "gb_drv_12")
+    add_sized_or2(c, n1, n0, "GB<8>", gb_fins, "gb_drv_8")
+    add_sized_and2(c, n1, n0, "GB<14>", gb_fins, "gb_drv_14")
+
+    # Inverting complex gates: buffer cleanly with a 2-inverter tapered driver;
+    # drive GB<9> directly from raw GB<6> to avoid adding buffer stages in series.
+    for k, kind, args in (
+        (1, "nand", (n1, n0)),
+        (2, "nand", (n1, a0)),
+        (4, "nand", (a1, n0)),
+        (6, "aoi22", (a1, n0, n1, a0)),
+        (7, "nor", (n1, n0)),
+        (11, "nor", (n1, a0)),
+        (13, "nor", (a1, n0)),
+    ):
+        raw = c.node()
+        getattr(c, kind)(*args, raw)
+        buf_gb(raw, k)
+        if k == 6:
+            add_sized_inv(c, raw, "GB<9>", gb_fins, "gb_drv_9")
 
 
-def _add_dual_nor2_pair(c, gl, gr, selb, cl, cr):
+def _add_dual_nor2_pair(c, gl, gr, selb, cl, cr, *, p_fins=None, n_fins=None):
     """Emit an 8-transistor shared-``SELB`` dual-NOR2 CGEN pair."""
     m1, m2 = c.node(), c.node()
-    c.fet(True, m1, gl, "VDD")
-    c.fet(True, cl, selb, m1)
-    c.fet(False, cl, selb, "VSS")
-    c.fet(False, cl, gl, "VSS")
-    c.fet(True, m2, gr, "VDD")
-    c.fet(True, cr, selb, m2)
-    c.fet(False, cr, selb, "VSS")
-    c.fet(False, cr, gr, "VSS")
+    c.fet(True, m1, gl, "VDD", fins=p_fins)
+    c.fet(True, cl, selb, m1, fins=p_fins)
+    c.fet(False, cl, selb, "VSS", fins=n_fins)
+    c.fet(False, cl, gl, "VSS", fins=n_fins)
+    c.fet(True, m2, gr, "VDD", fins=p_fins)
+    c.fet(True, cr, selb, m2, fins=p_fins)
+    c.fet(False, cr, selb, "VSS", fins=n_fins)
+    c.fet(False, cr, gr, "VSS", fins=n_fins)
 
 
-def _add_spine_nand(c, a, b, y, fingers=1):
+def _add_spine_nand(c, a, b, y, fingers=1, *, p_fins=None, n_fins=None):
     """Emit a 1x (4T) or 2x (8T) ``NAND2`` for ``SELB<b>`` with shared series node."""
     mid = c.node()
     for _ in range(fingers):
-        c.fet(True, y, a, "VDD")
-        c.fet(True, y, b, "VDD")
-        c.fet(False, y, a, mid)
-        c.fet(False, mid, b, "VSS")
+        c.fet(True, y, a, "VDD", fins=p_fins)
+        c.fet(True, y, b, "VDD", fins=p_fins)
+        c.fet(False, y, a, mid, fins=n_fins)
+        c.fet(False, mid, b, "VSS", fins=n_fins)
 
 
 def _strip_legacy_decoder_and_cgen(c, spec):
@@ -266,12 +304,36 @@ def prepare_dense_macro(c, spec):
 
     _strip_legacy_decoder_and_cgen(c, spec)
 
+    sz = None
+    if spec.auto_size:
+        sz = getattr(c, "brom_sizing", None)
+        if sz is None:
+            from .sizing import size_brom
+
+            sz = size_brom(spec)
+            c.brom_sizing = sz
+
     shift = spec.column_bits
-    _add_gb_generator(c, f"ADDR<{shift}>", f"ADDR<{shift + 1}>")
+    _add_gb_generator(
+        c,
+        f"ADDR<{shift}>",
+        f"ADDR<{shift + 1}>",
+        gb_fins=(sz.gb_driver_fins if sz is not None else None),
+    )
 
     row_bits = [f"ADDR<{i}>" for i in range(shift + 2, spec.address_bits)]
     n_row = len(row_bits)
     fingers = 2 if left else 1
+    sp_p = sz.spine_p_fins if sz is not None else None
+    sp_n = sz.spine_n_fins if sz is not None else None
+
+    def _sized_and2(a, b, y, out_fins, tag):
+        if out_fins is not None and out_fins > c.n.fins:
+            from .sizing import add_sized_and2
+
+            add_sized_and2(c, a, b, y, out_fins, tag)
+        else:
+            c.and2(a, b, y)
 
     if spec.banks == 2:
         bank_sel = row_bits[-1]
@@ -284,12 +346,26 @@ def prepare_dense_macro(c, spec):
         # Combine EVAL & PRECHN before bank gating so simultaneous PRECHN/EVAL
         # transitions cannot glitch SELB low on either half-bank.
         c.and2("EVAL", "PRECHN", "evaluate")
-        c.and2("evaluate", bank_selb, "EVAL_BOT")
-        c.and2("evaluate", bank_sel, "EVAL_TOP")
+        _sized_and2(
+            "evaluate",
+            bank_selb,
+            "EVAL_BOT",
+            sz.eval_driver_fins if sz is not None else None,
+            "eval_bot_drv",
+        )
+        _sized_and2(
+            "evaluate",
+            bank_sel,
+            "EVAL_TOP",
+            sz.eval_driver_fins if sz is not None else None,
+            "eval_top_drv",
+        )
         if bot_blocks == 1:
             for b, ev in ((0, "EVAL_BOT"), (1, "EVAL_TOP")):
                 start = len(c.devices)
-                _add_spine_nand(c, ev, ev, f"SELB<{b}>", fingers=fingers)
+                _add_spine_nand(
+                    c, ev, ev, f"SELB<{b}>", fingers=fingers, p_fins=sp_p, n_fins=sp_n
+                )
                 c.logic_units.append(
                     ("selb_nand", tuple(d.name for d in c.devices[start:]))
                 )
@@ -298,7 +374,13 @@ def prepare_dense_macro(c, spec):
             for lb in range(bot_blocks):
                 start = len(c.devices)
                 _add_spine_nand(
-                    c, "EVAL_BOT", hi_raw[lb], f"SELB<{lb}>", fingers=fingers
+                    c,
+                    "EVAL_BOT",
+                    hi_raw[lb],
+                    f"SELB<{lb}>",
+                    fingers=fingers,
+                    p_fins=sp_p,
+                    n_fins=sp_n,
                 )
                 c.logic_units.append(
                     ("selb_nand", tuple(d.name for d in c.devices[start:]))
@@ -311,6 +393,8 @@ def prepare_dense_macro(c, spec):
                     hi_raw[lb],
                     f"SELB<{bot_blocks + lb}>",
                     fingers=fingers,
+                    p_fins=sp_p,
+                    n_fins=sp_n,
                 )
                 c.logic_units.append(
                     ("selb_nand", tuple(d.name for d in c.devices[start:]))
@@ -323,12 +407,17 @@ def prepare_dense_macro(c, spec):
             hi_top = (top_blocks + lo_count - 1) >> lo_bits
             lo_raw = _add_predecode_raw(c, local_bits[:lo_bits], lo_count)
             hi_raw = _add_predecode_raw(c, local_bits[lo_bits:], max(hi_bot, hi_top))
+            evh_f = sz.evh_driver_fins if sz is not None else None
             for lo in range(lo_count):
-                c.and2("PRECHN", lo_raw[lo], f"BLK_L<{lo}>")
+                _sized_and2("PRECHN", lo_raw[lo], f"BLK_L<{lo}>", evh_f, f"blk_l_drv_{lo}")
             for hi in range(hi_bot):
-                c.and2("EVAL_BOT", hi_raw[hi], f"EVH_BOT<{hi}>")
+                _sized_and2(
+                    "EVAL_BOT", hi_raw[hi], f"EVH_BOT<{hi}>", evh_f, f"evh_bot_drv_{hi}"
+                )
             for hi in range(hi_top):
-                c.and2("EVAL_TOP", hi_raw[hi], f"EVH_TOP<{hi}>")
+                _sized_and2(
+                    "EVAL_TOP", hi_raw[hi], f"EVH_TOP<{hi}>", evh_f, f"evh_top_drv_{hi}"
+                )
             for lb in range(bot_blocks):
                 start = len(c.devices)
                 _add_spine_nand(
@@ -337,6 +426,8 @@ def prepare_dense_macro(c, spec):
                     f"BLK_L<{lb & lo_mask}>",
                     f"SELB<{lb}>",
                     fingers=fingers,
+                    p_fins=sp_p,
+                    n_fins=sp_n,
                 )
                 c.group_since(f"cgen_spine_{lb}", start)
             for lb in range(top_blocks):
@@ -348,12 +439,16 @@ def prepare_dense_macro(c, spec):
                     f"BLK_L<{lb & lo_mask}>",
                     f"SELB<{b}>",
                     fingers=fingers,
+                    p_fins=sp_p,
+                    n_fins=sp_n,
                 )
                 c.group_since(f"cgen_spine_{b}", start)
     elif spec.blocks == 1:
         # Single block: keep SELB<0> = NAND2(EVAL, PRECHN) in bottom bank (1 riser).
         start = len(c.devices)
-        _add_spine_nand(c, "EVAL", "PRECHN", "SELB<0>", fingers=fingers)
+        _add_spine_nand(
+            c, "EVAL", "PRECHN", "SELB<0>", fingers=fingers, p_fins=sp_p, n_fins=sp_n
+        )
         c.logic_units.append(
             ("selb_nand", tuple(d.name for d in c.devices[start:]))
         )
@@ -364,7 +459,15 @@ def prepare_dense_macro(c, spec):
         c.and2("EVAL", "PRECHN", "evaluate")
         for b in range(2):
             start = len(c.devices)
-            _add_spine_nand(c, "evaluate", hi_raw[b], f"SELB<{b}>", fingers=fingers)
+            _add_spine_nand(
+                c,
+                "evaluate",
+                hi_raw[b],
+                f"SELB<{b}>",
+                fingers=fingers,
+                p_fins=sp_p,
+                n_fins=sp_n,
+            )
             c.logic_units.append(
                 ("selb_nand", tuple(d.name for d in c.devices[start:]))
             )
@@ -377,10 +480,11 @@ def prepare_dense_macro(c, spec):
         hi_count = (spec.blocks + lo_count - 1) >> lo_bits
         lo_raw = _add_predecode_raw(c, row_bits[:lo_bits], lo_count)
         hi_raw = _add_predecode_raw(c, row_bits[lo_bits:], hi_count)
+        evh_f = sz.evh_driver_fins if sz is not None else None
         for lo in range(lo_count):
-            c.and2("PRECHN", lo_raw[lo], f"BLK_L<{lo}>")
+            _sized_and2("PRECHN", lo_raw[lo], f"BLK_L<{lo}>", evh_f, f"blk_l_drv_{lo}")
         for hi in range(hi_count):
-            c.and2("EVAL", hi_raw[hi], f"EVH<{hi}>")
+            _sized_and2("EVAL", hi_raw[hi], f"EVH<{hi}>", evh_f, f"evh_drv_{hi}")
         for b in range(spec.blocks):
             start = len(c.devices)
             _add_spine_nand(
@@ -389,13 +493,17 @@ def prepare_dense_macro(c, spec):
                 f"BLK_L<{b & lo_mask}>",
                 f"SELB<{b}>",
                 fingers=fingers,
+                p_fins=sp_p,
+                n_fins=sp_n,
             )
             c.group_since(f"cgen_spine_{b}", start)
 
-    # Compact shared-abstract dual-NOR2 CGEN (k=1..14) + 2T INV (k=15).
+    # Compact shared-abstract dual-NOR2 CGEN (k=1..14) + 2T/4T INV (k=15).
     # k=0 is hardwired to VSS (0 CGEN transistors).
     _, _, pairs = dual_lane_slots(spec.fins)
     prefixes = (("cgen_", "C"), ("left_cgen_", "LC")) if left else (("cgen_", "C"),)
+    cg_p = sz.cgen_p_fins if sz is not None else None
+    cg_n = sz.cgen_n_fins if sz is not None else None
     for b in range(spec.blocks):
         selb = f"SELB<{b}>"
         for group_prefix, net_prefix in prefixes:
@@ -408,10 +516,17 @@ def prepare_dense_macro(c, spec):
                     selb,
                     f"{net_prefix}<{b},{kl}>",
                     f"{net_prefix}<{b},{kr}>",
+                    p_fins=cg_p,
+                    n_fins=cg_n,
                 )
                 c.group_since(f"{group_prefix}{b}_p{slot}", start)
             start = len(c.devices)
-            c.inv(selb, f"{net_prefix}<{b},15>")
+            if sz is not None:
+                for _ in range(sz.cgen_inv_fingers):
+                    c.fet(False, f"{net_prefix}<{b},15>", selb, "VSS", fins=sz.cgen_inv_n_fins)
+                    c.fet(True, f"{net_prefix}<{b},15>", selb, "VDD", fins=sz.cgen_inv_p_fins)
+            else:
+                c.inv(selb, f"{net_prefix}<{b},15>")
             c.group_since(f"{group_prefix}{b}_15", start)
 
     def retarget(d):
@@ -501,25 +616,32 @@ def build_dense_macro(c, spec=None):
     use_spine = bool(spine_cells)
 
     dual = spec.banks == 2
+    pvt = spec.effective_periph_vt
     bot_blocks = spec.bottom_blocks
     top_blocks = spec.top_blocks
     top_bl = "BL_TOP" if dual else "BL"
     top_block_ids = range(bot_blocks, spec.blocks)
     bot_block_ids = range(bot_blocks)
 
-    inv_slot_w = dual_inv_slot_width(set(inv_cells.values()), spec.fins, spec.vt, spec.blocks)
+    pair_devs0 = dual_pair_devices_from_circuit(
+        c, groups[f"cgen_{bot_blocks}_p0"], by_name=by_name
+    )
+    inv_slot_w = dual_inv_slot_width(
+        set(inv_cells.values()), spec.fins, pvt, spec.blocks, pair_devices=pair_devs0
+    )
     lane0 = build_dual_dense_lane(
         spec.fins,
-        spec.vt,
+        pvt,
         columns=max(left, right),
         inv_devices=inv_cells[f"cgen_{bot_blocks}_15"],
         inv_slot_width=inv_slot_w,
+        pair_devices=pair_devs0,
     )
 
     if use_spine:
         spine_devs0 = spine_cells[f"cgen_spine_{bot_blocks}"]
-        _, pp0 = dual_pair_cell(spec.fins, spec.vt, False)
-        _, sp0 = spine_nand_cell(spine_devs0, spec.fins, spec.vt, False)
+        _, pp0 = dual_pair_cell(spec.fins, pvt, False, pair_devs0)
+        _, sp0 = spine_nand_cell(spine_devs0, spec.fins, pvt, False)
         spine_left_pad = wall_gap(sp0.edges[0])
         spine_right_pad = edge_gap(sp0.edges[1], pp0.edges[0])[0]
         spine_slot_w = ceil_grid(spine_left_pad + sp0.width + spine_right_pad, 108)
@@ -607,10 +729,11 @@ def build_dense_macro(c, spec=None):
     lanes0 = {
         side: build_dual_dense_lane(
             spec.fins,
-            spec.vt,
+            pvt,
             columns=hi - lo,
             inv_devices=inv_cells[f"{'left_' if mirror else ''}cgen_{bot_blocks}_15"],
             inv_slot_width=inv_slot_w,
+            pair_devices=pair_devs0,
         )
         for side, lo, hi, _origin, mirror in sides
     }
@@ -844,13 +967,14 @@ def build_dense_macro(c, spec=None):
             inv_role = f"{'left_' if mirror else ''}cgen_{block}_15"
             lane = build_dual_dense_lane(
                 spec.fins,
-                spec.vt,
+                pvt,
                 block=block,
                 columns=columns,
                 y_offset=base,
                 inv_devices=inv_cells[inv_role],
                 inv_slot_width=inv_slot_w,
                 origin=by,
+                pair_devices=pair_devs0,
             )
             lane.cell.labels.clear()
             top.add(
@@ -998,7 +1122,7 @@ def build_dense_macro(c, spec=None):
             for ty in tap_ys:
                 tap_cell, tap_routes = build_dual_dense_mid_tap_row(
                     spec.fins,
-                    spec.vt,
+                    pvt,
                     origin=ty,
                     cells_width=cells_width,
                     gb_xs=gb_xs,
@@ -1040,11 +1164,11 @@ def build_dense_macro(c, spec=None):
 
     # Central spine block decoder & predecode risers (top half / single bank).
     if use_spine:
-        stack = RowStack(((spec.fins, spec.fins),), vt=spec.vt, band_height=216)
+        stack = RowStack(((spec.fins, spec.fins),), vt=pvt, band_height=216)
         filler = build_row_support(
             RowSupportSpec(stack, "filler"), draw_pin_labels=False
         )
-        spacer = _spacer54(spec.fins, spec.vt)
+        spacer = _spacer54(spec.fins, pvt)
         riser_taps = defaultdict(list)
         for lb, block in enumerate(top_block_ids):
             role = f"cgen_spine_{block}"
@@ -1052,7 +1176,7 @@ def build_dense_macro(c, spec=None):
             oy = base + by
             flip = bool((by // 432) % 2)
             s_unit, s_plan = spine_nand_cell(
-                spine_cells[role], spec.fins, spec.vt, flip
+                spine_cells[role], spec.fins, pvt, flip
             )
             for dx in range(0, spine_left_pad, 54):
                 top.add(
@@ -1352,17 +1476,21 @@ def build_dense_macro(c, spec=None):
 
     # Mirrored lower half-bank (banks == 2) below the shared central periphery.
     bot_base = None
+    bot_array_h = 0
+    bot_tap_ys: tuple[int, ...] = ()
+    bot_edge = BOTTOM
     if dual:
         bot_array_h = array_height(c.array.plan, bot_blocks)
         bot_tap_ys = mid_tap_ys(c.array.plan, bot_blocks)
         lanes_bot0 = {
             side: build_dual_dense_lane(
                 spec.fins,
-                spec.vt,
+                pvt,
                 columns=hi - lo,
                 y_offset=0,
                 inv_devices=inv_cells[f"{'left_' if mirror else ''}cgen_0_15"],
                 inv_slot_width=inv_slot_w,
+                pair_devices=pair_devs0,
             )
             for side, lo, hi, _origin, mirror in sides
         }
@@ -1421,11 +1549,12 @@ def build_dense_macro(c, spec=None):
         lanes_bot0 = {
             side: build_dual_dense_lane(
                 spec.fins,
-                spec.vt,
+                pvt,
                 columns=hi - lo,
                 y_offset=bot_y_offset,
                 inv_devices=inv_cells[f"{'left_' if mirror else ''}cgen_0_15"],
                 inv_slot_width=inv_slot_w,
+                pair_devices=pair_devs0,
             )
             for side, lo, hi, _origin, mirror in sides
         }
@@ -1511,13 +1640,14 @@ def build_dense_macro(c, spec=None):
                 inv_role = f"{'left_' if mirror else ''}cgen_{block}_15"
                 lane = build_dual_dense_lane(
                     spec.fins,
-                    spec.vt,
+                    pvt,
                     block=block,
                     columns=columns,
                     y_offset=bot_y_offset,
                     inv_devices=inv_cells[inv_role],
                     inv_slot_width=inv_slot_w,
                     origin=by,
+                    pair_devices=pair_devs0,
                 )
                 lane.cell.labels.clear()
                 top.add(
@@ -1673,7 +1803,7 @@ def build_dense_macro(c, spec=None):
                 for ty in bot_tap_ys:
                     tap_cell, tap_routes = build_dual_dense_mid_tap_row(
                         spec.fins,
-                        spec.vt,
+                        pvt,
                         origin=ty,
                         cells_width=cells_width,
                         gb_xs=gb_xs,
@@ -1727,11 +1857,11 @@ def build_dense_macro(c, spec=None):
 
         # Bottom half center spine (mirrored vertically around bot_base).
         if use_spine:
-            stack = RowStack(((spec.fins, spec.fins),), vt=spec.vt, band_height=216)
+            stack = RowStack(((spec.fins, spec.fins),), vt=pvt, band_height=216)
             filler = build_row_support(
                 RowSupportSpec(stack, "filler"), draw_pin_labels=False
             )
-            spacer = _spacer54(spec.fins, spec.vt)
+            spacer = _spacer54(spec.fins, pvt)
             bot_riser_taps = defaultdict(list)
             for lb in range(bot_blocks):
                 block = lb
@@ -1739,7 +1869,7 @@ def build_dense_macro(c, spec=None):
                 by = block_y(c.array.plan, lb, bot_blocks)
                 flip = bool((by // 432) % 2)
                 s_unit, s_plan = spine_nand_cell(
-                    spine_cells[role], spec.fins, spec.vt, flip
+                    spine_cells[role], spec.fins, pvt, flip
                 )
                 ref_y = bot_base - by - 432 if flip else bot_base - by
                 ref_xref = not flip
@@ -1951,8 +2081,31 @@ def build_dense_macro(c, spec=None):
             label(top, net, metal, (x, y))
             ports[net] = (metal, x, y)
     bounds = top.get_bounding_box()
+    supply_ports = {
+        net: [ports[net]] for net in ("VDD", "VSS") if net in ports
+    }
+    m5_mesh_meta = None
+    if spec.m5_mesh:
+        m5_mesh_meta = _add_m5_mesh(
+            top,
+            spec,
+            sides,
+            lane0.array_x,
+            base,
+            array_h,
+            tap_ys,
+            dual=dual,
+            bot_base=bot_base,
+            bot_array_h=bot_array_h,
+            bot_tap_ys=bot_tap_ys,
+            bot_edge=bot_edge,
+            bounds=bounds,
+            routes=routes,
+            checkpoints=checkpoints,
+            supply_ports=supply_ports,
+        )
     box(top, "BOUNDARY", *bounds[0], *bounds[1])
-    return top, {
+    meta = {
         "certificates": certificates,
         "routing_certificates": bank.routing_certificates,
         "joint_optimization": bank.joint_optimization,
@@ -1964,8 +2117,430 @@ def build_dense_macro(c, spec=None):
         "array_y_nm": base,
         "bottom_array_y_nm": bot_base,
         "banks": spec.banks,
+        "periph_vt": pvt,
         "center_nm": (center, right_origin),
         "timing_qualified": False,
+    }
+    if m5_mesh_meta is not None:
+        meta["supply_ports"] = supply_ports
+        meta["m5_mesh"] = m5_mesh_meta
+    return top, meta
+
+
+def _mesh_gap(a0: float, a1: float, b0: float, b1: float) -> float:
+    return max(b0 - a1, a0 - b1)
+
+
+def _mesh_beside(a0: float, a1: float, b0: float, b1: float) -> bool:
+    """ASAP7 M4/M5 adjacent-track corner/parallel-run/tip-stagger clearance."""
+    g = _mesh_gap(a0, a1, b0, b1)
+    if g >= 0:
+        return g >= 48
+    run = min(a1, b1) - max(a0, b0)
+    return run >= 48 and (a0 == b0 or abs(a0 - b0) >= 48) and (a1 == b1 or abs(a1 - b1) >= 48)
+
+
+def _mesh_m5_clear(col: tuple[float, float, float, float], m5_rects) -> bool:
+    for r in m5_rects:
+        gx = _mesh_gap(col[0], col[2], r[0], r[2])
+        if gx >= 72:
+            continue
+        if gx < 24:
+            if _mesh_gap(col[1], col[3], r[1], r[3]) < (48 if gx < 0 else 24):
+                return False
+        elif not _mesh_beside(col[1], col[3], r[1], r[3]):
+            return False
+    return True
+
+
+def _mesh_m4_clear(pad: tuple[int, int], yt: int, m4_rects) -> bool:
+    x0, x1 = pad
+    y0, y1 = yt - 12, yt + 12
+    for r in m4_rects:
+        gy = _mesh_gap(y0, y1, r[1], r[3])
+        if gy >= 72:
+            continue
+        if gy < 24:
+            if _mesh_gap(x0, x1, r[0], r[2]) < (48 if gy < 0 else 24):
+                return False
+        elif not _mesh_beside(x0, x1, r[0], r[2]):
+            return False
+    return True
+
+
+def _mesh_m3_clear(rect: tuple[float, float, float, float], m3_rects) -> bool:
+    for r in m3_rects:
+        gx = _mesh_gap(rect[0], rect[2], r[0], r[2])
+        if gx >= 36:
+            continue
+        gy = _mesh_gap(rect[1], rect[3], r[1], r[3])
+        if gx < 18:
+            if gy < 32:
+                return False
+        elif gy >= 0 and math.hypot(gx, gy) < 22:
+            return False
+    return True
+
+
+def _mesh_via_clear(
+    x: float, y: float, hx: float, hy: float, space: float, via_rects
+) -> bool:
+    x0, y0, x1, y1 = x - hx, y - hy, x + hx, y + hy
+    for r in via_rects:
+        gx = max(_mesh_gap(x0, x1, r[0], r[2]), 0.0)
+        gy = max(_mesh_gap(y0, y1, r[1], r[3]), 0.0)
+        if math.hypot(gx, gy) < space:
+            return False
+    return True
+
+
+def _mesh_tracks(lo: float, hi: float) -> range:
+    start = math.ceil(lo)
+    first = start + (12 - start) % 48
+    return range(first, int(hi) + 1, 48)
+
+
+def _add_m5_mesh(
+    top,
+    spec,
+    sides,
+    ax: int,
+    base: int,
+    array_h: int,
+    tap_ys: tuple[int, ...],
+    *,
+    dual: bool,
+    bot_base: int | None,
+    bot_array_h: int,
+    bot_tap_ys: tuple[int, ...],
+    bot_edge: int,
+    bounds,
+    routes: list,
+    checkpoints: list,
+    supply_ports: dict,
+) -> dict:
+    """Add periodic full-height over-array M5 VDD & VSS supply straps.
+
+    Each strap spans the full macro height on a free 48 nm M5 track (sidestepping
+    every signal M5 route and pin), taps all crossed horizontal M4 supply rails
+    (bank header, bottom gap, and per-block CGEN/array M4 VDD/VSS bars) via V4,
+    and each VSS strap additionally taps every horizontal M2 array substrate tap
+    bar (mid-taps + top/bottom taps) via obstacle-clear V2/M3/V3/M4/V4.
+    """
+    from .views import _rects_by_layer
+
+    drawn = _rects_by_layer(top, ("M3", "M4", "M5", "V2", "V3", "V4"))
+    y_bot = int(bot_edge if dual else BOTTOM)
+    y_top = round(float(bounds[1][1]))
+    x_min_bound = float(bounds[0][0]) + 48.0
+    x_max_bound = float(bounds[1][0]) - 48.0
+    pin_y = y_bot + 27
+
+    # Spatial buckets for fast DRC-exact obstacle lookups.
+    m5_buckets: dict[int, list[tuple[float, float, float, float]]] = defaultdict(list)
+    for r in drawn["M5"]:
+        for b in range(int(r[0]) // 48 - 1, int(r[2]) // 48 + 2):
+            m5_buckets[b].append(r)
+
+    m4_buckets: dict[int, list[tuple[float, float, float, float]]] = defaultdict(list)
+    for r in drawn["M4"]:
+        for b in range(int(r[1]) // 48 - 1, int(r[3]) // 48 + 2):
+            m4_buckets[b].append(r)
+
+    m3_buckets: dict[int, list[tuple[float, float, float, float]]] = defaultdict(list)
+    for r in drawn["M3"]:
+        for b in range(int(r[0]) // 36 - 1, int(r[2]) // 36 + 2):
+            m3_buckets[b].append(r)
+
+    v2_buckets: dict[int, list[tuple[float, float, float, float]]] = defaultdict(list)
+    for r in drawn["V2"]:
+        v2_buckets[int((r[0] + r[2]) / 2) // 36].append(r)
+
+    v3_buckets: dict[int, list[tuple[float, float, float, float]]] = defaultdict(list)
+    for r in drawn["V3"]:
+        v3_buckets[int((r[0] + r[2]) / 2) // 48].append(r)
+
+    v4_buckets: dict[int, list[tuple[float, float, float, float]]] = defaultdict(list)
+    for r in drawn["V4"]:
+        v4_buckets[int((r[0] + r[2]) / 2) // 48].append(r)
+
+    def near_m5(cx: int):
+        b = cx // 48
+        out = []
+        for k in range(b - 2, b + 3):
+            out.extend(m5_buckets.get(k, ()))
+        return out
+
+    def near_m4(yt: int):
+        b = yt // 48
+        out = []
+        for k in range(b - 2, b + 3):
+            out.extend(m4_buckets.get(k, ()))
+        return out
+
+    def near_m3(x: int):
+        b = x // 36
+        out = []
+        for k in range(b - 2, b + 3):
+            out.extend(m3_buckets.get(k, ()))
+        return out
+
+    def near_v2(x: int):
+        b = x // 36
+        out = []
+        for k in range(b - 2, b + 3):
+            out.extend(v2_buckets.get(k, ()))
+        return out
+
+    def near_v3(x: int):
+        b = x // 48
+        out = []
+        for k in range(b - 2, b + 3):
+            out.extend(v3_buckets.get(k, ()))
+        return out
+
+    def near_v4(x: int):
+        b = x // 48
+        out = []
+        for k in range(b - 2, b + 3):
+            out.extend(v4_buckets.get(k, ()))
+        return out
+
+    def add_m5_rect(r):
+        for b in range(int(r[0]) // 48 - 1, int(r[2]) // 48 + 2):
+            m5_buckets[b].append(r)
+
+    def add_m4_rect(r):
+        for b in range(int(r[1]) // 48 - 1, int(r[3]) // 48 + 2):
+            m4_buckets[b].append(r)
+
+    def add_m3_rect(r):
+        for b in range(int(r[0]) // 36 - 1, int(r[2]) // 36 + 2):
+            m3_buckets[b].append(r)
+
+    def add_v2_rect(r):
+        v2_buckets[int((r[0] + r[2]) / 2) // 36].append(r)
+
+    def add_v3_rect(r):
+        v3_buckets[int((r[0] + r[2]) / 2) // 48].append(r)
+
+    def add_v4_rect(r):
+        v4_buckets[int((r[0] + r[2]) / 2) // 48].append(r)
+
+    # Index existing drawn horizontal M4 supply bars by net and track Y.
+    # Require an actual drawn M4 rect covering [cx - 24, cx + 24] so V4.M4.EN.1 holds.
+    supply_m4: dict[str, dict[int, list[tuple[float, float]]]] = {
+        "VDD": defaultdict(list),
+        "VSS": defaultdict(list),
+    }
+    for net, layer, a, b in routes:
+        if net in ("VDD", "VSS") and layer == "M4" and a[1] == b[1]:
+            yt = round(float(a[1]))
+            lo_x, hi_x = min(a[0], b[0]), max(a[0], b[0])
+            # Match against drawn M4 rectangles on track yt to capture full end-cap span.
+            matched = [
+                (r[0], r[2])
+                for r in m4_buckets.get(yt // 48, ())
+                if abs((r[1] + r[3]) / 2.0 - yt) < 1.0
+                and r[0] <= hi_x
+                and r[2] >= lo_x
+            ]
+            if matched:
+                for rx0, rx1 in matched:
+                    supply_m4[net][yt].append((rx0, rx1))
+            else:
+                supply_m4[net][yt].append((lo_x, hi_x))
+
+    def m4_rail_hits(net: str, cx: int) -> list[int]:
+        v4_near = near_v4(cx)
+        hits: list[int] = []
+        for yt in sorted(supply_m4[net]):
+            if not (y_bot + 24 <= yt <= y_top - 24):
+                continue
+            if not any(
+                lo_x + 24 <= cx <= hi_x - 24 for lo_x, hi_x in supply_m4[net][yt]
+            ):
+                continue
+            if not _mesh_via_clear(cx, yt, 12, 12, 34, v4_near):
+                continue
+            if any(abs(yt - prev) < 60 for prev in hits):
+                continue
+            hits.append(yt)
+        return hits
+
+    pitch_nm = max(480, round(spec.m5_mesh_pitch_um * 1000.0))
+    vss_xs: list[int] = []
+    vdd_xs: list[int] = []
+    n_vdd_taps = 0
+    n_vss_taps = 0
+    n_m2_taps = 0
+
+    halves = [(base, array_h, (*tap_ys, array_h), False)]
+    if dual and bot_base is not None:
+        halves.append((bot_base, bot_array_h, (*bot_tap_ys, bot_array_h), True))
+
+    for _side, lo, hi, origin, mirror in sides:
+        transform = lambda x, o=origin, m=mirror: o - x if m else o + x
+        cols = hi - lo
+        x_a = min(transform(ax), transform(ax + 108 * cols))
+        x_b = max(transform(ax), transform(ax + 108 * cols))
+        n_pairs = max(1, math.ceil(max(x_b - x_a, 1) / pitch_nm))
+        step = (x_b - x_a) / n_pairs
+        targets = [x_a + (i + 0.5) * step for i in range(n_pairs)]
+        search_reach = max(pitch_nm // 2, 2400)
+        col_m3_xs = [transform(ax + 108 * col + 27) for col in range(cols)]
+
+        for target_x in targets:
+            lo_search = max(x_min_bound, target_x - search_reach)
+            hi_search = min(x_max_bound, target_x + search_reach)
+
+            # 1. Place full-height M5 VSS strap tapping horizontal M4 VSS rails
+            #    AND every horizontal M2 array substrate tap bar.
+            chosen_vss = None
+            for cx in sorted(
+                _mesh_tracks(lo_search, hi_search),
+                key=lambda c: (abs(c - target_x), c),
+            ):
+                col_rect = (cx - 12, y_bot, cx + 12, y_top)
+                if not _mesh_m5_clear(col_rect, near_m5(cx)):
+                    continue
+                rail_ys = m4_rail_hits("VSS", cx)
+                m2_plans = []
+                cand_cols = sorted(col_m3_xs, key=lambda mx: (abs(mx - cx), mx))[:8]
+                for base_y, arr_h, taps_list, is_bot in halves:
+                    for ty in taps_list:
+                        sy = (base_y - (ty + 81)) if is_bot else (base_y + ty + 81)
+                        dys = (60,) if ty == arr_h else (60, 108, 156, 204, 252, 300)
+                        found_tap = None
+                        for x_m3 in cand_cols:
+                            if not _mesh_via_clear(x_m3, sy, 9, 9, 27, near_v2(x_m3)):
+                                continue
+                            m3_near = near_m3(x_m3)
+                            v3_near = near_v3(x_m3)
+                            for dy in dys:
+                                yt = (
+                                    (base_y - (ty + dy))
+                                    if is_bot
+                                    else (base_y + ty + dy)
+                                )
+                                if not (y_bot + 24 <= yt <= y_top - 24):
+                                    continue
+                                if any(abs(yt - ry) < 60 for ry in rail_ys):
+                                    continue
+                                m3_rect = (
+                                    x_m3 - 9,
+                                    min(sy, yt) - 17,
+                                    x_m3 + 9,
+                                    max(sy, yt) + 17,
+                                )
+                                if not _mesh_m3_clear(m3_rect, m3_near):
+                                    continue
+                                if not _mesh_via_clear(x_m3, yt, 9, 12, 27, v3_near):
+                                    continue
+                                pad = (
+                                    (min(x_m3, cx) - 24) // 48 * 48,
+                                    ceil_grid(max(x_m3, cx) + 24, 48),
+                                )
+                                if not _mesh_m4_clear(pad, yt, near_m4(yt)):
+                                    continue
+                                if not _mesh_via_clear(cx, yt, 12, 12, 34, near_v4(cx)):
+                                    continue
+                                found_tap = (x_m3, sy, yt, pad, m3_rect)
+                                break
+                            if found_tap is not None:
+                                break
+                        if found_tap is not None:
+                            m2_plans.append(found_tap)
+                if rail_ys or m2_plans:
+                    # Prefer candidates that tap all array M2 tap bars AND M4 rails.
+                    if rail_ys and len(m2_plans) == sum(len(h[2]) for h in halves):
+                        chosen_vss = (cx, rail_ys, m2_plans)
+                        break
+                    if chosen_vss is None:
+                        chosen_vss = (cx, rail_ys, m2_plans)
+            if chosen_vss is None:
+                raise ValueError(
+                    f"m5_mesh: no obstacle-free M5 VSS track near x={target_x:.0f}"
+                )
+            cx_vss, rail_ys, m2_plans = chosen_vss
+            col_rect = (cx_vss - 12, y_bot, cx_vss + 12, y_top)
+            box(top, "M5", *col_rect)
+            add_m5_rect(col_rect)
+            routes.append(("VSS", "M5", (cx_vss, y_bot), (cx_vss, y_top)))
+            for yt in rail_ys:
+                v4(top, cx_vss, yt)
+                add_v4_rect((cx_vss - 12, yt - 12, cx_vss + 12, yt + 12))
+                routes.append(("VSS", "V4", (cx_vss, yt), (cx_vss, yt)))
+                n_vss_taps += 1
+            for x_m3, sy, yt, pad, m3_rect in m2_plans:
+                square(top, "V2", x_m3, sy)
+                add_v2_rect((x_m3 - 9, sy - 9, x_m3 + 9, sy + 9))
+                box(top, "M3", *m3_rect)
+                add_m3_rect(m3_rect)
+                v3(top, x_m3, yt)
+                add_v3_rect((x_m3 - 9, yt - 12, x_m3 + 9, yt + 12))
+                box(top, "M4", pad[0], yt - 12, pad[1], yt + 12)
+                add_m4_rect((pad[0], yt - 12, pad[1], yt + 12))
+                v4(top, cx_vss, yt)
+                add_v4_rect((cx_vss - 12, yt - 12, cx_vss + 12, yt + 12))
+                routes.extend(
+                    [
+                        ("VSS", "V2", (x_m3, sy), (x_m3, sy)),
+                        ("VSS", "M3", (x_m3, sy), (x_m3, yt)),
+                        ("VSS", "V3", (x_m3, yt), (x_m3, yt)),
+                        ("VSS", "M4", (pad[0], yt), (pad[1], yt)),
+                        ("VSS", "V4", (cx_vss, yt), (cx_vss, yt)),
+                    ]
+                )
+                n_m2_taps += 1
+            label(top, "VSS", "M5", (cx_vss, pin_y))
+            checkpoints.append(("VSS", "M5", cx_vss, pin_y))
+            supply_ports.setdefault("VSS", []).append(("M5", cx_vss, pin_y))
+            vss_xs.append(cx_vss)
+
+            # 2. Place paired full-height M5 VDD strap tapping horizontal M4 VDD rails.
+            vdd_target = cx_vss + 96
+            lo_vdd = max(x_min_bound, vdd_target - search_reach)
+            hi_vdd = min(x_max_bound, vdd_target + search_reach)
+            chosen_vdd = None
+            for cx in sorted(
+                _mesh_tracks(lo_vdd, hi_vdd),
+                key=lambda c: (abs(c - cx_vss) < 96, abs(c - vdd_target), c),
+            ):
+                col_rect = (cx - 12, y_bot, cx + 12, y_top)
+                if not _mesh_m5_clear(col_rect, near_m5(cx)):
+                    continue
+                vdd_rail_ys = m4_rail_hits("VDD", cx)
+                if vdd_rail_ys:
+                    chosen_vdd = (cx, vdd_rail_ys)
+                    break
+            if chosen_vdd is None:
+                raise ValueError(
+                    f"m5_mesh: no obstacle-free M5 VDD track near x={vdd_target:.0f}"
+                )
+            cx_vdd, vdd_rail_ys = chosen_vdd
+            col_rect = (cx_vdd - 12, y_bot, cx_vdd + 12, y_top)
+            box(top, "M5", *col_rect)
+            add_m5_rect(col_rect)
+            routes.append(("VDD", "M5", (cx_vdd, y_bot), (cx_vdd, y_top)))
+            for yt in vdd_rail_ys:
+                v4(top, cx_vdd, yt)
+                add_v4_rect((cx_vdd - 12, yt - 12, cx_vdd + 12, yt + 12))
+                routes.append(("VDD", "V4", (cx_vdd, yt), (cx_vdd, yt)))
+                n_vdd_taps += 1
+            label(top, "VDD", "M5", (cx_vdd, pin_y))
+            checkpoints.append(("VDD", "M5", cx_vdd, pin_y))
+            supply_ports.setdefault("VDD", []).append(("M5", cx_vdd, pin_y))
+            vdd_xs.append(cx_vdd)
+
+    return {
+        "pitch_um": float(spec.m5_mesh_pitch_um),
+        "vdd_xs_nm": sorted(vdd_xs),
+        "vss_xs_nm": sorted(vss_xs),
+        "y_span_nm": [y_bot, y_top],
+        "vdd_v4_taps": n_vdd_taps,
+        "vss_v4_taps": n_vss_taps,
+        "vss_array_m2_taps": n_m2_taps,
     }
 
 

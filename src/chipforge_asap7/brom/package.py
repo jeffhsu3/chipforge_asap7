@@ -42,7 +42,7 @@ from .distribution import size_control_distribution
 from .output_register import output_register_circuit
 from .periphery import build_periphery, periphery_plan
 from .pruned_macro import pruned_macro_circuit
-from .replica import ReplicaSpec, self_timed_macro_circuit
+from .replica import ReplicaSpec, default_replica_spec, self_timed_macro_circuit
 from .selector import default_selector_plan
 from .views import (
     CORNERS,
@@ -81,21 +81,33 @@ def read_contract(
 ) -> dict[str, Any] | None:
     """The read contract kept by the macro, in the terms of chipforge's
     ``ROMMacroInterface``; ``None`` when the macro lacks ``registered_output``
-    or uses external read phases.
+    and ``read_mode='edge_flow_through'``, or uses external read phases.
 
     With ``registered_output=True`` on a clocked or self-timed B-ROM, it is a
     two-phase read: ``CLK`` high precharges, ``CLK`` falling latches ``A`` and
     evaluates during ``CLK`` low, and ``Q`` updates on the next ``CLK`` rise
     (``latency=1``, ``addr_hold_edge="fall"``, active-low ``RESETN``).
+    With ``read_mode="edge_flow_through"``, ``CLK`` rising latches ``A`` and
+    starts a self-ending read whose output holds directly in the sample latches
+    (``latency=1``, ``addr_hold_edge="rise"``, active-low ``RESETN``).
     """
-    if not spec.registered_output or not (self_timed or clocked):
+    if not (self_timed or clocked):
         return None
-    return {
-        "contract": "two_phase",
+    if spec.read_mode == "edge_flow_through":
+        contract, hold = "edge_flow_through", "rise"
+    elif spec.registered_output:
+        contract, hold = "two_phase", "fall"
+    else:
+        return None
+    out: dict[str, Any] = {
+        "contract": contract,
         "latency": 1,
-        "addr_hold_edge": "fall",
+        "addr_hold_edge": hold,
         "reset": {"pin": "RESETN", "active": "low"},
     }
+    if spec.chip_enable:
+        out["chip_enable"] = {"pin": "CE", "active": "high"}
+    return out
 
 
 def words_from_pattern(
@@ -455,6 +467,24 @@ def write_brom_package(
         raise ValueError("sized_controls and wire_rc_controls are mutually exclusive")
     if spec.registered_output and not (self_timed or clocked):
         raise ValueError("registered_output requires self_timed or clocked")
+    if spec.read_mode == "edge_flow_through" and not (self_timed or clocked):
+        raise ValueError("edge_flow_through requires self_timed or clocked")
+    if spec.chip_enable and not (self_timed or clocked):
+        raise ValueError("chip_enable requires self_timed or clocked")
+    if spec.selective_precharge and not (self_timed or clocked):
+        raise ValueError("selective_precharge requires self_timed or clocked")
+    if pruned and (
+        spec.read_mode != "two_phase"
+        or spec.chip_enable
+        or spec.selective_precharge
+        or spec.m5_mesh
+        or spec.periph_vt is not None
+        or spec.auto_size
+    ):
+        raise ValueError(
+            "pruned mode does not support read_mode, chip_enable, selective_precharge, "
+            "m5_mesh, periph_vt, or auto_size (use --pruned-periphery-vt / --pruned-crit-vt)"
+        )
 
     corner_keys: list[str] = []
     for raw_c in corners:
@@ -464,7 +494,7 @@ def write_brom_package(
     if not corner_keys:
         corner_keys = list(CORNERS)
 
-    rep = replica or ReplicaSpec()
+    rep = replica or default_replica_spec(spec)
     macro = (
         self_timed_macro_circuit(spec, words, replica=rep)
         if self_timed
@@ -497,13 +527,14 @@ def write_brom_package(
 
     circuits: dict[str, Any] = {"macro": macro}
     if emit_subcells and not pruned:
+        pvt = spec.effective_periph_vt
         circuits.update(
             {
-                "cgen": cgen_circuit(spec.fins, spec.vt),
+                "cgen": cgen_circuit(spec.fins, pvt),
                 "decoder": decoder_circuit(spec),
                 "output": output_circuit(
                     spec.fins,
-                    spec.vt,
+                    pvt,
                     keeper_fins=spec.keeper_fins,
                     keeper_stack=spec.keeper_stack,
                 ),
@@ -511,10 +542,21 @@ def write_brom_package(
         )
         if spec.registered_output:
             circuits["output_register"] = output_register_circuit(
-                spec.bits, spec.fins, spec.vt
+                spec.bits, spec.fins, pvt
             )
         if clocked or self_timed:
-            circuits["controller"] = controller_circuit(spec.fins, spec.vt)
+            circuits["controller"] = controller_circuit(
+                spec.fins,
+                pvt,
+                chip_enable=spec.chip_enable,
+                read_mode=spec.read_mode,
+                selective_precharge=spec.selective_precharge,
+                register_clock=(
+                    spec.chip_enable
+                    and spec.registered_output
+                    and spec.read_mode == "two_phase"
+                ),
+            )
         if compact:
             for role, circuit in circuits.items():
                 if role != "macro":
@@ -605,6 +647,17 @@ def write_brom_package(
         "periphery_devices": len(macro.devices)
         - len(macro.array.device_names)
         - (len(macro.replica.selector.device_names) if macro.replica else 0),
+        "periph_vt": spec.effective_periph_vt,
+        "read_mode": spec.read_mode,
+        "chip_enable": spec.chip_enable,
+        "selective_precharge": spec.selective_precharge,
+        "auto_size": spec.auto_size,
+        "sizing": (
+            asdict(macro.brom_sizing)
+            if getattr(macro, "brom_sizing", None) is not None
+            else None
+        ),
+        "m5_mesh": physical.get("m5_mesh"),
         "read": read_contract(spec, self_timed=self_timed, clocked=clocked),
         "timing_qualified": False,
         "timing": {
@@ -622,10 +675,33 @@ def write_brom_package(
             }
         },
         "interface": (
-            "CLK high precharges, low requests read; RESETN active low; internal replica feedback"
-            if self_timed
-            else "CLK high precharges, low requests read; RESETN active low; four external completion inputs"
-            if clocked
+            (
+                "CLK rising latches A and starts a self-ending read; "
+                + ("selective way precharge; " if spec.selective_precharge else "")
+                + ("CE active high; " if spec.chip_enable else "")
+                + "Q holds in sample latches; RESETN active low; "
+                + (
+                    "internal replica feedback"
+                    if self_timed
+                    else "four external completion inputs"
+                )
+            )
+            if spec.read_mode == "edge_flow_through" and (self_timed or clocked)
+            else (
+                (
+                    "CLK falling latches A, selectively precharges addressed way, and reads; "
+                    if spec.selective_precharge
+                    else "CLK high precharges, low requests read; "
+                )
+                + ("CE active high; " if spec.chip_enable else "")
+                + "RESETN active low; "
+                + (
+                    "internal replica feedback"
+                    if self_timed
+                    else "four external completion inputs"
+                )
+            )
+            if (self_timed or clocked)
             else "PRECHN active low; EVAL and SAMPLE active high; nonoverlapping read phases"
         ),
         "frozen_geometry_sha256": None,

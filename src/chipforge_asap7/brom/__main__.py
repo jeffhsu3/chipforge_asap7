@@ -6,7 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
-from . import BromSpec, ReplicaSpec
+from . import BromSpec, ReplicaSpec, auto_guard_pairs
 from .dense_macro import dense_macro_layout
 from .package import words_from_pattern, write_brom_package
 from .search import search_brom_shapes
@@ -92,6 +92,48 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--fins", type=int, choices=(1, 2, 3), default=2)
     parser.add_argument("--vt", choices=("rvt", "lvt", "slvt", "sram"), default="rvt")
+    parser.add_argument(
+        "--periph-vt",
+        choices=("rvt", "lvt", "slvt"),
+        default=None,
+        help="Threshold flavor for periphery, center spine, and CGEN lanes "
+        "(keeps selector array, replica strip, and selective-precharge delay tail at --vt)",
+    )
+    parser.add_argument(
+        "--chip-enable",
+        action="store_true",
+        help="Add synchronous active-high CE input pin (requires --clocked or --self-timed)",
+    )
+    parser.add_argument(
+        "--read-mode",
+        choices=("two_phase", "edge_flow_through"),
+        default="two_phase",
+        help="Read timing contract: two_phase (default) or edge_flow_through "
+        "(rising-edge pulse FSM, omits output register)",
+    )
+    parser.add_argument(
+        "--selective-precharge",
+        action="store_true",
+        help="Way-gated selective bitline precharge (requires --column-mux > 1 and "
+        "--clocked or --self-timed)",
+    )
+    parser.add_argument(
+        "--m5-mesh",
+        action="store_true",
+        help="Add periodic full-height over-array M5 VDD/VSS supply straps and multi-PORT LEF",
+    )
+    parser.add_argument(
+        "--m5-mesh-pitch-um",
+        type=float,
+        default=10.0,
+        help="Target horizontal pitch (um) between M5 VDD/VSS mesh strap pairs (default 10.0)",
+    )
+    parser.add_argument(
+        "--auto-size",
+        action="store_true",
+        help="Enable analytical FasterCap Elmore auto-sizing (hi-skewed CGEN/sense, "
+        "tiled register clock buffers, 8-fin Q drivers, auto guard_pairs)",
+    )
     parser.add_argument(
         "--keeper-fins",
         type=int,
@@ -274,6 +316,34 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("replica options require --self-timed")
     if args.registered_output and not (args.clocked or args.self_timed or args.search):
         parser.error("--registered-output requires --clocked or --self-timed")
+    if args.read_mode == "edge_flow_through":
+        if args.registered_output:
+            parser.error(
+                "--read-mode edge_flow_through cannot be combined with --registered-output"
+            )
+        if not (args.clocked or args.self_timed or args.search):
+            parser.error(
+                "--read-mode edge_flow_through requires --clocked or --self-timed"
+            )
+    if args.chip_enable and not (args.clocked or args.self_timed or args.search):
+        parser.error("--chip-enable requires --clocked or --self-timed")
+    if args.selective_precharge:
+        if not (args.clocked or args.self_timed or args.search):
+            parser.error("--selective-precharge requires --clocked or --self-timed")
+        if not args.search and args.ways == 1:
+            parser.error("--selective-precharge requires --column-mux > 1")
+    if args.pruned and (
+        args.read_mode != "two_phase"
+        or args.chip_enable
+        or args.selective_precharge
+        or args.m5_mesh
+        or args.periph_vt is not None
+        or args.auto_size
+    ):
+        parser.error(
+            "--pruned cannot combine with --read-mode edge_flow_through, "
+            "--chip-enable, --selective-precharge, --m5-mesh, --periph-vt, or --auto-size"
+        )
     if not args.pruned and (
         args.pruned_periphery_vt is not None or args.pruned_crit_vt is not None
     ):
@@ -320,7 +390,11 @@ def main(argv: list[str] | None = None) -> None:
         if depth is None:
             parser.error("--search requires --depth or a words JSON file")
         use_st = (not args.pruned) if (not args.self_timed and not args.clocked) else args.self_timed
-        use_reg = (use_st and not args.pruned) if not args.registered_output else True
+        use_reg = (
+            False
+            if args.read_mode == "edge_flow_through"
+            else ((use_st and not args.pruned) if not args.registered_output else True)
+        )
         try:
             s_ways = _parse_int_list(args.search_ways) or (1, 2, 4, 8)
             s_banks = _parse_int_list(args.search_banks) or (1, 2)
@@ -378,23 +452,34 @@ def main(argv: list[str] | None = None) -> None:
                 parser.error("--pattern requires --depth")
 
     depth_final = len(words) if words is not None else args.depth
-    spec = BromSpec(
-        depth_final,
-        args.bits,
-        ways,
-        fins,
-        args.vt,
-        args.keeper_fins,
-        args.keeper_stack,
-        registered_output,
-        banks,
-    )
+    try:
+        spec = BromSpec(
+            depth_final,
+            args.bits,
+            ways,
+            fins,
+            args.vt,
+            args.keeper_fins,
+            args.keeper_stack,
+            registered_output,
+            banks,
+            periph_vt=args.periph_vt,
+            chip_enable=args.chip_enable,
+            read_mode=args.read_mode,
+            selective_precharge=args.selective_precharge,
+            m5_mesh=args.m5_mesh,
+            m5_mesh_pitch_um=args.m5_mesh_pitch_um,
+            auto_size=args.auto_size,
+        )
+    except (TypeError, ValueError) as exc:
+        parser.error(str(exc))
     if words is None:
         words = words_from_pattern(spec, args.pattern)
 
+    default_gp = auto_guard_pairs(spec) if spec.auto_size else 4
     replica = (
         ReplicaSpec(
-            4 if args.replica_guard_pairs is None else args.replica_guard_pairs,
+            default_gp if args.replica_guard_pairs is None else args.replica_guard_pairs,
             1 if args.replica_extra_blocks is None else args.replica_extra_blocks,
             replica_share,
         )

@@ -91,7 +91,7 @@ from .controller import clocked_macro_circuit
 from .dense_macro import dense_macro_layout
 from .distribution import size_control_distribution
 from .package import words_from_pattern
-from .replica import ReplicaSpec, self_timed_macro_circuit
+from .replica import ReplicaSpec, default_replica_spec, self_timed_macro_circuit
 from .selector import (
     build_selector_array,
     default_selector_plan,
@@ -196,11 +196,13 @@ _CRITICAL_NET_RE = re.compile(
     r"(?:C|LC|RC)<\d+,\d+>|"
     r"GB<\d+>|G<\d+>|"
     r"SELB<\d+>|SEL<\d+>|BLOCK<\d+>|EVH(?:_BOT|_TOP)?<\d+>|BLK_L<\d+>|EVAL_BOT|EVAL_TOP|"
-    r"PRECHN|PRECHN_FAR|EVAL|evaluate|SAMPLE|SAMPLE_CLOSED|READ_READY|CANDIDATE_BUSY|"
+    r"PRECHN|PRECHN_FAR|PRECHN_W<\d+>|PRECH_SELN?|PRECH_H<\d+>|"
+    r"EVAL|evaluate|SAMPLE|SAMPLE_CLOSED|READ_READY|CANDIDATE_BUSY|"
     r"RVALID|RDOUT|RQ|"
     r"CSEL(?:_B|_H)?<\d+>|ADDR<\d+>|DOUT<\d+>|SAMPLED<\d+>|"
-    r"CLK|RESETN|A\[\d+\]|Q\[\d+\]|"
-    r"REG_(?:CLKB|M|MB|S|SB|M_OFF|S_OFF|M_CLOSED|S_CLOSED)|REG_DATA<\d+>|"
+    r"CLK|RESETN|CE|A\[\d+\]|Q\[\d+\]|"
+    r"REG_(?:CLK|CLK_B|CLK_TREE)|"
+    r"REG_(?:CLKB|M|MB|S|SB|M_OFF|S_OFF|M_CLOSED|S_CLOSED)(?:_T<\d+>)?|REG_DATA<\d+>|"
     r"VDD|VSS"
     r")$"
 )
@@ -419,7 +421,9 @@ def _build_brom_circuit(
     if spec.registered_output and not (self_timed or clocked):
         raise ValueError("registered_output requires self_timed or clocked")
     if self_timed:
-        c = self_timed_macro_circuit(spec, words, replica=replica or ReplicaSpec())
+        c = self_timed_macro_circuit(
+            spec, words, replica=replica or default_replica_spec(spec)
+        )
     elif clocked:
         c = clocked_macro_circuit(spec, words)
     else:
@@ -1983,8 +1987,8 @@ def render_brom_pex_deck(
     else:
         seq = list(reads)
 
-    # Build two-phase self-timed/clocked stimulus (CLK high=precharge, low=eval,
-    # rising edge captures registered Q).
+    # Build two-phase or edge_flow_through stimulus.
+    is_ft = spec.read_mode == "edge_flow_through"
     low_ps = 0.55 * period_ps
     high_ps = 0.45 * period_ps
     lead_ps = max(startup_ramp_ps + 100.0, 200.0)
@@ -1994,14 +1998,21 @@ def render_brom_pex_deck(
         **{f"A[{b}]": [] for b in range(spec.address_bits)},
     }
     initial = {
-        "CLK": 1,
+        "CLK": 0 if is_ft else 1,
         "RESETN": 0,
         **{f"A[{b}]": 0 for b in range(spec.address_bits)},
     }
+    if spec.chip_enable:
+        changes["CE"] = []
+        initial["CE"] = 1
     for idx, addr in enumerate([*seq, seq[-1]]):
         base = lead_ps + idx * period_ps
-        changes["CLK"].append((base, 0))
-        changes["CLK"].append((base + low_ps, 1))
+        if is_ft:
+            changes["CLK"].append((base, 1))
+            changes["CLK"].append((base + high_ps, 0))
+        else:
+            changes["CLK"].append((base, 0))
+            changes["CLK"].append((base + low_ps, 1))
         for b in range(spec.address_bits):
             changes[f"A[{b}]"].append((max(0.0, base - 0.16 * period_ps), (addr >> b) & 1))
     stop_ps = lead_ps + (len(seq) + 1) * period_ps + high_ps * 0.5
@@ -2311,6 +2322,7 @@ def compare_brom_pex(
     if stack_cap:
         cap_table.update(stack_cap)
 
+    rep = replica or default_replica_spec(spec)
     (
         lvs,
         parasitics,
@@ -2327,7 +2339,7 @@ def compare_brom_pex(
         out / "pex",
         self_timed=self_timed,
         clocked=clocked,
-        replica=replica,
+        replica=rep,
         sized_controls=sized_controls,
         wire_rc_controls=wire_rc_controls,
         stack_cap=cap_table,
@@ -2370,7 +2382,7 @@ def compare_brom_pex(
                     out_dir=out / "spice",
                     osdi=osdi_path,
                     self_timed=self_timed,
-                    replica=replica,
+                    replica=rep,
                 )
             )
         elif spec.registered_output and (self_timed or clocked):
@@ -2543,6 +2555,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--banks", type=int, choices=(1, 2), default=1)
     parser.add_argument("--fins", type=int, choices=(1, 2, 3), default=2)
     parser.add_argument("--vt", choices=("rvt", "lvt", "slvt", "sram"), default="rvt")
+    parser.add_argument("--periph-vt", choices=("rvt", "lvt", "slvt"), default=None)
+    parser.add_argument("--chip-enable", action="store_true")
+    parser.add_argument(
+        "--read-mode", choices=("two_phase", "edge_flow_through"), default="two_phase"
+    )
+    parser.add_argument("--selective-precharge", action="store_true")
+    parser.add_argument("--m5-mesh", action="store_true")
+    parser.add_argument("--m5-mesh-pitch-um", type=float, default=10.0)
+    parser.add_argument("--auto-size", action="store_true")
     parser.add_argument("--keeper-fins", type=int, choices=(0, 1, 2, 3), default=0)
     parser.add_argument("--keeper-stack", type=int, choices=(1, 2, 3, 4), default=2)
     parser.add_argument("--words-json", type=Path, default=None)
@@ -2564,6 +2585,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("--words-json must contain a JSON array of integers")
         words_list = [int(w) for w in loaded]
     depth = len(words_list) if words_list is not None else args.depth
+    reg_out = False if args.read_mode == "edge_flow_through" else (not args.unregistered)
     spec = BromSpec(
         depth=depth,
         bits=args.bits,
@@ -2572,8 +2594,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         vt=args.vt,
         keeper_fins=args.keeper_fins,
         keeper_stack=args.keeper_stack,
-        registered_output=not args.unregistered,
+        registered_output=reg_out,
         banks=args.banks,
+        periph_vt=args.periph_vt,
+        chip_enable=args.chip_enable,
+        read_mode=args.read_mode,
+        selective_precharge=args.selective_precharge,
+        m5_mesh=args.m5_mesh,
+        m5_mesh_pitch_um=args.m5_mesh_pitch_um,
+        auto_size=args.auto_size,
     )
     words = words_list if words_list is not None else words_from_pattern(spec, args.pattern)
     self_timed = not args.clocked

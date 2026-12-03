@@ -70,6 +70,7 @@ def add_replica(c: Circuit, spec: BromSpec, replica: ReplicaSpec) -> None:
 
     # Match EVAL & PRECHN -> (bank select ->) block SEL -> candidate,
     # including the full sixteen-AND SEL load. Only candidate 15 has gates.
+    sz = getattr(c, "brom_sizing", None) if spec.auto_size else None
     evaluate, sel = c.node(), c.node()
     if spec.banks == 2:
         eval_raw = c.node()
@@ -84,7 +85,26 @@ def add_replica(c: Circuit, spec: BromSpec, replica: ReplicaSpec) -> None:
         gate("and2", "EVAL", "PRECHN", evaluate)
     gate("and2", "VDD", evaluate, sel)
     for k in range(16):
-        gate("and2", "VDD" if k == 15 else "VSS", sel, f"RC<{last},{k}>")
+        if k == 15 and sz is not None and (
+            sz.replica_cgen_p_fins > spec.fins or sz.replica_cgen_n_fins > spec.fins
+        ):
+            from .sizing import add_sized_inv
+
+            mid_rc = c.node()
+            start = len(c.devices)
+            c.nand("VDD", sel, mid_rc)
+            c.group_since(f"replica_{start}", start)
+            add_sized_inv(
+                c,
+                mid_rc,
+                f"RC<{last},15>",
+                max(sz.replica_cgen_p_fins, sz.replica_cgen_n_fins),
+                "replica_rc15_drv",
+                p_fins=sz.replica_cgen_p_fins,
+                n_fins=sz.replica_cgen_n_fins,
+            )
+        else:
+            gate("and2", "VDD" if k == 15 else "VSS", sel, f"RC<{last},{k}>")
     devices = set()
     for b, (k,) in enumerate(mapping):
         c.fet(False, "RBL", aliases[f"C<{b},{k}>"], "VSS")
@@ -107,9 +127,19 @@ def add_replica(c: Circuit, spec: BromSpec, replica: ReplicaSpec) -> None:
         # One dense cell: the gates share VSS diffusion between them.
         c.logic_units.append(("replica_candidate_load", c.placement_groups[-1][1]))
     start = len(c.devices)
+    ro_prech = sz.prech_fins if sz is not None else None
+    ro_sp = sz.sense_p_fins if sz is not None else None
+    ro_sn = sz.sense_n_fins if sz is not None else None
     if spec.banks == 2:
-        c.fet(True, "RBL", "PRECHN", "VDD")
-        c.nand("RBL", "VDD", "RDOUT")
+        c.fet(True, "RBL", "PRECHN", "VDD", fins=ro_prech)
+        if ro_sp is None and ro_sn is None:
+            c.nand("RBL", "VDD", "RDOUT")
+        else:
+            rmid = c.node()
+            c.fet(False, "RDOUT", "RBL", rmid, fins=ro_sn)
+            c.fet(False, rmid, "VDD", "VSS", fins=ro_sn)
+            c.fet(True, "RDOUT", "RBL", "VDD", fins=ro_sp)
+            c.fet(True, "RDOUT", "VDD", "VDD", fins=ro_sp)
         source = "VDD"
         for stage in range(spec.keeper_stack if spec.keeper_fins else 0):
             drain = "RBL" if stage == spec.keeper_stack - 1 else c.node()
@@ -122,6 +152,9 @@ def add_replica(c: Circuit, spec: BromSpec, replica: ReplicaSpec) -> None:
             "RDOUT",
             keeper_fins=spec.keeper_fins,
             keeper_stack=spec.keeper_stack,
+            prech_fins=ro_prech,
+            sense_p_fins=ro_sp,
+            sense_n_fins=ro_sn,
         )
     c.group_since("replica_readout", start)
     data = "RDOUT"
@@ -191,16 +224,26 @@ def add_replica(c: Circuit, spec: BromSpec, replica: ReplicaSpec) -> None:
     )
 
 
+def default_replica_spec(spec: BromSpec, *, share: int = 1) -> ReplicaSpec:
+    """Default :class:`ReplicaSpec` for ``spec`` (auto-tuned ``guard_pairs`` when ``auto_size=True``)."""
+    if spec.auto_size:
+        from .sizing import auto_guard_pairs
+
+        return ReplicaSpec(guard_pairs=auto_guard_pairs(spec), extra_blocks=1, share=share)
+    return ReplicaSpec(guard_pairs=4, extra_blocks=1, share=share)
+
+
 def self_timed_macro_circuit(
     spec: BromSpec, words: Sequence[int], *, replica: ReplicaSpec | None = None
 ) -> Circuit:
     """Experimental closed-loop macro; only address, CLK, RESETN, Q and supplies."""
+    rep = replica or default_replica_spec(spec)
     c = clocked_macro_circuit(spec, words)
-    add_replica(c, spec, replica or ReplicaSpec())
+    add_replica(c, spec, rep)
     c.name = c.name.replace("brom_clocked_", "brom_selftimed_")
     c.name += f"_g{c.replica.guard_pairs}_e{c.replica.extra_blocks}"
-    if (replica or ReplicaSpec()).share > 1:
-        c.name += f"_s{replica.share}"
+    if rep.share > 1:
+        c.name += f"_s{rep.share}"
     feedback = {"PRECHN_FAR", "READ_READY", "SAMPLE_CLOSED", "CANDIDATE_BUSY"}
     c.pins = tuple(pin for pin in c.pins if pin not in feedback)
     return c

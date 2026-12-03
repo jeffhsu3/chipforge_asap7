@@ -20,7 +20,7 @@ from .dense_place import _blocks, _legalize, _segments, unit_gap
 _LATCH = re.compile(r"output_latch_(\d+)$")
 _READOUT = re.compile(r"readout_(\d+)$")
 _BIT_UNIT = re.compile(
-    r"(?:output_latch|output_mux_lo|output_mux_hi|output_mux|register_master|register_slave|sample_receiver_\w+)_(\d+)$"
+    r"(?:output_latch|output_mux_lo|output_mux_hi|output_mux|register_master|register_slave|q_driver|sample_receiver_\w+)_(\d+)$"
 )
 
 
@@ -75,6 +75,8 @@ def _datapaths(units, anchors):
             return 3
         if unit.name.startswith("register_slave_"):
             return 4
+        if unit.name.startswith("q_driver_"):
+            return 5
         return 2
 
     # Stable sorting preserves each sample receiver/latch/observer run and
@@ -366,6 +368,7 @@ _MUX_HI = re.compile(r"output_mux_hi_(\d+)$")
 _MUX = re.compile(r"output_mux_(\d+)$")
 _MASTER = re.compile(r"register_master_(\d+)$")
 _SLAVE = re.compile(r"register_slave_(\d+)$")
+_QDRV = re.compile(r"q_driver_(\d+)$")
 
 
 def _bands(units, anchors):
@@ -397,7 +400,7 @@ def _bands(units, anchors):
                 sum(anchors[_bl_net(anchors, b * 8 + 4 + i)][0] for i in range(4)) / 4
             )
     readouts, controls = [], []
-    mux_sub, mux, sample, master, slave = (defaultdict(list) for _ in range(5))
+    mux_sub, mux, sample, master, slave, qdrv = (defaultdict(list) for _ in range(6))
     # A SAMPLE receiver block runs from its first receiver cell to its last,
     # with its latches inside; keep it whole, in electrical order.
     for block in _blocks(units):
@@ -428,11 +431,20 @@ def _bands(units, anchors):
                 master[int(m[1])].append(unit)
             elif m := _SLAVE.fullmatch(name):
                 slave[int(m[1])].append(unit)
+            elif m := _QDRV.fullmatch(name):
+                qdrv[int(m[1])].append(unit)
             else:
                 controls.append(unit)
-    register = {
-        b: master.get(b, []) + slave.get(b, []) for b in set(master) | set(slave)
-    }
+    has_reg = bool(master or slave)
+    register = (
+        {
+            b: master.get(b, []) + slave.get(b, []) + qdrv.get(b, [])
+            for b in set(master) | set(slave) | set(qdrv)
+        }
+        if has_reg
+        else {}
+    )
+    q_out_band = {} if has_reg else dict(qdrv)
     dual = bool(readouts) and len(readouts[0].ports) >= 4
     upper_bands = []
     upper_readouts = []
@@ -443,7 +455,7 @@ def _bands(units, anchors):
         # straight to BOTTOM without crossing any readout row, while mux_lo sits
         # ABOVE upper readouts so DOUT splits 50/50 across both halves.
         upper_bands = [sorted(mux_lo.items(), key=lambda item: centers[item[0]])]
-        lower_sources = (mux_hi, mux, sample, register)
+        lower_sources = (mux_hi, mux, sample, register, q_out_band)
         upper_readouts = [
             u for u in readouts if (int(_READOUT.fullmatch(u.name)[1]) % 8) < 4
         ]
@@ -454,7 +466,7 @@ def _bands(units, anchors):
         mux_even = {b: v for b, v in mux.items() if b % 2 == 0}
         mux_odd = {b: v for b, v in mux.items() if b % 2 == 1}
         upper_bands = [sorted(mux_even.items(), key=lambda item: centers[item[0]])]
-        lower_sources = (mux_odd, sample, register)
+        lower_sources = (mux_odd, sample, register, q_out_band)
         upper_readouts = [
             u
             for u in readouts
@@ -466,7 +478,7 @@ def _bands(units, anchors):
             if (int(_READOUT.fullmatch(u.name)[1]) // ways) % 2 == 1
         ]
     else:
-        lower_sources = (mux_sub, mux, sample, register)
+        lower_sources = (mux_sub, mux, sample, register, q_out_band)
     bands = [
         sorted(band.items(), key=lambda item: centers[item[0]])
         for band in lower_sources

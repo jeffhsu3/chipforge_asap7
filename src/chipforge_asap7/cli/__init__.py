@@ -39,6 +39,10 @@ _ROM_GENERATORS: dict[str, tuple[str, str]] = {
         "chipforge_asap7.brom.__main__",
         "search B-ROM macro shapes (ways, banks, fins, replica_share)",
     ),
+    "brom-signoff": (
+        "chipforge_asap7.brom.signoff",
+        "B-ROM BSIM-CMG 107 electrical signoff (6-sigma Vt, droop, PDN IR-drop)",
+    ),
     "nor-read": ("chipforge_asap7.devices.rom_read_spice", "NOR ROM read transient bench"),
     "nor-address-search": (
         "chipforge_asap7.devices.rom_address_search",

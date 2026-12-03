@@ -26,7 +26,7 @@ def test_help_lists_the_groups_and_a_groups_generators(capsys):
     assert (
         "usage: asap7 rom "
         "{nor,brom,brom-timing,brom-reduced-timing,brom-liberty,brom-search,"
-        "nor-read,nor-address-search,brom-pex}"
+        "brom-signoff,nor-read,nor-address-search,brom-pex}"
     ) in out
 
 
