@@ -39,10 +39,12 @@ __all__ = [
 #: Layers blocked over the whole footprint, and layers emitted as drawn.
 COVERED = ("M1", "M2", "M3", "M4")
 EXACT = ("M5",)
-#: Input pins on M4 (right edge) and DOUT pins on M5 (top/bottom edge), um.
+#: Input pins on M4 (right edge) and DOUT pins on M5 (full drawn M5 output bar), um.
 INPUT_PIN_LAYER = "M4"
 OUTPUT_PIN_LAYER = "M5"
-PIN_DEPTH = 0.024
+#: Right-edge M4 input pin depth (µm) — spans multiple M5 tracks clear of the
+#: right-edge M5 VDD/VSS rails so routers have both horizontal M4 and VIA45 access.
+PIN_DEPTH = 0.240
 _BUS = re.compile(r"^(\w+)<(\d+)>$")
 
 
@@ -70,25 +72,6 @@ def _boxes(cell: Any, layer: str) -> list[tuple[float, float, float, float]]:
             (x0, y0), (x1, y1) = p.bounding_box()
             out.add((round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4)))
     return sorted(out)
-
-
-def _trim_m5_edge(
-    box: tuple[float, float, float, float],
-    py: float,
-    y0: float,
-    y1: float,
-) -> tuple[tuple[float, float, float, float], tuple[float, float, float, float] | None]:
-    """Return ``(pin_rect, remainder_obs)`` for an M5 DOUT bar at top/bottom edge."""
-    bx0, by0, bx1, by1 = box
-    if abs(y1 - py) <= abs(py - y0):
-        # Upper stack: expose outer PIN_DEPTH of the drawn M5 bar at its top end.
-        tip = (bx0, max(by0, by1 - PIN_DEPTH), bx1, by1)
-        rem = (bx0, by0, bx1, tip[1]) if tip[1] > by0 + 1e-4 else None
-        return tip, rem
-    # Lower stack: expose outer PIN_DEPTH of the drawn M5 bar at its bottom end.
-    tip = (bx0, by0, bx1, min(by1, by0 + PIN_DEPTH))
-    rem = (bx0, tip[3], bx1, by1) if by1 > tip[3] + 1e-4 else None
-    return tip, rem
 
 
 def macro_lef(spec: MacroSpec, macro: Any) -> str:
@@ -120,6 +103,7 @@ def macro_lef(spec: MacroSpec, macro: Any) -> str:
     extra_obs: dict[str, list[tuple[float, float, float, float]]] = {
         n: [] for n in EXACT
     }
+    exported_pins: dict[str, list[tuple[float, float, float, float]]] = {}
     for pin in macro.pins:
         if pin not in labels:
             raise ValueError(f"{spec.name}: no label for pin {pin}")
@@ -153,11 +137,8 @@ def macro_lef(spec: MacroSpec, macro: Any) -> str:
                         f"{spec.name}: pin {pin}'s {metal} ends {x1 - end:.3f} um short of the edge"
                     )
                 best = (max(best[0], end - PIN_DEPTH), best[1], end, best[3])
-            elif metal == OUTPUT_PIN_LAYER and use == "SIGNAL":
-                best, rem = _trim_m5_edge(best, py, y0, y1)
-                if rem is not None:
-                    extra_obs[metal].append(rem)
             shapes.setdefault(metal, []).append(best)
+            exported_pins.setdefault(metal, []).append(best)
         if not shapes:
             raise ValueError(f"{spec.name}: no exportable geometry for pin {pin}")
         pins += [
@@ -172,11 +153,43 @@ def macro_lef(spec: MacroSpec, macro: Any) -> str:
             pins += [f"      LAYER {metal} ;", *(rect(r) for r in sorted(set(rs)))]
         pins += ["    END", f"  END {flow_name(pin)}"]
 
+    def _inside_any(
+        box: tuple[float, float, float, float],
+        containers: list[tuple[float, float, float, float]],
+    ) -> bool:
+        return any(
+            c[0] - 1e-6 <= box[0]
+            and box[2] <= c[2] + 1e-6
+            and c[1] - 1e-6 <= box[1]
+            and box[3] <= c[3] + 1e-6
+            for c in containers
+        )
+
     obs = ["  OBS"]
+    m4_pins = exported_pins.get(INPUT_PIN_LAYER, [])
+    m4_pin_cut = min((p[0] for p in m4_pins), default=x1)
     for layer in COVERED:
-        obs += [f"    LAYER {layer} ;", rect((x0, y0, x1, y1))]
+        if layer == INPUT_PIN_LAYER and m4_pins and m4_pin_cut < x1 - 1e-4:
+            # Block the interior up to the right-edge M4 pin strip, plus only
+            # non-pin M4 shapes extending into that strip so routers can access
+            # right-edge M4 pins horizontally without hitting OBS.
+            m4_obs = [(x0, y0, m4_pin_cut, y1)]
+            for r in drawn[layer]:
+                if (layer, r) in used or r[2] <= m4_pin_cut + 1e-6:
+                    continue
+                clipped = (max(r[0], m4_pin_cut), r[1], r[2], r[3])
+                if not _inside_any(clipped, m4_pins):
+                    m4_obs.append(clipped)
+            obs += [f"    LAYER {layer} ;", *(rect(r) for r in sorted(set(m4_obs)))]
+        else:
+            obs += [f"    LAYER {layer} ;", rect((x0, y0, x1, y1))]
     for layer in EXACT:
-        rs = [r for r in drawn[layer] if (layer, r) not in used] + extra_obs[layer]
+        layer_pins = exported_pins.get(layer, [])
+        rs = [
+            r
+            for r in drawn[layer]
+            if (layer, r) not in used and not _inside_any(r, layer_pins)
+        ] + extra_obs[layer]
         if rs:
             obs += [f"    LAYER {layer} ;", *(rect(r) for r in sorted(set(rs)))]
     obs.append("  END")
