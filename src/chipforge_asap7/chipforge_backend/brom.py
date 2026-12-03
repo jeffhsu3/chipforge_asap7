@@ -46,7 +46,7 @@ import functools
 import json
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from chipforge.memory.rom_depth_catalog import catalog_depth
 from chipforge.memory.rom_interface import (
@@ -81,16 +81,6 @@ BROM_MAX_SLICE_BITS = 280
 
 # Liberty corner -> file suffix (matches the NOR ROM_FULL corners).
 CORNERS = {"fast": "ff", "typical": "tt", "slow": "ss"}
-
-# NOT characterized: chipforge_asap7 has no B-ROM Liberty (timing_qualified is
-# false). CLK->Q is the output register's TT/1 fF simulation (~57/63 ps,
-# chipforge_asap7 docs/brom_timing_estimates.md) with margin; the address
-# setup to the CLK fall is a guess. Corners scale by the NOR libs' ff/ss ratio.
-_ESTIMATE_PS = {
-    "typical": {"clk_q": 80.0, "slew": 25.0, "setup": 40.0, "hold": 10.0},
-    "fast": {"clk_q": 60.0, "slew": 18.0, "setup": 30.0, "hold": 10.0},
-    "slow": {"clk_q": 115.0, "slew": 35.0, "setup": 60.0, "hold": 20.0},
-}
 
 
 def _validate_brom_options(
@@ -400,83 +390,92 @@ def blackbox_verilog(cells: tuple[str, ...], addr_bits: int, data_bits: int) -> 
     )
 
 
-def _bus_type(name: str, width: int) -> str:
-    return (
-        f"  type ({name}) {{\n    base_type : array;\n    data_type : bit;\n"
-        f"    bit_width : {width};\n    bit_from : {width - 1};\n"
-        "    bit_to : 0;\n    downto : true;\n  }\n"
+def bank_liberty(text: str, image_cell: str, cells: tuple[str, ...]) -> str:
+    """The compiler's Liberty of `image_cell`, with one identical cell per name."""
+    if not cells:
+        raise ValueError("bank_liberty requires at least one cell name")
+    match = re.search(
+        rf"^  cell\s*\({re.escape(image_cell)}\)\s*\{{\n.*?^  \}}\n",
+        text,
+        re.MULTILINE | re.DOTALL,
     )
+    if match is None:
+        raise ValueError(f"no cell {image_cell} in this Liberty")
+    copies = "".join(
+        re.sub(
+            rf"^  cell\s*\({re.escape(image_cell)}\)",
+            f"  cell({cell})",
+            match[0],
+            count=1,
+        )
+        for cell in cells
+    )
+    head = re.sub(
+        rf"library\s*\({re.escape(image_cell)}_",
+        f"library({cells[0]}_",
+        text[: match.start()],
+        count=1,
+    )
+    return head + copies + text[match.end() :]
 
 
 def liberty_text(
-    cells: tuple[str, ...], addr_bits: int, data_bits: int, corner: str, area: float
+    cells: tuple[str, ...],
+    addr_bits: int,
+    data_bits: int,
+    corner: str,
+    area: float,
+    *,
+    spec: BromSpec | None = None,
+    ways: int = 1,
+    banks: int = BROM_DEFAULT_BANKS,
+    fins: int = BROM_DEFAULT_FINS,
+    vt: str = "rvt",
+    keeper_fins: int = 0,
+    keeper_stack: int = 2,
+    replica_share: int = BROM_DEFAULT_REPLICA_SHARE,
+    timing: Any | None = None,
 ) -> str:
-    """Estimated (uncharacterized) Liberty for one corner of the B-ROM cells.
+    """OpenSTA-clean, contract-compliant Liberty for one corner of the B-ROM cells.
 
-    A latches at the CLK fall (setup/hold_falling); Q launches at the CLK
-    rise from the output register. RESETN carries no arc: it is released
-    once, after reset, while the clock runs.
+    Delegates to ``chipforge_asap7.brom.views.brom_macro_liberty`` and
+    `bank_liberty` so every emitted library carries ASAP7 50/50% thresholds,
+    ``min_pulse_width_{low,high}``, ``min_period``, ``setup_falling``/``hold_falling``,
+    ``rise_transition``/``fall_transition``, ``internal_power()``, and
+    ``cell_leakage_power``.
     """
-    t = _ESTIMATE_PS[corner]
-    a_bits = [f"A[{i}]" for i in range(addr_bits)]
-    q_bits = [f"Q[{i}]" for i in range(data_bits)]
+    if not cells:
+        raise ValueError("liberty_text requires at least one cell name")
+    from ..brom.compiler import BromSpec
+    from ..brom.views import brom_macro_liberty
 
-    def scalar(kind: str, value: float) -> str:
-        return f'        {kind} (scalar) {{ values ("{value}"); }}\n'
-
-    a_pins = "".join(
-        f"      pin({p}) {{\n        direction : input;\n        capacitance : 1.0;\n"
-        '        timing() {\n          related_pin : "CLK";\n'
-        "          timing_type : setup_falling;\n"
-        + scalar("  rise_constraint", t["setup"])
-        + scalar("  fall_constraint", t["setup"])
-        + '        }\n        timing() {\n          related_pin : "CLK";\n'
-        "          timing_type : hold_falling;\n"
-        + scalar("  rise_constraint", t["hold"])
-        + scalar("  fall_constraint", t["hold"])
-        + "        }\n      }\n"
-        for p in a_bits
+    if spec is None:
+        _validate_brom_options(ways, fins, replica_share, False, banks)
+        min_depth = 4 * ways * banks
+        depth = max(min_depth, 1 << max(int(addr_bits), 1))
+        spec = BromSpec(
+            depth=depth,
+            bits=data_bits,
+            ways=ways,
+            fins=fins,
+            vt=vt,
+            keeper_fins=keeper_fins,
+            keeper_stack=keeper_stack,
+            registered_output=True,
+            banks=banks,
+        )
+    single = brom_macro_liberty(
+        spec,
+        corner,
+        timing=timing,
+        name=cells[0],
+        area_um2=area,
+        replica_share=replica_share,
+        addr_bits=addr_bits,
     )
-    q_pins = "".join(
-        f"      pin({p}) {{\n        direction : output;\n"
-        '        timing() {\n          related_pin : "CLK";\n'
-        "          timing_type : rising_edge;\n"
-        + scalar("  cell_rise", t["clk_q"])
-        + scalar("  cell_fall", t["clk_q"])
-        + scalar("  rise_transition", t["slew"])
-        + scalar("  fall_transition", t["slew"])
-        + "        }\n      }\n"
-        for p in q_bits
-    )
-    body = "".join(
-        f"  cell({cell}) {{\n    area : {area:.4f};\n    dont_touch : true;\n"
-        "    dont_use : true;\n    interface_timing : true;\n"
-        "    pin(CLK) {\n      direction : input;\n      clock : true;\n"
-        "      capacitance : 2.0;\n    }\n"
-        "    pin(RESETN) {\n      direction : input;\n      capacitance : 1.0;\n    }\n"
-        f"    bus(A) {{\n      bus_type : BROM_A_{addr_bits};\n"
-        f"      direction : input;\n{a_pins}    }}\n"
-        f"    bus(Q) {{\n      bus_type : BROM_Q_{data_bits};\n"
-        f"      direction : output;\n{q_pins}    }}\n"
-        "  }\n"
-        for cell in cells
-    )
-    return (
-        f"/* {cells[0]}: ASAP7 B-ROM, {corner} corner. ESTIMATED, NOT CHARACTERIZED\n"
-        " * (chipforge.memory.asap7_brom). */\n"
-        f"library({cells[0]}_{CORNERS[corner]}) {{\n"
-        "  technology (cmos);\n  delay_model : table_lookup;\n"
-        '  time_unit : "1ps";\n  voltage_unit : "1V";\n  current_unit : "1mA";\n'
-        '  pulling_resistance_unit : "1kohm";\n  capacitive_load_unit (1, ff);\n'
-        "  slew_upper_threshold_pct_fall : 80;\n  slew_lower_threshold_pct_fall : 20;\n"
-        "  slew_upper_threshold_pct_rise : 80;\n  slew_lower_threshold_pct_rise : 20;\n"
-        "  input_threshold_pct_fall : 50;\n  input_threshold_pct_rise : 50;\n"
-        "  output_threshold_pct_fall : 50;\n  output_threshold_pct_rise : 50;\n"
-        + _bus_type(f"BROM_A_{addr_bits}", addr_bits)
-        + _bus_type(f"BROM_Q_{data_bits}", data_bits)
-        + body
-        + "}\n"
-    )
+    if len(cells) == 1:
+        return single
+    return bank_liberty(single, cells[0], cells)
 
 
 def register_asap7_brom_backend(

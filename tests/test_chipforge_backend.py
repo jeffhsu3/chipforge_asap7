@@ -482,6 +482,29 @@ def test_brom_spec_replica_and_collateral_helpers(monkeypatch, tmp_path):
     assert "(* blackbox *)" in bb and "output [279:0] Q" in bb
     lib_text = brom.liberty_text(("c0",), 10, 280, "typical", 5691.3)
     assert "library(c0_tt)" in lib_text and "BROM_Q_280" in lib_text
+    assert "min_pulse_width_low :" in lib_text
+    assert "min_pulse_width_high :" in lib_text
+    assert "min_period :" in lib_text
+    assert "rise_transition (scalar)" in lib_text
+    assert "fall_transition (scalar)" in lib_text
+    assert "internal_power()" in lib_text
+    assert "cell_leakage_power :" in lib_text
+
+    # Multi-cell bank_liberty and shape-dependent analytical scaling (no flat 80/60/115 ps).
+    multi = brom.liberty_text(("c0", "c1"), 6, 16, "slow", 420.0, ways=4)
+    assert "library(c0_ss)" in multi
+    assert "cell(c0)" in multi and "cell(c1)" in multi
+    replicated = brom.bank_liberty(lib_text, "c0", ("s0", "s1"))
+    assert "library(s0_tt)" in replicated
+    assert "cell(s0)" in replicated and "cell(s1)" in replicated
+    assert "cell(c0)" not in replicated
+    with pytest.raises(ValueError, match="no cell missing"):
+        brom.bank_liberty(lib_text, "missing", ("s0",))
+    small_tt = brom.liberty_text(("s0",), 4, 4, "typical", 120.0)
+    large_tt = brom.liberty_text(("l0",), 10, 148, "typical", 5000.0)
+    assert small_tt != large_tt
+    # Delays differ between small and large macros (no flat constant table).
+    assert 'cell_rise (scalar) { values ("80.0"); }' not in large_tt
 
 
 # ── Phase 4: Synchronous CE, Selective Precharge & m5_mesh Backend + Conformance ──
@@ -1329,5 +1352,106 @@ def test_spice_measured_chip_enable_package_passes_opensta_liberty_and_conforman
         )
         == []
     )
+
+
+@requires_chipforge
+@pytest.mark.parametrize(
+    "label,depth,bits,ways,banks",
+    [
+        ("64x16_m4", 64, 16, 4, 1),
+        ("128x16_m8_b2", 128, 16, 8, 2),
+    ],
+)
+def test_packaged_brom_passes_chipforge_liberty_and_iverilog_conformance(
+    label: str, depth: int, bits: int, ways: int, banks: int, tmp_path: Path
+):
+    import json
+    import shutil
+
+    from chipforge.memory.rom_contract import (
+        MacroPins,
+        check_rom_liberty,
+        run_conformance,
+    )
+
+    from chipforge_asap7.brom import BromSpec, ReplicaSpec, write_brom_package
+    from chipforge_asap7.chipforge_backend.brom import (
+        asap7_brom_interface,
+        bank_liberty,
+        liberty_text,
+        wrapper_verilog,
+    )
+
+    if shutil.which("iverilog") is None or shutil.which("vvp") is None:
+        pytest.skip("needs iverilog and vvp")
+
+    spec = BromSpec(depth, bits, ways=ways, banks=banks, fins=2, registered_output=True)
+    words = [((w * 257 + 43) & ((1 << bits) - 1)) for w in range(depth)]
+    pkg = tmp_path / label
+    assert not write_brom_package(
+        spec, words, pkg, replica=ReplicaSpec(share=4), write_abstract=False
+    )
+    manifest = json.loads((pkg / "manifest.json").read_text())
+    assert manifest["read"] == {
+        "contract": "two_phase",
+        "latency": 1,
+        "addr_hold_edge": "fall",
+        "reset": {"pin": "RESETN", "active": "low"},
+    }
+
+    iface = asap7_brom_interface(depth // ways, tmp_path)
+    ab = spec.address_bits
+    top_cell = manifest["top_cell"]
+
+    # 1. Packaged 3-corner macro_{tt,ff,ss}.lib, bank_liberty(), and liberty_text()
+    #    all pass chipforge's check_rom_liberty().
+    for corner, suffix in (("typical", "tt"), ("fast", "ff"), ("slow", "ss")):
+        lib_text = (pkg / f"macro_{suffix}.lib").read_text()
+        assert check_rom_liberty(iface, lib_text, clock="CLK", addr="A", data="Q") == []
+        bank_lib = bank_liberty(lib_text, top_cell, (f"{top_cell}_s0", f"{top_cell}_s1"))
+        assert check_rom_liberty(iface, bank_lib, clock="CLK", addr="A", data="Q") == []
+        direct_lib = liberty_text(
+            ("brom_s0", "brom_s1"),
+            ab,
+            bits,
+            corner,
+            100.0,
+            spec=spec,
+            replica_share=4,
+        )
+        assert check_rom_liberty(iface, direct_lib, clock="CLK", addr="A", data="Q") == []
+
+    # 2. Packaged macro.v passes iverilog run_conformance() (and fails on corrupted words).
+    reads = [0, depth - 1, 1, depth // 2, depth // 2 - 1, 17, 17, 48 % depth]
+    pins = MacroPins(
+        module=top_cell,
+        addr="A",
+        data="Q",
+        clock="CLK",
+        reset="RESETN",
+        reset_active_low=True,
+    )
+    assert run_conformance(iface, pins, [pkg / "macro.v"], words, ab, bits, reads) == []
+    wrong_words = [w ^ 1 for w in words]
+    assert run_conformance(iface, pins, [pkg / "macro.v"], wrong_words, ab, bits, reads)
+
+    # 3. ROM_FULL wrapper + macro.v passes iverilog run_conformance() end-to-end.
+    wrap_v = tmp_path / f"{label}_wrapper.v"
+    wrap_v.write_text(wrapper_verilog("ROM_FULL_TEST", (top_cell,), ab, bits, bits))
+    wpins = MacroPins(
+        module="ROM_FULL_TEST",
+        addr="addr",
+        data="read_data",
+        clock="clk",
+        reset="rst",
+        reset_active_low=False,
+    )
+    assert (
+        run_conformance(
+            iface, wpins, [wrap_v, pkg / "macro.v"], words, ab, bits, reads
+        )
+        == []
+    )
+
 
 

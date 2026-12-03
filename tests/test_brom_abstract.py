@@ -108,11 +108,57 @@ def test_frozen_geometry_hash_invariants():
     base = frozen_geometry_sha256(top_a)
     assert frozen_geometry_sha256(top_b) == base
 
-    # Adding V2/V3 programming vias leaves the frozen hash unchanged.
-    v_only = deepcopy(top_a)
-    box(v_only, "V2", 100, 100, 118, 118)
-    box(v_only, "V3", 200, 200, 218, 224)
-    assert frozen_geometry_sha256(v_only) == base
+    # Data-word changes keep frozen_geometry_sha256 identical (with or without spec).
+    assert frozen_geometry_sha256(top_a, spec=spec) == base
+    assert frozen_geometry_sha256(top_b, spec=spec) == base
+
+    # Adding a data-site V2/V3 inside a data selector array leaves the hash unchanged.
+    from chipforge_asap7.brom.abstract import is_data_selector_cell
+    from chipforge_asap7.brom.selector import default_selector_plan
+
+    plan = default_selector_plan(spec.fins, spec.vt)
+    m2_y = next(y for m, y in plan.tracks if m == "M2")
+    m4_y = next(y for m, y in plan.tracks if m == "M4")
+    data_via_edit = deepcopy(top_a)
+    data_sel = next(
+        ref.ref_cell
+        for ref in data_via_edit.references
+        if is_data_selector_cell(ref.ref_cell.name) is not None
+    )
+    box(data_sel, "V2", 18, m2_y - 9, 36, m2_y + 9)
+    box(data_sel, "V3", 18, m4_y - 12, 36, m4_y + 12)
+    assert frozen_geometry_sha256(data_via_edit, spec=spec) == base
+
+    # Negative: periphery V2/V3 edits MUST change frozen_geometry_sha256!
+    periph_v2 = deepcopy(top_a)
+    box(periph_v2, "V2", 100, 100, 118, 118)
+    assert frozen_geometry_sha256(periph_v2) != base
+    assert frozen_geometry_sha256(periph_v2, spec=spec) != base
+
+    periph_v3 = deepcopy(top_a)
+    box(periph_v3, "V3", 200, 200, 218, 224)
+    assert frozen_geometry_sha256(periph_v3) != base
+    assert frozen_geometry_sha256(periph_v3, spec=spec) != base
+
+    # Negative: replica selector V2/V3 edits MUST change frozen_geometry_sha256!
+    replica_v2 = deepcopy(top_a)
+    replica_sel = next(
+        ref.ref_cell
+        for ref in replica_v2.references
+        if ref.ref_cell.name.endswith("_dense_replica")
+    )
+    box(replica_sel, "V2", 18, m2_y - 9, 36, m2_y + 9)
+    assert frozen_geometry_sha256(replica_v2, spec=spec) != base
+
+    # Negative: non-data-site V2 inside a data selector cell MUST change the hash!
+    bad_array_v2 = deepcopy(top_a)
+    bad_sel = next(
+        ref.ref_cell
+        for ref in bad_array_v2.references
+        if is_data_selector_cell(ref.ref_cell.name) is not None
+    )
+    box(bad_sel, "V2", 72, m2_y - 9, 90, m2_y + 9)  # x=81 (bitline col, not gate stem)
+    assert frozen_geometry_sha256(bad_array_v2, spec=spec) != base
 
     # Adding a non-programming shape on top or inside a child cell changes the hash.
     extra_top = deepcopy(top_a)

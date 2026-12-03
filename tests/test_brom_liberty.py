@@ -75,13 +75,27 @@ def _render(characterization: CornerCharacterization) -> str:
 def test_emitted_library_carries_arcs_and_honesty_markers():
     text = _render(_characterization())
     assert "NOT A SIGNOFF LIBRARY" in text
-    assert "output_threshold_pct_rise : 90" in text
-    assert "output_threshold_pct_fall : 10" in text
+    assert "input_threshold_pct_rise : 50;" in text
+    assert "input_threshold_pct_fall : 50;" in text
+    assert "output_threshold_pct_rise : 50;" in text
+    assert "output_threshold_pct_fall : 50;" in text
+    assert "slew_lower_threshold_pct_rise : 20;" in text
+    assert "slew_upper_threshold_pct_rise : 80;" in text
+    assert "dont_touch : true;" in text
+    assert "dont_use : true;" in text
+    assert "interface_timing : true;" in text
+    assert "bus (A)" in text and "bus (Q)" in text
     assert "timing_type : rising_edge" in text
+    assert "rise_transition (clkq_template_3x3)" in text
+    assert "fall_transition (clkq_template_3x3)" in text
     assert "timing_type : setup_falling" in text
     assert "timing_type : hold_falling" in text
     assert "timing_type : min_pulse_width" in text
-    assert 'cell (brom_selftimed_4x2_m1_f2_rvt_dense_posedge_g4_e1)' in text
+    assert "min_pulse_width_low : 160;" in text
+    assert "min_pulse_width_high : 320;" in text
+    assert "min_period : 480;" in text
+    assert "internal_power ()" in text
+    assert "cell (brom_selftimed_4x2_m1_f2_rvt_dense_posedge_g4_e1)" in text
     assert "pg_pin (VDD)" in text and "pg_pin (VSS)" in text
     assert "cell_leakage_power : 9.07" in text
     # The table carries the synthetic measurements, indexed as declared.
@@ -441,16 +455,63 @@ def _find_sta() -> Path | None:
 def test_opensta_parses_emitted_library(tmp_path, external_tool):
     sta = _find_sta()
     external_tool(sta is not None, "OpenSTA (sta) is not installed")
+    cell = "brom_selftimed_4x2_m1_f2_rvt_dense_posedge_g4_e1"
     lib = tmp_path / "pilot.lib"
     lib.write_text(_render(_characterization()))
+    top_v = tmp_path / "top.v"
+    top_v.write_text(
+        "module top(input clk, input rn, input [1:0] a, output [1:0] q);\n"
+        f"  {cell} u (.A(a), .CLK(clk), .RESETN(rn), .Q(q));\nendmodule\n"
+    )
     script = tmp_path / "check.tcl"
-    script.write_text(f"read_liberty {lib}\nputs LIB_LOADED\n")
+    script.write_text(
+        f"read_liberty {lib}\n"
+        f"read_verilog {top_v}\n"
+        "link_design top\n"
+        "create_clock -name c -period 2000 [get_ports clk]\n"
+        "set_input_delay 20 -clock c -clock_fall [get_ports a]\n"
+        "set_output_delay 20 -clock c [get_ports q]\n"
+        "report_checks -to [get_ports q[0]] -format short\n"
+        "report_checks -from [get_ports a[0]] -format short\n"
+        "report_check_types -min_pulse_width -verbose\n"
+        "report_check_types -min_period -verbose\n"
+        "set_power_activity -input -activity 0.5\n"
+        "report_power\n"
+        "puts LIB_LOADED\n"
+    )
     result = subprocess.run(
-        [str(sta), str(script)],
+        [str(sta), "-no_init", "-exit", str(script)],
         capture_output=True,
         text=True,
         timeout=60,
         check=False,
     )
-    assert "LIB_LOADED" in result.stdout, result.stdout + result.stderr
-    assert "Error" not in result.stdout
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "LIB_LOADED" in out, out
+    assert "Warning" not in out and "Error" not in out, out
+    assert "Endpoint: q[0]" in out
+    assert "Startpoint: a[0]" in out
+    assert "required pulse width" in out
+    assert "min period" in out
+    macro_line = next(line for line in out.splitlines() if line.startswith("Macro"))
+    parts = macro_line.split()
+    assert float(parts[1]) > 0 and float(parts[3]) > 0
+
+
+def test_pilot_liberty_passes_chipforge_check_rom_liberty():
+    rom_contract = pytest.importorskip("chipforge.memory.rom_contract")
+    rom_interface = pytest.importorskip("chipforge.memory.rom_interface")
+
+    iface = rom_interface.ROMMacroInterface(
+        read="two_phase",
+        addr_hold_edge="fall",
+        reset=True,
+        in_macro_mux=True,
+        rows_per_bank=4,
+    )
+    text = _render(_characterization())
+    assert (
+        rom_contract.check_rom_liberty(iface, text, clock="CLK", addr="A", data="Q")
+        == []
+    )
