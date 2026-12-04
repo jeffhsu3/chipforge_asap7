@@ -24,10 +24,10 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ..devices.rom_wire import OHM_PER_UM
 from ..layout.layers import LAYERS
@@ -41,6 +41,7 @@ from ..sram_liberty import (
     load_sram_timing_report,
     normalize_corner,
     render_sram_liberty,
+    save_sram_timing_report,
     write_sram_manifest,
 )
 from .periphery import (
@@ -677,25 +678,60 @@ def write_views(
     out: Path,
     cells: Any = None,
     timing_report: Path | Mapping[str, Any] | None = None,
+    *,
+    characterize: bool = False,
+    corners: Sequence[str] = ("tt", "ff", "ss"),
+    wire_model: Literal["rc", "bench", "none"] | None = None,
+    characterize_jobs: int = 4,
 ) -> dict[str, Path]:
     """Draw `spec` and write its views into `out`: ``<name>.gds``, ``.cdl``,
     ``.lef``, ``.v``, ``<name>_<corner>.lib`` for each corner, and
-    ``manifest.json``."""
+    ``manifest.json`` (plus ``<name>_timing.json`` when ``characterize=True``)."""
     import gdstk
 
     from .cells import load_cells
     from .macro import build_macro
 
+    if characterize and timing_report is not None:
+        raise ValueError("characterize=True cannot be combined with timing_report")
+
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    name = spec.name
+
+    timing_path: Path | None = None
+    if characterize:
+        from .characterize import characterize_macro
+
+        spice_timings = characterize_macro(
+            spec,
+            corners=corners,
+            wire_model=wire_model,
+            jobs=characterize_jobs,
+        )
+        sample_prov = next(iter(spice_timings.values())).provenance
+        timing_path = save_sram_timing_report(
+            out / f"{name}_timing.json",
+            cell_name=name,
+            family="sram6t",
+            words=spec.words,
+            bits=spec.bits,
+            corners=spice_timings,
+            provenance={
+                "osdi_sha256": sample_prov.get("osdi_sha256"),
+                "spec": sample_prov.get("spec"),
+                "reduction_stats": sample_prov.get("reduction_stats"),
+            },
+        )
+        timing_report = timing_path
+
     measured = (
-        load_sram_timing_report(timing_report, expected_cell=spec.name)
+        load_sram_timing_report(timing_report, expected_cell=name)
         if timing_report is not None
         else {}
     )
     cells = cells or load_cells()
     macro = build_macro(spec, cells)
-    out = Path(out)
-    out.mkdir(parents=True, exist_ok=True)
-    name = spec.name
     library = gdstk.Library(
         name, unit=cells.library.unit, precision=cells.library.precision
     )
@@ -707,6 +743,8 @@ def write_views(
         "lef": out / f"{name}.lef",
         "v": out / f"{name}.v",
     }
+    if timing_path is not None:
+        paths["timing"] = timing_path
     library.write_gds(str(paths["gds"]))
     paths["cdl"].write_text(macro.netlist)
     paths["lef"].write_text(macro_lef(spec, macro))
@@ -720,6 +758,16 @@ def write_views(
         paths[corner] = out / f"{name}_{corner}.lib"
         paths[corner].write_text(macro_liberty(spec, corner, area_um2, timing=t))
 
+    artifacts: dict[str, Any] = {
+        "gds": paths["gds"].name,
+        "cdl": paths["cdl"].name,
+        "lef": paths["lef"].name,
+        "verilog": paths["v"].name,
+        "liberty": {c: paths[c].name for c in CORNERS},
+    }
+    if timing_path is not None:
+        artifacts["timing"] = timing_path.name
+
     manifest = build_sram_manifest(
         top_cell=name,
         family="sram6t",
@@ -731,13 +779,7 @@ def write_views(
         height_um=macro.height,
         area_um2=area_um2,
         timings=timings,
-        artifacts={
-            "gds": paths["gds"].name,
-            "cdl": paths["cdl"].name,
-            "lef": paths["lef"].name,
-            "verilog": paths["v"].name,
-            "liberty": {c: paths[c].name for c in CORNERS},
-        },
+        artifacts=artifacts,
         timing_qualified=False,
     )
     paths["manifest"] = write_sram_manifest(out / "manifest.json", manifest)
@@ -765,11 +807,40 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional chipforge_asap7.sram_timing.v1 JSON report for Liberty views",
     )
+    parser.add_argument(
+        "--characterize",
+        action="store_true",
+        help="Run reduced-netlist BSIM-CMG 107 SPICE Liberty characterization into <out>/<name>_timing.json",
+    )
+    parser.add_argument(
+        "--corners",
+        nargs="+",
+        default=list(SRAM_CORNERS),
+        help="PVT corners for --characterize (default: tt ff ss)",
+    )
+    parser.add_argument(
+        "--wire-model",
+        choices=("rc", "bench"),
+        default="rc",
+        help="Interconnect parasitic model for --characterize (default: rc)",
+    )
+    parser.add_argument(
+        "--characterize-jobs",
+        type=int,
+        default=4,
+        help="Parallel ngspice worker threads for --characterize (default: 4)",
+    )
     args = parser.parse_args(argv)
+    if args.characterize and args.timing is not None:
+        parser.error("--characterize cannot be combined with --timing")
     for kind, path in write_views(
         MacroSpec(args.wordlines, args.bits),
         args.output_dir,
         timing_report=args.timing,
+        characterize=args.characterize,
+        corners=args.corners,
+        wire_model=args.wire_model,
+        characterize_jobs=args.characterize_jobs,
     ).items():
         print(f"{kind:>8}  {path}")
     return 0

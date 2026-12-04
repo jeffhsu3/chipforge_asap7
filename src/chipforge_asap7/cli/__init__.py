@@ -89,10 +89,18 @@ GROUPS: dict[str, tuple[str, dict[str, tuple[str, str]] | str]] = {
         {
             "6t": ("chipforge_asap7.sram6t.views", "split-6T 1RW macro: GDS, CDL, LEF, Verilog, Liberty, manifest"),
             "6t-bench": ("chipforge_asap7.sram6t.macro_bench", "split-6T 1RW macro transient bench"),
+            "6t-characterize": (
+                "chipforge_asap7.sram6t.characterize",
+                "split-6T 1RW SRAM reduced-netlist SPICE Liberty characterization",
+            ),
             "6t-read": ("chipforge_asap7.devices.sram6t_read_spice", "6T SRAM read transient bench"),
             "column-bench": ("chipforge_asap7.sram1r1w.column_bench", "1R1W column transient bench"),
             "macro-bench": ("chipforge_asap7.sram1r1w.macro_bench", "1R1W macro transient bench"),
             "1r1w": ("chipforge_asap7.sram1r1w.views", "8T 1R1W macro: GDS, CDL, LEF, Verilog, Liberty, manifest"),
+            "1r1w-characterize": (
+                "chipforge_asap7.sram1r1w.characterize",
+                "8T 1R1W SRAM reduced-netlist SPICE Liberty characterization",
+            ),
         },
     ),
     "rom": (
