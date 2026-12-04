@@ -1153,12 +1153,15 @@ def reduced_macro_netlist(
             ("wrena", WRENA_FINS_PER_BIT, 0),
             ("wrenan", 6, 6),
         ):
+            n_tracks = spec.sae_m5_tracks if net == "sae" else 1
+            r_m5_eff = OHM_PER_UM["M5"] / n_tracks
+            c_m5_eff = CAP_M5_FF_PER_UM * n_tracks
             # Upper branch
             u_lines, u_taps = _emit_pi_ladder(
                 f"m5u_{net}",
                 net,
-                OHM_PER_UM["M5"] * u_riser_um,
-                CAP_M5_FF_PER_UM * u_riser_um,
+                r_m5_eff * u_riser_um,
+                c_m5_eff * u_riser_um,
                 gnd="vss",
             )
             top_body.extend(u_lines)
@@ -1208,8 +1211,8 @@ def reduced_macro_netlist(
             l_lines, l_taps = _emit_pi_ladder(
                 f"m5l_{net}",
                 net,
-                OHM_PER_UM["M5"] * l_riser_um,
-                CAP_M5_FF_PER_UM * l_riser_um,
+                r_m5_eff * l_riser_um,
+                c_m5_eff * l_riser_um,
                 gnd="vss",
             )
             top_body.extend(l_lines)
@@ -1468,6 +1471,7 @@ def reduced_macro_netlist(
         "watched_bits": [bit_near, bit_far],
         "wire_model": wm,
         "sae_fins_per_bit": SAE_FINS_PER_BIT,
+        "sae_m5_tracks": spec.sae_m5_tracks,
     }
     return ReducedMacroNetlist(
         spec=spec,
@@ -3494,6 +3498,8 @@ def characterize_corner(
                 "words": spec.words,
                 "address_bits": spec.address_bits,
                 "done_delay": spec.done_delay,
+                "control_fingers": spec.control_fingers,
+                "sae_m5_tracks": spec.sae_m5_tracks,
                 "replica_cells": spec.replica_cells,
             },
             "reduction_stats": dict(red.reduction_stats),

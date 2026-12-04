@@ -241,9 +241,9 @@ _READ_HOLD_BENCH_PS: dict[str, float] = {"tt": 10.0, "ff": 5.0, "ss": 20.0}
 #: Analytical TT (0.70V, 25C) BSIM-CMG off-leakage per fin, in nW/fin.
 _RVT_LEAK_NW_PER_FIN = 8.5e-3
 _SRAM_LEAK_NW_PER_FIN = 4.25e-3
-#: Transistors per 8T bitcell (14 SRAM-Vt fins) and write/read IO blocks (176 + 252 RVT fins).
+#: Transistors per 8T bitcell (14 SRAM-Vt fins) and write/read IO blocks (182 + 252 RVT fins).
 _BITCELL_8T_FINS = 14
-_IO_WRITE_FINS = 176
+_IO_WRITE_FINS = 182
 _IO_READ_FINS = 252
 #: Wire capacitance per micron (FasterCap calibrated ASAP7 stack, fF/um).
 _CAP_M2_FF_PER_UM = 0.200

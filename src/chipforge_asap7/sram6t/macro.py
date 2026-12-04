@@ -61,7 +61,9 @@ def build_macro(spec: MacroSpec, cells: CellLibrary) -> Macro:
     gdstk = require_gdstk()
     library = cells.library
     band = build_centre_band(spec, cells)
-    entries = {t.net: x for t, x in band.control.risers}
+    entries: dict[str, tuple[float, ...]] = {}
+    for t, x in band.control.risers:
+        entries[t.net] = (*entries.get(t.net, ()), x)
     # The macro's M4 tracks, 12 nm past a multiple of 48, in each stack's
     # frame: the upper one stands on the band's top, the lower hangs from its
     # bottom turned over.

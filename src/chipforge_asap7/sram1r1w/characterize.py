@@ -1069,17 +1069,21 @@ def reduced_macro_netlist(
         for net in io_ctrl_nets:
             loads_per_col = io_gate_loads[net]
             n_segs = _LADDER_SEGS if net in critical_io_nets else 2
+            n_tracks = spec.sae_m5_tracks if net == "sae" else 1
+            r_net = r_m5 / n_tracks
+            c_net = c_m5 * n_tracks
+            r_v4_net = _R_V4 / n_tracks
             # Upper branch: band -> Xreplica -> Xbit0 -> n_segs ladder -> Xbit_far.
             u_rep = f"{net}_urep"
             u_b0 = f"{net}_ub0"
             _add_pi_segment(
                 top_lines, rc_cnt, f"{net}_u0", net, u_rep,
-                (band_riser_um + 0.5 * COLUMN_UM) * r_m5 + _R_V4,
-                (band_riser_um + 0.5 * COLUMN_UM) * c_m5,
+                (band_riser_um + 0.5 * COLUMN_UM) * r_net + r_v4_net,
+                (band_riser_um + 0.5 * COLUMN_UM) * c_net,
             )
             _add_pi_segment(
                 top_lines, rc_cnt, f"{net}_u1", u_rep, u_b0,
-                1.0 * COLUMN_UM * r_m5, 1.0 * COLUMN_UM * c_m5,
+                1.0 * COLUMN_UM * r_net, 1.0 * COLUMN_UM * c_net,
             )
             rep_nets[net] = u_rep
             b0_nets[net] = u_b0
@@ -1090,7 +1094,7 @@ def reduced_macro_netlist(
                     nxt = f"{net}_ufar" if step == n_segs - 1 else f"{net}_um{step}"
                     _add_pi_segment(
                         top_lines, rc_cnt, f"{net}_ul{step}", prev, nxt,
-                        (span_um / n_segs) * r_m5, (span_um / n_segs) * c_m5,
+                        (span_um / n_segs) * r_net, (span_um / n_segs) * c_net,
                     )
                     if n_omit_u > 0:
                         for model, length, bias, fins_pc in loads_per_col:
@@ -1105,8 +1109,8 @@ def reduced_macro_netlist(
                 l_far = f"{net}_lfar"
                 _add_pi_segment(
                     top_lines, rc_cnt, f"{net}_l0", net, l_far,
-                    (band_riser_um + 0.5 * COLUMN_UM) * r_m5 + _R_V4,
-                    (band_riser_um + 0.5 * COLUMN_UM) * c_m5,
+                    (band_riser_um + 0.5 * COLUMN_UM) * r_net + r_v4_net,
+                    (band_riser_um + 0.5 * COLUMN_UM) * c_net,
                 )
                 bf_nets[net] = l_far
             else:
@@ -1114,11 +1118,11 @@ def reduced_macro_netlist(
                 l_mid, l_end = f"{net}_lm0", f"{net}_lend"
                 _add_pi_segment(
                     top_lines, rc_cnt, f"{net}_l0", net, l_mid,
-                    0.5 * l_span * r_m5 + _R_V4, 0.5 * l_span * c_m5,
+                    0.5 * l_span * r_net + r_v4_net, 0.5 * l_span * c_net,
                 )
                 _add_pi_segment(
                     top_lines, rc_cnt, f"{net}_l1", l_mid, l_end,
-                    0.5 * l_span * r_m5, 0.5 * l_span * c_m5,
+                    0.5 * l_span * r_net, 0.5 * l_span * c_net,
                 )
                 if n_omit_l > 0:
                     for model, length, bias, fins_pc in loads_per_col:
@@ -1639,6 +1643,15 @@ def _integrate_window_pj(
     return max(0.0, float(np.trapezoid(ps, ts)))
 
 
+def _wwl_col_node(red: ReducedNetlist, inst: str, slot_i: int) -> str:
+    """Actual ``WWL`` node seen at instrumented column ``inst`` (``xbit0`` or ``xbit_far``)."""
+    half_tag = "u" if (inst == "xbit0" or red.far_half == "U") else "l"
+    base = f"xm.wwl{half_tag}_{slot_i}"
+    if red.wire_model != "rc":
+        return base
+    return f"{base}_b0" if inst == "xbit0" else f"{base}_far"
+
+
 def run_reduced_cycles(
     spec: MacroSpec,
     corner: str | RomCorner,
@@ -1678,14 +1691,20 @@ def run_reduced_cycles(
     body = _render_reduced_body(
         red, c_obj, steps, init_cells, load_ff=load_ff, clk_ramp_ps=clk_ramp_ps, sig_ramp_ps=sig_ramp_ps
     )
+    wwl_watch = sorted(
+        {
+            _wwl_col_node(red, inst, s)
+            for inst in ("xbit0", "xbit_far")
+            for s in red.active_slots
+        }
+    )
     watch = [
         "clk",
         f"dout_{red.bit0}",
         f"dout_{red.bit_far}",
         "i(v_vdd_periph)",
         "i(v_vdd_col)",
-        *(f"xm.wwlu_{s}" for s in red.active_slots),
-        *(f"xm.wwll_{s}" for s in red.active_slots),
+        *wwl_watch,
         *(
             f"xm.{inst}.xcell_{k}_{s}.{n}"
             for inst in ("xbit0", "xbit_far")
@@ -1758,8 +1777,7 @@ def run_reduced_cycles(
                 qb_end = w.at(f"xm.{inst}.xcell_{k_w}_{s_w}.qb", end)
                 if int(q_end > qb_end) != want:
                     write_ok = False
-                half_tag = "u" if (inst == "xbit0" or red.far_half == "U") else "l"
-                wwl_net = f"xm.wwl{half_tag}_{s_w}"
+                wwl_net = _wwl_col_node(red, inst, s_w)
                 wl_rise = w.crossing(wwl_net, t_clk50, end, rising=True)
                 wl_fall = (
                     w.crossing(wwl_net, wl_rise, end, rising=False) if wl_rise is not None else None
@@ -2035,7 +2053,7 @@ def measure_2d_delay_slew(
     dout_far = f"dout_{red.bit_far}"
     dout_0 = f"dout_{red.bit0}"
     w_slot = red.spec.wordlines - 1
-    wwl_far = f"xm.wwl{red.far_half.lower()}_{w_slot}"
+    wwl_far = _wwl_col_node(red, "xbit_far", w_slot)
 
     def _run_pt(pt: tuple[int, int, float, float]) -> tuple[int, int, float, float, float, float, float]:
         si, li, slew_20_80, load_c = pt
@@ -2740,7 +2758,7 @@ def measure_mpw_min_period(
     w_slot = red.spec.wordlines - 1
     w_addr = w_slot * MUX_ROWS + 2
     dout_far = f"dout_{red.bit_far}"
-    wwl_far = f"xm.wwl{red.far_half.lower()}_{w_slot}"
+    wwl_far = _wwl_col_node(red, "xbit_far", w_slot)
     cell_q = f"xm.xbit_far.xcell_2_{w_slot}.q"
     cell_qb = f"xm.xbit_far.xcell_2_{w_slot}.qb"
     a = red.spec.address_bits
@@ -2759,7 +2777,10 @@ def measure_mpw_min_period(
     # 2) DOUT_far reads 1 cleanly (>0.8*VDD);
     # 3) Xbit_far flips 0->1 with positive write margin (>= 10 ps before WWL falls).
     mpwh_iter = [0]
-    mpwh_stop = 1050.0 if corner.name == "slow" else 720.0
+    if red.spec.bits > 16:
+        mpwh_stop = 1350.0 if corner.name == "slow" else 900.0
+    else:
+        mpwh_stop = 1050.0 if corner.name == "slow" else 720.0
 
     def _check_mpwh(idx: int, t_high: float) -> bool:
         edge = 120.0
@@ -2822,7 +2843,10 @@ def measure_mpw_min_period(
     # and variable low gap `t_low` between Cycle 0 fall and Cycle 1 rise; inputs
     # switch at CLK fall so Cycle 1 must re-arm, re-open latches, and pass both R & W.
     mpwl_iter = [0]
-    t_high_gen = 680.0 if corner.name == "slow" else 460.0
+    if red.spec.bits > 16:
+        t_high_gen = 820.0 if corner.name == "slow" else 540.0
+    else:
+        t_high_gen = 680.0 if corner.name == "slow" else 460.0
 
     def _check_mpwl(idx: int, t_low: float) -> bool:
         e0 = 120.0
@@ -3613,6 +3637,11 @@ def characterize_corner(
                 "wordlines": spec.wordlines,
                 "bits": spec.bits,
                 "words": spec.words,
+                "write_delay": spec.write_delay,
+                "read_delay": spec.read_delay,
+                "control_fingers": spec.control_fingers,
+                "sae_fingers": list(spec.sae_fingers),
+                "sae_m5_tracks": spec.sae_m5_tracks,
                 "wire_model": red.wire_model,
                 "active_slots": list(red.active_slots),
                 "full_devices": red.full_devices,
@@ -3726,13 +3755,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--control-fingers",
         type=int,
         default=None,
-        help="Optional override for MacroSpec.control_fingers (default: 4)",
+        help="Optional override for MacroSpec.control_fingers (default: auto)",
     )
     parser.add_argument(
         "--read-delay",
         type=int,
         default=None,
-        help="Optional override for MacroSpec.read_delay (odd integer, default: 7)",
+        help="Optional override for MacroSpec.read_delay (odd integer, default: auto)",
     )
     args = parser.parse_args(argv)
 

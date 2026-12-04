@@ -43,13 +43,14 @@ Units are um, nm where named.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
 from ..layout.layers import LAYERS
 from ..layout.transform import edge_boundary, rect, require_gdstk
 from ..sram6t.jogs import Shape, conflict, pack_on_tracks, span
-from ..sram6t.stack import _cdl_blocks
+from ..sram6t.stack import _cdl_blocks, _riser_xs
 from ..sram6t.supply import Tie, draw_ties
 from .cells import CellLibrary
 from .centre import column_lines, replica_tap
@@ -173,15 +174,15 @@ def _io_m4(column: Any, width: float) -> list[Shape]:
 
 
 def build_stack(
-    cells: CellLibrary, spec: MacroSpec, half: str, entries: dict[str, float],
+    cells: CellLibrary, spec: MacroSpec, half: str, entries: Mapping[str, float | Sequence[float]],
     supply: dict[str, dict[str, int]], tracks: int = 12,
 ) -> Stack:  # fmt: skip
     """`half`'s stack, drawn upward from y = 0 (the band's edge).
 
-    `entries` gives the x (um) of each M5 line the band hands over (the IO
-    controls and this half's ``DL<i>``); `supply` the macro's supply straps
-    (`sram6t.supply.straps`).  The macro's M4 tracks are `tracks` nm past a
-    multiple of 48 in the stack's frame.
+    `entries` gives the x (um, or tuple of x for parallel risers) of each M5
+    line the band hands over (the IO controls and this half's ``DL<i>``);
+    `supply` the macro's supply straps (`sram6t.supply.straps`).  The macro's
+    M4 tracks are `tracks` nm past a multiple of 48 in the stack's frame.
     """
     gdstk = require_gdstk()
     library = cells.library
@@ -216,37 +217,39 @@ def build_stack(
     obstacles: list[Shape] = []
     for col, y in zip(columns, ys, strict=True):
         obstacles += [Shape(s.x0, s.y0 + y, s.x1, s.y1 + y) for s in _io_m4(col, width)]
-    x5 = {net: round(entries[net] * 1000) for p in PORTS for net in column_lines(p)}
-    dl = {i: round(entries[f"DL<{i}>"] * 1000) for i in bits}
+    x5 = {net: _riser_xs(entries[net]) for p in PORTS for net in column_lines(p)}
+    dl = {i: _riser_xs(entries[f"DL<{i}>"])[0] for i in bits}
     placed = {}
-    targets: dict[tuple[str, int], tuple[int, int]] = {}  # (pin, column) -> (pin x, far x)
+    targets: dict[tuple[str, int], tuple[int, tuple[int, ...]]] = {}  # (pin, column) -> (pin x, far xs)
     for j, (i, y) in enumerate(zip(slots, ys, strict=True)):
         for pin in pins:
             if pin in x5:
                 targets[pin, j] = (pins[pin][0], x5[pin])
         # The replica's D is on VSS (it writes the 0 its replica row holds),
         # and its Q goes nowhere.
-        targets["D", j] = (pins["D"][0], supply["left"]["VSS"] if i is None else dl[i])
+        targets["D", j] = (pins["D"][0], (supply["left"]["VSS"] if i is None else dl[i],))
         if i is not None:
-            targets["Q", j] = (pins["Q"][0], w_nm - 6)
-        targets["oe", j] = (pins["oe"][0], straps["VDD"])
-        targets["oeb", j] = (pins["oeb"][0], straps["VSS"])
+            targets["Q", j] = (pins["Q"][0], (w_nm - 6,))
+        targets["oe", j] = (pins["oe"][0], (straps["VDD"],))
+        targets["oeb", j] = (pins["oeb"][0], (straps["VSS"],))
         for group in GROUPS:
             wanted = []
             for pin in (p for p in group if (p, j) in targets):
                 px, y0, y1 = pins[pin]
-                lo, hi = span(*targets[pin, j])
+                tpx, fars = targets[pin, j]
+                lo, hi = span(tpx, *fars)
                 if pin == "Q":  # to the edge: its M4 ends there
                     hi = w_nm
                 wanted.append((f"{pin}@{j}", (lo, hi), y, (y0 + V3_PAD, y1 - V3_PAD)))
             placed |= pack_on_tracks(wanted, [*obstacles, *(jog.shape for jog in placed.values())], tracks)
-    for (pin, j), (px, far) in targets.items():
+    for (pin, j), (px, fars) in targets.items():
         jog = placed[f"{pin}@{j}"]
         hi = w_nm if pin == "Q" else jog.hi
         rect(cell, (um(jog.lo), um(jog.y - 12), um(hi), um(jog.y + 12)), M4)
         cell.add(gdstk.Reference(via34, (um(px), um(jog.y))))
         if pin != "Q":
-            cell.add(gdstk.Reference(via45, (um(far), um(jog.y))))
+            for far in fars:
+                cell.add(gdstk.Reference(via45, (um(far), um(jog.y))))
         if pin == "Q":
             cell.add(gdstk.Label(f"DOUT<{slots[j]}>", (width - 0.005, um(jog.y)), layer=M4, texttype=PIN_TEXTTYPE))
         tie = {"oe": "VDD", "oeb": "VSS", "D": "VSS" if slots[j] is None else None}.get(pin)
@@ -257,13 +260,15 @@ def build_stack(
         return ys[j] + LATTICE * -(-(v - ys[j]) // LATTICE)
 
     lines: list[tuple[int, int, int]] = []  # M5: x, y0, y1
-    for net, x in x5.items():
-        lines.append((x, 0, lattice_up(placed[f"{net}@{n - 1}"].y + 23, n - 1)))
+    for net, xs in x5.items():
+        y_top = lattice_up(placed[f"{net}@{n - 1}"].y + 23, n - 1)
+        for x in xs:
+            lines.append((x, 0, y_top))
     for j, i in enumerate(slots):
         if i is not None:
             lines.append((dl[i], 0, lattice_up(placed[f"D@{j}"].y + 23, j)))
     if half == REPLICA_HALF:  # RBLR: up to the replica's bitline, and a V4 onto it
-        rblr, tap_y = round(entries["RBLR"] * 1000), replica_tap(cells, spec)[3]
+        rblr, tap_y = _riser_xs(entries["RBLR"])[0], replica_tap(cells, spec)[3]
         lines.append((rblr, 0, lattice_up(tap_y + 23, 0)))
         cell.add(gdstk.Reference(via45, (um(rblr), um(tap_y))))
         cell.add(gdstk.Label("RBLR", (um(rblr), 0.005), layer=M5, texttype=PIN_TEXTTYPE))
@@ -276,8 +281,11 @@ def build_stack(
         rect(cell, (um(x - 12), um(y0), um(x + 12), um(y1)), M5)
 
     # ── Labels ───────────────────────────────────────────────────────────────
-    for net, x in [*x5.items(), *((f"DL<{i}>", dl[i]) for i in bits)]:
-        cell.add(gdstk.Label(net, (um(x), 0.005), layer=M5, texttype=PIN_TEXTTYPE))
+    for net, xs in x5.items():
+        for x in xs:
+            cell.add(gdstk.Label(net, (um(x), 0.005), layer=M5, texttype=PIN_TEXTTYPE))
+    for i in bits:
+        cell.add(gdstk.Label(f"DL<{i}>", (um(dl[i]), 0.005), layer=M5, texttype=PIN_TEXTTYPE))
     for lb in columns[0].labels:
         match = re.fullmatch(r"([WR]WL)\[(\d+)\]", lb.text)
         if match:

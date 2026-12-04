@@ -466,11 +466,12 @@ BAND_FLATTEN = (*CORE_FLATTEN, "*_core", *FLATTEN, "col6t_*", "sram6t_replica_ti
 
 def test_the_control_end_packs_every_gate_into_rows_no_wider_than_the_macro():
     from chipforge_asap7.sram6t.control_end import control_gates, control_items
-    from chipforge_asap7.sram6t.periphery import MacroSpec
+    from chipforge_asap7.sram6t.periphery import GATE_PITCH_NM, MacroSpec
 
     spec = MacroSpec(16, 32)
-    items = control_items(spec, 7000, {"SAE"})
-    assert all(it.width <= 7000 for it in items)
+    max_width = spec.control_width_nm - GATE_PITCH_NM
+    items = control_items(spec, max_width, {"SAE"})
+    assert all(it.width <= max_width for it in items)
     gates = [g for it in items if not it.latch for g in it.spec.gates]
     assert sorted(g.out for g in gates) == sorted(g.out for g in control_gates(spec))
     latches = [it for it in items if it.latch]
@@ -829,3 +830,145 @@ def test_the_macro_adds_no_drc_finding_to_its_columns(tmp_path: Path, external_t
     cells.library.write_gds(str(gds))
     findings = run_drc(gds, tmp_path / "drc", cell_name=macro.cell.name)
     assert {f.category for f in findings} <= KNOWN_TILE_FINDINGS - {"M4.AUX.1", "M4.AUX.2"}
+
+
+def _find_openroad_and_tech_lef() -> tuple[Path | None, Path | None]:
+    import os
+    import subprocess
+
+    openroad = shutil.which("openroad")
+    or_path = Path(openroad) if openroad else Path.home() / "bin/usr/local/bin/openroad"
+    if not or_path.is_file():
+        or_path = None
+    rel = Path("asap7sc7p5t_28/techlef_misc/asap7_tech_1x_201209.lef")
+    candidates: list[Path] = []
+    if env := os.environ.get("ASAP7_TECH_LEF"):
+        candidates.append(Path(env))
+    repos = Path(__file__).resolve().parents[2]
+    candidates += [repos / rel, repos / "asap7" / rel]
+    try:
+        common = subprocess.check_output(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=Path(__file__).resolve().parent,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        main_repos = Path(common).resolve().parents[1]
+        candidates += [main_repos / rel, main_repos / "asap7" / rel]
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    tech_lef = next((c for c in candidates if c.is_file()), None)
+    return or_path, tech_lef
+
+
+def test_macro_spec_auto_sizing_and_explicit_overrides():
+    from chipforge_asap7.sram6t.periphery import (
+        MacroSpec,
+        auto_control_fingers,
+        auto_done_delay,
+    )
+
+    for wl, bits, cf, dd, tracks in (
+        (4, 2, 4, 9, 1),
+        (8, 16, 4, 9, 1),
+        (16, 20, 8, 9, 1),
+        (16, 32, 8, 9, 1),
+        (32, 34, 12, 13, 2),
+        (64, 64, 12, 13, 2),
+    ):
+        spec = MacroSpec(wl, bits)
+        assert spec.control_fingers == cf == auto_control_fingers(wl, bits)
+        assert spec.done_delay == dd == auto_done_delay(wl, bits)
+        assert spec.sae_m5_tracks == tracks
+
+    custom_wide = MacroSpec(64, 64, done_delay=15, control_fingers=6)
+    assert custom_wide.done_delay == 15 and custom_wide.control_fingers == 6
+    custom_small = MacroSpec(8, 2, done_delay=11, control_fingers=8)
+    assert custom_small.done_delay == 11 and custom_small.control_fingers == 8
+
+    with pytest.raises(ValueError, match="done_delay"):
+        MacroSpec(8, 2, done_delay=10)
+    with pytest.raises(ValueError, match="control_fingers"):
+        MacroSpec(8, 2, control_fingers=0)
+
+
+def test_sram6t_512x64_has_dual_m5_sae_risers_joined_as_one_net():
+    """Wide 6T macros emit two parallel M5 SAE risers (>=2 tracks apart for
+    V4.S.2) tied together in the control end and at every column's M4 SAE jog."""
+    from chipforge_asap7.sram6t.macro import build_macro
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+    from chipforge_asap7.verification.connectivity import MetalGraph
+
+    spec = MacroSpec(64, 64)
+    assert (spec.control_fingers, spec.done_delay, spec.sae_m5_tracks) == (12, 13, 2)
+    macro = build_macro(spec, load_cells())
+    sae_xs = sorted(x for t, x in macro.band.control.risers if t.net == "SAE")
+    assert len(sae_xs) == 2
+    assert round((sae_xs[1] - sae_xs[0]) * 1000) >= 96
+
+    # Rank literal risers stay strictly in their empty quarter (clear of rank rows' M3).
+    centre = macro.width / 2
+    lits_l = set(macro.band.rows["L"].right)
+    lits_r = set(macro.band.rows["R"].right)
+    for t, x in macro.band.control.risers:
+        if t.net in lits_l and "top" in t.edges:
+            assert x > centre, (t.net, x, centre)
+        if t.net in lits_r and "bottom" in t.edges:
+            assert x < centre, (t.net, x, centre)
+
+    flat = macro.cell.copy("flat_sae_6t", deep_copy=True).flatten()
+    assert not any(p.layer == 60 for p in flat.polygons)
+    graph = MetalGraph(flat)
+    roots = set()
+    for x in sae_xs:
+        for y in (
+            (macro.band.top + macro.band.bottom) / 2,
+            macro.band.top + 0.05,
+            macro.band.bottom - 0.05,
+            macro.band.top + macro.stacks["U"].height - 1.5,
+            macro.band.bottom - macro.stacks["L"].height + 1.5,
+        ):
+            found = graph.at(50, (x, y))
+            assert len(found) == 1, (x, y, found)
+            roots |= found
+    assert len(roots) == 1
+
+
+@pytest.mark.slow
+def test_sram6t_512x64_is_drc_clean_and_passes_openroad_read_lef(tmp_path: Path, external_tool):
+    """Default sram6t_512x64 (dual-track M5 SAE + auto-sized controller) is
+    DRC-clean (OpenFinRAM tile findings only, zero M4.AUX) and passes OpenROAD read_lef."""
+    import subprocess
+
+    from conftest import find_gdscheck_or_none
+
+    from chipforge_asap7.sram6t.periphery import MacroSpec, macro_pins
+    from chipforge_asap7.sram6t.views import write_views
+    from chipforge_asap7.verification.drc import run_drc
+
+    external_tool(find_gdscheck_or_none() is not None, "gdscheck is not installed")
+    spec = MacroSpec(64, 64)
+    paths = write_views(spec, tmp_path / "views", cells=load_cells())
+    findings = run_drc(paths["gds"], tmp_path / "drc", cell_name=spec.name)
+    assert {f.category for f in findings} <= KNOWN_TILE_FINDINGS - {"M4.AUX.1", "M4.AUX.2"}
+
+    openroad, tech_lef = _find_openroad_and_tech_lef()
+    external_tool(openroad is not None, "openroad is not installed")
+    external_tool(tech_lef is not None, "ASAP7 tech LEF not found")
+    tcl = tmp_path / "read_lef.tcl"
+    tcl.write_text(
+        f"read_lef {tech_lef}\n"
+        f"read_lef {paths['lef']}\n"
+        "foreach lib [[ord::get_db] getLibs] { foreach m [$lib getMasters] {\n"
+        '  puts "MASTER [$m getName] [$m getType] [llength [$m getMTerms]]" } }\n'
+        "exit\n"
+    )
+    res = subprocess.run(
+        [str(openroad), "-no_init", "-no_splash", "-exit", str(tcl)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    out = res.stdout + res.stderr
+    assert res.returncode == 0 and "ERROR" not in out, out
+    assert f"MASTER {spec.name} BLOCK {len(macro_pins(spec))}" in out

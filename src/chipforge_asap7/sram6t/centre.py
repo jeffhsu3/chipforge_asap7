@@ -152,6 +152,8 @@ def centre_targets(
     pins = io_spec().pin_positions
     centre = width / 2
     targets = [Target(net, io_x + pins[pin][1][0] / 1000) for pin, net in SPINE_NETS.items()]
+    for _ in range(spec.sae_m5_tracks - 1):
+        targets.append(Target("SAE", io_x + pins["SAE"][1][0] / 1000))
     for i in range(spec.bits):
         edge = "top" if spec.half_of(i) == "U" else "bottom"
         # Right of D only: each column's D jog then stays clear of its WRENA's.
@@ -163,11 +165,11 @@ def centre_targets(
         inset = 0.048 + j * TRACK / 1000
         targets += [Target(f"B[{j}]", strip_end - inset), Target(f"B[{j}]", width - strip_end + inset)]
     for i, net in enumerate(rows["L"].right):
-        targets.append(Target(net, centre + 0.15 + i * LITERAL_PITCH, ("top",), pad=True))
+        targets.append(Target(net, centre + 0.15 + i * LITERAL_PITCH, ("top",), pad=True, direction=1))
     for net, x in replica_targets(spec, cells).items():
         targets.append(Target(net, x, ("top",)))
     for i, net in enumerate(rows["R"].right):
-        targets.append(Target(net, centre - 0.15 - i * LITERAL_PITCH, ("bottom",), pad=True))
+        targets.append(Target(net, centre - 0.15 - i * LITERAL_PITCH, ("bottom",), pad=True, direction=-1))
     return targets
 
 

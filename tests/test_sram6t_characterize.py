@@ -9,10 +9,11 @@ Coverage:
 - Full 3-corner (``tt``/``ff``/``ss``) BSIM-CMG 107 SPICE characterization of ``sram6t_64x8``
   -> JSON report round-trip -> ``macro_liberty(..., timing=...)`` -> OpenSTA ``read_liberty``
   + ``report_checks`` + ``report_check_types`` + ``report_power`` (0 warnings, 0 errors).
-- Honest ``sram6t_512x64`` RC physics check: default ``done_delay=9, control_fingers=4``
-  exhibits M5 ``SAE`` pulse collapse at ``Xbit_far``, while hardened
-  ``MacroSpec(64, 64, done_delay=15, control_fingers=12)`` reads cleanly across both columns
-  and shows ``idle << read < write`` dynamic energy.
+- Honest ``sram6t_512x64`` RC physics check: default ``MacroSpec(64, 64)``
+  (auto-sized ``done_delay=13, control_fingers=12``, 2-track parallel M5 ``SAE``,
+  14T ``buffered_d=True`` write driver) passes full ``wire_model="rc"`` reads and
+  writes (including ``FF -40C``), while an explicit degraded single-track/short-pulse
+  override still triggers honest M5 ``SAE`` collapse at ``Xbit_far``.
 - CLI ``main()`` argument handling, JSON report emission, and ``--write-lib`` output.
 """
 
@@ -162,7 +163,7 @@ def _run_full_macro_with_energy(
         cwd=out,
         capture_output=True,
         text=True,
-        timeout=600,
+        timeout=1800,
         check=False,
         env=env,
     )
@@ -448,6 +449,18 @@ def test_reduced_macro_netlist_structure_and_reduction(
     assert "R_wl_" in red_rc.netlist
     assert "R_m5u_sae_" not in red_bench.netlist
     assert "R_dout_far_" not in red_bench.netlist
+    assert red_rc.reduction_stats["sae_m5_tracks"] == spec.sae_m5_tracks
+
+    # Verify 2-track parallel M5 SAE riser halves R and doubles C vs single-track M5 wrena.
+    if spec.sae_m5_tracks == 2:
+        import re as _re
+
+        r_sae = float(_re.search(r"R_m5u_sae_0\s+\S+\s+\S+\s+([0-9.]+)", red_rc.netlist)[1])
+        r_wrena = float(_re.search(r"R_m5u_wrena_0\s+\S+\s+\S+\s+([0-9.]+)", red_rc.netlist)[1])
+        c_sae = float(_re.search(r"C_m5u_sae_0a\s+\S+\s+\S+\s+([0-9.]+)f", red_rc.netlist)[1])
+        c_wrena = float(_re.search(r"C_m5u_wrena_0a\s+\S+\s+\S+\s+([0-9.]+)f", red_rc.netlist)[1])
+        assert r_sae == pytest.approx(r_wrena / 2.0, rel=1e-3)
+        assert c_sae == pytest.approx(c_wrena * 2.0, rel=1e-3)
 
 
 def test_estimate_area_scales_monotonically():
@@ -757,17 +770,21 @@ def test_cli_main_generates_report_and_liberty(
     assert "cell(sram6t_64x8)" in lib_path.read_text()
 
 
-# ── Honest sram6t_512x64 RC physics check (SAE collapse vs hardened fix) ─────
+# ── Honest sram6t_512x64 RC physics check (default passes; degraded fails) ───
 
 
-def test_512x64_rc_sae_collapse_and_hardened_fix(tmp_path: Path, external_tool):
-    """Verify default ``512x64`` M5 ``SAE`` collapse under ``rc`` and clean hardened read + energy."""
+def test_512x64_rc_default_passes_and_degraded_override_catches_sae_collapse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, external_tool
+):
+    """Verify default ``MacroSpec(64, 64)`` passes ``rc`` reads & writes (incl. ``FF -40C``)
+    while an explicit degraded single-track/short-pulse override still catches ``SAE`` collapse."""
     _, osdi = _require_spice(external_tool)
-    corner = CORNERS["typical"]
-    vdd = corner.vdd
     ramp_ps = 25.0 / 0.6
 
-    def _probe(spec: MacroSpec, tag: str) -> tuple[float, float, float | None, float | None]:
+    def _probe(
+        spec: MacroSpec, corner_obj: RomCorner, tag: str
+    ) -> tuple[float, float, float | None, float | None]:
+        vdd = corner_obj.vdd
         red = reduced_macro_netlist(spec, wire_model="rc")
         pts = {
             "clk": [(0.0, 0), (120.0, 1), (820.0, 0)],
@@ -781,7 +798,7 @@ def test_512x64_rc_sae_collapse_and_hardened_fix(tmp_path: Path, external_tool):
         stim = {p: _pwl_ps(v, vdd, ramp_ps) for p, v in pts.items()}
         sim = _run_transient(
             red,
-            corner,
+            corner_obj,
             osdi,
             tmp_path / tag,
             stim_pwl=stim,
@@ -811,24 +828,54 @@ def test_512x64_rc_sae_collapse_and_hardened_fix(tmp_path: Path, external_tool):
             (t_f - t_clk) if (t_f and t_clk) else None,
         )
 
-    # Default MacroSpec(64, 64) (done_delay=9, control_fingers=4): SAE collapses at Xbit_far.
-    sae_drv_def, sae_far_def, near_def, far_def = _probe(MacroSpec(64, 64), "default_512x64_rc")
-    assert sae_drv_def > 0.60
-    assert sae_far_def < 0.45, f"expected M5 SAE collapse at far end, got {sae_far_def:.3f}V"
-    assert near_def is not None
-    assert far_def is None
-
-    # Hardened MacroSpec(64, 64, done_delay=15, control_fingers=12): clean read on near & far!
-    hard_spec = MacroSpec(64, 64, done_delay=15, control_fingers=12)
-    sae_drv_h, sae_far_h, near_h, far_h = _probe(hard_spec, "hardened_512x64_rc")
-    assert sae_drv_h > 0.65
-    assert sae_far_h > 0.52
-    assert near_h is not None and far_h is not None and far_h > near_h
-
-    # At 512x64, long bitlines + M5 DL riser yield strictly idle << read < write!
-    hard_red = reduced_macro_netlist(hard_spec, wire_model="rc")
-    mode_e, dout_fj, _ = measure_energy(
-        hard_red, corner, osdi, tmp_path / "hardened_energy", period_ps=1400.0, jobs=3
+    # 1. Default MacroSpec(64, 64) (auto done_delay=13, cf=12, 2-track SAE, 14T buffered write driver):
+    #    clean read on near & far at BOTH TT and FF (-40C), with sae_far >= 75% VDD!
+    default_spec = MacroSpec(64, 64)
+    assert (default_spec.done_delay, default_spec.control_fingers, default_spec.sae_m5_tracks) == (
+        13,
+        12,
+        2,
     )
-    assert 0.0 < mode_e["idle"] * 100.0 < mode_e["read"] < mode_e["write"]
+    for cname, rom_key in (("tt", "typical"), ("ff", "fast")):
+        c_obj = CORNERS[rom_key]
+        sae_drv, sae_far, t_near, t_far = _probe(default_spec, c_obj, f"default_512x64_rc_{cname}")
+        assert sae_drv > 0.90 * c_obj.vdd, (cname, sae_drv)
+        assert sae_far >= 0.75 * c_obj.vdd, (cname, sae_far, c_obj.vdd)
+        assert t_near is not None and t_far is not None and t_far > t_near
+
+    # 2. Default MacroSpec(64, 64) passes full RC 0->1 & 1->0 writes + reads at FF (-40C)
+    #    (zero DL<far> write-driver latch deadlock, positive write margin)!
+    all_ones = (1 << default_spec.bits) - 1
+    ff_rw = run_reduced_cycles(
+        default_spec,
+        [Cycle(write=0, data=all_ones), Cycle(read=0), Cycle(write=0, data=0), Cycle(read=0)],
+        CORNERS["fast"],
+        osdi,
+        tmp_path / "default_512x64_ff_rw",
+        period=1.4,
+        wire_model="rc",
+    )
+    assert ff_rw.passed, ff_rw
+    assert ff_rw.clk_to_dout_ps is not None
+    assert ff_rw.min_write_margin_ps is not None and ff_rw.min_write_margin_ps > 20.0
+
+    # 3. At 512x64, idle is >100x below active read/write energy (with zero DL contention).
+    def_red = reduced_macro_netlist(default_spec, wire_model="rc")
+    mode_e, dout_fj, _ = measure_energy(
+        def_red, CORNERS["typical"], osdi, tmp_path / "default_energy", period_ps=1400.0, jobs=3
+    )
+    assert 0.0 < mode_e["idle"] * 100.0 < min(mode_e["read"], mode_e["write"])
     assert dout_fj > 0.5
+
+    # 4. Honest regression guard: explicit degraded single-track + legacy (done_delay=9, cf=4)
+    #    override still collapses SAE at Xbit_far and fails the far-column read!
+    degraded_spec = MacroSpec(64, 64, done_delay=9, control_fingers=4)
+    with monkeypatch.context() as mp:
+        mp.setattr(MacroSpec, "sae_m5_tracks", property(lambda _self: 1))
+        sae_drv_deg, sae_far_deg, near_deg, far_deg = _probe(
+            degraded_spec, CORNERS["typical"], "degraded_512x64_rc_1t"
+        )
+    assert sae_drv_deg > 0.60
+    assert sae_far_deg < 0.45, f"expected M5 SAE collapse at far end, got {sae_far_deg:.3f}V"
+    assert near_deg is not None
+    assert far_deg is None

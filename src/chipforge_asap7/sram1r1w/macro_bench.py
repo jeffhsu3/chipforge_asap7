@@ -185,8 +185,10 @@ def render_deck(
         # A tighter charge tolerance and a looser truncation-error factor: with
         # the defaults the typical corner's timestep collapses where a write
         # and a read switch together (at 3.6 ns of the 0.5 ns bench).
-        ".options reltol=1e-3 abstol=1e-12 vntol=1e-6 chgtol=1e-16 trtol=3 "
-        "method=gear rshunt=1e10",
+        (
+            ".options reltol=1e-3 abstol=1e-12 vntol=1e-6 chgtol=1e-16 trtol=3 "
+            "method=gear rshunt=1e10"
+        ),
         f"Vsupply vdd 0 {vdd:g}",
         "Xm "
         + " ".join(
@@ -272,8 +274,11 @@ def idle_state(spec: MacroSpec) -> dict[str, int]:
         local = {"CLKB": 1, "ARMED": 1, "ARMB": 0, "SET": 0, "REQB": 1, "REQ": 0,
                  "EN": 1, "PN": 1, "ERN": 1, "EV0": 0, "SN": 1, "DONE": 0}  # fmt: skip
         local |= {f"DL{i}": i % 2 for i in range(delay - 1)}
-        # The write controller's EVB is the wrenan pin; the read's is its own.
-        local |= {"EVB": 1, "READY": 0} if port == "R" else {}
+        # The write controller's EVB is the wrenan pin; the read's is its own,
+        # and wide macros taper SN -> SAMPLE with an odd inverter chain.
+        if port == "R":
+            local |= {"EVB": 1, "READY": 0}
+            local |= {f"SAMPLE_T{k}": k % 2 for k in range(len(spec.sae_fingers) - 1)}
         state |= {f"xm.c{port.lower()}_{n.lower()}": v for n, v in local.items()}
         state |= {f"xm.{n.lower()}": 0 for n in outs}
     state["xm.wrenan"] = 1

@@ -411,6 +411,15 @@ def route_control_end(
                     continue
                 if pad and not all(free(n, lo, hi) for n in near):
                     continue
+                # Two risers of the same net overlapping a channel drop V4s on
+                # the same M4 trunk (dy = 0): adjacent tracks (48 nm pitch,
+                # 24 nm V4 cut) leave 24 nm < 33 nm (V4.S.2), so keep them at
+                # least two tracks apart.
+                if any(
+                    n == net and abs(cand - rx) < 2 * TRACK and not (hi < rlo or lo > rhi)
+                    for n, rx, rlo, rhi in risers
+                ):
+                    continue
                 used[cand].append((lo, hi))
                 risers.append((net, cand, lo, hi))
                 if pad:
@@ -425,8 +434,8 @@ def route_control_end(
         if net not in where:
             raise RuntimeError(f"target {net} is on no row")
         cs = where[net]
-        lo, hi = -1, top_edge
         for t in ts:
+            lo, hi = -1, top_edge
             if partial and t.edges == ("top",):
                 lo = min(cs)
             elif partial and t.edges == ("bottom",):

@@ -331,9 +331,9 @@ _CORNER_LEAK_SCALE: dict[str, float] = {
 #: Analytical TT (0.70V, 25C) BSIM-CMG off-leakage per fin, in nW/fin.
 _RVT_LEAK_NW_PER_FIN = 8.5e-3
 _SRAM_LEAK_NW_PER_FIN = 4.25e-3
-#: Transistors per split-6T bitcell (10 SRAM-Vt fins) and spine block (278 RVT fins).
+#: Transistors per split-6T bitcell (10 SRAM-Vt fins) and spine block (284 RVT fins).
 _BITCELL_FINS = 10
-_SPINE_FINS = 278
+_SPINE_FINS = 284
 _COL_CAP_DUMMY_FINS = 8 * 10  # 2 halves * 4 rows * (5 cap + 5 dummy) RVT fins
 #: Wire capacitance per micron (FasterCap calibrated ASAP7 stack, fF/um).
 _CAP_M2_FF_PER_UM = 0.200

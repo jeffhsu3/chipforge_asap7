@@ -17,31 +17,31 @@ import pytest
 
 gdstk = pytest.importorskip("gdstk")
 
-from chipforge_asap7.devices.io_column import (  # noqa: E402
+from chipforge_asap7.devices.io_column import (
     IoColumnSpec,
     block_netlist,
     build_io_column,
     io_column_pins,
 )
-from chipforge_asap7.sram1r1w.array import (  # noqa: E402
+from chipforge_asap7.sram1r1w.array import (
     MUX_ROWS,
     build_array,
     default_tap_pitch,
     slot_layout,
 )
-from chipforge_asap7.sram1r1w.cells import (  # noqa: E402
+from chipforge_asap7.sram1r1w.cells import (
     LIBRARIES,
     default_gds_dir,
     load_cell_library,
 )
-from chipforge_asap7.sram1r1w.column import (  # noqa: E402
+from chipforge_asap7.sram1r1w.column import (
     ColumnSpec,
     build_column,
     column_netlist,
     column_pins,
     io_specs,
 )
-from chipforge_asap7.sram1r1w.column_bench import (  # noqa: E402
+from chipforge_asap7.sram1r1w.column_bench import (
     DEFAULT_SEQUENCE,
     BenchTiming,
     _schedule,
@@ -104,7 +104,7 @@ def test_the_array_is_four_rows_of_one_bitline_set_each(cells):
     texts = {label.text for label in array.labels}
     assert {f"WLA[{i}]" for i in range(32)} <= texts
     assert {f"BLB[{r}]" for r in range(MUX_ROWS)} <= texts
-    boundary = [p for p in array.polygons if p.layer == 100][0].bounding_box()
+    boundary = next(p for p in array.polygons if p.layer == 100).bounding_box()
     assert boundary[1][0] == pytest.approx(36 * 0.108)
     assert boundary[1][1] == pytest.approx(MUX_ROWS * 0.594)
 
@@ -197,12 +197,12 @@ def test_the_column_is_drc_clean_but_for_known_findings(
     """Only the IO cells' tip-to-side findings (redraw pending), M4 grid, and
     the taps' gate ends on the open top and bottom, which a macro's dummy end
     rows close."""
-    from chipforge_asap7.verification.drc import run_drc
-
     from conftest import find_gdscheck_or_none
 
+    from chipforge_asap7.verification.drc import run_drc
+
     external_tool(find_gdscheck_or_none() is not None, "gdscheck is not installed")
-    spec, column, _ = column32
+    _, column, _ = column32
     gds = tmp_path / "column.gds"
     cells.library.write_gds(str(gds))
     findings = run_drc(gds, tmp_path / "drc", cell_name=column.name)
@@ -298,6 +298,7 @@ def _macro_rows():
         spec.literals,
         *(RomAddressLatchRowSpec(latches=len(chunk)) for chunks in spec.access_latches.values() for chunk in chunks),
         RomAddressLatchRowSpec(latches=2),
+        MacroSpec(32, 28).controllers["R"],
         MacroSpec(bits=32).select_rows["W"],
     ]
     return list({_row_name(row): row for row in rows}.values())
@@ -390,7 +391,7 @@ def test_the_strip_pair_takes_its_decode_from_its_bottom_and_right_edges():
     from chipforge_asap7.layout.transform import edge_boundary
 
     _, _, pair, _, _ = _stack()
-    x0, _, x1, top = edge_boundary(pair)
+    _, _, x1, top = edge_boundary(pair)
     pins = {lb.text: lb for lb in pair.labels}
     for k in range(8):
         a, b = pins[f"SEL_A[{k}]"], pins[f"SEL_B[{k}]"]
@@ -425,9 +426,9 @@ def test_the_strips_add_no_drc_finding_under_a_column(tmp_path: Path, external_t
     """Abutted, the pair closes the taps' gate ends on the column's bottom and
     adds nothing: what is left is the column's own (its IO cells', and the
     open top edge's gate ends)."""
-    from chipforge_asap7.verification.drc import run_drc
-
     from conftest import find_gdscheck_or_none
+
+    from chipforge_asap7.verification.drc import run_drc
 
     external_tool(find_gdscheck_or_none() is not None, "gdscheck is not installed")
     cells, *_, top = _stack()
@@ -498,12 +499,12 @@ def test_the_wordline_core_adds_no_drc_finding_between_two_columns(
     """A column on the upper pair and one, mirrored, under the lower: what is
     left is the columns' own (their IO cells', and their open edges' gate
     ends), none in the core."""
+    from conftest import find_gdscheck_or_none
+
     from chipforge_asap7.layout.transform import edge_boundary
     from chipforge_asap7.sram1r1w.band import build_wordline_core
     from chipforge_asap7.sram1r1w.periphery import MacroSpec
     from chipforge_asap7.verification.drc import run_drc
-
-    from conftest import find_gdscheck_or_none
 
     external_tool(find_gdscheck_or_none() is not None, "gdscheck is not installed")
     cells = load_cell_library()
@@ -540,9 +541,8 @@ def _settle(devices, inputs):
         for d in by_net.get(net, ()):
             on = values.get(d.gate) == (1 if kind == "n" else 0)
             other = d.source if d.drain == net else d.drain
-            if d.model.startswith(kind + "mos") and on and other not in seen:
-                if reaches(other, rail, kind, seen):
-                    return True
+            if d.model.startswith(kind + "mos") and on and other not in seen and reaches(other, rail, kind, seen):
+                return True
         return False
 
     for _ in range(64):
@@ -612,7 +612,11 @@ def test_the_access_latches_close_one_gate_after_clkb(wordlines, bits):
     """Each port's address and ``DIN`` latches are clocked on its ``LCK``, not
     its ``PRECHN``: closed (high) while ``CLKB`` is low (``CLK`` high, the
     port enabled) or the precharge is off (``PN`` low), switch level."""
-    from chipforge_asap7.sram1r1w.periphery import LATCH_CLOCKS, MacroSpec, macro_devices
+    from chipforge_asap7.sram1r1w.periphery import (
+        LATCH_CLOCKS,
+        MacroSpec,
+        macro_devices,
+    )
 
     spec = MacroSpec(wordlines, bits)
     devices = macro_devices(spec)
@@ -693,11 +697,11 @@ def test_the_liberty_times_every_pin(macro32x4):
 @pytest.mark.slow
 @pytest.mark.parametrize(("wordlines", "bits"), [(32, 4), (16, 20), (32, 28)])
 def test_the_macro_is_drc_clean_but_for_its_io_cells(tmp_path: Path, external_tool, wordlines, bits):
+    from conftest import find_gdscheck_or_none
+
     from chipforge_asap7.sram1r1w.macro import build_macro
     from chipforge_asap7.sram1r1w.periphery import MacroSpec
     from chipforge_asap7.verification.drc import run_drc
-
-    from conftest import find_gdscheck_or_none
 
     external_tool(find_gdscheck_or_none() is not None, "gdscheck is not installed")
     cells = load_cell_library()
@@ -730,7 +734,7 @@ def _cut_floating_column_edges(src: Path, dst: Path) -> None:
     gate, gcut, active, lig = (layout.layer(n, 0) for n in (7, 10, 11, 16))
     for cell in layout.each_cell():
         if cell.name.startswith("col1r1w_"):
-            region = lambda li, cell=cell: kdb.Region(cell.begin_shapes_rec(li)).merged()  # noqa: E731
+            region = lambda li, cell=cell: kdb.Region(cell.begin_shapes_rec(li)).merged()
             pieces, devices = region(gate) - region(gcut), region(active) + region(lig)
             box = cell.bbox()
             for y0, y1 in ((box.bottom, box.bottom + 300), (box.top - 300, box.top)):
@@ -762,7 +766,7 @@ def test_the_macro_matches_its_netlist(tmp_path: Path, require_klayout):
     result = run_lvs(gds, cdl, tmp_path / "lvs", cell_name=macro.cell.name, asap7_standard_cell=True,
                      flatten_circuits=MACRO_FLATTEN, blank_circuits=("col1r1w_*",))  # fmt: skip
     assert result.matched, result.report
-    (replica,) = re.findall(r"^\.SUBCKT (col1r1w_\S*_rep\S*)", macro.netlist, re.M)
+    (replica,) = re.findall(r"^\.SUBCKT (col1r1w_\S*_rep\S*)", macro.netlist, re.MULTILINE)
     result = run_hierarchical_lvs(drawn, cdl, tmp_path / "replica", cell_name=replica,
                                   flatten_circuits=COLUMN_FLATTEN)  # fmt: skip
     assert result.matched, result.failing
@@ -774,3 +778,158 @@ def test_a_word_wider_than_the_write_io_has_tracks_for_is_refused():
 
     with pytest.raises(ValueError, match="M5 tracks"):
         build_macro(MacroSpec(32, MAX_BITS + 2), load_cell_library())
+
+
+def _find_openroad_and_tech_lef() -> tuple[Path | None, Path | None]:
+    import os
+    import subprocess
+
+    openroad = shutil.which("openroad")
+    or_path = Path(openroad) if openroad else Path.home() / "bin/usr/local/bin/openroad"
+    if not or_path.is_file():
+        or_path = None
+    rel = Path("asap7sc7p5t_28/techlef_misc/asap7_tech_1x_201209.lef")
+    candidates: list[Path] = []
+    if env := os.environ.get("ASAP7_TECH_LEF"):
+        candidates.append(Path(env))
+    repos = Path(__file__).resolve().parents[2]
+    candidates += [repos / rel, repos / "asap7" / rel]
+    try:
+        common = subprocess.check_output(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=Path(__file__).resolve().parent,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        main_repos = Path(common).resolve().parents[1]
+        candidates += [main_repos / rel, main_repos / "asap7" / rel]
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    tech_lef = next((c for c in candidates if c.is_file()), None)
+    return or_path, tech_lef
+
+
+def test_macro_spec_auto_sizing_taper_and_explicit_overrides():
+    from chipforge_asap7.sram1r1w.periphery import (
+        MacroSpec,
+        _gate_row,
+        auto_control_fingers,
+        auto_read_delay,
+        auto_write_delay,
+        control_row,
+    )
+
+    for wl, bits, cf, wd, rd, sae_f, tracks in (
+        (16, 2, 4, 21, 7, (4,), 1),
+        (32, 16, 4, 21, 7, (4,), 1),
+        (16, 20, 8, 31, 11, (2, 5, 12), 2),
+        (32, 28, 8, 31, 11, (3, 7, 17), 2),
+    ):
+        spec = MacroSpec(wl, bits)
+        assert spec.control_fingers == cf == auto_control_fingers(wl, bits)
+        assert spec.write_delay == wd == auto_write_delay(wl, bits)
+        assert spec.read_delay == rd == auto_read_delay(wl, bits)
+        assert spec.sae_fingers == sae_f
+        assert len(spec.sae_fingers) % 2 == 1
+        assert spec.sae_m5_tracks == tracks
+
+    # Small macros keep the exact legacy read controller name & single SAMPLE inverter.
+    assert "_s" not in MacroSpec(16, 2).controllers["R"].name
+    assert "_s3x7x17" in MacroSpec(32, 28).controllers["R"].name
+
+    # Switch-level check: tapered SN -> SAMPLE chain is inverting (odd stage count).
+    r_ctrl = MacroSpec(32, 28).controllers["R"]
+    chain_gates = [g for g in r_ctrl.gates if g.out == "SAMPLE" or g.out.startswith("SAMPLE_T")]
+    assert len(chain_gates) == 3
+    chain_devs = _gate_row(replace(r_ctrl, gates=tuple(chain_gates), inputs=("SN",), outputs=("SAMPLE",)), "T_")
+    assert _settle(chain_devs, {"SN": 1})["SAMPLE"] == 0
+    assert _settle(chain_devs, {"SN": 0})["SAMPLE"] == 1
+
+    # Explicit overrides are preserved.
+    custom_wide = MacroSpec(32, 28, write_delay=25, read_delay=13, control_fingers=6)
+    assert (custom_wide.write_delay, custom_wide.read_delay, custom_wide.control_fingers) == (25, 13, 6)
+    custom_small = MacroSpec(16, 4, write_delay=25, read_delay=9, control_fingers=6)
+    assert (
+        custom_small.write_delay,
+        custom_small.read_delay,
+        custom_small.control_fingers,
+        custom_small.sae_fingers,
+    ) == (25, 9, 6, (6,))
+
+    with pytest.raises(ValueError, match="write_delay"):
+        MacroSpec(32, 4, write_delay=22)
+    with pytest.raises(ValueError, match="read_delay"):
+        MacroSpec(32, 4, read_delay=8)
+    with pytest.raises(ValueError, match="control_fingers"):
+        MacroSpec(32, 4, control_fingers=0)
+    with pytest.raises(ValueError, match="sample_fingers"):
+        control_row("R", 11, 8, 4, sample_fingers=(4, 16))
+
+
+def test_sram1r1w_128x28_has_dual_m5_sae_risers_joined_as_one_net():
+    """Wide 1R1W macros emit two parallel M5 sae risers over the read IO
+    (>=2 tracks apart for V4.S.2) joined as one net across band and stacks."""
+    from chipforge_asap7.sram1r1w.macro import build_macro
+    from chipforge_asap7.sram1r1w.periphery import MacroSpec
+    from chipforge_asap7.verification.connectivity import MetalGraph
+
+    spec = MacroSpec(32, 28)
+    assert (spec.control_fingers, spec.read_delay, spec.sae_fingers, spec.sae_m5_tracks) == (
+        8,
+        11,
+        (3, 7, 17),
+        2,
+    )
+    macro = build_macro(spec, load_cell_library())
+    sae_xs = sorted(x for t, x in macro.band.control.risers if t.net == "sae")
+    assert len(sae_xs) == 2
+    assert round((sae_xs[1] - sae_xs[0]) * 1000) >= 96
+
+    flat = macro.cell.copy("flat_sae_1r1w", deep_copy=True).flatten()
+    assert not any(p.layer == 60 for p in flat.polygons)
+    graph = MetalGraph(flat)
+    roots = set()
+    for x in sae_xs:
+        for y in (
+            (macro.band.top + macro.band.bottom) / 2,
+            macro.band.top + 0.05,
+            macro.band.bottom - 0.05,
+            macro.band.top + macro.stacks["U"].height - 2.3,
+            macro.band.bottom - macro.stacks["L"].height + 2.3,
+        ):
+            found = graph.at(50, (x, y))
+            assert len(found) == 1, (x, y, found)
+            roots |= found
+    assert len(roots) == 1
+
+
+@pytest.mark.slow
+def test_sram1r1w_128x28_write_views_passes_openroad_read_lef(tmp_path: Path, external_tool):
+    """Default sram1r1w_128x28 write_views() emits clean LEF accepted by OpenROAD."""
+    import subprocess
+
+    from chipforge_asap7.sram1r1w.periphery import MacroSpec, macro_pins
+    from chipforge_asap7.sram1r1w.views import write_views
+
+    spec = MacroSpec(32, 28)
+    paths = write_views(spec, tmp_path / "views", cells=load_cell_library())
+    openroad, tech_lef = _find_openroad_and_tech_lef()
+    external_tool(openroad is not None, "openroad is not installed")
+    external_tool(tech_lef is not None, "ASAP7 tech LEF not found")
+    tcl = tmp_path / "read_lef.tcl"
+    tcl.write_text(
+        f"read_lef {tech_lef}\n"
+        f"read_lef {paths['lef']}\n"
+        "foreach lib [[ord::get_db] getLibs] { foreach m [$lib getMasters] {\n"
+        '  puts "MASTER [$m getName] [$m getType] [llength [$m getMTerms]]" } }\n'
+        "exit\n"
+    )
+    res = subprocess.run(
+        [str(openroad), "-no_init", "-no_splash", "-exit", str(tcl)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    out = res.stdout + res.stderr
+    assert res.returncode == 0 and "ERROR" not in out, out
+    assert f"MASTER {spec.name} BLOCK {len(macro_pins(spec))}" in out

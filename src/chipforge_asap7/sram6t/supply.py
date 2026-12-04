@@ -26,6 +26,7 @@ from typing import Any
 from ..layout.layers import LAYERS
 from ..layout.transform import rect, require_gdstk
 from ..sram1r1w.strips import _via_cells
+from .column import io_spec
 from .jogs import Shape, conflict
 
 __all__ = ["TIE_Y", "Tie", "column_ties", "draw_straps", "draw_ties", "straps", "tie_band"]
@@ -43,7 +44,11 @@ GRID_X, GRID_PAD = 24, 36
 #: Each supply's spine lines' offsets in the spine, and the height (from the
 #: column's foot) of its tie: the spine's M4 leaves 384-411 and 750-797 clear
 #: across its width, between the jog windows (145-235 and 809-1077).
-LINES = {"VSS": (630, 2124), "VDD": (702, 2052)}
+_SPINE = io_spec()
+LINES = {
+    "VSS": (round(_SPINE.straps["VSS"]), round(_SPINE.right_straps["VSS"])),
+    "VDD": (round(_SPINE.straps["VDD"]), round(_SPINE.right_straps["VDD"])),
+}
 TIE_Y = {"VSS": 396, "VDD": 760}
 
 

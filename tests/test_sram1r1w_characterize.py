@@ -251,6 +251,16 @@ def test_reduced_netlist_topology_and_dual_rails(
     assert red_rc.rc_elements > red_bench.rc_elements
     if (wl, bits) == (32, 28):
         assert red_rc.reduction_pct > 90.0
+        # 2-track parallel M5 sae riser halves R and doubles C vs single-track M5 wrena.
+        r_sae = float(re.search(r"Rsae_ul0\s+\S+\s+\S+\s+([0-9.]+)", red_rc.spice_text)[1])
+        r_wrena = float(re.search(r"Rwrena_ul0\s+\S+\s+\S+\s+([0-9.]+)", red_rc.spice_text)[1])
+        c_sae = float(re.search(r"Csae_ul0_a\s+\S+\s+\S+\s+([0-9.]+)f", red_rc.spice_text)[1])
+        c_wrena = float(re.search(r"Cwrena_ul0_a\s+\S+\s+\S+\s+([0-9.]+)f", red_rc.spice_text)[1])
+        assert r_sae == pytest.approx(r_wrena / 2.0, rel=1e-3)
+        assert c_sae == pytest.approx(c_wrena * 2.0, rel=1e-3)
+        # Tapered SN -> SAMPLE intermediate nodes are initialized in idle_state.
+        st = idle_state(spec)
+        assert st["xm.cr_sample_t0"] == 0 and st["xm.cr_sample_t1"] == 1
 
     with pytest.raises(ValueError, match="active_slots"):
         reduced_macro_netlist(spec, active_slots=(wl,))
@@ -483,3 +493,89 @@ def test_cli_main_writes_report_and_liberty(tmp_path: Path, monkeypatch: pytest.
     assert (out_dir / "sram1r1w_128x28_ff.lib").is_file()
     loaded = load_sram_timing_report(report, expected_cell="sram1r1w_128x28")
     assert set(loaded) == {"tt", "ff"}
+
+
+def test_default_128x28_rc_passes_reads_and_writes_all_three_corners(
+    tmp_path: Path, external_tool
+):
+    """Default ``MacroSpec(32, 28)`` (``sram1r1w_128x28``) passes simultaneous R+W
+    under ``wire_model="rc"`` across ``FF``, ``TT``, and ``SS`` with ``sae_far >= 75% VDD``,
+    positive far-column write margin, and zero ``FF`` ``DL<far>`` latch deadlocks."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from chipforge_asap7.sram1r1w.characterize import (
+        _cycle_stimulus_reduced,
+        _data_word,
+        _init_cells_standard,
+        _render_reduced_body,
+        _run_transient_deck,
+        _wwl_col_node,
+    )
+
+    external_tool(shutil.which("ngspice") is not None, "ngspice is not installed")
+    osdi = resolve_osdi(tmp_path)
+    spec = MacroSpec(32, 28)
+    assert (
+        spec.write_delay,
+        spec.read_delay,
+        spec.control_fingers,
+        spec.sae_fingers,
+        spec.sae_m5_tracks,
+    ) == (31, 11, 8, (3, 7, 17), 2)
+    red = reduced_macro_netlist(spec, wire_model="rc")
+    w_slot = spec.wordlines - 1
+    w_addr = w_slot * 4 + 2
+    cycles = (
+        Cycle(write=w_addr, data=_data_word(red, 0, 1), read=0),
+        Cycle(write=w_addr, data=_data_word(red, 1, 0), read=1),
+    )
+    wwl_far = _wwl_col_node(red, "xbit_far", w_slot)
+    cq = f"xm.xbit_far.xcell_2_{w_slot}.q"
+    cqb = f"xm.xbit_far.xcell_2_{w_slot}.qb"
+
+    def _run_corner(ck: str) -> tuple[str, float, float, float]:
+        _, c_rom = resolve_corner(ck)
+        vdd = c_rom.vdd
+        per = 1600.0 if ck == "ss" else (1100.0 if ck == "tt" else 950.0)
+        steps, edges, _ = _cycle_stimulus_reduced(red, cycles, period_ps=per, first_edge_ps=140.0)
+        stop_ps = edges[1] + 0.90 * per
+        body = _render_reduced_body(red, c_rom, steps, _init_cells_standard(red), load_ff=2.0)
+        wf = _run_transient_deck(
+            deck_body=body,
+            models=red.models,
+            corner=c_rom,
+            osdi=osdi,
+            out=tmp_path / ck,
+            watch=("clk", "xm.sae", "xm.sae_ufar", f"dout_{red.bit0}", f"dout_{red.bit_far}", wwl_far, cq, cqb),
+            stop_ps=stop_ps,
+            max_step_ps=4.0,
+            tag=f"hero128x28_{ck}",
+        )
+        e0, c0_end = edges[0], edges[1] - 10.0
+        e1, c1_end = edges[1], stop_ps - 10.0
+        assert wf.at(f"dout_{red.bit_far}", c0_end) > 0.8 * vdd, ck
+        assert wf.at(f"dout_{red.bit_far}", c1_end) < 0.2 * vdd, ck
+        assert wf.at(cq, c0_end) > wf.at(cqb, c0_end), f"{ck} 0->1 write failed"
+        assert wf.at(cq, c1_end) < wf.at(cqb, c1_end), f"{ck} 1->0 write failed"
+
+        sae_far = float(wf.traces["xm.sae_ufar"].max())
+        assert sae_far >= 0.75 * vdd, (ck, sae_far, vdd)
+
+        clk0 = wf.crossing("clk", e0 - 5.0, e0 + 40.0, rising=True)
+        r50 = wf.crossing(f"dout_{red.bit_far}", e0, c0_end, rising=True)
+        assert clk0 is not None and r50 is not None
+
+        margins = []
+        for e, end in ((e0, c0_end), (e1, c1_end)):
+            wl_r = wf.crossing(wwl_far, e, end, rising=True)
+            wl_f = wf.crossing(wwl_far, wl_r, end, rising=False) if wl_r else None
+            flips = wf.zero_crossings(wf.traces[cq] - wf.traces[cqb], e, end)
+            assert wl_f is not None and len(flips) > 0
+            margins.append(float(wl_f - flips[-1]))
+        assert min(margins) > 15.0, (ck, margins)
+        return ck, sae_far / vdd, float(r50 - clk0), min(margins)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        res = {ck: (pct, cq_ps, wm) for ck, pct, cq_ps, wm in pool.map(_run_corner, ("ff", "tt", "ss"))}
+
+    assert res["ff"][1] < res["tt"][1] < res["ss"][1]

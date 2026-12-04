@@ -101,9 +101,9 @@ class SidewaysIoColumnSpec:
         compact: the one-row write driver under the sense amplifier, and the
             output latch on four 270 nm rows beside them (`WriteDriver270Spec`,
             `OutputLatch270Spec`, which replace the default two cells); 4:1,
-            1998 nm wide against 2862; from 8:1 the latch stacks above the
-            amplifier in one column, 1566 nm wide (stacked: 1944 at 8:1, 2484
-            at 16:1).
+            2106 nm wide against 2862 (1998 unbuffered); from 8:1 the latch
+            stacks above the amplifier in one column, 1782 nm wide (stacked:
+            1944 at 8:1, 2484 at 16:1).
         one_sense_phase: ``SAPRECHN`` strapped to ``SAE``; pin ``SAE`` only.
         local_ysel: each leaf makes its own ``YSEL`` from ``YSELN`` (see
             `SidewaysMuxSpec`): the block has no ``YSEL`` pins, and from 8:1
@@ -166,14 +166,14 @@ class SidewaysIoColumnSpec:
                 raise ValueError(f"the compact logic needs {self.logic_top} nm; the block is {self.height}")
             if self.compact_column and self.latch_y + self.output_latch.height > self.height + self.grid_offset:
                 raise ValueError(f"the latch above the amplifier needs {self.latch_y + self.output_latch.height} nm")
-            self.leaves  # the leaf rejects an entry it cannot take
+            _ = self.leaves  # the leaf rejects an entry it cannot take
             return
         if isinstance(self.write_driver, WriteDriver270Spec) or isinstance(self.output_latch, OutputLatch270Spec):
-            raise ValueError("the 270 nm write driver and output latch are the compact block's (compact=True)")
+            raise ValueError("the 270 nm write driver and output latch are the compact block's (compact=True)")  # noqa: TRY004
         rows = {(spec.band_height, spec.vt) for spec in (self.sense_amp, self.write_driver, self.output_latch)}
         if len(rows) != 1:
             raise ValueError(f"the three logic cells are not on one row: {sorted(rows)}")
-        self.leaves  # the leaf rejects an entry it cannot take
+        _ = self.leaves  # the leaf rejects an entry it cannot take
         if self.stacked:
             if self.logic_top > self.height:
                 raise ValueError(f"the stacked logic needs {self.logic_top} nm; the block is {self.height}")
@@ -198,16 +198,16 @@ class SidewaysIoColumnSpec:
         The driver's row and the amplifier's two have a 162 nm n band: room
         for a via pad's tip 25 nm from the rail (M1.S.2).
         """
-        for name, default, compact in (
-            ("write_driver", WriteDriverSpec, WriteDriver270Spec),
-            ("output_latch", OutputLatchSpec, OutputLatch270Spec),
-        ):
-            given = getattr(self, name)
-            if isinstance(given, compact):
-                continue
-            if given != default(vt=given.vt):
-                raise ValueError(f"the compact block draws its own {name}; got {given}")
-            object.__setattr__(self, name, compact(vt=given.vt))
+        wd = self.write_driver
+        if not isinstance(wd, WriteDriver270Spec):
+            if wd != WriteDriverSpec(vt=wd.vt, buffered_d=wd.buffered_d):
+                raise ValueError(f"the compact block draws its own write_driver; got {wd}")
+            object.__setattr__(self, "write_driver", WriteDriver270Spec(vt=wd.vt, buffered_d=wd.buffered_d))
+        ol = self.output_latch
+        if not isinstance(ol, OutputLatch270Spec):
+            if ol != OutputLatchSpec(vt=ol.vt):
+                raise ValueError(f"the compact block draws its own output_latch; got {ol}")
+            object.__setattr__(self, "output_latch", OutputLatch270Spec(vt=ol.vt))
         if self.sense_amp.band_height == SenseAmpRowSpec().band_height:
             object.__setattr__(self, "sense_amp", replace(self.sense_amp, band_height=COMPACT_SENSE_BANDS))
 
@@ -304,12 +304,21 @@ class SidewaysIoColumnSpec:
 
     # ── The compact block's latch column ──────────────────────────────────────
     @property
+    def _compact_logic_width(self) -> int:
+        """Width of the compact logic column (sense amp + write driver), padded so any spare fits a filler."""
+        widths = (self.sense_amp.width, self.write_driver.width)
+        width = max(widths)
+        while any(0 < width - w < 2 * GATE_PITCH for w in widths):
+            width += GATE_PITCH
+        return width
+
+    @property
     def latch_x(self) -> int:
         """The latch: above the amplifier (one column), or right of the logic column's
         taps, which the inner straps run over."""
         if self.compact_column:
             return self.logic_x
-        return self.logic_x + self.sense_amp.width + 2 * GATE_PITCH
+        return self.logic_x + self._compact_logic_width + 2 * GATE_PITCH
 
     @property
     def latch_y(self) -> float:
@@ -325,7 +334,7 @@ class SidewaysIoColumnSpec:
     @property
     def inner_straps(self) -> dict[str, float]:
         """A VSS and a VDD strap over the logic column's taps: the latch's supplies, and the column's."""
-        x = self.logic_x + self.sense_amp.width
+        x = self.logic_x + self._compact_logic_width
         return {"VSS": x + 36, "VDD": x + 72}
 
     @property
@@ -336,12 +345,13 @@ class SidewaysIoColumnSpec:
             # The driver mirrored under the amplifier (this is its bottom-left);
             # the latch on the leaves' rails, its taps its own.
             h = self.write_driver.height
+            logic_w = self._compact_logic_width
             return {
                 "write_driver": (x, y),
                 "sense_amp": (x, y + h),
                 "output_latch": (self.latch_x, self.latch_y),
-                "tap": (x + wd, y),
-                "tap_sense_amp": (x + sa, y + h),
+                "tap": (x + logic_w, y),
+                "tap_sense_amp": (x + logic_w, y + h),
             }
         if self.stacked:
             # Bottom to top: driver, amplifier, latch (as drawn, its QA/QAN
@@ -365,7 +375,7 @@ class SidewaysIoColumnSpec:
     @property
     def width(self) -> int:
         if self.compact_column:
-            return self.logic_x + max(self.sense_amp.width + 2 * GATE_PITCH, self.output_latch.width)
+            return self.logic_x + max(self._compact_logic_width + 2 * GATE_PITCH, self.output_latch.width)
         if self.is_compact:
             return self.latch_x + self.output_latch.width
         tap = 2 * GATE_PITCH if self.tap else 0
@@ -375,17 +385,19 @@ class SidewaysIoColumnSpec:
     def cell_name(self) -> str:
         sa, wd, ol = self.sense_amp, self.write_driver, self.output_latch
         y_bl, y_bln = (round(10 * y) for y in self.bitline_entry)
+        unbuf = "" if wd.buffered_d else "_unbuf"
         if self.is_compact:
             return (
                 f"iocol270_x{self.selects}_in{y_bl}x{y_bln}_sa{sa.n_fingers}t{sa.tail_fingers}_c270"
                 f"{'' if self.one_sense_phase is False else '_1ph'}"
                 f"{'_pd' if self.predecode else '_ly' if self.local_ysel else ''}"
+                f"{unbuf}"
                 f"{'' if self.m4_grid is None else '_g' + 'x'.join(f'{v:g}'.replace('.', 'p') for v in self.m4_grid)}"
             )
         return (
             f"iocol270_x{self.selects}_in{y_bl}x{y_bln}_sa{sa.n_fingers}t{sa.tail_fingers}_wd{wd.keeper_fins}"
             f"_ol{ol.fingers}{'' if self.tap else '_notap'}{'_1ph' if self.one_sense_phase else ''}"
-            f"{'_pd' if self.predecode else '_ly' if self.local_ysel else ''}"
+            f"{'_pd' if self.predecode else '_ly' if self.local_ysel else ''}{unbuf}"
         )
 
     # ── Where things are ──────────────────────────────────────────────────────
@@ -591,11 +603,11 @@ def build_sideways_io_column(
     wd, ol = spec.write_driver, spec.output_latch
     if compact:
         assert isinstance(wd, WriteDriver270Spec) and isinstance(ol, OutputLatch270Spec)
-        build_wd = lambda: build_write_driver_270(wd, lib=lib, draw_pin_labels=False)  # noqa: E731
-        build_ol = lambda: build_output_latch_270(ol, lib=lib, draw_pin_labels=False)  # noqa: E731
+        build_wd = lambda: build_write_driver_270(wd, lib=lib, draw_pin_labels=False)
+        build_ol = lambda: build_output_latch_270(ol, lib=lib, draw_pin_labels=False)
     else:
-        build_wd = lambda: build_write_driver(wd, lib=lib, draw_pin_labels=False)  # noqa: E731
-        build_ol = lambda: build_output_latch(ol, lib=lib, draw_pin_labels=False)  # noqa: E731
+        build_wd = lambda: build_write_driver(wd, lib=lib, draw_pin_labels=False)
+        build_ol = lambda: build_output_latch(ol, lib=lib, draw_pin_labels=False)
     logic = {
         "write_driver": reuse(wd.cell_name, build_wd),
         "sense_amp": reuse(spec.sense_amp.cell_name,
@@ -611,13 +623,34 @@ def build_sideways_io_column(
             cell.add(gdspy.CellReference(placed, origin=(x, y + wd.height), x_reflection=True))
         else:
             cell.add(gdspy.CellReference(placed, origin=(x, y)))
-    if spec.tap and compact:
-        for key, stack, mirrored in (("tap", wd.stack, True), ("tap_sense_amp", spec.sense_amp.stack, False)):
-            tap_spec = RowSupportSpec(stack=stack, kind="tap", width_cpp=2)
-            tap = reuse(tap_spec.cell_name, lambda tap_spec=tap_spec: build_row_support(tap_spec, lib=lib))
-            x, y = place[key]
+    if compact:
+        logic_w = spec._compact_logic_width
+        for cell_key, tap_key, cell_spec, mirrored in (
+            ("write_driver", "tap", wd, True),
+            ("sense_amp", "tap_sense_amp", spec.sense_amp, False),
+        ):
+            stack = cell_spec.stack
             height = stack.height
-            cell.add(gdspy.CellReference(tap, origin=(x, y + height if mirrored else y), x_reflection=mirrored))
+            spare = logic_w - cell_spec.width
+            if spare > 0:
+                filler_spec = RowSupportSpec(stack=stack, kind="filler", width_cpp=spare // GATE_PITCH)
+                filler = reuse(
+                    filler_spec.cell_name,
+                    lambda filler_spec=filler_spec: build_row_support(filler_spec, lib=lib),
+                )
+                fx, fy = place[cell_key]
+                cell.add(
+                    gdspy.CellReference(
+                        filler,
+                        origin=(fx + cell_spec.width, fy + height if mirrored else fy),
+                        x_reflection=mirrored,
+                    )
+                )
+            if spec.tap:
+                tap_spec = RowSupportSpec(stack=stack, kind="tap", width_cpp=2)
+                tap = reuse(tap_spec.cell_name, lambda tap_spec=tap_spec: build_row_support(tap_spec, lib=lib))
+                x, y = place[tap_key]
+                cell.add(gdspy.CellReference(tap, origin=(x, y + height if mirrored else y), x_reflection=mirrored))
     elif spec.tap:
         tap_spec = RowSupportSpec(stack=spec.write_driver.stack, kind="tap", width_cpp=2)
         tap = reuse(tap_spec.cell_name, lambda: build_row_support(tap_spec, lib=lib))

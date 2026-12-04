@@ -102,7 +102,11 @@ __all__ = [
     "LATCH_CLOCKS",
     "MIN_DRIVER_FINS",
     "REPLICA_ROW",
+    "SAE_FINS_PER_BIT",
     "MacroSpec",
+    "auto_control_fingers",
+    "auto_read_delay",
+    "auto_write_delay",
     "control_row",
     "decode_devices",
     "even_driver_rows",
@@ -140,6 +144,9 @@ WORDLINE_FF_PER_CELL = 0.181
 #: Fins of the gate on each column's select, per bit: the two mux pass gates
 #: of a 6-fin transmission gate pair.
 SELECT_FINS_PER_BIT = 12
+#: Fins ``sae`` drives per column: the sense amplifier's two 3-fin tails and
+#: four 3-fin precharge pFETs.
+SAE_FINS_PER_BIT = 18
 #: A gate-row finger's input: one 4-fin nFET and one 4-fin pFET.
 FINGER_FINS = 8
 #: Fanout a buffer finger drives.
@@ -147,6 +154,24 @@ FANOUT = 4
 #: Upper address bits a rank gate takes directly; past it, predecoded groups.
 RANK_BITS = 3
 PORTS = {"W": "write", "R": "read"}
+
+
+def auto_control_fingers(wordlines: int, bits: int) -> int:
+    """Default controller output driver fingers for a ``wordlines * 4`` x ``bits`` macro."""
+    _ = wordlines
+    return 4 if bits <= 16 else 8
+
+
+def auto_read_delay(wordlines: int, bits: int) -> int:
+    """Default odd ``read_delay`` inverter count scaling with M5 ``sae`` riser RC."""
+    _ = wordlines
+    return 7 if bits <= 16 else 11
+
+
+def auto_write_delay(wordlines: int, bits: int) -> int:
+    """Default odd ``write_delay`` inverter count scaling with M3 ``WWL`` RC."""
+    _ = wordlines
+    return 21 if bits <= 16 else 31
 
 
 def _fingers(load_fins: float) -> int:
@@ -212,10 +237,10 @@ class MacroSpec:
 
     wordlines: int = 32
     bits: int = 2
-    write_delay: int = 21
-    read_delay: int = 7
+    write_delay: int | None = None
+    read_delay: int | None = None
     tap_pitch: int | None = None
-    control_fingers: int = 4
+    control_fingers: int | None = None
     model: LogicalEffortModel = field(default_factory=LogicalEffortModel, repr=False)
 
     def __post_init__(self) -> None:
@@ -224,10 +249,18 @@ class MacroSpec:
             raise ValueError(f"wordlines must be a power of two, 4 to 1024, got {w}")
         if self.bits < 2:
             raise ValueError(f"bits must be at least 2, one per half, got {self.bits}")
+        if self.write_delay is None:
+            object.__setattr__(self, "write_delay", auto_write_delay(w, self.bits))
+        if self.read_delay is None:
+            object.__setattr__(self, "read_delay", auto_read_delay(w, self.bits))
+        if self.control_fingers is None:
+            object.__setattr__(self, "control_fingers", auto_control_fingers(w, self.bits))
         for name in ("write_delay", "read_delay"):
             value = getattr(self, name)
             if value < 1 or value % 2 == 0:
                 raise ValueError(f"{name} must be odd and positive, got {value}")
+        if self.control_fingers < 1:
+            raise ValueError(f"control_fingers must be positive, got {self.control_fingers}")
 
     @property
     def words(self) -> int:
@@ -310,12 +343,35 @@ class MacroSpec:
         not to the access."""
         return 1
 
+    @property
+    def sae_fingers(self) -> tuple[int, ...]:
+        """Odd inverter chain driving ``sae`` from ``SN``.
+
+        Small macros (``bits <= 16``) keep a single `control_fingers` inverter;
+        wider macros taper for all ``bits + 1`` columns (including the replica
+        column) so every stage keeps ``FO <= 4``.
+        """
+        if self.bits <= 16:
+            return (self.control_fingers,)
+        return _taper(_fingers(SAE_FINS_PER_BIT * (self.bits + 1)))
+
+    @property
+    def sae_m5_tracks(self) -> int:
+        """Parallel M5 risers carrying ``sae`` up each column stack."""
+        return 2 if self.bits > 16 else 1
+
     # ── Rows ──────────────────────────────────────────────────────────────────
     @property
     def controllers(self) -> dict[str, GateRowSpec]:
         return {
-            port: control_row(port, delay, self.control_fingers, self.latch_clock_fingers(port))
-            for port, delay in (("W", self.write_delay), ("R", self.read_delay))
+            "W": control_row("W", self.write_delay, self.control_fingers, self.latch_clock_fingers("W")),
+            "R": control_row(
+                "R",
+                self.read_delay,
+                self.control_fingers,
+                self.latch_clock_fingers("R"),
+                sample_fingers=self.sae_fingers,
+            ),
         }
 
     def latch_clock_fingers(self, port: str) -> int:
@@ -410,14 +466,25 @@ def literal_row(spec: MacroSpec) -> GateRowSpec:
     )
 
 
-def control_row(port: str, delay: int, fingers: int, latch_fingers: int = 1) -> GateRowSpec:
+def control_row(
+    port: str,
+    delay: int,
+    fingers: int,
+    latch_fingers: int = 1,
+    sample_fingers: tuple[int, ...] | None = None,
+) -> GateRowSpec:
     """A port's controller: the NOR ROM's edge controller, fused for this macro.
 
     Inputs ``CLK``, the enable ``EB`` and, reading, the replica bitline
     ``RBL``.  The write controller's ``EVB`` is ``wrenan``: a driver too.
     ``LCK = NAND(CLKB, PN)``, of `latch_fingers`, clocks the port's access
-    latches; ``CLKB`` is sized for it and the two NOR2s it also drives."""
+    latches; ``CLKB`` is sized for it and the two NOR2s it also drives.
+    `sample_fingers`, when given, tapers ``SN -> SAMPLE`` with an odd inverter
+    chain (defaulting to a single `fingers`-finger inverter)."""
     read = port == "R"
+    sample_chain = (fingers,) if sample_fingers is None else tuple(sample_fingers)
+    if not sample_chain or len(sample_chain) % 2 == 0 or any(f < 1 for f in sample_chain):
+        raise ValueError(f"sample_fingers must be a non-empty odd sequence of positive ints, got {sample_fingers!r}")
     chain = [f"DL{i}" for i in range(delay - 1)] + ["DONE"]
     clkb = _fingers((2 + latch_fingers) * FINGER_FINS)
     gates = [
@@ -443,18 +510,19 @@ def control_row(port: str, delay: int, fingers: int, latch_fingers: int = 1) -> 
         ]
     else:
         gates.append(Gate("SN", "nand2", ("REQ", "EVAL")))
-    gates.append(Gate("SAMPLE", "inv", ("SN",), fingers))
+    gates += _chain("SN", "SAMPLE", sample_chain)
     gates += [
         Gate(out, "inv", (src,))
         for src, out in zip(["SN", *chain], chain, strict=False)
     ]
+    s_tag = "" if sample_chain == (fingers,) else f"_s{'x'.join(map(str, sample_chain))}"
     return GateRowSpec(
         tuple(gates),
         inputs=("CLK", "EB", "RBL") if read else ("CLK", "EB"),
         outputs=("PRECHN", "EVAL", "SAMPLE", "LCK")
         if read
         else ("PRECHN", "EVAL", "SAMPLE", "EVB", "LCK"),
-        name=f"sram1r1w_control_{PORTS[port]}_d{delay}_f{fingers}_l{latch_fingers}",
+        name=f"sram1r1w_control_{PORTS[port]}_d{delay}_f{fingers}_l{latch_fingers}{s_tag}",
     )
 
 
