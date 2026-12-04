@@ -292,11 +292,16 @@ def blackbox_verilog(name: str) -> str:
 
 
 def macro_views(
-    name: str, root: Path | None = None, build: bool = True
+    name: str,
+    root: Path | None = None,
+    build: bool = True,
+    timing_report: Path | None = None,
 ) -> dict[str, Path]:
     """The views of macro `name` (``sram6t_<words>x<bits>``) under `root`
     (default ``rom_macros_dir() / "asap7_sram6t"``): ``gds``, ``cdl``, ``lef``,
-    ``v``, and ``tt``/``ff``/``ss`` Liberty."""
+    ``v``, ``tt``/``ff``/``ss`` Liberty, and ``manifest`` (``manifest.json``).
+    When `build` is true, regenerates if any view or ``manifest.json`` is
+    missing or when `timing_report` is supplied."""
     from ..sram6t.periphery import MacroSpec
     from ..sram6t.views import CORNERS, write_views
 
@@ -310,8 +315,14 @@ def macro_views(
     out = (root or rom_macros_dir() / "asap7_sram6t") / name
     paths = {k: out / f"{name}.{k}" for k in ("gds", "cdl", "lef", "v")}
     paths |= {c: out / f"{name}_{c}.lib" for c in CORNERS}
-    if build and not all(p.is_file() for p in paths.values()):
-        paths = write_views(MacroSpec(words // 8, bits), out)
+    paths["manifest"] = out / "manifest.json"
+    if build and (timing_report is not None or not all(p.is_file() for p in paths.values())):
+        if timing_report is None:
+            paths = write_views(MacroSpec(words // 8, bits), out)
+        else:
+            paths = write_views(
+                MacroSpec(words // 8, bits), out, timing_report=timing_report
+            )
     return paths
 
 

@@ -28,6 +28,12 @@ def test_help_lists_the_groups_and_a_groups_generators(capsys):
         "{nor,brom,brom-timing,brom-reduced-timing,brom-liberty,brom-search,"
         "brom-signoff,nor-read,nor-address-search,brom-pex}"
     ) in out
+    assert cli.main(["sram"]) == 2
+    sram_out = capsys.readouterr().out
+    assert (
+        "usage: asap7 sram {6t,6t-bench,6t-read,column-bench,macro-bench,1r1w}"
+        in sram_out
+    )
 
 
 @pytest.mark.parametrize(

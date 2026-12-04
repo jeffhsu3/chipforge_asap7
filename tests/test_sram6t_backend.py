@@ -12,9 +12,9 @@ import pytest
 pytest.importorskip("migen")
 factory = pytest.importorskip("chipforge.memory.factory")
 
-from migen import run_simulation  # noqa: E402
+from migen import run_simulation
 
-from chipforge_asap7.chipforge_backend.sram6t import (  # noqa: E402
+from chipforge_asap7.chipforge_backend.sram6t import (
     ASAP7_SRAM6T_BACKEND,
     MACRO_WORDS,
     MAX_BITS_BY_WORDS,
@@ -25,8 +25,8 @@ from chipforge_asap7.chipforge_backend.sram6t import (  # noqa: E402
     parse_macro_name,
     plan,
 )
-from chipforge_asap7.sram6t.periphery import MacroSpec  # noqa: E402
-from chipforge_asap7.sram6t.views import macro_verilog  # noqa: E402
+from chipforge_asap7.sram6t.periphery import MacroSpec
+from chipforge_asap7.sram6t.views import macro_verilog
 
 SHAPES = [(32, 8), (64, 16), (128, 32), (256, 64), (512, 64), (1024, 128), (58104, 128)]
 
@@ -176,9 +176,11 @@ def test_verilog_models_keep_1rw_contract(tmp_path: Path):
 
 
 def test_real_write_views_sram6t_64x8(tmp_path: Path):
-    """Draw real `sram6t_64x8` GDS/CDL/LEF/Verilog/Liberty and verify pin contracts."""
+    """Draw real `sram6t_64x8` GDS/CDL/LEF/Verilog/Liberty/manifest and verify pin contracts."""
+    import json
+
     paths = macro_views("sram6t_64x8", root=tmp_path, build=True)
-    for key in ("gds", "cdl", "lef", "v", "tt", "ff", "ss"):
+    for key in ("gds", "cdl", "lef", "v", "tt", "ff", "ss", "manifest"):
         assert paths[key].is_file() and paths[key].stat().st_size > 0
     lef = paths["lef"].read_text()
     assert "MACRO sram6t_64x8" in lef
@@ -199,12 +201,21 @@ def test_real_write_views_sram6t_64x8(tmp_path: Path):
     tt = paths["tt"].read_text()
     assert "cell(sram6t_64x8)" in tt
     assert "bus(ADDR)" in tt and "bus(DIN)" in tt and "bus(DOUT)" in tt
+    assert "lu_table_template (sram_delay_3x4)" in tt
+    assert "power_lut_template (sram_clk_power_1x3)" in tt
+    assert "cell_leakage_power :" in tt
+    manifest = json.loads(paths["manifest"].read_text())
+    assert manifest["top_cell"] == "sram6t_64x8"
+    assert manifest["family"] == "sram6t"
+    assert manifest["timing"]["source"] == "estimate"
 
 
 def test_real_write_views_sram6t_512x64(tmp_path: Path):
-    """Draw real `sram6t_512x64` (WL=64) GDS/CDL/LEF/Verilog/Liberty."""
+    """Draw real `sram6t_512x64` (WL=64) GDS/CDL/LEF/Verilog/Liberty/manifest."""
+    import json
+
     paths = macro_views("sram6t_512x64", root=tmp_path, build=True)
-    for key in ("gds", "cdl", "lef", "v", "tt", "ff", "ss"):
+    for key in ("gds", "cdl", "lef", "v", "tt", "ff", "ss", "manifest"):
         assert paths[key].is_file() and paths[key].stat().st_size > 0
     lef = paths["lef"].read_text()
     assert "MACRO sram6t_512x64" in lef
@@ -223,8 +234,20 @@ def test_real_write_views_sram6t_512x64(tmp_path: Path):
     ):
         assert f"PIN {pin}" in lef
     tt = paths["tt"].read_text()
-    assert "cell(sram6t_512x64)" in tt
-    assert "512x2" in tt
-    assert '"328.75"' in tt
     ss = paths["ss"].read_text()
-    assert '"466.25"' in ss
+    assert "cell(sram6t_512x64)" in tt
+    assert "lu_table_template (sram_delay_3x4)" in tt
+    assert "power_lut_template (sram_clk_power_1x3)" in tt
+    assert "power_lut_template (sram_dout_power_1x4)" in tt
+    assert 'when : "CEB";' in tt
+    assert 'when : "!CEB & WEB";' in tt
+    assert 'when : "!CEB & !WEB";' in tt
+    assert "cell_leakage_power :" in tt
+    assert "operating_conditions (PVT_ss)" in ss
+    manifest = json.loads(paths["manifest"].read_text())
+    assert manifest["top_cell"] == "sram6t_512x64"
+    c_t = manifest["timing"]["corners"]
+    assert c_t["ff"]["clk_q_nom_ps"] < c_t["tt"]["clk_q_nom_ps"] < c_t["ss"]["clk_q_nom_ps"]
+    assert c_t["ff"]["min_period_ps"] < c_t["tt"]["min_period_ps"] < c_t["ss"]["min_period_ps"]
+    e_tt = manifest["power"]["corners"]["tt"]["mode_energy_pj"]
+    assert 0 < e_tt["idle"] < e_tt["read"] < e_tt["write"]
