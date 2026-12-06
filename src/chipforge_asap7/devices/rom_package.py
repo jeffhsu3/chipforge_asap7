@@ -512,6 +512,7 @@ def write_rom_package(
     lvs: bool = False,
     timing: Path | None = None,
     write_abstract: bool = True,
+    target: dict[str, Any] | None = None,
 ) -> bool:
     """Write the macro's package to `out`; True if a check it ran failed.
 
@@ -523,7 +524,9 @@ def write_rom_package(
     from `chipforge_asap7.devices.rom_timing`, of this shape.  Set
     ``write_abstract=False`` when batch-programming additional images against an
     already-written abstract (the manifest still records the abstract metadata
-    and fingerprints).
+    and fingerprints).  `target` is a clock target, ``{"period_ps": ...,
+    "corner": ...}``: the manifest records whether the Liberty that ships meets
+    it, and a target it misses fails the run like a check.
     """
     from .rom_netlist import rom_macro_cdl, rom_macro_devices, rom_macro_ports
     from .rom_timing import load_report
@@ -715,11 +718,32 @@ def write_rom_package(
         "abstract": abstract,
     }
 
+    failed = False
+    if target is not None:
+        corner = target.get("corner", "slow")
+        if corner not in shipped:
+            raise ValueError(
+                f"a clock target needs a Liberty at {corner!r}: needs register "
+                "or flow_through"
+            )
+        limits = shipped[corner]
+        period = float(target["period_ps"])
+        met = limits.required_period <= period
+        report["target"] = {
+            "period_ps": period,
+            "corner": corner,
+            "required_period_ps": round(limits.required_period, 2),
+            "clk_q_ps": round(limits.clk_q, 2),
+            "slack_ps": round(period - limits.required_period, 2),
+            "met": met,
+            "source": limits.source,
+        }
+        failed = not met
+
     def save() -> None:
         manifest.write_text(json.dumps(report, indent=2) + "\n")
 
     save()
-    failed = False
     if drc:
         failed |= _run_drc(gds, name, out, record)
         save()

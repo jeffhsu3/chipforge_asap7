@@ -38,6 +38,7 @@ import functools
 import inspect
 import json
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -340,6 +341,165 @@ def nor_rom_spec(
         periph_vt=periph_vt,
         skew_sense=skew_sense,
     )
+
+
+@dataclass(frozen=True)
+class NorRomPlan:
+    """A NOR ROM bank's shape chosen for a clock period (`plan_nor_rom`).
+
+    ``met`` says whether any legal shape meets the target; when it does not,
+    the numbers are the fastest shape's and ``spec`` is ``None``.  ``geometry``
+    uses core's ``NorDepthPlan.geometry`` flag keys and ``spec_kwargs`` the
+    `nor_rom_spec` / `nor_rom_lunit_name` keyword arguments, so either rebuilds
+    the same macro.
+    """
+
+    words: int
+    bits: int
+    target_period_ps: float
+    corner: str
+    met: bool
+    required_period_ps: float
+    clk_q_ps: float
+    area_um2: float
+    spec: RomDecoderSpec | None = field(compare=False, repr=False)
+    geometry: dict[str, Any] = field(compare=False)
+    spec_kwargs: dict[str, Any] = field(compare=False)
+    notes: tuple[str, ...] = ()
+    report: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
+
+
+def _plan_geometry(spec: RomDecoderSpec) -> tuple[dict[str, Any], dict[str, Any]]:
+    vt = spec.effective_periph_vt
+    geometry: dict[str, Any] = {
+        "mux": spec.mux,
+        "array.bitcell.fins": spec.array.bitcell.fins,
+        "array.strap-every": spec.array.strap_every,
+    }
+    if spec.banks > 1:
+        geometry["banks"] = spec.banks
+    if spec.selective_precharge:
+        geometry["selective-precharge"] = True
+    if spec.chip_enable:
+        geometry["chip-enable"] = True
+    if vt != "rvt":
+        geometry["periph-vt"] = vt
+    if spec.skew_sense:
+        geometry["skew-sense"] = True
+    if spec.m5_mesh:
+        geometry["m5-mesh"] = True
+    kwargs = {
+        "column_mux": spec.mux,
+        "fins": spec.array.bitcell.fins,
+        "strap_every": spec.array.strap_every,
+        "banks": spec.banks,
+        "chip_enable": spec.chip_enable,
+        "selective_precharge": spec.selective_precharge,
+        "m5_mesh": spec.m5_mesh,
+        "read_mode": "edge_flow_through" if spec.flow_through else "two_phase",
+        "periph_vt": None if vt == "rvt" else vt,
+        "skew_sense": spec.skew_sense,
+    }
+    return geometry, kwargs
+
+
+@functools.lru_cache(maxsize=256)
+def plan_nor_rom(
+    words: int,
+    bits: int,
+    *,
+    target_period_ps: float,
+    corner: str = "slow",
+    max_clk_q_ps: float | None = None,
+    fins: int = NOR_ROM_DEFAULT_FINS,
+    strap_every: int = NOR_ROM_DEFAULT_STRAP_EVERY,
+    interleave: int = 8,
+    chip_enable: bool = NOR_ROM_DEFAULT_CHIP_ENABLE,
+    selective_precharge: bool = NOR_ROM_DEFAULT_SELECTIVE_PRECHARGE,
+    m5_mesh: bool = NOR_ROM_DEFAULT_M5_MESH,
+    read_mode: Literal["edge_flow_through", "two_phase"] | None = None,
+    periph_vt: Literal["rvt", "lvt", "slvt"] | None = NOR_ROM_DEFAULT_PERIPH_VT,
+    skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
+    jobs: int = 1,
+) -> NorRomPlan:
+    """The smallest `words` x `bits` bank whose Liberty meets `target_period_ps`
+    at `corner` (`chipforge_asap7.devices.rom_search.plan_rom_target`).
+
+    Column mux and banks are chosen; ``periph_vt``/``skew_sense`` are where the
+    periphery starts and may only be raised; selective precharge is dropped
+    only if nothing meets the target with it.  Everything else, including the
+    read contract and pins, is as given.  Does not raise for a missed target:
+    ``met`` is False and the numbers are the fastest shape's.  Cached per
+    process.
+    """
+    from ..devices.rom_search import RomTargetError, plan_rom_target
+
+    # Any legal shape will do as the start; the fewest wordlines is cheapest to
+    # build at depth.
+    base = nor_rom_spec(
+        words,
+        bits,
+        column_mux=max(1, min(8, words // 2048, words // NOR_ROM_MIN_WORDS)),
+        fins=fins,
+        strap_every=strap_every,
+        interleave=interleave,
+        chip_enable=chip_enable,
+        selective_precharge=False,
+        m5_mesh=m5_mesh,
+        read_mode=read_mode,
+        periph_vt=periph_vt,
+        skew_sense=skew_sense,
+    )
+    try:
+        plan = plan_rom_target(
+            base,
+            float(target_period_ps),
+            corner=corner,
+            max_clk_q_ps=max_clk_q_ps,
+            selective_precharge=selective_precharge,
+            jobs=jobs,
+        )
+        chosen, met = plan.best, True
+    except RomTargetError as exc:
+        plan, chosen, met = exc.plan, exc.plan.fastest, False
+    if chosen is None or chosen.timing is None:
+        reasons = "; ".join(dict.fromkeys(r.reason for r in plan.rejected))
+        raise ValueError(f"no legal {words}x{bits} NOR ROM shape: {reasons}")
+    geometry, kwargs = _plan_geometry(chosen.spec)
+    return NorRomPlan(
+        words=words,
+        bits=bits,
+        target_period_ps=float(target_period_ps),
+        corner=plan.corner,
+        met=met,
+        required_period_ps=chosen.timing.required_period,
+        clk_q_ps=chosen.timing.clk_q,
+        area_um2=chosen.metrics.area_um2,
+        spec=chosen.spec if met else None,
+        geometry=geometry,
+        spec_kwargs=kwargs,
+        notes=plan.notes,
+        report=plan.report(),
+    )
+
+
+def nor_rom_max_words(
+    bits: int,
+    *,
+    target_period_ps: float,
+    max_words: int = NOR_ROM_MAX_WORDS,
+    min_words: int = NOR_ROM_MIN_WORDS,
+    **options: Any,
+) -> int:
+    """The deepest power-of-two bank, from `max_words` down, whose `plan_nor_rom`
+    meets `target_period_ps`; 0 if not even `min_words` does.  `options` are
+    `plan_nor_rom`'s."""
+    words = 1 << (int(max_words).bit_length() - 1)
+    while words >= min_words:
+        if plan_nor_rom(words, bits, target_period_ps=target_period_ps, **options).met:
+            return words
+        words //= 2
+    return 0
 
 
 def nor_rom_collateral(

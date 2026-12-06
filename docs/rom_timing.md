@@ -250,3 +250,62 @@ against 569.6 and 1319 against 1078.4. Without the margin it is 25–35% short.
 
 The flow-through read has no register, so it has no keeper either: the
 bitlines are precharged except while a read runs.
+
+## A clock target
+
+`--target-period-ps T` has the compiler choose the shape for a clock:
+
+```sh
+asap7-rom --array.words 4096 --array.bits 148 --flow-through \
+    --array.bitcell.fins 1 --array.strap-every 64 \
+    --target-period-ps 2000 --plan-only
+
+asap7-rom --array.words 4096 --array.bits 148 --flow-through \
+    --array.bitcell.fins 1 --array.strap-every 64 \
+    --target-period-ps 2000 --words words.json --package out/macro
+```
+
+**Meeting `T`** means the Liberty the macro ships with needs no more than `T`
+at 50% duty, at `--target-corner` (slow by default, where core signs off):
+`max(min_period, 2*min_pulse_width_low, 2*min_pulse_width_high) <= T`. For a
+two-phase read that is twice the longer pulse. The numbers are the shipped
+ones: the estimate at search time, and the measurement if `--timing` gives one.
+
+**What the compiler may change** is what leaves the macro's interface alone:
+column mux, banks, bitcell fins (only the spec's own by default), the
+periphery's threshold flavour and the sense skew, upward from the spec's own,
+and, only if nothing meets `T` with it, selective precharge. The read
+contract, pins, chip enable, M5 mesh, strap interval and interleave stay as
+given. Among the shapes that meet `T` it takes the smallest area, then the
+fewest fins, the lowest mux and the fewest banks, and the cheapest periphery
+(rvt, rvt+skew, lvt, lvt+skew, slvt, slvt+skew) that meets it. Shapes with
+more than 2048 wordlines are not tried; they are slow to plan and never
+faster.
+
+`--plan-only` prints the plan as JSON (the shape chosen, its numbers, every
+candidate and why the rest were rejected) and builds nothing. Otherwise the
+plan goes to `--search-report`, or `target.json` beside the package, and the
+manifest gets a `target` block: the period, corner, `required_period_ps`,
+`clk_q_ps`, slack, whether it was met and where the numbers came from. A
+macro that misses `T` (with `--timing`, say) is still written, but the run
+fails.
+
+When nothing meets `T` the compiler exits 1 with the fastest period any shape
+reaches and the deepest macro that would meet `T` ("banks of 2048 words would
+meet it"), so the caller can bank. `--search`, `--pack` and the sizing flags
+are refused with a target: it chooses the shape itself.
+
+In Python, `rom_search.plan_rom_target(spec, T, corner=..., max_clk_q_ps=...)`
+returns the plan (`max_clk_q_ps` reserves time after `Q` for logic), and
+`max_words_for_target` the deepest macro that meets it. For core,
+`chipforge_backend.nor_rom.plan_nor_rom(words, bits, target_period_ps=T)`
+gives the chosen geometry in the bank script's flag names, and
+`nor_rom_max_words(bits, target_period_ps=T)` the bank depth. Core opts in
+with `LlamaChipSpec.rom_meet_clock` (or `NorRomOptions.target_period_ps`, or
+`--target-period-ps` on `scripts/asap7_nor_rom_bank.py`): it banks a lane
+into the deepest banks that meet the clock, builds each with the planner's
+shape, and checks the built macro's `required_period_ps` against the target.
+
+**The estimate is what the search sees.** It is pessimistic for deep macros:
+25–35% slower than the measurement times 1.25. A target the estimate misses
+may still be met by a measured Liberty, which `--timing` then ships.

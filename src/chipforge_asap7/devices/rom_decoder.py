@@ -4016,6 +4016,28 @@ def main(argv: list[str] | None = None) -> None:
                 "A report from --characterize: --package and --views take each "
                 "measured corner's Liberty from it.",
             ),
+            Option(
+                "target_period_ps",
+                float | None,
+                None,
+                "Clock period to meet, in ps: choose mux, banks and the "
+                "periphery's VT and sense skew for the smallest macro whose "
+                "Liberty meets it at --target-corner (50% duty); turns on "
+                "--edge_pins.  Does not combine with --search, --pack or sizing.",
+            ),
+            Option(
+                "target_corner",
+                Literal["typical", "fast", "slow"],
+                "slow",
+                "The corner --target-period-ps is checked at.",
+            ),
+            Option(
+                "plan_only",
+                bool,
+                False,
+                "With --target-period-ps, print the plan as JSON and build "
+                "nothing; exit 1 if the target cannot be met.",
+            ),
         ),
     )
     spec: RomDecoderSpec = args.spec
@@ -4026,6 +4048,7 @@ def main(argv: list[str] | None = None) -> None:
         spec = replace(spec, edge_pins=True)
     sizing = None
     search = None
+    target_plan = None
     sites: list[tuple[int, int]] | None = None
     size_options = (
         {"wl_load_fF": args.wl_load_ff, "stage_effort": args.stage_effort}
@@ -4033,6 +4056,11 @@ def main(argv: list[str] | None = None) -> None:
         else None
     )
     try:
+        if args.target_period_ps is not None or args.plan_only:
+            target_plan = _plan_target(args, spec, size_options)
+            spec = target_plan.best.spec
+            if args.plan_only:
+                return
         if args.characterize is not None:
             import json
 
@@ -4104,7 +4132,7 @@ def main(argv: list[str] | None = None) -> None:
                 )
             spec, sizing = search.best.spec, search.best.sizing
         elif (
-            args.search_report is not None
+            (args.search_report is not None and target_plan is None)
             or args.search_interleaves is not None
             or args.search_straps is not None
             or args.search_fins is not None
@@ -4141,7 +4169,20 @@ def main(argv: list[str] | None = None) -> None:
         from .rom_package import rom_image_name, write_rom_package
 
         failed = write_rom_package(
-            spec, sites, args.package, drc=args.drc, lvs=args.lvs, timing=args.timing
+            spec,
+            sites,
+            args.package,
+            drc=args.drc,
+            lvs=args.lvs,
+            timing=args.timing,
+            target=(
+                None
+                if target_plan is None
+                else {
+                    "period_ps": target_plan.target_period_ps,
+                    "corner": target_plan.corner,
+                }
+            ),
         )
         top_name, out = rom_image_name(spec, sites), args.package / "macro.gds"
         print(f"✓ {top_name} -> {args.package / 'manifest.json'}")
@@ -4176,6 +4217,19 @@ def main(argv: list[str] | None = None) -> None:
             f"  search: {len(search.candidates)} feasible shapes, {len(search.rejected)} rejected; "
             f"array/decoder envelope {search.best.metrics.area_um2:.3f} um² -> {report_path}"
         )
+    if target_plan is not None:
+        import json
+
+        report_path = args.search_report or (
+            args.package / "target.json"
+            if args.package is not None
+            else out.with_suffix(".target.json")
+        )
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report = target_plan.report()
+        report["gds"] = {"path": str(out), "cell": top_name}
+        report_path.write_text(json.dumps(report, indent=2) + "\n")
+        print(f"  target plan -> {report_path}")
     if sizing is not None:
         print(sizing.summary())
     print(
@@ -4197,7 +4251,68 @@ def main(argv: list[str] | None = None) -> None:
             f"bitlines BLL<b> | BLR<b>"
         )
     if failed:
-        raise SystemExit("ROM physical checks failed; see manifest.json and reports")
+        raise SystemExit(
+            "ROM checks failed (clock target or physical); see manifest.json and reports"
+        )
+
+
+def _plan_target(args: Any, spec: RomDecoderSpec, size_options: Any) -> Any:
+    """Choose `spec`'s shape for ``--target-period-ps``; print it, and with
+    ``--plan-only`` print the plan as JSON.  An unmet target exits 1 with the
+    fastest shape and the most words that would meet it."""
+    import json
+    import sys
+
+    from .rom_search import RomTargetError, max_words_for_target, plan_rom_target
+
+    if args.target_period_ps is None:
+        raise ValueError("--plan-only needs --target-period-ps")
+    if args.search or args.pack or size_options is not None:
+        raise ValueError(
+            "--target-period-ps chooses the shape itself: it does not combine "
+            "with --search, --pack, --auto-size or --wl-load-ff"
+        )
+    try:
+        plan = plan_rom_target(
+            spec, args.target_period_ps, corner=args.target_corner, jobs=args.jobs
+        )
+    except RomTargetError as exc:
+        words = max_words_for_target(
+            replace(spec, array=replace(spec.array, words=spec.array.words // 2)),
+            args.target_period_ps,
+            corner=args.target_corner,
+            jobs=args.jobs,
+        ) if spec.array.words >= 32 else 0  # fmt: skip
+        hint = (
+            f"; banks of {words} words would meet it"
+            if words
+            else "; no depth down to 16 words meets it"
+        )
+        if args.plan_only:
+            report = exc.plan.report()
+            report["max_words"] = words
+            print(json.dumps(report, indent=2))
+        print(f"error: {exc}{hint}", file=sys.stderr)
+        raise SystemExit(1) from None
+    best = plan.best
+    t = best.timing
+    print(
+        f"✓ target {plan.target_period_ps:g} ps at {plan.corner}: "
+        f"m{best.spec.mux} b{best.spec.banks} f{best.spec.array.bitcell.fins} "
+        f"{best.spec.effective_periph_vt}{'+skew' if best.spec.skew_sense else ''} "
+        f"needs {t.required_period:.0f} ps (clk_q {t.clk_q:.0f} ps), "
+        f"{best.metrics.area_um2:.1f} um²; {len(plan.candidates)} evaluated",
+        file=sys.stderr if args.plan_only else sys.stdout,
+    )
+    for note in plan.notes:
+        print(f"  note: {note}", file=sys.stderr if args.plan_only else sys.stdout)
+    if args.plan_only:
+        report = plan.report()
+        if args.search_report is not None:
+            args.search_report.parent.mkdir(parents=True, exist_ok=True)
+            args.search_report.write_text(json.dumps(report, indent=2) + "\n")
+        print(json.dumps(report, indent=2))
+    return plan
 
 
 if __name__ == "__main__":  # pragma: no cover

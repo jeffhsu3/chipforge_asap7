@@ -1957,4 +1957,34 @@ def test_packaged_p2_brom_passes_chipforge_liberty_and_iverilog_conformance(
     )
 
 
+def test_nor_rom_plan_for_a_clock_target(monkeypatch, tmp_path):
+    nor_rom = _load_nor_rom(monkeypatch, tmp_path)
+    opts = {"fins": 1, "strap_every": 64}
+    loose = nor_rom.plan_nor_rom(256, 16, target_period_ps=1e6, **opts)
+    assert loose.met and loose.spec is not None and loose.corner == "slow"
+    assert loose.required_period_ps <= 1e6
+    # The geometry and keyword arguments rebuild the very macro chosen.
+    rebuilt = nor_rom.nor_rom_spec(256, 16, **loose.spec_kwargs)
+    assert rebuilt.cell_name == loose.spec.cell_name
+    assert loose.geometry["mux"] == loose.spec.mux
+    assert loose.geometry["array.bitcell.fins"] == 1
+    assert loose.geometry["array.strap-every"] == 64
+    name = nor_rom.nor_rom_lunit_name(256, 16, **loose.spec_kwargs)
+    assert name.startswith("LUnitNORROM_asap7_Macro_d256_in16")
+    # A miss does not raise: it reports the fastest shape.
+    miss = nor_rom.plan_nor_rom(256, 16, target_period_ps=10.0, **opts)
+    assert not miss.met and miss.spec is None
+    assert miss.required_period_ps > 10.0
+    assert nor_rom.plan_nor_rom(256, 16, target_period_ps=1e6, **opts) is loose
 
+
+def test_nor_rom_max_words_never_shrinks_as_the_target_loosens(monkeypatch, tmp_path):
+    nor_rom = _load_nor_rom(monkeypatch, tmp_path)
+    opts = {"fins": 1, "strap_every": 64, "max_words": 1024}
+    t256 = nor_rom.plan_nor_rom(
+        256, 16, target_period_ps=1e6, fins=1, strap_every=64
+    ).required_period_ps
+    tight = nor_rom.nor_rom_max_words(16, target_period_ps=t256, **opts)
+    loose = nor_rom.nor_rom_max_words(16, target_period_ps=1e6, **opts)
+    assert 256 <= tight <= loose == 1024
+    assert nor_rom.nor_rom_max_words(16, target_period_ps=10.0, **opts) == 0
