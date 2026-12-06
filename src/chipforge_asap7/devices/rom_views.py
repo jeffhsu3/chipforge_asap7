@@ -35,6 +35,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Any
 
+from ..layout.grid import FIN_PITCH
 from ..layout.layers import LAYERS, PIN_LAYERS
 from .rom_decoder import RomDecoderSpec
 from .rom_netlist import (
@@ -52,8 +53,12 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CORNERS",
+    "LibertyTiming",
     "RomTimingEstimate",
+    "drawn_pin_columns",
     "estimate_timing",
+    "estimated_pin_columns",
+    "liberty_timing",
     "rom_macro_lef",
     "rom_macro_liberty",
     "rom_macro_verilog",
@@ -1004,6 +1009,72 @@ def _measured_attr(measured: Any, *names: str) -> float | None:
     return None
 
 
+@dataclass(frozen=True)
+class LibertyTiming:
+    """What one corner's Liberty tells a design about ``CLK`` and ``Q``, in ps,
+    margin included: the numbers STA will hold the macro to.
+
+    ``clk_q`` is the slower of ``Q``'s rise and fall at `OUTPUT_LOAD_FF`.
+    ``source`` is ``"estimated"`` or ``"spice"``.
+    """
+
+    corner: str
+    clk_q: float
+    min_period: float
+    min_low: float
+    min_high: float
+    source: str
+
+    @property
+    def required_period(self) -> float:
+        """The shortest 50%-duty clock period that meets every ``CLK`` limit:
+        ``min_period`` and twice each minimum pulse width.  A two-phase read's
+        pulse widths carry the read itself, so they can set it."""
+        return max(self.min_period, 2 * self.min_low, 2 * self.min_high)
+
+    def report(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "clk_q_ps": round(self.clk_q, 2),
+            "min_period_ps": round(self.min_period, 2),
+            "min_low_ps": round(self.min_low, 2),
+            "min_high_ps": round(self.min_high, 2),
+            "required_period_ps": round(self.required_period, 2),
+        }
+
+
+def liberty_timing(
+    spec: RomDecoderSpec,
+    corner: str,
+    estimate: RomTimingEstimate | None = None,
+    measured: CornerTiming | None = None,
+) -> LibertyTiming:
+    """The ``CLK`` limits and ``Q`` delay `rom_macro_liberty` writes for `corner`:
+    from `measured` with `MEASURED_MARGIN` if given, else from `estimate`
+    (`estimate_timing` of `spec` when that is ``None``)."""
+    if corner not in CORNERS:
+        raise ValueError(f"corner must be one of {tuple(CORNERS)}, got {corner!r}")
+    if measured is None:
+        t = (estimate or estimate_timing(spec)).at(corner)
+        return LibertyTiming(
+            corner, t.clk_q, t.min_period, t.min_low, t.min_high, "estimated"
+        )
+    load = LIBERTY_LOADS_FF.index(OUTPUT_LOAD_FF)
+    period = (
+        measured.min_period
+        if measured.min_period is not None
+        else measured.min_low + measured.min_high
+    )
+    return LibertyTiming(
+        corner,
+        MEASURED_MARGIN * max(measured.clk_q_rise[load], measured.clk_q_fall[load]),
+        MEASURED_MARGIN * period,
+        MEASURED_MARGIN * measured.min_low,
+        MEASURED_MARGIN * measured.min_high,
+        "spice",
+    )
+
+
 def _constraint(kind: str, value: float, indent: str = "        ") -> str:
     return (
         f'{indent}timing() {{\n{indent}  related_pin : "CLK";\n'
@@ -1040,14 +1111,16 @@ def rom_macro_liberty(
         )
     suffix, _ = CORNERS[corner]
     vdd_v, temp_c, _, _ = _CORNER_PVT[corner]
-    t = (estimate or estimate_timing(spec)).at(corner)
+    estimate = estimate or estimate_timing(spec)
+    t = estimate.at(corner)
+    limits = liberty_timing(spec, corner, estimate, measured)
+    min_low, min_high, min_period = limits.min_low, limits.min_high, limits.min_period
     ab, bits = spec.address_bits, spec.array.bits
     cell_leakage_line = ""
     clk_power_block = ""
     q_power_block = ""
     if measured is None:
         setup, hold = t.setup, t.hold
-        min_low, min_high, min_period = t.min_low, t.min_high, t.min_period
         q_arcs = (
             _scalar("cell_rise", t.clk_q)
             + _scalar("cell_fall", t.clk_q)
@@ -1083,13 +1156,6 @@ def rom_macro_liberty(
         )
     else:
         setup, hold = _guarded(measured.setup), _guarded(measured.hold)
-        min_low = MEASURED_MARGIN * measured.min_low
-        min_high = MEASURED_MARGIN * measured.min_high
-        min_period = MEASURED_MARGIN * (
-            measured.min_period
-            if measured.min_period is not None
-            else measured.min_low + measured.min_high
-        )
         scaled = lambda values: [MEASURED_MARGIN * value for value in values]
         q_arcs = (
             _table("cell_rise", scaled(measured.clk_q_rise))
@@ -1240,6 +1306,22 @@ def rom_macro_liberty(
 
 
 # ── All of them ───────────────────────────────────────────────────────────────
+def drawn_pin_columns(top: Any) -> dict[str, float]:
+    """Each signal or supply pin's longest drawn M5 column, in um."""
+    return {
+        pin: max(r[3] - r[1] for r in rects) / 1000
+        for pin, rects in _pin_columns(top).items()
+    }
+
+
+def estimated_pin_columns(spec: RomDecoderSpec) -> dict[str, float]:
+    """Each signal pin's M5 column, in um, without drawing the macro: from where
+    its M3 meets the interface down to the macro's bottom edge, one fin pitch
+    below the array.  Within a few hundred nm of `drawn_pin_columns`."""
+    _need(spec)
+    return {pin: (y + FIN_PITCH) / 1000 for pin, (_, y) in spec.interface_points.items()}
+
+
 def rom_macro_views(
     spec: RomDecoderSpec,
     programmed: Iterable[tuple[int, int]],

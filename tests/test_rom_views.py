@@ -20,16 +20,21 @@ import pytest
 from test_rom_decoder import _extract, _keepers, _settle
 
 from chipforge_asap7.devices import RomDecoderSpec, build_rom
-from chipforge_asap7.devices.rom_bitcell import RomArraySpec
+from chipforge_asap7.devices.rom_bitcell import RomArraySpec, RomBitcellSpec
 from chipforge_asap7.devices.rom_netlist import (
     rom_macro_cdl,
     rom_macro_devices,
     rom_macro_ports,
 )
 from chipforge_asap7.devices.rom_pins import TRACK_OFFSET, TRACK_PITCH, plan_macro_pins
+from chipforge_asap7.devices.rom_timing import CornerTiming
 from chipforge_asap7.devices.rom_views import (
+    CORNERS,
     MARGIN,
+    drawn_pin_columns,
     estimate_timing,
+    estimated_pin_columns,
+    liberty_timing,
     rom_macro_lef,
     rom_macro_liberty,
     rom_macro_verilog,
@@ -532,6 +537,97 @@ def test_a_flow_through_estimate_is_one_read_per_period():
     assert flow.min_low + flow.min_high < flow.min_period / 4
     assert estimate_timing(_spec(1024, 64, flow_through=True)).min_period > (
         flow.min_period
+    )
+
+
+def _clk_limits(lib: str) -> dict[str, float]:
+    clk = lib[lib.index("pin(CLK)") :]
+    return {
+        key: float(re.search(rf"{key} : ([0-9.]+);", clk).group(1))
+        for key in ("min_pulse_width_low", "min_pulse_width_high", "min_period")
+    }
+
+
+_MEASURED = CornerTiming(
+    clk_q_rise=(90.0, 100.0, 130.0),
+    clk_q_fall=(80.0, 110.0, 120.0),
+    q_rise_slew=(10.0, 20.0, 50.0),
+    q_fall_slew=(9.0, 19.0, 49.0),
+    setup=-20.0,
+    hold=30.0,
+    min_low=150.0,
+    min_high=60.0,
+    droop=1.0,
+    max_low=None,
+)
+
+
+@pytest.mark.parametrize("flow_through", [False, True])
+@pytest.mark.parametrize("measured", [None, _MEASURED])
+def test_liberty_timing_is_what_the_liberty_says(flow_through, measured):
+    spec = _spec(64, 8, flow_through=flow_through)
+    for corner in CORNERS:
+        lib = rom_macro_liberty(spec, "X", corner, 1.0, None, measured)
+        limits = _clk_limits(lib)
+        t = liberty_timing(spec, corner, None, measured)
+        assert t.source == ("spice" if measured else "estimated")
+        assert t.min_period == pytest.approx(limits["min_period"], abs=0.005)
+        assert t.min_low == pytest.approx(limits["min_pulse_width_low"], abs=0.005)
+        assert t.min_high == pytest.approx(limits["min_pulse_width_high"], abs=0.005)
+        # Q's slower arc at the 1 fF load the estimate assumes.
+        q = re.search(r"pin\(Q\[0\]\).*?\n      \}\n", lib, re.S).group(0)
+        arcs = [
+            [float(v) for v in row.split(", ")]
+            for row in re.findall(r'cell_(?:rise|fall) \(\w+\) \{[^}]*?values \("([^"]+)"\)', q)
+        ]
+        assert t.clk_q == pytest.approx(max(row[min(1, len(row) - 1)] for row in arcs), abs=0.005)
+    if measured is not None:
+        # 1.25 x the slower 1 fF arc, and twice the longer pulse at 50% duty.
+        t = liberty_timing(spec, "typical", None, measured)
+        assert t.clk_q == pytest.approx(137.5)
+        assert t.required_period == pytest.approx(2 * 1.25 * 150.0)
+
+
+def test_a_flow_through_estimate_needs_only_its_period():
+    t = liberty_timing(_spec(256, 64, flow_through=True), "slow")
+    assert t.required_period == t.min_period
+
+
+def test_liberty_timing_refuses_an_unknown_corner():
+    with pytest.raises(ValueError, match="corner"):
+        liberty_timing(_spec(), "nominal")
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        _spec(64, 8, flow_through=True),
+        _spec(256, 16),
+        RomDecoderSpec(
+            RomArraySpec(256, 32, strap_every=64, bitcell=RomBitcellSpec(fins=1)),
+            flow_through=True,
+            edge_pins=True,
+            mux=2,
+        ),
+        RomDecoderSpec(
+            RomArraySpec(512, 16, strap_every=64, bitcell=RomBitcellSpec(fins=1)),
+            flow_through=True,
+            edge_pins=True,
+            mux=2,
+            banks=2,
+            chip_enable=True,
+        ),
+    ],
+    ids=["ft64x8", "reg256x16", "ft256x32m2", "ft512x16m2b2ce"],
+)
+def test_estimated_pin_columns_match_the_drawn_ones(spec):
+    _, top = _build(spec)
+    drawn, estimated = drawn_pin_columns(top), estimated_pin_columns(spec)
+    assert set(estimated) <= set(drawn)
+    for pin, um in estimated.items():
+        assert um == pytest.approx(drawn[pin], abs=0.5), pin
+    assert estimate_timing(spec, estimated).clk_q == pytest.approx(
+        estimate_timing(spec, drawn).clk_q, abs=1.0
     )
 
 

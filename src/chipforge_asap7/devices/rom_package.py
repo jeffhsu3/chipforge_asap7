@@ -527,7 +527,13 @@ def write_rom_package(
     """
     from .rom_netlist import rom_macro_cdl, rom_macro_devices, rom_macro_ports
     from .rom_timing import load_report
-    from .rom_views import CORNERS, estimate_timing, rom_macro_views
+    from .rom_views import (
+        CORNERS,
+        drawn_pin_columns,
+        estimate_timing,
+        liberty_timing,
+        rom_macro_views,
+    )
 
     sites = sorted(set(programmed))
     measured = load_report(timing, spec) if timing is not None else {}
@@ -610,12 +616,29 @@ def write_rom_package(
         write_files=write_abstract,
     )
     est = estimate_timing(spec)
+    # The CLK limits and Q delay each Liberty ships, from the same estimate the
+    # views drew on (its pin columns are the drawn ones) or the measurement.
+    shipped = (
+        {
+            corner: liberty_timing(
+                spec,
+                corner,
+                estimate_timing(spec, drawn_pin_columns(top)),
+                measured.get(corner),
+            )
+            for corner in CORNERS
+        }
+        if spec.register or spec.flow_through
+        else {}
+    )
 
     def _timing_corner(corner: str) -> dict[str, Any]:
+        limits = shipped[corner].report() if corner in shipped else {}
+        limits.pop("source", None)
         if corner not in measured:
-            return {"source": "estimate"}
+            return {"source": "estimate", **limits}
         m = measured[corner]
-        entry: dict[str, Any] = {"source": "spice", "max_low_ps": m.max_low}
+        entry: dict[str, Any] = {"source": "spice", **limits, "max_low_ps": m.max_low}
         if m.read_energy_pj is not None:
             entry["read_energy_pj"] = m.read_energy_pj
             entry["fj_per_bit"] = m.fj_per_bit

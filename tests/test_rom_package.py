@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import gdspy
@@ -658,9 +660,50 @@ def test_package_takes_measured_corners_and_says_which(tmp_path: Path):
     manifest = json.loads((out / "manifest.json").read_text())
     timing = manifest["timing"]
     assert manifest["timing_qualified"] is False
-    assert timing["corners"]["typical"] == {"source": "spice", "max_low_ps": 200000}
-    assert timing["corners"]["fast"] == {"source": "estimate"}
+    # Margin 1.25 on the report: Q's slower arc at 1 fF, the pulse widths, and
+    # (with no measured period) their sum; a two-phase read's 50%-duty period
+    # is twice its longer pulse.
+    assert timing["corners"]["typical"] == {
+        "source": "spice",
+        "clk_q_ps": 125.0,
+        "min_period_ps": 262.5,
+        "min_low_ps": 187.5,
+        "min_high_ps": 75.0,
+        "required_period_ps": 375.0,
+        "max_low_ps": 200000,
+    }
+    assert timing["corners"]["fast"]["source"] == "estimate"
+    assert timing["corners"]["fast"]["required_period_ps"] > 0
     assert len(timing["report_sha256"]) == 64
+
+
+def _clk_limits(lib: str) -> dict[str, float]:
+    clk = lib[lib.index("pin(CLK)") :]
+    return {
+        key: float(re.search(rf"{key} : ([0-9.]+);", clk).group(1))
+        for key in ("min_pulse_width_low", "min_pulse_width_high", "min_period")
+    }
+
+
+@pytest.mark.parametrize("flow_through", [False, True])
+def test_the_manifest_carries_the_liberty_clock_limits(tmp_path: Path, flow_through):
+    spec = (
+        replace(_small(), register=False, flow_through=True)
+        if flow_through
+        else _small()
+    )
+    assert not write_rom_package(spec, [], tmp_path)
+    corners = json.loads((tmp_path / "manifest.json").read_text())["timing"]["corners"]
+    for corner, suffix in (("typical", "tt"), ("fast", "ff"), ("slow", "ss")):
+        lib = _clk_limits((tmp_path / f"macro_{suffix}.lib").read_text())
+        entry = corners[corner]
+        assert entry["min_period_ps"] == pytest.approx(lib["min_period"], abs=0.01)
+        assert entry["min_low_ps"] == pytest.approx(lib["min_pulse_width_low"], abs=0.01)
+        assert entry["min_high_ps"] == pytest.approx(lib["min_pulse_width_high"], abs=0.01)
+        assert entry["required_period_ps"] == pytest.approx(
+            max(lib["min_period"], 2 * lib["min_pulse_width_low"], 2 * lib["min_pulse_width_high"]),
+            abs=0.02,
+        )
 
 
 def test_package_without_a_report_records_no_measurement(tmp_path: Path):
