@@ -4251,8 +4251,23 @@ def main(argv: list[str] | None = None) -> None:
             f"bitlines BLL<b> | BLR<b>"
         )
     if failed:
+        import json
+
+        assert args.package is not None
+        manifest = json.loads((args.package / "manifest.json").read_text())
+        problems = []
+        target = manifest.get("target")
+        if target is not None and not target["met"]:
+            problems.append(
+                f"the macro needs {target['required_period_ps']:g} ps at "
+                f"{target['corner']}, over its {target['period_ps']:g} ps clock target"
+            )
+        checks = manifest["artifacts"]["macro"]
+        drc = checks.get("drc")
+        if (isinstance(drc, dict) and drc) or checks.get("lvs") in ("failed", "timed_out"):
+            problems.append("ROM physical checks failed")
         raise SystemExit(
-            "ROM checks failed (clock target or physical); see manifest.json and reports"
+            "; ".join(problems or ["ROM checks failed"]) + "; see manifest.json and reports"
         )
 
 

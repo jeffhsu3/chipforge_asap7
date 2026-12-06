@@ -220,6 +220,31 @@ def test_a_package_that_misses_its_target_fails_after_saving(tmp_path):
     assert target["met"] is False and target["slack_ps"] < 0
 
 
+@pytest.mark.parametrize(
+    ("met", "checks", "message"),
+    [
+        (False, {"drc": "not_run", "lvs": "not_run"}, "over its 100000 ps clock target"),
+        (True, {"drc": {"M1.S.1": 2}, "lvs": "passed"}, "ROM physical checks failed"),
+        (False, {"drc": {}, "lvs": "timed_out"}, "target; ROM physical checks failed"),
+    ],
+)
+def test_the_exit_says_which_check_failed(tmp_path, monkeypatch, met, checks, message):
+    from chipforge_asap7.devices import rom_package
+
+    def fake(spec, sites, out, **kw):
+        out.mkdir(parents=True, exist_ok=True)
+        target = {"met": met, "required_period_ps": 123456.0, "corner": "slow",
+                  "period_ps": 100000.0}  # fmt: skip
+        manifest = {"target": target, "artifacts": {"macro": checks}}
+        (out / "manifest.json").write_text(json.dumps(manifest))
+        return True
+
+    monkeypatch.setattr(rom_package, "write_rom_package", fake)
+    with pytest.raises(SystemExit) as info:
+        main([*_ARGV, "--target-period-ps", "100000", "--package", str(tmp_path / "p")])
+    assert message in str(info.value.code)
+
+
 def test_shapes_past_the_wordline_cap_are_skipped_unbuilt():
     plan = plan_rom_target(_spec(256, 16), 1e6, max_wordlines=64)
     assert all(256 // c.spec.mux <= 64 for c in plan.candidates)
