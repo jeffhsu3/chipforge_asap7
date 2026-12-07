@@ -192,7 +192,10 @@ def test_replica_lane_matches_its_unit_fin_reference(tmp_path: Path, require_kla
 
 def test_ready_keeps_its_own_track_off_the_replicas():
     lane = RomLaneSpec(_half(64, 33), sample=True, replica=True)
+    assert lane.replica_bit == 32
+    assert lane.replica_row == lane.rows - 1
     p = lane.plan[lane.replica_bit]
+    assert p.row == lane.replica_row
     assert lane.ready_track in lane.tracks(p.row)
     assert lane.ready_track not in {q.track for q in lane.plan}
     assert abs(lane.ready_track - p.track) >= 96
@@ -330,14 +333,14 @@ def test_q_tracks_are_the_ones_its_column_crosses(row):
     gdspy.current_library = library
     top = build_rom_lane(lane, lib=library)
     m3 = _rects(top, "M3")
-    bit = next(p.bit for p in lane.plan if p.row == row and p.bit in lane.data_bits)
-    shape = _m3_at(m3, *lane.q_pin(bit))
+    leaf = next(p.leaf for p in lane.plan if p.row == row and p.leaf in lane.data_bits)
+    shape = _m3_at(m3, *lane.q_pin(leaf))
     assert lane.q_tracks(row) == set(_crossing(shape))
 
 
 def test_a_lane_with_q_labels_reserves_nothing():
     """Without pins nothing lands on those tracks, so the bitlines may use them."""
-    half = RomArraySpec(32, 13)
+    half = RomArraySpec(32, 14)
     labelled = RomLaneSpec(half, sample=True, register=True, replica=True)
     pinned = RomLaneSpec(half, sample=True, register=True, replica=True, q_labels=False)
     assert not _q_track_is_open(labelled, 1)
@@ -649,8 +652,48 @@ def test_selective_precharge_lane_swapped_way_fails(tmp_path: Path, require_klay
     ref = tmp_path / "lane_sp.spice"
     text = lane.lvs_reference()
     r0 = lane.leaf_plan[0].row
-    old = f"MPML0_B0_f0 BLL<0> PRECHNL0_R{r0} VDD"
-    new = f"MPML0_B0_f0 BLL<0> PRECHNL1_R{r0} VDD"
+    b0 = lane.phys_bit_of(0, 0)
+    old = f"MPML0_B0_f0 BLL<{b0}> PRECHNL0_R{r0} VDD"
+    new = f"MPML0_B0_f0 BLL<{b0}> PRECHNL1_R{r0} VDD"
     assert old in text
     ref.write_text(text.replace(old, new, 1))
     assert not run_lvs(gds, ref, tmp_path / "lvs", cell_name=cell.name).matched
+
+
+@pytest.mark.parametrize(
+    ("mux", "vt", "selective_precharge"),
+    [
+        (2, "lvt", False),
+        (8, "lvt", False),
+        (8, "slvt", True),
+    ],
+)
+def test_skew_sense_and_periph_vt_lane_drc_and_lvs(
+    mux, vt, selective_precharge, asap7_drc, tmp_path: Path, require_klayout
+):
+    """Skewed-sense + LVT/SLVT lane keeps MNA/MNB RVT, replica at top row, and passes DRC + LVS."""
+    logical_bits = 8
+    phys_bits = logical_bits * mux + 1
+    half = _half(32, phys_bits, fins=1)
+    lane = RomLaneSpec(
+        half,
+        vt=vt,
+        sample=True,
+        replica=True,
+        mux=mux,
+        selective_precharge=selective_precharge,
+        skew_sense=True,
+    )
+    assert lane.replica_bit == logical_bits * mux and lane.replica_row == lane.rows - 1
+    assert f"_{vt}" in lane.cell_name and "_sk_" in lane.cell_name
+    library = _library()
+    cell = build_rom_lane(lane, lib=library)
+    assert asap7_drc(library, cell, tag=f"lane_sk_{vt}_m{mux}") == []
+    gds = tmp_path / "lane_sk.gds"
+    library.write_gds(str(gds))
+    ref = tmp_path / "lane_sk.spice"
+    ref.write_text(lane.lvs_reference())
+    result = run_lvs(gds, ref, tmp_path / "lvs", cell_name=cell.name)
+    assert result.matched
+    fins_total = sum(d[5] for d in lane.devices())
+    assert result.extracted_netlist.read_text().count("M$") == fins_total

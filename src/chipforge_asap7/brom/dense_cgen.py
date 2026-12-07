@@ -349,17 +349,34 @@ def dual_lane_slots(fins):
     return direct, upper, pairs
 
 
-def dual_pair_devices(fins):
+def dual_pair_devices(fins, *, p_fins=None, n_fins=None):
     """Canonical 8-transistor shared-``SELB`` dual-NOR2 device tuple."""
+    pf = fins if p_fins is None else p_fins
+    nf = fins if n_fins is None else n_fins
     return (
-        ("p", fins, "m1", "GL", "VDD"),
-        ("p", fins, "CL", "SELB", "m1"),
-        ("n", fins, "CL", "SELB", "VSS"),
-        ("n", fins, "CL", "GL", "VSS"),
-        ("p", fins, "m2", "GR", "VDD"),
-        ("p", fins, "CR", "SELB", "m2"),
-        ("n", fins, "CR", "SELB", "VSS"),
-        ("n", fins, "CR", "GR", "VSS"),
+        ("p", pf, "m1", "GL", "VDD"),
+        ("p", pf, "CL", "SELB", "m1"),
+        ("n", nf, "CL", "SELB", "VSS"),
+        ("n", nf, "CL", "GL", "VSS"),
+        ("p", pf, "m2", "GR", "VDD"),
+        ("p", pf, "CR", "SELB", "m2"),
+        ("n", nf, "CR", "SELB", "VSS"),
+        ("n", nf, "CR", "GR", "VSS"),
+    )
+
+
+def dual_pair_devices_from_circuit(circuit, members, *, by_name=None):
+    """Canonical device tuple for a dual-NOR2 pair read directly from ``circuit``."""
+    if by_name is None:
+        by_name = {d.name: d for d in circuit.devices}
+    names = dual_pair_aliases(circuit, members, by_name=by_name)
+    return tuple(
+        (
+            by_name[n].spec.flavor,
+            by_name[n].spec.fins,
+            *(names[v] for v in by_name[n].nodes[:3]),
+        )
+        for n in members
     )
 
 
@@ -459,7 +476,7 @@ def _spacer54(fins, vt):
 
 
 @lru_cache(maxsize=64)
-def dual_pair_cell(fins, vt, flip):
+def dual_pair_cell(fins, vt, flip, pair_devices=None):
     """Reusable ``324 nm`` shared-``SELB`` dual-NOR2 CGEN cell."""
     tracks = default_selector_plan(fins, vt).tracks
     direct = dual_lane_slots(fins)[0]
@@ -468,8 +485,9 @@ def dual_pair_cell(fins, vt, flip):
         select_y,
         *(432 - tracks[k][1] if flip else tracks[k][1] for k in direct),
     )
+    devices = dual_pair_devices(fins) if pair_devices is None else pair_devices
     unit, plan = build_dense_cell(
-        dual_pair_devices(fins),
+        devices,
         ("GL", "GR", "SELB", "CL", "CR"),
         vt=vt,
         reserved_m2=reserved,
@@ -570,11 +588,11 @@ def spine_nand_cell(devices, fins, vt, flip):
     return unit, plan
 
 
-def dual_inv_slot_width(inv_variants, fins, vt, blocks):
+def dual_inv_slot_width(inv_variants, fins, vt, blocks, *, pair_devices=None):
     """Uniform 108 nm-aligned slot width for ``k = 15`` across all blocks/sides."""
     need = 216
     for flip in range(min(blocks, 2)):
-        _, pp = dual_pair_cell(fins, vt, bool(flip))
+        _, pp = dual_pair_cell(fins, vt, bool(flip), pair_devices)
         for ds in inv_variants:
             _, pi = dual_inv_cell(ds, fins, vt, bool(flip))
             lp = edge_gap(pp.edges[1], pi.edges[0])[0]
@@ -593,6 +611,7 @@ def build_dual_dense_lane(
     inv_devices=None,
     inv_slot_width=None,
     origin=None,
+    pair_devices=None,
 ):
     """Compact shared-abstract dual-NOR2 CGEN lane (right-facing; mirror for left)."""
     gdspy = require_gdspy()
@@ -602,7 +621,8 @@ def build_dual_dense_lane(
     if origin % 432:
         raise ValueError("CGEN lane origin must be a 432 nm multiple")
     flip = bool((origin // 432) % 2)
-    pair_unit, pair_plan = dual_pair_cell(fins, vt, flip)
+    eff_pair_devices = dual_pair_devices(fins) if pair_devices is None else pair_devices
+    pair_unit, pair_plan = dual_pair_cell(fins, vt, flip, pair_devices)
     if inv_devices is None:
         inv_devices = (
             ("p", fins, "C", "SELB", "VDD"),
@@ -620,10 +640,15 @@ def build_dual_dense_lane(
     lane_width = cells_width + 324
     array_x = lane_width + 108
     end = array_x + 108 * columns
-    digest_key = (
+    digest_base = (
         (fins, vt, inv_devices, inv_slot_width)
+        if pair_devices is None
+        else (fins, vt, inv_devices, inv_slot_width, pair_devices)
+    )
+    digest_key = (
+        digest_base
         if origin == 432 * block
-        else (fins, vt, inv_devices, inv_slot_width, origin)
+        else (*digest_base, origin)
     )
     digest = sha256(repr(digest_key).encode()).hexdigest()[:8]
     top = gdspy.Cell(
@@ -716,7 +741,7 @@ def build_dual_dense_lane(
                 "width_nm": pair_plan.width,
                 "slot_width_nm": pair_width,
                 "height_nm": 432,
-                "devices": dual_pair_devices(fins),
+                "devices": eff_pair_devices,
                 "placement": pair_plan.devices,
                 "origin_nm": (x, origin + 432 if flip else origin),
                 "mirror_y": flip,

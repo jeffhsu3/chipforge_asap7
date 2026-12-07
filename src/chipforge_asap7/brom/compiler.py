@@ -8,17 +8,19 @@ ASAP7 timing instead of importing GT2N's unqualified replica delays.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 
 from ..devices.finfet import FinFETSpec
-from .circuit import Circuit, SelectorInstance
+from .circuit import Circuit, Device, SelectorInstance
 from .selector import array_height, default_selector_plan
 from .selector import mid_tap_blocks as _mid_tap_blocks
 
 BLOCK_SIZE = 4
 CANDIDATES = 16
+VALID_READ_MODES = ("two_phase", "edge_flow_through")
 
 
 def _validate_keeper(fins, stack):
@@ -28,6 +30,113 @@ def _validate_keeper(fins, stack):
         raise ValueError("keeper_fins must be 0 (disabled), 1, 2 or 3")
     if stack not in (1, 2, 3, 4):
         raise ValueError("keeper_stack must be between 1 and 4")
+
+
+class _BromCircuit(Circuit):
+    """Circuit extension supporting mixed-Vt cells and selective-precharge replica hooks."""
+
+    def __init__(
+        self,
+        name: str,
+        pins: tuple[str, ...],
+        fins: int = 2,
+        vt: str = "rvt",
+        *,
+        array_vt: str | None = None,
+        selective_precharge: bool = False,
+    ):
+        super().__init__(name, pins, fins, vt)
+        self._array_vt = vt if array_vt is None else array_vt
+        self._selective_precharge = selective_precharge
+        self._sp_readyn_rewired = False
+
+    def fet(
+        self,
+        pmos: bool,
+        d: str,
+        g: str,
+        s: str,
+        *,
+        fins: int | None = None,
+        vt: str | None = None,
+    ) -> None:
+        eff_vt = vt
+        if eff_vt is None and not pmos and d == "RBL" and s == "VSS":
+            # Keep replica selector strip devices pinned to the selector array's Vt (e.g. "rvt").
+            eff_vt = self._array_vt
+        if (
+            self._selective_precharge
+            and pmos
+            and d == "RBL"
+            and g == "PRECHN"
+            and s == "VDD"
+        ):
+            # In selective-precharge mode, PRECHN serves as AL_HOLD while PRECH_SELN
+            # pulses to precharge the selected way and replica bitline RBL.
+            g = "PRECH_SELN"
+        spec = self.p if pmos else self.n
+        if fins is not None and fins != spec.fins:
+            spec = replace(spec, fins=fins)
+        if eff_vt is not None and eff_vt != spec.vt:
+            spec = replace(spec, vt=eff_vt)
+        self.devices.append(
+            Device(
+                f"M{len(self.devices)}",
+                spec,
+                (d, g, s, "VDD" if pmos else "VSS"),
+            )
+        )
+        if (
+            self._selective_precharge
+            and not self._sp_readyn_rewired
+            and d == "RVALID"
+        ):
+            self._rewire_sp_readyn_to_rvalid()
+
+    def _rewire_sp_readyn_to_rvalid(self) -> None:
+        target_names = set()
+        for role, members in self.placement_groups:
+            if role == "controller_sp_readyn":
+                target_names.update(members)
+        if not target_names:
+            return
+        self.devices = [
+            replace(
+                dev,
+                nodes=(
+                    dev.nodes[0],
+                    "RVALID" if dev.nodes[1] == "READ_READY" else dev.nodes[1],
+                    dev.nodes[2],
+                    dev.nodes[3],
+                ),
+            )
+            if dev.name in target_names
+            else dev
+            for dev in self.devices
+        ]
+        self._sp_readyn_rewired = True
+
+
+def spec_feature_tags(spec: BromSpec) -> str:
+    """Canonical cell-name tags for non-default Phase P2B-1 features (empty when default)."""
+    tags = ""
+    if spec.periph_vt is not None and spec.periph_vt != spec.vt:
+        tags += f"_p{spec.periph_vt}"
+    if spec.read_mode == "edge_flow_through":
+        tags += "_ft"
+    if spec.selective_precharge:
+        tags += "_sp"
+    if spec.chip_enable:
+        tags += "_ce"
+    if spec.m5_mesh:
+        tags += (
+            "_mesh"
+            if spec.m5_mesh_pitch_um == 10.0
+            else f"_mesh{spec.m5_mesh_pitch_um:g}".replace(".", "p")
+        )
+    if spec.auto_size:
+        tags += "_sz"
+    return tags
 
 
 @dataclass(frozen=True)
@@ -41,6 +150,13 @@ class BromSpec:
     keeper_stack: int = 2
     registered_output: bool = False
     banks: int = 1
+    periph_vt: str | None = None
+    chip_enable: bool = False
+    read_mode: str = "two_phase"
+    selective_precharge: bool = False
+    m5_mesh: bool = False
+    m5_mesh_pitch_um: float = 10.0
+    auto_size: bool = False
 
     def __post_init__(self) -> None:
         for field in (
@@ -54,11 +170,41 @@ class BromSpec:
         ):
             if type(getattr(self, field)) is not int:
                 raise TypeError(f"{field} must be an integer")
-        if type(self.registered_output) is not bool:
-            raise TypeError("registered_output must be a bool")
+        for field in (
+            "registered_output",
+            "chip_enable",
+            "selective_precharge",
+            "m5_mesh",
+            "auto_size",
+        ):
+            if type(getattr(self, field)) is not bool:
+                raise TypeError(f"{field} must be a bool")
+        if type(self.read_mode) is not str or self.read_mode not in VALID_READ_MODES:
+            raise ValueError(
+                f"read_mode must be one of {VALID_READ_MODES}, got {self.read_mode!r}"
+            )
+        if self.read_mode == "edge_flow_through" and self.registered_output:
+            raise ValueError(
+                "edge_flow_through holds Q in the sample latches and omits registered_output"
+            )
+        if self.periph_vt is not None:
+            if type(self.periph_vt) is not str:
+                raise TypeError("periph_vt must be a string or None")
+            FinFETSpec(fins=self.fins, vt=self.periph_vt)
+        if (
+            isinstance(self.m5_mesh_pitch_um, bool)
+            or not isinstance(self.m5_mesh_pitch_um, (int, float))
+            or not math.isfinite(self.m5_mesh_pitch_um)
+            or self.m5_mesh_pitch_um <= 0
+        ):
+            raise ValueError(
+                f"m5_mesh_pitch_um must be a finite positive number, got {self.m5_mesh_pitch_um!r}"
+            )
         _validate_keeper(self.keeper_fins, self.keeper_stack)
         if self.ways not in (1, 2, 4, 8):
             raise ValueError("ways must be 1, 2, 4, or 8")
+        if self.selective_precharge and self.ways == 1:
+            raise ValueError("selective_precharge requires ways > 1")
         if self.banks not in (1, 2):
             raise ValueError("banks must be 1 or 2")
         if self.depth < 4 * self.ways or self.depth % (4 * self.ways):
@@ -74,6 +220,11 @@ class BromSpec:
             _mid_tap_blocks(self.top_blocks, block_height=plan.height)
         else:
             _mid_tap_blocks(self.blocks, block_height=plan.height)
+
+    @property
+    def effective_periph_vt(self) -> str:
+        """Threshold flavor for bank periphery, center spine, and CGEN lanes."""
+        return self.vt if self.periph_vt is None else self.periph_vt
 
     @property
     def blocks(self) -> int:
@@ -173,7 +324,14 @@ def selector_map(spec: BromSpec, words: Sequence[int]) -> tuple[tuple[int, ...],
     )
 
 
-def _decode(c: Circuit, literals: Sequence[str], prefix: str, count: int) -> None:
+def _decode(
+    c: Circuit,
+    literals: Sequence[str],
+    prefix: str,
+    count: int,
+    *,
+    out_fins: int | None = None,
+) -> None:
     """Shared binary prefix tree; absent addresses have no decoded output."""
     complements = []
     for a in literals:
@@ -204,7 +362,18 @@ def _decode(c: Circuit, literals: Sequence[str], prefix: str, count: int) -> Non
         return cache[key]
 
     for value in range(count):
-        c.buffer(term(len(literals), value), f"{prefix}<{value}>")
+        src = term(len(literals), value)
+        dst = f"{prefix}<{value}>"
+        if out_fins is not None and out_fins > c.n.fins:
+            from .sizing import add_sized_inv
+
+            mid = c.node()
+            add_sized_inv(
+                c, src, mid, min(4, max(c.n.fins, out_fins // 2)), f"dec_{prefix}_{value}_pre"
+            )
+            add_sized_inv(c, mid, dst, out_fins, f"dec_{prefix}_{value}_drv")
+        else:
+            c.buffer(src, dst)
 
 
 def add_g_generator(c: Circuit, a0: str, a1: str) -> None:
@@ -257,24 +426,33 @@ def decoder_circuit(spec: BromSpec) -> Circuit:
         "VDD",
         "VSS",
     )
+    pvt = spec.effective_periph_vt
     c = Circuit(
-        f"brom_decode_{spec.depth}_m{spec.ways}_f{spec.fins}_{spec.vt}",
+        f"brom_decode_{spec.depth}_m{spec.ways}_f{spec.fins}_{pvt}",
         pins,
         spec.fins,
-        spec.vt,
+        pvt,
     )
     _add_decoder(c, spec)
     return c
 
 
-def _add_decoder(c: Circuit, spec: BromSpec, address: str = "A") -> None:
+def _add_decoder(
+    c: Circuit, spec: BromSpec, address: str = "A", *, csel_fins: int | None = None
+) -> None:
     shift = spec.column_bits
     add_g_generator(c, f"{address}<{shift}>", f"{address}<{shift + 1}>")
     if spec.ways == 8:
-        _decode(c, [f"{address}<0>", f"{address}<1>"], "CSEL", 4)
-        _decode(c, [f"{address}<2>"], "CSEL_H", 2)
+        _decode(c, [f"{address}<0>", f"{address}<1>"], "CSEL", 4, out_fins=csel_fins)
+        _decode(c, [f"{address}<2>"], "CSEL_H", 2, out_fins=csel_fins)
     else:
-        _decode(c, [f"{address}<{i}>" for i in range(shift)], "CSEL", spec.ways)
+        _decode(
+            c,
+            [f"{address}<{i}>" for i in range(shift)],
+            "CSEL",
+            spec.ways,
+            out_fins=csel_fins,
+        )
     _decode(
         c,
         [f"{address}<{i}>" for i in range(shift + 2, spec.address_bits)],
@@ -286,14 +464,32 @@ def _add_decoder(c: Circuit, spec: BromSpec, address: str = "A") -> None:
         c.and2(f"BLOCK<{block}>", "evaluate", f"SEL<{block}>")
 
 
-def add_readout(c, bitline, output, *, keeper_fins=0, keeper_stack=2):
+def add_readout(
+    c,
+    bitline,
+    output,
+    *,
+    keeper_fins=0,
+    keeper_stack=2,
+    prechn: str = "PRECHN",
+    prech_fins: int | None = None,
+    sense_p_fins: int | None = None,
+    sense_n_fins: int | None = None,
+):
     """Precharge, inverter, and optional weak positive-feedback PMOS path.
 
     All keeper gates use the inverted bitline. Series devices allow weaker
     drive than the minimum single-fin transistor; every bulk stays at VDD.
+    When ``sense_p_fins`` / ``sense_n_fins`` are supplied (e.g. hi-skewed
+    ``4p/1n`` or ``5p/1n``), raises the sense trip point and boosts ``DOUT``
+    rising drive into the column mux.
     """
-    c.fet(True, bitline, "PRECHN", "VDD")
-    c.inv(bitline, output)
+    c.fet(True, bitline, prechn, "VDD", fins=prech_fins)
+    if sense_p_fins is None and sense_n_fins is None:
+        c.inv(bitline, output)
+    else:
+        c.fet(False, output, bitline, "VSS", fins=sense_n_fins)
+        c.fet(True, output, bitline, "VDD", fins=sense_p_fins)
     source = "VDD"
     for stage in range(keeper_stack if keeper_fins else 0):
         drain = bitline if stage == keeper_stack - 1 else c.node()
@@ -301,16 +497,35 @@ def add_readout(c, bitline, output, *, keeper_fins=0, keeper_stack=2):
         source = drain
 
 
-def add_dual_readout(c, bl_bot, bl_top, output, *, keeper_fins=0, keeper_stack=2):
+def add_dual_readout(
+    c,
+    bl_bot,
+    bl_top,
+    output,
+    *,
+    keeper_fins=0,
+    keeper_stack=2,
+    prechn: str = "PRECHN",
+    prech_fins: int | None = None,
+    sense_p_fins: int | None = None,
+    sense_n_fins: int | None = None,
+):
     """Dual-bank precharge, 4T NAND2 bitline merge, and optional weak keepers.
 
     Only one half-bank evaluates per read, so the unselected half's bitline
     stays precharged at VDD and ``NAND2(BL_BOT, BL_TOP)`` merges both halves
     with the same polarity as a single-bank readout inverter.
     """
-    c.fet(True, bl_bot, "PRECHN", "VDD")
-    c.fet(True, bl_top, "PRECHN", "VDD")
-    c.nand(bl_bot, bl_top, output)
+    c.fet(True, bl_bot, prechn, "VDD", fins=prech_fins)
+    c.fet(True, bl_top, prechn, "VDD", fins=prech_fins)
+    if sense_p_fins is None and sense_n_fins is None:
+        c.nand(bl_bot, bl_top, output)
+    else:
+        mid = c.node()
+        c.fet(False, output, bl_bot, mid, fins=sense_n_fins)
+        c.fet(False, mid, bl_top, "VSS", fins=sense_n_fins)
+        c.fet(True, output, bl_bot, "VDD", fins=sense_p_fins)
+        c.fet(True, output, bl_top, "VDD", fins=sense_p_fins)
     if keeper_fins:
         for bitline in (bl_bot, bl_top):
             source = "VDD"
@@ -356,29 +571,94 @@ def output_circuit(
     return c
 
 
-def macro_circuit(spec: BromSpec, words: Sequence[int]) -> Circuit:
-    if spec.registered_output:
-        raise ValueError(
-            "registered output requires clocked_macro_circuit or self_timed_macro_circuit"
-        )
+def _build_macro_core(spec: BromSpec, words: Sequence[int]) -> Circuit:
+    """Build the core B-ROM macro circuit (selector array + periphery + dual-NOR2 CGEN).
+
+    Shared by external-phase ``macro_circuit`` and controller-integrated
+    ``clocked_macro_circuit`` / ``self_timed_macro_circuit``. Keeps the selector
+    array strictly at ``spec.vt`` while promoting periphery, spine, and CGEN to
+    ``spec.effective_periph_vt``, and wires way-gated ``PRECHN_W<w>`` prechargers
+    when ``spec.selective_precharge`` is enabled.
+    """
     mapping = selector_map(spec, words)
     digest = sha256(repr(mapping).encode()).hexdigest()[:12]
     bank_tag = f"_b{spec.banks}" if spec.banks > 1 else ""
-    c = Circuit(
-        f"brom_compact_{spec.depth}x{spec.bits}_m{spec.ways}{bank_tag}_f{spec.fins}_{spec.vt}_{digest}",
+    feat_tags = spec_feature_tags(spec)
+    pvt = spec.effective_periph_vt
+    c = _BromCircuit(
+        f"brom_compact_{spec.depth}x{spec.bits}_m{spec.ways}{bank_tag}_f{spec.fins}_{spec.vt}{feat_tags}_{digest}",
         spec.pins,
         spec.fins,
-        spec.vt,
+        pvt,
+        array_vt=spec.vt,
+        selective_precharge=spec.selective_precharge,
     )
     if spec.keeper_fins:
         c.name += f"_k{spec.keeper_fins}s{spec.keeper_stack}"
+    sz = None
+    if spec.auto_size:
+        from .sizing import add_isolated_q_latch, add_sized_inv, size_brom
+
+        sz = size_brom(spec)
+        c.brom_sizing = sz
     address_open = c.node()
     c.inv("PRECHN", address_open)
     for i in range(spec.address_bits):
         start = len(c.devices)
         c.latch(f"A[{i}]", f"ADDR<{i}>", address_open, "PRECHN")
         c.group_since(f"address_{i}", start)
-    _add_decoder(c, spec, "ADDR")
+    _add_decoder(c, spec, "ADDR", csel_fins=(sz.csel_driver_fins if sz else None))
+    if spec.selective_precharge:
+        if spec.ways == 8:
+            for hi in range(2):
+                start = len(c.devices)
+                c.and2("PRECH_SEL", f"CSEL_H<{hi}>", f"PRECH_H<{hi}>")
+                c.group_since(f"prech_hi_{hi}", start)
+            for way in range(8):
+                if sz is not None and sz.prechn_driver_fins > spec.fins:
+                    p_mid = c.node()
+                    p_hi = c.node()
+                    start = len(c.devices)
+                    c.nand(f"PRECH_H<{way >> 2}>", f"CSEL<{way & 3}>", p_mid)
+                    c.group_since(f"prech_way_{way}_nand", start)
+                    add_sized_inv(
+                        c,
+                        p_mid,
+                        p_hi,
+                        min(4, max(spec.fins, sz.prechn_driver_fins // 2)),
+                        f"prech_way_{way}_pre",
+                    )
+                    add_sized_inv(
+                        c, p_hi, f"PRECHN_W<{way}>", sz.prechn_driver_fins, f"prech_way_{way}"
+                    )
+                else:
+                    start = len(c.devices)
+                    c.nand(
+                        f"PRECH_H<{way >> 2}>", f"CSEL<{way & 3}>", f"PRECHN_W<{way}>"
+                    )
+                    c.group_since(f"prech_way_{way}", start)
+        else:
+            for way in range(spec.ways):
+                if sz is not None and sz.prechn_driver_fins > spec.fins:
+                    p_mid = c.node()
+                    p_hi = c.node()
+                    start = len(c.devices)
+                    c.nand("PRECH_SEL", f"CSEL<{way}>", p_mid)
+                    c.group_since(f"prech_way_{way}_nand", start)
+                    add_sized_inv(
+                        c,
+                        p_mid,
+                        p_hi,
+                        min(4, max(spec.fins, sz.prechn_driver_fins // 2)),
+                        f"prech_way_{way}_pre",
+                    )
+                    add_sized_inv(
+                        c, p_hi, f"PRECHN_W<{way}>", sz.prechn_driver_fins, f"prech_way_{way}"
+                    )
+                else:
+                    start = len(c.devices)
+                    c.nand("PRECH_SEL", f"CSEL<{way}>", f"PRECHN_W<{way}>")
+                    c.group_since(f"prech_way_{way}", start)
     array_devices = set()
     bot_blocks = spec.bottom_blocks
     for block, row in enumerate(mapping):
@@ -392,15 +672,24 @@ def macro_circuit(spec: BromSpec, words: Sequence[int]) -> Circuit:
             else ("BL_BOT" if block < bot_blocks else "BL_TOP")
         )
         for column, k in enumerate(row):
-            c.fet(False, f"{bl_prefix}<{column}>", f"C<{block},{k}>", "VSS")
+            c.fet(False, f"{bl_prefix}<{column}>", f"C<{block},{k}>", "VSS", vt=spec.vt)
             array_devices.add(c.devices[-1].name)
-            c.fet(False, f"{bl_prefix}<{column}>", "VSS", "VSS")
+            c.fet(False, f"{bl_prefix}<{column}>", "VSS", "VSS", vt=spec.vt)
             array_devices.add(c.devices[-1].name)
     c.array = SelectorInstance(
         default_selector_plan(spec.fins, spec.vt), mapping, frozenset(array_devices)
     )
     for column in range(spec.columns):
         start = len(c.devices)
+        way = column % spec.ways
+        prechn_net = f"PRECHN_W<{way}>" if spec.selective_precharge else "PRECHN"
+        ro_kwargs: dict[str, int] = {}
+        if sz is not None:
+            ro_kwargs = {
+                "prech_fins": sz.prech_fins,
+                "sense_p_fins": sz.sense_p_fins,
+                "sense_n_fins": sz.sense_n_fins,
+            }
         if spec.banks == 2:
             add_dual_readout(
                 c,
@@ -409,6 +698,8 @@ def macro_circuit(spec: BromSpec, words: Sequence[int]) -> Circuit:
                 f"DOUT<{column}>",
                 keeper_fins=spec.keeper_fins,
                 keeper_stack=spec.keeper_stack,
+                prechn=prechn_net,
+                **ro_kwargs,
             )
         else:
             add_readout(
@@ -417,6 +708,8 @@ def macro_circuit(spec: BromSpec, words: Sequence[int]) -> Circuit:
                 f"DOUT<{column}>",
                 keeper_fins=spec.keeper_fins,
                 keeper_stack=spec.keeper_stack,
+                prechn=prechn_net,
+                **ro_kwargs,
             )
         c.group_since(f"readout_{column}", start)
     sampleb = c.node()
@@ -427,7 +720,20 @@ def macro_circuit(spec: BromSpec, words: Sequence[int]) -> Circuit:
     if split_csel:
         csel_count = 4 if spec.ways == 8 else spec.ways
         for way in range(csel_count):
-            c.buffer(f"CSEL<{way}>", f"CSEL_B<{way}>")
+            if sz is not None and sz.csel_driver_fins > spec.fins:
+                cmid = c.node()
+                add_sized_inv(
+                    c,
+                    f"CSEL<{way}>",
+                    cmid,
+                    min(4, max(spec.fins, sz.csel_driver_fins // 2)),
+                    f"csel_b_{way}_pre",
+                )
+                add_sized_inv(
+                    c, cmid, f"CSEL_B<{way}>", sz.csel_driver_fins, f"csel_b_{way}_drv"
+                )
+            else:
+                c.buffer(f"CSEL<{way}>", f"CSEL_B<{way}>")
     for bit in range(spec.bits):
         if spec.ways == 1:
             data = f"DOUT<{bit}>"
@@ -464,9 +770,43 @@ def macro_circuit(spec: BromSpec, words: Sequence[int]) -> Circuit:
                 mux_start = len(c.devices)
                 add_mux2(c, (lo_node, hi_node), select_hi, data)
                 c.group_since(f"output_mux_{bit}", mux_start)
-        start = len(c.devices)
-        c.latch(data, f"Q[{bit}]", "SAMPLE", sampleb)
-        c.group_since(f"output_latch_{bit}", start)
+        if sz is not None and not spec.registered_output:
+            add_isolated_q_latch(
+                c,
+                data,
+                f"Q[{bit}]",
+                "SAMPLE",
+                sampleb,
+                latch_fins=spec.fins,
+                pre_fins=sz.q_driver_pre_fins,
+                q_driver_fins=sz.q_driver_fins,
+                latch_group=f"output_latch_{bit}",
+                driver_group=f"q_driver_{bit}",
+            )
+        else:
+            start = len(c.devices)
+            c.latch(data, f"Q[{bit}]", "SAMPLE", sampleb)
+            c.group_since(f"output_latch_{bit}", start)
     from .dense_macro import prepare_dense_macro
 
     return prepare_dense_macro(c, spec)
+
+
+def macro_circuit(spec: BromSpec, words: Sequence[int]) -> Circuit:
+    if spec.registered_output:
+        raise ValueError(
+            "registered output requires clocked_macro_circuit or self_timed_macro_circuit"
+        )
+    if spec.read_mode != "two_phase":
+        raise ValueError(
+            f"read_mode={spec.read_mode!r} requires clocked_macro_circuit or self_timed_macro_circuit"
+        )
+    if spec.chip_enable:
+        raise ValueError(
+            "chip_enable requires clocked_macro_circuit or self_timed_macro_circuit"
+        )
+    if spec.selective_precharge:
+        raise ValueError(
+            "selective_precharge requires clocked_macro_circuit or self_timed_macro_circuit"
+        )
+    return _build_macro_core(spec, words)

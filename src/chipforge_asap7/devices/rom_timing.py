@@ -197,9 +197,16 @@ def _read_path_from_devices(
     kept_wls = {w & (spec.wl_words - 1) for w in words}
     bot_leaves = {b for b in bits if b < spec.bot_bits} | {lane.replica_leaf}
     bot_phys_bits = {
-        b * spec.mux + way for b in bits if b < spec.bot_bits for way in range(spec.mux)
+        lane.phys_bit_of(b, way)
+        for b in bits
+        if b < spec.bot_bits
+        for way in range(spec.mux)
     } | {spec.replica_bit}
-    bot_rows = {lane.leaf_plan[leaf].row for leaf in bot_leaves} | set(extra_bot_rows)
+    bot_rows = (
+        {lane.leaf_plan[leaf].row for leaf in bot_leaves}
+        | {lane.replica_row}
+        | set(extra_bot_rows)
+    )
     if spec.sample_feedback:
         bot_rows.add(lane.feedback_row)
     top_leaves: set[int] = set()
@@ -209,7 +216,7 @@ def _read_path_from_devices(
         top_lane = spec.top_sense_lane
         top_leaves = {b - spec.bot_bits for b in bits if b >= spec.bot_bits}
         top_phys_bits = {
-            (b - spec.bot_bits) * spec.mux + way
+            top_lane.phys_bit_of(b - spec.bot_bits, way)
             for b in bits
             if b >= spec.bot_bits
             for way in range(spec.mux)
@@ -406,6 +413,44 @@ def _bridge_rc(spec: RomDecoderSpec) -> dict[str, tuple[float, float, float, flo
         t_r, t_c = _stack_rc((("M3_dense", top_lane_um),), extra_ff=t_extra_ff)
         out[net] = (br_r, br_c, max(t_r, 50.0), max(t_c, 0.15))
     return out
+
+
+#: The slowest unbuffered ``PRECHN`` a mux-1 read survives, as its estimated
+#: wire RC (`wire_estimates`, ohms x fF) in ps.  At mux 1 the controller drives
+#: every bitline's precharge pFET straight from ``PRECHN``; when its far end
+#: rises too late the near replica ends the read before the far bitlines stop
+#: precharging.  The fast corner, whose replica is quickest, is the one that
+#: loses.  In SPICE at 1024 words: 280 bits at 2 fins reads at every corner
+#: with 64-row straps (187 ps) and at fast with 16-row straps (229 ps); 400
+#: bits at 1 fin (251 ps) reads at typical and slow but not at fast, with its
+#: far latch fully open; 480 (339 ps) and 592 bits (480 ps) never read.  A
+#: second bank (592 bits: 159 ps) or column muxing, whose rows buffer
+#: ``PRECHN``, brings a wide macro back under it.
+MUX1_PRECHN_RC_LIMIT_PS = 235.0
+
+
+def mux1_precharge_rc(spec: RomDecoderSpec) -> float | None:
+    """The estimated RC in ps of the ``PRECHN`` a mux-1 controller drives to
+    every precharge pFET, or ``None`` where rows buffer it (``mux > 1``) or no
+    controller drives it."""
+    if spec.mux != 1 or not spec.control:
+        return None
+    ohms, ff = wire_estimates(spec)["PRECHN"]
+    return ohms * ff / 1000
+
+
+def check_mux1_precharge(spec: RomDecoderSpec) -> None:
+    """Refuse a mux-1 macro whose unbuffered ``PRECHN`` is too slow to read
+    (`MUX1_PRECHN_RC_LIMIT_PS`)."""
+    rc = mux1_precharge_rc(spec)
+    if rc is not None and rc > MUX1_PRECHN_RC_LIMIT_PS:
+        raise ValueError(
+            f"a {spec.array.words}x{spec.array.bits} mux-1 macro at {spec.banks} "
+            f"bank(s) drives its precharge pFETs through an unbuffered PRECHN of "
+            f"about {rc:.0f} ps RC, over the {MUX1_PRECHN_RC_LIMIT_PS:g} ps that "
+            "reads: the replica ends the read before the far bitlines stop "
+            "precharging; use banks=2 or mux > 1"
+        )
 
 
 def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
@@ -680,8 +725,13 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
         if (spec.control and lane.replica)
         else 0.0
     )
+    rdy_top_y = (
+        spec.channel_track_y["READY"]
+        if (spec.control and spec.latch and "READY" in spec.channel_track_y)
+        else spec.latch_y
+    )
     m5_rdy = (
-        max(0.9, (spec.latch_y - lane.ready_track) / 1000)
+        max(0.9, (rdy_top_y - lane.ready_track) / 1000)
         if (spec.control and lane.replica)
         else array_um
     )
@@ -835,8 +885,11 @@ def _along(spec: RomDecoderSpec, d: Transistor, net: str) -> float:
         )
     ):
         return 1.0 if _LEAF.match(d.name) else 0.0
-    if net in ("CLK", "CE") or net.startswith(("A[", "READY")):
+    if net in ("CLK", "CE") or net.startswith("A["):
         return 1.0
+    if net == "READY":
+        # Replica sense leaf drives READY at step 0; controller receives at step 4.
+        return 1.0 if d.name.startswith("MC_") else 0.0
     if net.startswith("Q["):
         return 0.0
     return 1.0 if d.gate == net else 0.0
@@ -1370,6 +1423,10 @@ class CornerTiming:
     ``q_{rise,fall}_energy_fj`` split internal energy for Liberty tables,
     ``leakage_uw`` is total idle static leakage in uW, and ``active_power_mw``
     is total power at maximum frequency (``1 / min_period``) in mW.
+
+    ``read_interval`` is a paced (``ce_paced``) macro's: the shortest time
+    between reads with ``CE`` high on every other edge (`find_read_interval`),
+    or ``None``.
     """
 
     clk_q_rise: tuple[float, ...]
@@ -1397,6 +1454,7 @@ class CornerTiming:
     ce_cap: float | None = None
     ce_setup: float | None = None
     ce_hold: float | None = None
+    read_interval: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1476,6 +1534,161 @@ def search_limit(
     return high
 
 
+# ── Paced reads ───────────────────────────────────────────────────────────────
+def paced_stimulus(
+    reads: Sequence[int],
+    others: Sequence[int],
+    every: int,
+    period: float,
+    *,
+    setup: float = 200.0,
+) -> Stimulus:
+    """Flow-through reads of `reads` on a clock `every` times as fast.
+
+    ``CE`` is high at every `every`-th rising edge only.  The edges between
+    have ``CE`` low and the address of ``others[k]``, the word opposite read
+    k's, so a read one of them started would show on ``Q``.  The address and
+    ``CE`` turn half a period (at most `setup`) before each edge.
+    """
+    if every < 1:
+        raise ValueError(f"every must be at least 1, got {every}")
+    cycles: list[int] = []
+    enables: list[int] = []
+    for word, other in zip(reads, others, strict=True):
+        cycles += [word, *([other] * (every - 1))]
+        enables += [1, *([0] * (every - 1))]
+    half = period / 2
+    return Stimulus(
+        tuple(cycles),
+        low=half,
+        high=half,
+        setup=min(setup, half),
+        edge=True,
+        ce_reads=tuple(enables),
+    )
+
+
+def paced_read_errors(
+    w: Waveforms,
+    stimulus: Stimulus,
+    expected: Sequence[int],
+    every: int,
+    net: str = "Q[0]",
+) -> list[str]:
+    """What is wrong with `net` over a `paced_stimulus`; empty if nothing is.
+
+    Read k's word has to be on `net` when the clock rises for read k + 1,
+    `every` edges later: the last edge a reader can take it at before the
+    next read may change it.
+    """
+    errors = []
+    swing = LEVEL_TOLERANCE * w.vdd
+    for k, want in enumerate(expected):
+        due = (k + 1) * every
+        when = stimulus.rise(due) if due < len(stimulus.reads) else stimulus.stop
+        value = w.at(net, when)
+        if abs(value - want * w.vdd) > swing:
+            errors.append(
+                f"read {k}: {net} is {value:.3f} V at {when:g} ps, not {want}"
+            )
+    return errors
+
+
+def rising_edges(w: Waveforms, net: str, *, level: float = 0.5) -> int:
+    """How many times `net` rises through `level` of VDD."""
+    above = w.traces[net] >= level * w.vdd
+    return int(np.count_nonzero(above[1:] & ~above[:-1]))
+
+
+@dataclass(frozen=True)
+class PacedRead:
+    """The fastest clock reads every `every`-th edge at, from `find_read_interval`."""
+
+    every: int
+    period_ps: float
+    #: Clock to ``Q[0]`` falling at that clock, from read 1's edge.
+    clk_q_ps: float | None
+
+    @property
+    def read_interval_ps(self) -> float:
+        return self.every * self.period_ps
+
+
+def find_read_interval(
+    spec: RomDecoderSpec,
+    corner: RomCorner,
+    osdi: Path,
+    out: Path,
+    *,
+    every: int,
+    jobs: int = 6,
+    resolution: float = 10.0,
+    timeout_s: float = 3600,
+    path: ReadPath | None = None,
+) -> PacedRead:
+    """The shortest clock period at which reads on every `every`-th edge pass.
+
+    The macro needs ``chip_enable`` and ``flow_through``.  A read passes when
+    its word is on ``Q[0]`` by the next read's edge and ``SAMPLE`` pulsed once
+    per read: an edge with ``CE`` low that started a read fails it.  The
+    period is found to `resolution` / `every`, so ``every * period`` (the
+    read interval) is found to `resolution`.
+    """
+    if not (spec.chip_enable and spec.flow_through):
+        raise ValueError("a paced read needs a flow-through macro with chip_enable")
+    a, b = read_words(spec)
+    reads, others, expected = (a, b, a), (b, a, b), (1, 0, 1)
+    path = path or read_path(spec, read_sites(spec), (a, b), (0,))
+    numbers = itertools.count()
+
+    def run(period: float) -> tuple[Stimulus, Waveforms]:
+        stimulus = paced_stimulus(reads, others, every, period)
+        w = simulate(
+            spec, path, stimulus, corner, osdi, ("Q[0]", "SAMPLE"),
+            out / f"run{next(numbers):03d}", timeout_s=timeout_s,
+        )  # fmt: skip
+        return stimulus, w
+
+    def good(period: float) -> bool:
+        try:
+            stimulus, w = run(period)
+        except (RuntimeError, subprocess.TimeoutExpired):
+            return False
+        return not paced_read_errors(w, stimulus, expected, every) and (
+            rising_edges(w, "SAMPLE") == len(reads)
+        )
+
+    guess = estimate_timing(spec, calibration=None).at(corner.name).min_period
+    high = max(100.0, 1.5 * guess / every)
+    for _ in range(4):
+        if good(high):
+            break
+        high *= 2
+    else:
+        raise RuntimeError(
+            f"no paced read passed every {every} edges at the {corner.name} corner, "
+            f"up to a {high:g} ps clock"
+        )
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+
+        def passes(values: Sequence[float]) -> list[bool]:
+            return list(pool.map(good, values))
+
+        period = search_limit(
+            passes,
+            10.0,
+            high,
+            points=max(2, min(jobs, 5)),
+            resolution=resolution / every,
+        )
+    stimulus, w = run(period)
+    settle = stimulus.slew / 2
+    clk_q, _ = _edge(
+        w, stimulus.rise(every) + settle, stimulus.rise(2 * every), rising=False
+    )
+    return PacedRead(every, period, clk_q)
+
+
 def default_osdi(build: Path) -> Path:
     """BSIM-CMG's OSDI library under `build`, compiled the first time."""
     output = build / "BSIMCMG107.osdi"
@@ -1525,7 +1738,7 @@ def _energy_paths(spec: RomDecoderSpec) -> _EnergyPaths:
     a, b = read_words(spec)
     every = rom_macro_devices(spec, _energy_sites(spec))
     lane = spec.sense_lane
-    base_bot_rows = {lane.leaf_plan[lane.replica_leaf].row}
+    base_bot_rows = {lane.replica_row}
     if spec.sample_feedback:
         base_bot_rows.add(lane.feedback_row)
     bot_rows_all = {p.row for p in lane.leaf_plan}
@@ -1636,10 +1849,12 @@ def measure_energy(
     a, b = read_words(spec)
     ep = energy_paths or _energy_paths(spec)
     if low is None or high is None:
-        guess = estimate_timing(replace(spec, flow_through=False)).at(corner.name)
+        guess = estimate_timing(
+            replace(spec, flow_through=False), calibration=None
+        ).at(corner.name)
         if spec.selective_precharge:
             if spec.flow_through:
-                ft_guess = estimate_timing(spec).at(corner.name)
+                ft_guess = estimate_timing(spec, calibration=None).at(corner.name)
                 half_p = max(
                     600.0,
                     round(
@@ -1812,7 +2027,7 @@ def _op_block_nw(
     """DC operating-point static leakage of a single idle subcircuit, in nW."""
     if rshunts is None:
         rshunts = (
-            ("1e15", "1e10", "1e12")
+            ("1e15", "1e12", "1e11", "1e10")
             if corner.temperature_c < 0
             else ("1e15", "1e12", "1e10")
         )
@@ -1820,6 +2035,7 @@ def _op_block_nw(
     simulator = shutil.which("ngspice")
     if simulator is None:
         raise FileNotFoundError("ngspice was not found")
+    klu_modes = (False, True) if _supports_klu(simulator) else (False,)
     card = corner.model_card().read_text()
     models = sorted({d.model for d in devices})
     (out / "models.pm").write_text(
@@ -1855,60 +2071,64 @@ def _op_block_nw(
         print_vecs = ["i(vsupply)"]
         if subtract_shunt and internal_nodes:
             print_vecs += [f"v({node})" for node in internal_nodes]
-        for gmin in ("1e-14",):
-            deck = "\n".join(
-                [
-                    f"* NOR ROM idle leakage block at {corner.name}",
-                    ".include models.pm",
-                    f".temp {corner.temperature_c:g}",
-                    f".options reltol=1e-3 abstol=1e-12 vntol=1e-6 rshunt={rshunt} gmin={gmin}",
-                    f"Vsupply vdd 0 {vdd:g}",
-                    *body,
-                    ".control",
-                    "set num_threads=1",
-                    f"pre_osdi {_osdi_command_path(osdi)}",
-                    "op",
-                    "print " + " ".join(print_vecs),
-                    "quit",
-                    ".endc",
-                    ".end",
-                    "",
-                ]
-            )
-            (out / "op.sp").write_text(deck)
-            res = subprocess.run(
-                [simulator, "-b", "op.sp"],
-                cwd=out,
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-            )
-            (out / "op.log").write_text(res.stdout + res.stderr)
-            if (
-                res.returncode
-                or "aborted" in res.stderr
-                or OPERATING_POINT_FAILED.search(res.stdout + res.stderr)
-            ):
-                last_err = res.stderr[-300:]
-                continue
-            ivdd: float | None = None
-            v_sum = vdd
-            for line in res.stdout.splitlines():
-                if "=" not in line:
+        for use_klu in klu_modes:
+            for gmin in ("1e-14",):
+                ctrl_lines = ["set num_threads=1"]
+                if use_klu:
+                    ctrl_lines.append("option klu")
+                deck = "\n".join(
+                    [
+                        f"* NOR ROM idle leakage block at {corner.name}",
+                        ".include models.pm",
+                        f".temp {corner.temperature_c:g}",
+                        f".options reltol=1e-3 abstol=1e-12 vntol=1e-6 rshunt={rshunt} gmin={gmin}",
+                        f"Vsupply vdd 0 {vdd:g}",
+                        *body,
+                        ".control",
+                        *ctrl_lines,
+                        f"pre_osdi {_osdi_command_path(osdi)}",
+                        "op",
+                        "print " + " ".join(print_vecs),
+                        "quit",
+                        ".endc",
+                        ".end",
+                        "",
+                    ]
+                )
+                (out / "op.sp").write_text(deck)
+                res = subprocess.run(
+                    [simulator, "-b", "op.sp"],
+                    cwd=out,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s,
+                )
+                (out / "op.log").write_text(res.stdout + res.stderr)
+                if (
+                    res.returncode
+                    or "aborted" in res.stderr
+                    or OPERATING_POINT_FAILED.search(res.stdout + res.stderr)
+                ):
+                    last_err = res.stderr[-300:]
                     continue
-                lhs, rhs = line.split("=", 1)
-                lhs = lhs.strip()
-                rhs_tok = rhs.strip().split()[0]
-                if "nan" in rhs_tok.lower():
-                    continue
-                if lhs == "i(vsupply)":
-                    ivdd = float(rhs_tok)
-                elif subtract_shunt and lhs.startswith("v(n"):
-                    v_sum += max(0.0, float(rhs_tok))
-            if ivdd is not None:
-                i_shunt = (v_sum / rshunt_val) if subtract_shunt else 0.0
-                return max(0.0, (-ivdd - i_shunt) * vdd * 1e9)
+                ivdd: float | None = None
+                v_sum = vdd
+                for line in res.stdout.splitlines():
+                    if "=" not in line:
+                        continue
+                    lhs, rhs = line.split("=", 1)
+                    lhs = lhs.strip()
+                    rhs_tok = rhs.strip().split()[0]
+                    if "nan" in rhs_tok.lower():
+                        continue
+                    if lhs == "i(vsupply)":
+                        ivdd = float(rhs_tok)
+                    elif subtract_shunt and lhs.startswith("v(n"):
+                        v_sum += max(0.0, float(rhs_tok))
+                if ivdd is not None:
+                    i_shunt = (v_sum / rshunt_val) if subtract_shunt else 0.0
+                    return max(0.0, (-ivdd - i_shunt) * vdd * 1e9)
     raise RuntimeError(
         f"idle leakage OP failed at {corner.name} ({out.name}): {last_err}"
     )
@@ -1996,6 +2216,8 @@ def measure_leakage(
         "C_ARMED": 1.0,
         "C_ARMB": 0.0,
         "C_CLKB": 1.0 - clk_idle,
+        "C_RN": 0.0,
+        "C_ERN": 1.0,
         "C_EV0": 1.0,
         "C_EVB": 1.0,
         "C_EN": 1.0,
@@ -2022,11 +2244,15 @@ def measure_leakage(
                 "C_PDONEN": 1.0,
                 "C_REQN": 1.0,
                 "C_P_SET": 0.0,
+                "C_READYN": 1.0,
+                "C_P_GO_N": 1.0,
                 "C_EV0": 0.0,
             }
         )
 
-    row0_devs = [d for d in lane_devs if re.match(r"^MS_\w+_R0$", d.name)]
+    lane = spec.sense_lane
+    rep_row = lane.replica_row
+    row0_devs = [d for d in lane_devs if re.match(rf"^MS_\w+_R{rep_row}$", d.name)]
     fixed_row = {
         ("PRECH_SELN" if spec.selective_precharge else "PRECHN"): (
             1.0 if spec.selective_precharge else 0.0
@@ -2034,7 +2260,7 @@ def measure_leakage(
         "SAMPLE": 0.0,
         **{f"YSEL<{w}>": 0.0 for w in range(spec.mux)},
     }
-    total_rows = len({p.row for p in spec.sense_lane.leaf_plan}) + (
+    total_rows = len({p.row for p in lane.leaf_plan}) + (
         len({p.row for p in spec.top_sense_lane.leaf_plan}) if spec.banks == 2 else 0
     )
 
@@ -2045,7 +2271,7 @@ def measure_leakage(
             phys_bits = (
                 [spec.replica_bit]
                 if is_rep
-                else [leaf_idx * spec.mux + w for w in range(spec.mux)]
+                else [lane.phys_bit_of(leaf_idx, w) for w in range(spec.mux)]
             )
             sal_high = 0.0 if (is_rep or val > 0.5) else 1.0
             bl_fixed: dict[str, float] = {
@@ -2085,7 +2311,7 @@ def measure_leakage(
         phys_bits = (
             [spec.replica_bit]
             if is_rep
-            else [leaf_idx * spec.mux + w for w in range(spec.mux)]
+            else [lane.phys_bit_of(leaf_idx, w) for w in range(spec.mux)]
         )
         for w, pb in enumerate(phys_bits):
             bl_val = 0.0 if (spec.selective_precharge and not is_rep and w > 0) else 1.0
@@ -2106,10 +2332,10 @@ def measure_leakage(
         ns["S_Q_REPLICA" if is_rep else f"Q[{leaf_idx}]"] = val
         return ns
 
-    r0 = spec.sense_lane.leaf_plan[0].row
+    r0 = lane.leaf_plan[0].row
     leaf0_devs = [d for d in lane_devs if re.match(r"^MS_\w+_B0$", d.name)]
-    rep = spec.sense_lane.replica_leaf
-    rr = spec.sense_lane.leaf_plan[rep].row
+    rep = lane.replica_leaf
+    rr = lane.replica_row
     rep_devs = [d for d in lane_devs if re.match(rf"^MS_\w+_B{rep}$", d.name)]
 
     blocks: list[
@@ -2194,7 +2420,8 @@ def characterize_corner(
     A read of the two furthest words back and forth takes ``Q[0]`` both ways.
     Every limit is searched with the others relaxed, so they don't add: a
     period at both minimums together has not been run.  Also measures full-macro
-    scaled dynamic read energy and idle static leakage.
+    scaled dynamic read energy and idle static leakage, and a paced
+    (``ce_paced``) macro's read interval with ``CE`` high on every other edge.
     """
     a, b = read_words(spec)
     reads = (a, b, a)
@@ -2219,11 +2446,13 @@ def characterize_corner(
     # A cycle long enough to read, from the estimate and then by doubling.
     edge = spec.flow_through
     if edge:
-        ft_guess = estimate_timing(spec).at(corner.name)
+        ft_guess = estimate_timing(spec, calibration=None).at(corner.name)
         half_p = max(400.0, round(ft_guess.min_period / 2))
         low, high = half_p, half_p
     else:
-        guess = estimate_timing(replace(spec, flow_through=False)).at(corner.name)
+        guess = estimate_timing(
+            replace(spec, flow_through=False), calibration=None
+        ).at(corner.name)
         low = max(400.0, round(guess.min_low))
         high = max(400.0, round(guess.min_high))
     for _ in range(4):
@@ -2495,6 +2724,13 @@ def characterize_corner(
             ce_setup = f_ce_setup.result() if f_ce_setup is not None else None
             ce_hold = f_ce_hold.result() if f_ce_hold is not None else None
 
+    read_interval = None
+    if spec.ce_paced:
+        paced = find_read_interval(
+            spec, corner, osdi, out / "paced", every=2, jobs=jobs,
+            resolution=resolution, timeout_s=timeout_s, path=path,
+        )  # fmt: skip
+        read_interval = paced.read_interval_ps
     eff_period = min_period if min_period is not None else (min_low + min_high)
     active_power_mw = energy.read_energy_pj / eff_period * 1000.0 + leakage_uw * 1e-3
     return CornerTiming(
@@ -2523,6 +2759,7 @@ def characterize_corner(
         ce_cap=None if ce_cap is None else round(ce_cap, 3),
         ce_setup=None if ce_setup is None else round(ce_setup, 2),
         ce_hold=None if ce_hold is None else round(ce_hold, 2),
+        read_interval=None if read_interval is None else round(read_interval, 2),
     )
 
 

@@ -84,6 +84,10 @@ def read_contract(spec: RomDecoderSpec) -> dict[str, Any] | None:
     after A launched.  With ``flow_through`` CLK rising latches A and starts the
     read, and Q takes the word before the next rise: one cycle after A
     launched, as the L-Unit sees it, with A held to the rise.
+
+    A ``ce_paced`` macro's record says so (``"ce_paced": true``): its clock
+    may be faster than a read, with ``CE`` high only on edges a read interval
+    apart, and `write_rom_package` adds each corner's ``read_interval_ps``.
     """
     if spec.flow_through:
         contract, hold = "edge_flow_through", "rise"
@@ -99,6 +103,8 @@ def read_contract(spec: RomDecoderSpec) -> dict[str, Any] | None:
     }
     if spec.chip_enable:
         out["chip_enable"] = {"pin": "CE", "active": "high"}
+    if spec.ce_paced:
+        out["ce_paced"] = True
     return out
 
 
@@ -150,8 +156,10 @@ def _site_axes(spec: RomDecoderSpec) -> tuple[frozenset[float], frozenset[float]
         for x in spec.half_xs
         for word in range(half.words)
     )
+    bot_offset = spec.sense_lane.data_phys_offset if spec.sense else 0
     ys_list = [
-        round(half.site(0, bit)[1], 1) for bit in range(spec.bot_phys_data_bits)
+        round(half.site(0, bit)[1], 1)
+        for bit in range(bot_offset, bot_offset + spec.bot_phys_data_bits)
     ]
     if spec.banks == 2:
         top_half = spec.top_half
@@ -510,6 +518,7 @@ def write_rom_package(
     lvs: bool = False,
     timing: Path | None = None,
     write_abstract: bool = True,
+    target: dict[str, Any] | None = None,
 ) -> bool:
     """Write the macro's package to `out`; True if a check it ran failed.
 
@@ -521,12 +530,31 @@ def write_rom_package(
     from `chipforge_asap7.devices.rom_timing`, of this shape.  Set
     ``write_abstract=False`` when batch-programming additional images against an
     already-written abstract (the manifest still records the abstract metadata
-    and fingerprints).
+    and fingerprints).  `target` is a clock target, ``{"period_ps": ...,
+    "corner": ...}``: the manifest records whether the Liberty that ships meets
+    it, and a target it misses fails the run like a check.  A ``ce_paced``
+    macro's target may add ``"read_interval_cycles"`` (S, the edges between
+    reads; default 1), ``"capture_cycles"`` (C, the edges from a read to the
+    one that captures ``Q``) and ``"capture_margin_ps"`` (default 0): it is
+    met when the pulse widths fit the period, the read interval fits S
+    periods and, with C, clk_q plus the margin fits C periods.
     """
     from .rom_netlist import rom_macro_cdl, rom_macro_devices, rom_macro_ports
     from .rom_timing import load_report
-    from .rom_views import CORNERS, estimate_timing, rom_macro_views
+    from .rom_views import (
+        CORNERS,
+        drawn_pin_columns,
+        estimate_timing,
+        liberty_timing,
+        rom_macro_views,
+    )
 
+    if target is not None and not spec.ce_paced:
+        for key in ("read_interval_cycles", "capture_cycles", "capture_margin_ps"):
+            if key in target and not (
+                key == "read_interval_cycles" and target[key] == 1
+            ):
+                raise ValueError(f"a clock target's {key} needs a ce_paced macro")
     sites = sorted(set(programmed))
     measured = load_report(timing, spec) if timing is not None else {}
     out.mkdir(parents=True, exist_ok=True)
@@ -598,6 +626,12 @@ def write_rom_package(
             f"CE active high (sampled on CLK {ce_edge}; "
             "CE=0 inhibits read and holds Q); RESETN active low"
         )
+        if spec.ce_paced:
+            ce_clause = ce_clause.replace(
+                "CE=0 inhibits read and holds Q",
+                "CE=0 inhibits read and holds Q; paced: CE high only on edges a "
+                "read interval apart, CLK limited by its pulse widths alone",
+            )
         interface = interface.replace("RESETN active low", ce_clause, 1)
     abstract = _write_abstract(
         spec,
@@ -608,12 +642,29 @@ def write_rom_package(
         write_files=write_abstract,
     )
     est = estimate_timing(spec)
+    # The CLK limits and Q delay each Liberty ships, from the same estimate the
+    # views drew on (its pin columns are the drawn ones) or the measurement.
+    shipped = (
+        {
+            corner: liberty_timing(
+                spec,
+                corner,
+                estimate_timing(spec, drawn_pin_columns(top)),
+                measured.get(corner),
+            )
+            for corner in CORNERS
+        }
+        if spec.register or spec.flow_through
+        else {}
+    )
 
     def _timing_corner(corner: str) -> dict[str, Any]:
+        limits = shipped[corner].report() if corner in shipped else {}
+        limits.pop("source", None)
         if corner not in measured:
-            return {"source": "estimate"}
+            return {"source": "estimate", **limits}
         m = measured[corner]
-        entry: dict[str, Any] = {"source": "spice", "max_low_ps": m.max_low}
+        entry: dict[str, Any] = {"source": "spice", **limits, "max_low_ps": m.max_low}
         if m.read_energy_pj is not None:
             entry["read_energy_pj"] = m.read_energy_pj
             entry["fj_per_bit"] = m.fj_per_bit
@@ -690,11 +741,62 @@ def write_rom_package(
         "abstract": abstract,
     }
 
+    if spec.ce_paced:
+        report["read"]["read_interval_ps"] = {
+            corner: round(limits.read_interval, 2) for corner, limits in shipped.items()
+        }
+
+    failed = False
+    if target is not None:
+        corner = target.get("corner", "slow")
+        if corner not in shipped:
+            raise ValueError(
+                f"a clock target needs a Liberty at {corner!r}: needs register "
+                "or flow_through"
+            )
+        limits = shipped[corner]
+        period = float(target["period_ps"])
+        every = int(target.get("read_interval_cycles", 1))
+        required = limits.period_for(every)
+        met = required <= period
+        paced: dict[str, Any] = {}
+        if spec.ce_paced:
+            paced = {
+                "read_interval_cycles": every,
+                "edge_period_ps": round(limits.edge_period, 2),
+                "read_interval_ps": round(limits.read_interval, 2),
+            }
+            capture = target.get("capture_cycles")
+            if capture is not None:
+                margin = float(target.get("capture_margin_ps", 0.0))
+                capture_slack = int(capture) * period - (limits.clk_q + margin)
+                met = met and capture_slack >= 0
+                paced |= {
+                    "capture_cycles": int(capture),
+                    "capture_margin_ps": margin,
+                    "capture_slack_ps": round(capture_slack, 2),
+                }
+        report["target"] = {
+            "period_ps": period,
+            "corner": corner,
+            "required_period_ps": round(required, 2),
+            "clk_q_ps": round(limits.clk_q, 2),
+            "slack_ps": round(period - required, 2),
+            **paced,
+            "met": met,
+            "source": limits.source,
+            **(
+                {"calibration": limits.calibration, "extrapolated": limits.extrapolated}
+                if limits.calibration
+                else {}
+            ),
+        }
+        failed = not met
+
     def save() -> None:
         manifest.write_text(json.dumps(report, indent=2) + "\n")
 
     save()
-    failed = False
     if drc:
         failed |= _run_drc(gds, name, out, record)
         save()

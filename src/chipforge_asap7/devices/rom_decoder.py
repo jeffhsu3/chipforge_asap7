@@ -385,6 +385,7 @@ class _SlotSpec:
 #: ``predecode`` and ``lane`` are on by default; turning one off is a choice,
 #: and a part that needs it says so instead.
 _NEEDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("ce_paced", ("chip_enable", "edge_pins")),
     ("m5_mesh", ("edge_pins",)),
     ("flow_through", ("control",)),
     ("chip_enable", ("control",)),
@@ -504,12 +505,31 @@ class RomDecoderSpec:
             ``CLK`` rising (`flow_through=True`) or ``CLK`` falling
             (`flow_through=False`) to inhibit reads cleanly when ``CE=0``.
             Turns on control.
+        ce_paced: ship the macro for a clock faster than its read: ``CLK``
+            may run at its pulse widths alone, and ``CE`` is high on edges at
+            least a read interval (the Liberty's ``min_period``, which a paced
+            Liberty names ``rom_read_interval``) apart.  An edge with ``CE``
+            low starts nothing, and one during a read is absorbed
+            (`chipforge_asap7.devices.rom_control`).  The macro is the same
+            circuit; its Liberty, manifest and name differ.  Its done_delay
+            is at least `auto_done_delay`'s, which a wide paced macro needs
+            at the fast corner.  Needs ``flow_through``; turns on chip_enable
+            and edge_pins.
         m5_mesh: reinforce macro supply distribution with periodic vertical M3
             ``VSS`` risers on array tile source columns and obstacle-aware
             full-height M5 ``VSS`` and ``VDD`` supply straps over the array.
             Turns on edge_pins.
         m5_mesh_pitch_um: target horizontal spacing in um between periodic
             over-array M5 supply strap pairs when ``m5_mesh=True``.
+        periph_vt: threshold flavor for all peripheral blocks (controller,
+            address latches, predecoder, WL drivers, sense lane) while keeping
+            the bitcell array strictly at ``array.bitcell.vt`` (``"rvt"``) and
+            selective-precharge ``PL*`` delay inverters ``"rvt"``.  ``None``
+            matches ``array.bitcell.vt`` for backwards compatibility.
+        skew_sense: taper the sense NAND2 NMOS ``MNA``/``MNB`` to
+            ``min(n_fins, p_fins, max(2, p_fins // 3))`` (``12p:4n`` on ``M=8``,
+            0% area) and keep ``MNA``/``MNB`` at ``"rvt"`` when ``periph_vt``
+            is ``"lvt"`` or ``"slvt"`` to raise the sense trip point.
     """
 
     array: RomArraySpec = field(default_factory=RomArraySpec)
@@ -544,12 +564,31 @@ class RomDecoderSpec:
     selective_precharge: bool = False
     prech_delay: int | None = None
     chip_enable: bool = False
+    ce_paced: bool = False
     m5_mesh: bool = False
     m5_mesh_pitch_um: float = 10.0
+    periph_vt: Literal["rvt", "lvt", "slvt"] | None = None
+    skew_sense: bool = False
 
     def __post_init__(self) -> None:
+        if self.periph_vt is not None and (
+            not isinstance(self.periph_vt, str)
+            or self.periph_vt not in ("rvt", "lvt", "slvt")
+        ):
+            raise ValueError(
+                f"periph_vt must be one of ('rvt', 'lvt', 'slvt') or None, "
+                f"got {self.periph_vt!r}"
+            )
+        if not isinstance(self.skew_sense, bool):
+            raise TypeError(f"skew_sense must be a bool, got {self.skew_sense!r}")
         if not isinstance(self.chip_enable, bool):
             raise TypeError(f"chip_enable must be a bool, got {self.chip_enable!r}")
+        if not isinstance(self.ce_paced, bool):
+            raise TypeError(f"ce_paced must be a bool, got {self.ce_paced!r}")
+        if self.ce_paced and not self.flow_through:
+            raise ValueError(
+                "a paced read is a flow-through read: ce_paced needs flow_through"
+            )
         if not isinstance(self.m5_mesh, bool):
             raise TypeError(f"m5_mesh must be a bool, got {self.m5_mesh!r}")
         if (
@@ -592,8 +631,6 @@ class RomDecoderSpec:
             if getattr(self, part):
                 for need in needs:
                     object.__setattr__(self, need, True)
-        if self.selective_precharge and self.prech_delay is None:
-            object.__setattr__(self, "prech_delay", auto_prech_delay(self))
         if self.banks == 2:
             if not self.lane:
                 raise ValueError("dual-bank top+bottom layout requires lane=True")
@@ -618,6 +655,17 @@ class RomDecoderSpec:
                 f"the decoder needs a power-of-two wordline count >= interleave "
                 f"{k}; got {wl_words} ({words} words / mux {self.mux})"
             )
+        if self.selective_precharge:
+            half_words = max(1, wl_words // 2)
+            if self.prech_delay is None:
+                object.__setattr__(self, "prech_delay", auto_prech_delay(self))
+            elif half_words > 512 and self.prech_delay <= 28:
+                raise ValueError(
+                    f"selective_precharge with prech_delay={self.prech_delay} is "
+                    f"insufficient for wl_words={wl_words} (half_words={half_words} > 512): "
+                    f"far-end M2 bitline precharge exceeds the 28-stage cap and fails read-0; "
+                    f"use selective_precharge=False (global precharge)"
+                )
         if self.predecode and wl_words < 2 * k:
             raise ValueError(
                 f"predecoders need at least 2 * interleave = {2 * k} wordlines, so "
@@ -651,6 +699,10 @@ class RomDecoderSpec:
                 self,
                 "done_delay",
                 auto_done_delay(self) if self.flow_through else 15,
+            )
+        if self.ce_paced:
+            object.__setattr__(
+                self, "done_delay", max(self.done_delay, auto_done_delay(self))
             )
         if self.driver_fingers is None:
             default_df = self._default_driver_fingers()
@@ -798,7 +850,8 @@ class RomDecoderSpec:
         way = word >> self.wl_address_bits
         if self.banks == 2 and bit >= self.bot_bits:
             return 1, wl, (bit - self.bot_bits) * self.mux + way
-        return 0, wl, bit * self.mux + way
+        offset = self.sense_lane.data_phys_offset if self.sense else 0
+        return 0, wl, offset + bit * self.mux + way
 
     def map_site(self, word: int, bit: int) -> tuple[int, int]:
         """Map logical ``(word, bit)`` to physical ``(wl, phys_bit)`` within its bank."""
@@ -898,12 +951,24 @@ class RomDecoderSpec:
                 )
         return sizes
 
+    @property
+    def effective_periph_vt(self) -> Literal["rvt", "lvt", "slvt", "sram"]:
+        """Threshold flavor of peripheral blocks; array bitcells stay ``array.bitcell.vt``."""
+        return self.array.bitcell.vt if self.periph_vt is None else self.periph_vt
+
+    @property
+    def effective_sample_fingers(self) -> int:
+        """Resolved finger count for the controller's ``SAMPLE`` output driver."""
+        if self.banks == 2 or self.mux >= 4 or self.phys_data_bits >= 128:
+            return max(self.control_fingers, 8)
+        return self.control_fingers
+
     @cached_property
     def stack(self) -> RowStack:
         sizes = self.cell_fins if self.predecode else self.cell_fins[:2]
         return RowStack(
             rows=(tuple(max(self.rows[0][i], *(s[i] for s in sizes)) for i in (0, 1)),),
-            vt=self.array.bitcell.vt,
+            vt=self.effective_periph_vt,
         )
 
     @property
@@ -919,7 +984,7 @@ class RomDecoderSpec:
         return NandSpec(
             rows=(self.cell_fins[0],),
             fingers=self.nand_fingers,
-            vt=self.array.bitcell.vt,
+            vt=self.effective_periph_vt,
             band_height=self.band_height,
             rail_sources=self.band_height is not None,
         )
@@ -929,7 +994,7 @@ class RomDecoderSpec:
         return InverterSpec(
             rows=(self.cell_fins[1],),
             fingers=self.driver_fingers,
-            vt=self.array.bitcell.vt,
+            vt=self.effective_periph_vt,
             band_height=self.band_height,
             rail_sources=self.band_height is not None,
             output_tie_offset=-54 if self.driver_fingers > 2 else 0,
@@ -945,14 +1010,14 @@ class RomDecoderSpec:
             NandSpec(
                 rows=(self.cell_fins[2],),
                 fingers=self.predecoder_nand_fingers,
-                vt=self.array.bitcell.vt,
+                vt=self.effective_periph_vt,
                 band_height=self.band_height,
                 rail_sources=self.band_height is not None,
             ),
             InverterSpec(
                 rows=(self.cell_fins[3],),
                 fingers=self.predecoder_driver_fingers,
-                vt=self.array.bitcell.vt,
+                vt=self.effective_periph_vt,
                 band_height=self.band_height,
                 rail_sources=self.band_height is not None,
                 output_tie_offset=-54 if self.predecoder_driver_fingers > 2 else 0,
@@ -1747,7 +1812,7 @@ class RomDecoderSpec:
 
     @property
     def replica_bit(self) -> int:
-        """The replica's physical bit row in the bottom bank, over its data bitlines."""
+        """The replica's physical bit row in the bottom bank (top bit, nearest controller)."""
         if not self.control:
             raise ValueError("this ROM has no replica bit (control=False)")
         return self.bot_phys_data_bits
@@ -1901,7 +1966,9 @@ class RomDecoderSpec:
     # ── Address latches ──────────────────────────────────────────────────────
     @cached_property
     def latch_row(self) -> RomAddressLatchRowSpec:
-        return RomAddressLatchRowSpec(latches=self.address_bits)
+        return RomAddressLatchRowSpec(
+            latches=self.address_bits, vt=self.effective_periph_vt
+        )
 
     @cached_property
     def latch_y(self) -> int:
@@ -2491,6 +2558,7 @@ class RomDecoderSpec:
                         rows=ctrl_rows,
                         mux=self.mux,
                         chip_enable=self.chip_enable,
+                        sample_fingers=self.effective_sample_fingers,
                     )
                 except ValueError as exc:
                     last_err = exc
@@ -2517,6 +2585,7 @@ class RomDecoderSpec:
                     selective_precharge=True,
                     prech_delay=self.prech_delay,
                     chip_enable=self.chip_enable,
+                    sample_fingers=self.effective_sample_fingers,
                 )
             except ValueError as exc:
                 last_err = exc
@@ -2643,6 +2712,7 @@ class RomDecoderSpec:
         return RomLaneSpec(
             half,
             right_x=right_x,
+            vt=self.effective_periph_vt,
             sample=self.sample,
             register=self.register,
             keeper=self.keeper,
@@ -2650,6 +2720,7 @@ class RomDecoderSpec:
             q_labels=not self.edge_pins,
             mux=self.mux,
             selective_precharge=self.selective_precharge,
+            skew_sense=self.skew_sense,
         )
 
     def _top_lane_of(
@@ -2663,6 +2734,7 @@ class RomDecoderSpec:
         return RomLaneSpec(
             half,
             right_x=right_x,
+            vt=self.effective_periph_vt,
             sample=self.sample,
             register=self.register,
             keeper=self.keeper,
@@ -2670,6 +2742,7 @@ class RomDecoderSpec:
             q_labels=not self.edge_pins,
             mux=self.mux,
             selective_precharge=self.selective_precharge,
+            skew_sense=self.skew_sense,
             y_origin=y_origin,
             array_y=array_y,
             flip_bitlines=True,
@@ -2861,6 +2934,12 @@ class RomDecoderSpec:
                 if self.m5_mesh_pitch_um == 10.0
                 else f"_mesh{self.m5_mesh_pitch_um:g}".replace(".", "p")
             )
+        periph_vt_tag = (
+            ""
+            if self.periph_vt is None or self.periph_vt == self.array.bitcell.vt
+            else f"_p{self.periph_vt}"
+        )
+        skew_tag = "_sk" if self.skew_sense else ""
         return (
             f"rom_decoder_{self.array.cell_name.removeprefix('rom_array_')}"
             f"{'' if self.mux == 1 else f'_m{self.mux}'}"
@@ -2873,9 +2952,9 @@ class RomDecoderSpec:
             f"{f'_c{self.control_fingers}' if self.control else ''}"
             f"{f'_ft{self.done_delay}' if self.flow_through else ''}{'_ack' if self.sample_feedback else ''}"
             f"{f'_sp{self.prech_delay}' if self.selective_precharge else ''}"
-            f"{'_ce' if self.chip_enable else ''}"
+            f"{'_ce' if self.chip_enable else ''}{'_cp' if self.ce_paced else ''}"
             f"{'_pins' if self.edge_pins else ''}"
-            f"{mesh_tag}{tag}"
+            f"{mesh_tag}{periph_vt_tag}{skew_tag}{tag}"
         )
 
 
@@ -3959,6 +4038,50 @@ def main(argv: list[str] | None = None) -> None:
                 "A report from --characterize: --package and --views take each "
                 "measured corner's Liberty from it.",
             ),
+            Option(
+                "target_period_ps",
+                float | None,
+                None,
+                "Clock period to meet, in ps: choose mux, banks and the "
+                "periphery's VT and sense skew for the smallest macro whose "
+                "Liberty meets it at --target-corner (50% duty); turns on "
+                "--edge_pins.  Does not combine with --search, --pack or sizing.",
+            ),
+            Option(
+                "target_corner",
+                Literal["typical", "fast", "slow"],
+                "slow",
+                "The corner --target-period-ps is checked at.",
+            ),
+            Option(
+                "plan_only",
+                bool,
+                False,
+                "With --target-period-ps, print the plan as JSON and build "
+                "nothing; exit 1 if the target cannot be met.",
+            ),
+            Option(
+                "read_interval_cycles",
+                int,
+                1,
+                "With --target-period-ps and --ce-paced: clock edges between "
+                "reads (S); the read interval must fit S periods.",
+            ),
+            Option(
+                "capture_cycles",
+                int | None,
+                None,
+                "With --target-period-ps and --ce-paced: clock edges from a read "
+                "to the one that captures Q (C); clk_q plus --capture-margin-ps "
+                "must fit C periods.",
+            ),
+            Option(
+                "capture_margin_ps",
+                float,
+                0.0,
+                "What --capture-cycles leaves after clk_q, in ps: the capture "
+                "path's wire, mux and setup.",
+            ),
         ),
     )
     spec: RomDecoderSpec = args.spec
@@ -3969,6 +4092,7 @@ def main(argv: list[str] | None = None) -> None:
         spec = replace(spec, edge_pins=True)
     sizing = None
     search = None
+    target_plan = None
     sites: list[tuple[int, int]] | None = None
     size_options = (
         {"wl_load_fF": args.wl_load_ff, "stage_effort": args.stage_effort}
@@ -3976,6 +4100,11 @@ def main(argv: list[str] | None = None) -> None:
         else None
     )
     try:
+        if args.target_period_ps is not None or args.plan_only:
+            target_plan = _plan_target(args, spec, size_options)
+            spec = target_plan.best.spec
+            if args.plan_only:
+                return
         if args.characterize is not None:
             import json
 
@@ -4047,7 +4176,7 @@ def main(argv: list[str] | None = None) -> None:
                 )
             spec, sizing = search.best.spec, search.best.sizing
         elif (
-            args.search_report is not None
+            (args.search_report is not None and target_plan is None)
             or args.search_interleaves is not None
             or args.search_straps is not None
             or args.search_fins is not None
@@ -4084,7 +4213,21 @@ def main(argv: list[str] | None = None) -> None:
         from .rom_package import rom_image_name, write_rom_package
 
         failed = write_rom_package(
-            spec, sites, args.package, drc=args.drc, lvs=args.lvs, timing=args.timing
+            spec,
+            sites,
+            args.package,
+            drc=args.drc,
+            lvs=args.lvs,
+            timing=args.timing,
+            target=(
+                None
+                if target_plan is None
+                else {
+                    "period_ps": target_plan.target_period_ps,
+                    "corner": target_plan.corner,
+                    **_paced_target(args),
+                }
+            ),
         )
         top_name, out = rom_image_name(spec, sites), args.package / "macro.gds"
         print(f"✓ {top_name} -> {args.package / 'manifest.json'}")
@@ -4119,6 +4262,19 @@ def main(argv: list[str] | None = None) -> None:
             f"  search: {len(search.candidates)} feasible shapes, {len(search.rejected)} rejected; "
             f"array/decoder envelope {search.best.metrics.area_um2:.3f} um² -> {report_path}"
         )
+    if target_plan is not None:
+        import json
+
+        report_path = args.search_report or (
+            args.package / "target.json"
+            if args.package is not None
+            else out.with_suffix(".target.json")
+        )
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report = target_plan.report()
+        report["gds"] = {"path": str(out), "cell": top_name}
+        report_path.write_text(json.dumps(report, indent=2) + "\n")
+        print(f"  target plan -> {report_path}")
     if sizing is not None:
         print(sizing.summary())
     print(
@@ -4140,7 +4296,111 @@ def main(argv: list[str] | None = None) -> None:
             f"bitlines BLL<b> | BLR<b>"
         )
     if failed:
-        raise SystemExit("ROM physical checks failed; see manifest.json and reports")
+        import json
+
+        assert args.package is not None
+        manifest = json.loads((args.package / "manifest.json").read_text())
+        problems = []
+        target = manifest.get("target")
+        if target is not None and not target["met"]:
+            problems.append(
+                f"the macro needs {target['required_period_ps']:g} ps at "
+                f"{target['corner']}, over its {target['period_ps']:g} ps clock target"
+            )
+        checks = manifest["artifacts"]["macro"]
+        drc = checks.get("drc")
+        if (isinstance(drc, dict) and drc) or checks.get("lvs") in ("failed", "timed_out"):
+            problems.append("ROM physical checks failed")
+        raise SystemExit(
+            "; ".join(problems or ["ROM checks failed"]) + "; see manifest.json and reports"
+        )
+
+
+def _paced_target(args: Any) -> dict[str, Any]:
+    """A paced clock target's extra terms from ``--read-interval-cycles`` and
+    ``--capture-cycles``, as `write_rom_package` takes them."""
+    out: dict[str, Any] = {}
+    if args.read_interval_cycles != 1:
+        out["read_interval_cycles"] = args.read_interval_cycles
+    if args.capture_cycles is not None:
+        out["capture_cycles"] = args.capture_cycles
+        out["capture_margin_ps"] = args.capture_margin_ps
+    return out
+
+
+def _plan_target(args: Any, spec: RomDecoderSpec, size_options: Any) -> Any:
+    """Choose `spec`'s shape for ``--target-period-ps``; print it, and with
+    ``--plan-only`` print the plan as JSON.  An unmet target exits 1 with the
+    fastest shape and the most words that would meet it."""
+    import json
+    import sys
+
+    from .rom_search import RomTargetError, max_words_for_target, plan_rom_target
+
+    if args.target_period_ps is None:
+        raise ValueError("--plan-only needs --target-period-ps")
+    if args.search or args.pack or size_options is not None:
+        raise ValueError(
+            "--target-period-ps chooses the shape itself: it does not combine "
+            "with --search, --pack, --auto-size or --wl-load-ff"
+        )
+    paced = _paced_target(args)
+    max_clk_q = (
+        None
+        if "capture_cycles" not in paced
+        else paced["capture_cycles"] * args.target_period_ps - args.capture_margin_ps
+    )
+    try:
+        plan = plan_rom_target(
+            spec, args.target_period_ps, corner=args.target_corner, jobs=args.jobs,
+            read_interval_cycles=args.read_interval_cycles, max_clk_q_ps=max_clk_q,
+        )  # fmt: skip
+    except RomTargetError as exc:
+        words = max_words_for_target(
+            replace(spec, array=replace(spec.array, words=spec.array.words // 2)),
+            args.target_period_ps,
+            corner=args.target_corner,
+            jobs=args.jobs,
+            read_interval_cycles=args.read_interval_cycles,
+            max_clk_q_ps=max_clk_q,
+        ) if spec.array.words >= 32 else 0  # fmt: skip
+        hint = (
+            f"; banks of {words} words would meet it"
+            if words
+            else "; no depth down to 16 words meets it"
+        )
+        if args.plan_only:
+            report = exc.plan.report()
+            report["max_words"] = words
+            print(json.dumps(report, indent=2))
+        print(f"error: {exc}{hint}", file=sys.stderr)
+        raise SystemExit(1) from None
+    best = plan.best
+    t = best.timing
+    print(
+        f"✓ target {plan.target_period_ps:g} ps at {plan.corner}: "
+        f"m{best.spec.mux} b{best.spec.banks} f{best.spec.array.bitcell.fins} "
+        f"{best.spec.effective_periph_vt}{'+skew' if best.spec.skew_sense else ''} "
+        f"needs {t.period_for(plan.read_interval_cycles):.0f} ps (clk_q {t.clk_q:.0f} ps"
+        + (
+            f", read interval {t.read_interval:.0f} ps over "
+            f"{plan.read_interval_cycles} edges"
+            if plan.read_interval_cycles > 1
+            else ""
+        )
+        + "), "
+        f"{best.metrics.area_um2:.1f} um²; {len(plan.candidates)} evaluated",
+        file=sys.stderr if args.plan_only else sys.stdout,
+    )
+    for note in plan.notes:
+        print(f"  note: {note}", file=sys.stderr if args.plan_only else sys.stdout)
+    if args.plan_only:
+        report = plan.report()
+        if args.search_report is not None:
+            args.search_report.parent.mkdir(parents=True, exist_ok=True)
+            args.search_report.write_text(json.dumps(report, indent=2) + "\n")
+        print(json.dumps(report, indent=2))
+    return plan
 
 
 if __name__ == "__main__":  # pragma: no cover

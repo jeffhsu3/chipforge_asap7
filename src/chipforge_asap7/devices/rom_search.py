@@ -8,14 +8,17 @@ needed to search. Search feasibility does not imply DRC or timing signoff.
 
 from __future__ import annotations
 
+import math
 import random
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
+from ..brom.views import normalize_corner
 from ..layout.grid import FIN_PITCH
 from ..optimization import bounded_search, pareto_front
+from .rom_control import auto_done_delay
 from .rom_decoder import (
     _HALF_M4,
     _HALF_M6,
@@ -26,15 +29,28 @@ from .rom_decoder import (
 )
 from .rom_predecoder import Placement, network
 from .rom_sizing import RomDecoderSizing, _wire_lengths, size_rom_decoder
+from .rom_views import (
+    LibertyTiming,
+    estimate_timing,
+    estimated_pin_columns,
+    liberty_timing,
+)
 
 __all__ = [
+    "MAX_TARGET_WORDLINES",
+    "PERIPHERY_UPGRADES",
     "RomCandidate",
     "RomMetrics",
     "RomPackingResult",
     "RomRejectedShape",
     "RomShapeSearch",
+    "RomTargetError",
+    "RomTargetPlan",
+    "max_words_for_target",
     "optimize_rom_packing",
+    "plan_rom_target",
     "rom_metrics",
+    "rom_timing",
     "search_rom_shapes",
 ]
 
@@ -130,9 +146,10 @@ class RomCandidate:
     metrics: RomMetrics
     sizing: RomDecoderSizing | None = None
     packing_evaluations: int = 0
+    timing: LibertyTiming | None = None
 
     def report(self) -> dict[str, Any]:
-        return {
+        out = {
             "cell": self.spec.cell_name,
             "parameters": asdict(self.spec),
             "envelope": {
@@ -146,6 +163,9 @@ class RomCandidate:
             else None,
             "wordline_load_fF": self.sizing.wl_load_fF if self.sizing else None,
         }
+        if self.timing is not None:
+            out["timing"] = {"corner": self.timing.corner, **self.timing.report()}
+        return out
 
 
 def _evaluate(spec: RomDecoderSpec, sizing: Mapping[str, Any] | None) -> RomCandidate:
@@ -461,3 +481,416 @@ def search_rom_shapes(
     return RomShapeSearch(
         tuple(candidates), tuple(rejected), seed, packing_evaluations
     )
+
+
+# ── Meeting a clock period ────────────────────────────────────────────────────
+#: Peripheral threshold flavour and sense skew, slowest and smallest-leakage
+#: first: what `plan_rom_target` may raise without changing the macro's area.
+PERIPHERY_UPGRADES: tuple[tuple[str, bool], ...] = (
+    ("rvt", False),
+    ("rvt", True),
+    ("lvt", False),
+    ("lvt", True),
+    ("slvt", False),
+    ("slvt", True),
+)
+_MUXES = (1, 2, 4, 8)
+_BANKS = (1, 2)
+#: `plan_rom_target` skips shapes with more wordlines than this unless told
+#: otherwise: past 2048 a shape is both larger and slower than a muxed one
+#: (4096x148 SS: m1 4483 ps / 5633 um2 vs m4 2345 ps / 3778 um2), and planning
+#: one takes minutes (16384x72 m1: 560 s).
+MAX_TARGET_WORDLINES = 2048
+
+
+def rom_timing(spec: RomDecoderSpec, corner: str = "slow") -> LibertyTiming:
+    """`spec`'s estimated Liberty clock limits at `corner`, without drawing it.
+
+    The same numbers `rom_macro_views` ships for an unmeasured corner, with
+    the pin columns estimated rather than drawn (within about 1 ps).
+    """
+    corner = normalize_corner(corner)
+    return liberty_timing(
+        spec, corner, estimate_timing(spec, estimated_pin_columns(spec))
+    )
+
+
+class RomTargetError(ValueError):
+    """No shape `plan_rom_target` may choose meets the target; `plan` says why
+    and holds the fastest one it found."""
+
+    def __init__(self, message: str, plan: RomTargetPlan) -> None:
+        super().__init__(message)
+        self.plan = plan
+
+
+@dataclass(frozen=True)
+class RomTargetPlan:
+    """What `plan_rom_target` tried, and the macro it chose (``best``)."""
+
+    target_period_ps: float
+    corner: str
+    max_clk_q_ps: float | None
+    best: RomCandidate | None
+    candidates: tuple[RomCandidate, ...]
+    rejected: tuple[RomRejectedShape, ...]
+    fastest: RomCandidate | None
+    notes: tuple[str, ...] = ()
+    #: Clock edges between reads (S): more than one only for a paced macro.
+    read_interval_cycles: int = 1
+
+    @property
+    def met(self) -> bool:
+        return self.best is not None
+
+    def meets(self, timing: LibertyTiming) -> bool:
+        return _meets(
+            timing, self.target_period_ps, self.max_clk_q_ps, self.read_interval_cycles
+        )
+
+    def report(self) -> dict[str, Any]:
+        best = self.best
+        return {
+            "format": "chipforge_asap7.rom_target_plan.v1",
+            "objective": "smallest macro envelope whose shipped Liberty meets the "
+            "target period at the target corner; then the least peripheral VT "
+            "upgrade",
+            "rule": (
+                "max(2*min_pulse_width_low, 2*min_pulse_width_high, "
+                "read_interval / read_interval_cycles) <= target_period_ps"
+                if self.read_interval_cycles > 1
+                else "required_period = max(min_period, 2*min_pulse_width_low, "
+                "2*min_pulse_width_high) <= target_period_ps"
+            )
+            + ("; clk_q <= max_clk_q_ps" if self.max_clk_q_ps is not None else ""),
+            "target_period_ps": self.target_period_ps,
+            "corner": self.corner,
+            "max_clk_q_ps": self.max_clk_q_ps,
+            **(
+                {"read_interval_cycles": self.read_interval_cycles}
+                if self.read_interval_cycles > 1
+                else {}
+            ),
+            "met": self.met,
+            "selected": best.spec.cell_name if best else None,
+            "geometry": target_geometry(best.spec) if best else None,
+            "fastest": self.fastest.report() if self.fastest else None,
+            "notes": list(self.notes),
+            "candidates": [c.report() for c in self.candidates],
+            "rejected": [asdict(r) for r in self.rejected],
+        }
+
+
+def target_geometry(spec: RomDecoderSpec) -> dict[str, Any]:
+    """The knobs `plan_rom_target` chooses, by their ``asap7-rom`` flag name."""
+    return {
+        "mux": spec.mux,
+        "banks": spec.banks,
+        "array.bitcell.fins": spec.array.bitcell.fins,
+        "periph-vt": spec.effective_periph_vt,
+        "skew-sense": spec.skew_sense,
+        "selective-precharge": spec.selective_precharge,
+    }
+
+
+def _label(spec: RomDecoderSpec) -> str:
+    return (
+        f"m{spec.mux} b{spec.banks} f{spec.array.bitcell.fins} "
+        f"{spec.effective_periph_vt}{'+skew' if spec.skew_sense else ''}"
+        f"{' sp' if spec.selective_precharge else ''}"
+    )
+
+
+def _meets(
+    t: LibertyTiming, period: float, max_clk_q: float | None, every: int = 1
+) -> bool:
+    return t.period_for(every) <= period and (max_clk_q is None or t.clk_q <= max_clk_q)
+
+
+def _trial(
+    spec: RomDecoderSpec,
+    fins: int,
+    banks: int,
+    mux: int,
+    sp: bool,
+    vt: str,
+    skew: bool,
+) -> RomDecoderSpec:
+    """`spec` at one shape and periphery, built (and checked) once: a spec's
+    checks plan its lane, which is most of an evaluation at 4096 words."""
+    auto_df = spec.driver_fingers == spec._default_driver_fingers()
+    # A paced macro's done_delay is its shape's floor unless set above it.
+    auto_dd = spec.ce_paced and spec.done_delay == max(15, auto_done_delay(spec))
+    bitcell = replace(spec.array.bitcell, fins=fins)
+    return replace(
+        spec,
+        done_delay=15 if auto_dd else spec.done_delay,
+        array=replace(spec.array, bitcell=bitcell),
+        mux=mux,
+        banks=banks,
+        selective_precharge=sp,
+        prech_delay=spec.prech_delay if sp and sp == spec.selective_precharge else None,
+        split=None,
+        predecoder_placement=None,
+        driver_fingers=None if auto_df else spec.driver_fingers,
+        periph_vt=None if vt == spec.array.bitcell.vt else vt,
+        skew_sense=skew,
+    )
+
+
+def _evaluate_trial(
+    spec: RomDecoderSpec, shape: tuple[int, int, int, bool, str, bool], corner: str
+) -> RomCandidate | str:
+    """A candidate, or why the shape is illegal; module-level for a process pool.
+
+    Some shapes pass the spec's own checks and only fail when their lanes are
+    planned (a dual bank's top lane, for one), so planning counts as checking.
+    Selective precharge applies where the shape allows it (``mux > 1`` and a
+    short enough half bitline); a shape that cannot take it is tried without.
+    """
+    f, b, m, sp, vt, skew = shape
+    first: str | None = None
+    for precharge in (sp, False) if sp else (False,):
+        try:
+            trial = _trial(spec, f, b, m, precharge, vt, skew)
+            return RomCandidate(
+                trial, rom_metrics(trial), timing=rom_timing(trial, corner)
+            )
+        except ValueError as exc:
+            first = first or str(exc)
+    assert first is not None
+    return first
+
+
+def plan_rom_target(
+    spec: RomDecoderSpec,
+    target_period_ps: float,
+    *,
+    corner: str = "slow",
+    max_clk_q_ps: float | None = None,
+    muxes: Sequence[int] | None = None,
+    banks: Sequence[int] | None = None,
+    fins: Sequence[int] | None = None,
+    selective_precharge: bool | None = None,
+    max_wordlines: int | None = MAX_TARGET_WORDLINES,
+    packing_evaluations: int = 0,
+    seed: int = 0,
+    jobs: int = 1,
+    read_interval_cycles: int = 1,
+) -> RomTargetPlan:
+    """The smallest macro like `spec` whose Liberty meets `target_period_ps`.
+
+    Only knobs that leave the macro's pins and read contract alone change:
+    column mux and banks (default: every legal value), bitcell fins (default:
+    `spec`'s), the periphery's threshold flavour and sense skew
+    (`PERIPHERY_UPGRADES`, from `spec`'s own upward), and, only if nothing
+    meets the target with it, selective precharge off (`selective_precharge`,
+    default `spec`'s, is the setting to start from; it applies to each shape
+    that allows it).  The read mode, chip
+    enable, M5 mesh, interleave, strap interval and depth stay.  Shapes with
+    more than `max_wordlines` wordlines (``words // mux``) are skipped
+    unbuilt; ``None`` tries them all.
+
+    A macro meets the target when its shipped `LibertyTiming` at `corner`
+    has ``required_period <= target_period_ps`` (and ``clk_q <=
+    max_clk_q_ps`` if given).  A ``ce_paced`` macro read every
+    `read_interval_cycles` (S) edges needs only its pulse widths to fit the
+    period and its read interval to fit S periods
+    (`LibertyTiming.period_for`).  Each shape is screened by its fastest
+    periphery, `jobs` at a time; then shapes go smallest envelope first, each
+    trying upgrades in order until one meets the target.  Ties go to fewer
+    fins, then lower mux, then fewer banks.  ``packing_evaluations > 0`` packs
+    the chosen shape's predecoders (`optimize_rom_packing`) and checks it
+    again.  Raises `RomTargetError` when nothing meets the target.
+    """
+    if not (math.isfinite(target_period_ps) and target_period_ps > 0):
+        raise ValueError("target_period_ps must be a positive number of ps")
+    if max_clk_q_ps is not None and not (
+        math.isfinite(max_clk_q_ps) and max_clk_q_ps > 0
+    ):
+        raise ValueError("max_clk_q_ps must be a positive number of ps")
+    if not (spec.flow_through or spec.register):
+        raise ValueError("a clock target needs flow_through or register")
+    if isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 1:
+        raise ValueError("jobs must be a positive integer")
+    every = read_interval_cycles
+    if isinstance(every, bool) or not isinstance(every, int) or every < 1:
+        raise ValueError("read_interval_cycles must be a positive integer")
+    if every > 1 and not spec.ce_paced:
+        raise ValueError(
+            "read_interval_cycles > 1 needs a paced macro (ce_paced): a plain "
+            "one reads on every enabled edge"
+        )
+    corner = normalize_corner(corner)
+    spec = replace(spec, edge_pins=True)
+    choices = {
+        "muxes": tuple(dict.fromkeys(muxes if muxes is not None else _MUXES)),
+        "banks": tuple(dict.fromkeys(banks if banks is not None else _BANKS)),
+        "fins": tuple(
+            dict.fromkeys(fins if fins is not None else (spec.array.bitcell.fins,))
+        ),
+    }
+    for name, values in choices.items():
+        if not values or any(
+            isinstance(v, bool) or not isinstance(v, int) or v < 1 for v in values
+        ):
+            raise ValueError(f"{name} must contain positive integers")
+    vt = spec.effective_periph_vt
+    upgrades = PERIPHERY_UPGRADES[
+        PERIPHERY_UPGRADES.index(("rvt" if vt == "sram" else vt, spec.skew_sense)) :
+    ]
+    candidates: list[RomCandidate] = []
+    rejected: list[RomRejectedShape] = []
+    notes: list[str] = []
+
+    def reject(f: int, b: int, m: int, reason: str) -> None:
+        rejected.append(
+            RomRejectedShape(
+                spec.interleave, None, spec.array.strap_every, reason,
+                fins=f, mux=m, banks=b,
+            )
+        )  # fmt: skip
+
+    def search(sp: bool) -> RomCandidate | None:
+        shapes = []
+        for f in choices["fins"]:
+            for b in choices["banks"]:
+                for m in choices["muxes"]:
+                    lines = spec.array.words // m
+                    if max_wordlines is not None and lines > max_wordlines:
+                        reject(f, b, m, f"{lines} wordlines, over {max_wordlines}")
+                    else:
+                        shapes.append((f, b, m))
+        trials = [(f, b, m, sp, *upgrades[-1]) for f, b, m in shapes]
+        if jobs > 1 and len(trials) > 1:
+            from concurrent.futures import ProcessPoolExecutor
+
+            with ProcessPoolExecutor(min(jobs, len(trials))) as pool:
+                results = list(
+                    pool.map(
+                        _evaluate_trial,
+                        [spec] * len(trials),
+                        trials,
+                        [corner] * len(trials),
+                    )
+                )
+        else:
+            results = [_evaluate_trial(spec, t, corner) for t in trials]
+        screened: list[RomCandidate] = []
+        for (f, b, m), result in zip(shapes, results, strict=True):
+            if isinstance(result, str):
+                reject(f, b, m, result)
+                continue
+            candidates.append(result)
+            assert result.timing is not None
+            if _meets(result.timing, target_period_ps, max_clk_q_ps, every):
+                screened.append(result)
+            else:
+                reject(
+                    f, b, m,
+                    f"fastest periphery needs {result.timing.period_for(every):.0f} ps"
+                    f" (clk_q {result.timing.clk_q:.0f} ps) at {corner}",
+                )  # fmt: skip
+        screened.sort(
+            key=lambda c: (
+                c.metrics.area_um2,
+                c.spec.array.bitcell.fins,
+                c.spec.mux,
+                c.spec.banks,
+            )
+        )
+        for fastest in screened:
+            f, b, m = fastest.spec.array.bitcell.fins, fastest.spec.banks, fastest.spec.mux
+            for vt, skew in upgrades[:-1]:
+                result = _evaluate_trial(spec, (f, b, m, sp, vt, skew), corner)
+                if isinstance(result, str):
+                    continue
+                candidates.append(result)
+                assert result.timing is not None
+                if _meets(result.timing, target_period_ps, max_clk_q_ps, every):
+                    return result
+            return fastest
+        return None
+
+    sp = spec.selective_precharge if selective_precharge is None else selective_precharge
+    best = search(sp)
+    if best is None and sp:
+        best = search(False)
+        if best is not None:
+            notes.append(
+                "selective precharge turned off: no shape met the target with it "
+                "(read energy and leakage rise)"
+            )
+    if best is not None and packing_evaluations > 0:
+        packed = optimize_rom_packing(
+            best.spec, evaluations=packing_evaluations, seed=seed
+        ).selected
+        timing = rom_timing(packed.spec, corner)
+        if _meets(timing, target_period_ps, max_clk_q_ps, every):
+            best = replace(packed, timing=timing)
+        else:
+            notes.append(
+                "packing slowed the chosen shape past the target; kept it unpacked"
+            )
+    fastest = min(
+        candidates,
+        key=lambda c: (c.timing.period_for(every), c.metrics.area_um2),  # type: ignore[union-attr]
+        default=None,
+    )
+    plan = RomTargetPlan(
+        float(target_period_ps),
+        corner,
+        max_clk_q_ps,
+        best,
+        tuple(candidates),
+        tuple(rejected),
+        fastest,
+        tuple(notes),
+        every,
+    )
+    if best is None:
+        if fastest is None:
+            reasons = "; ".join(dict.fromkeys(r.reason for r in rejected))
+            raise RomTargetError(
+                f"no legal shape for {spec.array.words} words: {reasons}", plan
+            )
+        assert fastest.timing is not None
+        raise RomTargetError(
+            f"no {spec.array.words}x{spec.array.bits} shape meets "
+            f"{target_period_ps:g} ps at {corner}: the fastest, "
+            f"{_label(fastest.spec)}, needs {fastest.timing.period_for(every):.0f} ps"
+            + (
+                f" with clk_q {fastest.timing.clk_q:.0f} ps"
+                if max_clk_q_ps is not None
+                else ""
+            ),
+            plan,
+        )
+    return plan
+
+
+def max_words_for_target(
+    spec: RomDecoderSpec,
+    target_period_ps: float,
+    *,
+    corner: str = "slow",
+    max_clk_q_ps: float | None = None,
+    min_words: int = 16,
+    **choices: Any,
+) -> int:
+    """The most words, halving from `spec`'s, at which a macro like `spec`
+    meets the target by `plan_rom_target`; 0 if not even `min_words` does."""
+    words = spec.array.words
+    while words >= min_words:
+        try:
+            plan_rom_target(
+                replace(spec, array=replace(spec.array, words=words)),
+                target_period_ps,
+                corner=corner,
+                max_clk_q_ps=max_clk_q_ps,
+                **choices,
+            )
+            return words
+        except RomTargetError:
+            words //= 2
+    return 0

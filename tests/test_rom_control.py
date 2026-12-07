@@ -109,6 +109,25 @@ SELECTIVE_SPECS = [
         prech_delay=28,
         vt="lvt",
     ),
+    RomControlSpec(
+        edge=True,
+        sample_feedback=True,
+        done_delay=5,
+        rows=2,
+        mux=8,
+        selective_precharge=True,
+        prech_delay=14,
+        vt="slvt",
+    ),
+    RomControlSpec(
+        edge=False,
+        rows=2,
+        mux=2,
+        selective_precharge=True,
+        prech_delay=6,
+        vt="slvt",
+        sample_fingers=8,
+    ),
 ]
 
 CE_SPECS = [
@@ -397,9 +416,14 @@ def test_auto_done_delay_is_odd_and_scales_with_macro_geometry():
     m2 = auto_done_delay(words=1024, bits=148, mux=2, banks=1, fins=1)
     m8_b2 = auto_done_delay(words=8192, bits=148, mux=8, banks=2, fins=1)
     for d in (small_m1, tall_m1, m2, m8_b2):
-        assert d >= 3 and d % 2 == 1 and d <= 15
+        assert d >= 3 and d % 2 == 1
     assert small_m1 < tall_m1
     assert m2 < 15 and m8_b2 < 15
+    # A wide mux-1 bank outgrows the default 15: 1024x592 at two banks fails
+    # a fast-corner read at 23 and reads at 25.
+    wide_b2 = auto_done_delay(words=1024, bits=592, mux=1, banks=2, fins=1)
+    assert wide_b2 % 2 == 1 and wide_b2 >= 25
+    assert auto_done_delay(words=1024, bits=400, mux=1, banks=1, fins=1) > 15
     with pytest.raises(ValueError, match="mux must be one of"):
         auto_done_delay(words=64, bits=16, mux=3)
     with pytest.raises(ValueError, match="banks must be 1 or 2"):
@@ -414,8 +438,7 @@ def test_auto_prech_delay_is_even_and_calibrated_to_geometry():
     mid_b2 = auto_prech_delay(words=4096, bits=148, mux=8, banks=2, fins=1)
     mid_b2_f2 = auto_prech_delay(words=4096, bits=148, mux=8, banks=2, fins=2)
     big_b2 = auto_prech_delay(words=8192, bits=148, mux=8, banks=2, fins=1)
-    huge_b2 = auto_prech_delay(words=16384, bits=148, mux=8, banks=2, fins=1)
-    for d in (small_b1, small_b2, mid_b1, mid_b2, mid_b2_f2, big_b2, huge_b2):
+    for d in (small_b1, small_b2, mid_b1, mid_b2, mid_b2_f2, big_b2):
         assert d >= 4 and d % 2 == 0 and d <= 28
     assert small_b1 == 4
     assert small_b2 == 6
@@ -423,7 +446,12 @@ def test_auto_prech_delay_is_even_and_calibrated_to_geometry():
     assert mid_b2 == 14  # +4 stages for dual-bank M5 bridge skew
     assert mid_b2_f2 > mid_b2
     assert 20 <= big_b2 <= 24
-    assert huge_b2 >= big_b2
+
+    # 16K (half_words=1024 > 512) exceeds the 28-stage cap and is guarded cleanly.
+    with pytest.raises(ValueError, match="28-stage cap"):
+        auto_prech_delay(words=16384, bits=148, mux=8, banks=2, fins=1)
+    with pytest.raises(ValueError, match="28-stage cap"):
+        auto_prech_delay(words=8192, bits=148, mux=4, banks=2, fins=1)
 
     # Also accepts a RomDecoderSpec-like object.
     mock_spec = SimpleNamespace(
@@ -439,6 +467,54 @@ def test_auto_prech_delay_is_even_and_calibrated_to_geometry():
         auto_prech_delay(words=128, bits=16, mux=2, banks=3)
     with pytest.raises(ValueError, match="positive integers"):
         auto_prech_delay(words=0, bits=16, mux=2, banks=1, fins=1)
+
+
+def test_sample_fingers_and_selective_precharge_rvt_delay_chain():
+    # Default sample_fingers widens to max(fingers, 8) on mux >= 4, keeps fingers on mux < 4.
+    m1 = RomControlSpec(mux=1)
+    m2 = RomControlSpec(mux=2)
+    m4 = RomControlSpec(mux=4, rows=2)
+    m8 = RomControlSpec(mux=8, rows=2)
+    assert m1.effective_sample_fingers == 4 and "_sf" not in m1.cell_name
+    assert m2.effective_sample_fingers == 4 and "_sf" not in m2.cell_name
+    assert m4.effective_sample_fingers == 8 and "_f4_sf8_" in m4.cell_name
+    assert m8.effective_sample_fingers == 8 and "_f4_sf8_" in m8.cell_name
+    assert next(g for g in m1.gates if g.out == "SN").fingers == 1
+    assert next(g for g in m2.gates if g.out == "SN").fingers == 1
+    assert next(g for g in m4.gates if g.out == "SN").fingers == 2
+    assert next(g for g in m8.gates if g.out == "SN").fingers == 2
+    m2_w = RomControlSpec(mux=2, rows=2, sample_fingers=8)
+    assert m2_w.effective_sample_fingers == 8 and "_f4_sf8_" in m2_w.cell_name
+    assert next(g for g in m2_w.gates if g.out == "SN").fingers == 2
+    assert next(g for g in m2_w.gates if g.out == "SAMPLE").fingers == 8
+    assert next(g for g in m2_w.gates if g.out == "EVAL").fingers == 4
+    with pytest.raises(ValueError, match="sample_fingers must be >= 1"):
+        RomControlSpec(sample_fingers=0)
+    with pytest.raises(TypeError, match="sample_fingers must be an integer"):
+        RomControlSpec(sample_fingers=True)
+
+    # Selective-precharge PL0..PDLY_N delay chain stays strictly RVT inside LVT/SLVT controller.
+    for vt in ("lvt", "slvt"):
+        sp = RomControlSpec(
+            edge=True,
+            sample_feedback=True,
+            done_delay=5,
+            rows=2,
+            mux=4,
+            selective_precharge=True,
+            prech_delay=10,
+            vt=vt,
+        )
+        assert sp.has_mixed_vt
+        nl = sp.netlist()
+        for dev, *_ in sp.devices:
+            is_pl = dev.startswith(("MP_PL", "MN_PL", "MP_PDLY_N_", "MN_PDLY_N_"))
+            expected = "rvt" if is_pl else vt
+            assert sp.device_vt(dev) == expected
+            flavor = "pmos" if dev.startswith("MP_") else "nmos"
+            assert f"{dev} " in nl
+            line = next(ln for ln in nl.splitlines() if ln.startswith(f"{dev} "))
+            assert f" {flavor}_{expected} " in line
 
 
 def test_selective_precharge_validation_and_backwards_compat():
@@ -1061,6 +1137,45 @@ def test_chip_enable_edge_latches_on_rising_clk_and_ignores_mid_high_toggle(
     # Cycle 3 (CE=1 at CLK↑): next active read fires cleanly!
     c.step(CLK=1, RESETN=1, CE=1, READY=rdy_idle, **extra)
     assert c.value["REQ"] == 1
+
+
+@pytest.mark.parametrize("ce_at_edges", [(0, 0, 0), (1, 1, 1), (1, 0, 1)])
+def test_a_paced_read_ignores_the_clock_until_it_drains(ce_at_edges):
+    """A clock faster than the read: CE gates which edges start one.
+
+    Edges that come while a read is under way start nothing, whatever CE
+    holds, so the read keeps its wordline and samples once; after it drains a
+    CE-low edge still starts nothing and the next CE-high edge exactly one.
+    """
+    c = _Controller(RomControlSpec(edge=True, done_delay=3, chip_enable=True))
+    reads = 0
+
+    def step(**inputs: int) -> None:
+        nonlocal reads
+        before = c.value.get("REQ", 0)
+        c.step(RESETN=1, **inputs)
+        reads += before == 0 and c.value["REQ"] == 1
+
+    c.step(CLK=0, RESETN=0, CE=0, READY=0)
+    step(CLK=0, CE=1, READY=0)
+    step(CLK=1, CE=1, READY=0)
+    assert reads == 1 and c.outputs() == (1, 1, 0)
+    for ce in ce_at_edges:
+        # CE pulses high in each low phase, where its latch is open, then
+        # takes this edge's value.
+        step(CLK=0, CE=1, READY=0)
+        step(CLK=0, CE=ce, READY=0)
+        step(CLK=1, CE=ce, READY=0)
+        assert (c.value["REQ"], c.value["ARMED"], c.value["SET"]) == (1, 0, 0)
+        assert c.outputs() == (1, 1, 0)  # still the first read: wordline on
+    step(CLK=1, CE=0, READY=1)
+    assert c.outputs() == (0, 0, 0) and c.value["REQ"] == 0  # sampled, drained
+    step(CLK=0, CE=0, READY=0)
+    step(CLK=1, CE=0, READY=0)
+    assert c.value["REQ"] == 0 and c.value["ARMED"] == 1 and reads == 1
+    step(CLK=0, CE=1, READY=0)
+    step(CLK=1, CE=1, READY=0)
+    assert reads == 2 and c.outputs() == (1, 1, 0)
 
 
 @pytest.mark.parametrize("selective_precharge", [False, True])

@@ -212,6 +212,8 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
     targets: list[Target] = []
     for port in PORTS:
         targets += [Target(net, io_pins[net]) for net in column_lines(port)]
+    for _ in range(spec.sae_m5_tracks - 1):
+        targets.append(Target("sae", io_pins["sae"]))
     for i in range(spec.bits):
         edge = "top" if spec.half_of(i) == "U" else "bottom"
         targets.append(Target(f"DL<{i}>", io_pins["D"], (edge,)))

@@ -6,10 +6,12 @@ import json
 
 import pytest
 
-from chipforge_asap7.brom import BromSpec
+from chipforge_asap7.brom import BromSpec, ReplicaSpec, estimate_timing
+from chipforge_asap7.brom.__main__ import main as brom_cli_main
 from chipforge_asap7.brom.search import (
     BROM_MAX_SLICE_BITS,
     BROM_MAX_WORDS,
+    BROM_SEARCH_OBJECTIVES,
     CORE_AREA_PER_BIT_UM2,
     CORE_DENSITY_CEILING_MB_PER_MM2,
     brom_metrics,
@@ -344,3 +346,290 @@ def test_rejected_shapes_and_validation_errors():
         brom_metrics(BromSpec(depth=64, bits=16, ways=4), 16)
     with pytest.raises(TypeError):
         brom_metrics(64)
+
+
+def test_brom_metrics_populates_analytical_timing_energy_and_leakage_across_corners():
+    spec = BromSpec(
+        depth=1024,
+        bits=148,
+        ways=4,
+        banks=2,
+        fins=2,
+        registered_output=True,
+        periph_vt="lvt",
+        selective_precharge=True,
+        auto_size=True,
+        m5_mesh=True,
+    )
+    m_tt = brom_metrics(spec, replica_share=4, corner="tt")
+    m_ff = brom_metrics(spec, replica_share=4, corner="ff")
+    m_ss = brom_metrics(spec, replica_share=4, corner="ss")
+    m_dims = brom_metrics(
+        1024,
+        148,
+        ways=4,
+        banks=2,
+        fins=2,
+        replica_share=4,
+        periph_vt="lvt",
+        selective_precharge=True,
+        auto_size=True,
+        m5_mesh=True,
+        corner="typical",
+    )
+    assert m_tt == m_dims
+
+    from chipforge_asap7.brom.sizing import auto_guard_pairs
+
+    est_tt = estimate_timing(
+        spec,
+        "typical",
+        self_timed=True,
+        replica=ReplicaSpec(guard_pairs=auto_guard_pairs(spec), extra_blocks=1, share=4),
+        replica_share=4,
+    )
+    assert m_tt.timing_corner == "typical"
+    assert m_tt.clk_q_ps == pytest.approx(round(est_tt.clk_q, 3))
+    assert m_tt.min_period_ps == pytest.approx(round(est_tt.min_period, 3))
+    assert m_tt.read_energy_pj == pytest.approx(round(est_tt.read_energy_pj, 6))
+    assert m_tt.bit_energy_fj == pytest.approx(round(est_tt.bit_energy_fj, 4))
+    assert m_tt.leakage_uw == pytest.approx(round(est_tt.leakage_uw, 6))
+    assert m_tt.fmax_ghz == pytest.approx(1000.0 / m_tt.min_period_ps)
+    assert m_tt.edp_pj_ns == pytest.approx(
+        m_tt.read_energy_pj * m_tt.min_period_ps / 1000.0
+    )
+
+    # Corner scaling: FF is faster than TT is faster than SS; SS leakage >> TT > FF.
+    assert m_ff.clk_q_ps < m_tt.clk_q_ps < m_ss.clk_q_ps
+    assert m_ff.min_period_ps < m_tt.min_period_ps < m_ss.min_period_ps
+    assert m_ff.leakage_uw < m_tt.leakage_uw < m_ss.leakage_uw
+    assert m_ss.read_energy_pj < m_tt.read_energy_pj < m_ff.read_energy_pj
+
+    # edge_flow_through omits output register automatically and cuts area & read energy.
+    m_ft = brom_metrics(
+        1024,
+        148,
+        ways=4,
+        banks=2,
+        replica_share=4,
+        read_mode="edge_flow_through",
+        periph_vt="lvt",
+        selective_precharge=True,
+        auto_size=True,
+        m5_mesh=True,
+    )
+    assert m_ft.registered_output is False
+    assert m_ft.read_mode == "edge_flow_through"
+    assert m_ft.area_um2 < m_tt.area_um2
+    assert m_ft.read_energy_pj < m_tt.read_energy_pj
+
+
+def test_multi_objective_search_and_pareto_across_p2_features():
+    assert BROM_SEARCH_OBJECTIVES == ("area", "delay", "energy", "edp")
+    sweep_kwargs = {
+        "ways": (1, 2, 4, 8),
+        "banks": (1, 2),
+        "fins": (2,),
+        "replica_shares": (4,),
+        "read_mode": ("two_phase", "edge_flow_through"),
+        "periph_vt": (None, "lvt", "slvt"),
+        "selective_precharge": (False, True),
+        "auto_size": (False, True),
+        "m5_mesh": (False, True),
+        "corner": "ss",
+    }
+    by_obj = {
+        obj: search_brom_shapes(1024, 148, objective=obj, **sweep_kwargs)
+        for obj in BROM_SEARCH_OBJECTIVES
+    }
+
+    # selective_precharge=True on ways=1 is recorded in rejected (not crashing the sweep).
+    assert any(
+        r.ways == 1 and r.selective_precharge and "ways > 1" in r.reason
+        for r in by_obj["area"].rejected
+    )
+
+    for obj, res in by_obj.items():
+        assert res.objective == obj
+        assert res.corner == "slow"
+        assert res.candidates
+        keys = [c.metrics.objective_cost(obj) for c in res.candidates]
+        assert keys == sorted(keys)
+        assert res.best in res.pareto
+        # Every candidate has unique cell_name and JSON-serializable timing/power report.
+        names = [c.cell_name for c in res.candidates]
+        assert len(names) == len(set(names))
+        rep = json.loads(json.dumps(res.report(), allow_nan=False))
+        assert rep["objective"] == obj
+        assert rep["corner"] == "slow"
+        assert rep["selected"] == res.best.cell_name
+        assert res.best.cell_name in rep["pareto"]
+        best_rep = rep["candidates"][0]
+        assert best_rep["timing"]["clk_q_ps"] > 0
+        assert best_rep["timing"]["min_period_ps"] > 0
+        assert best_rep["power"]["read_energy_pj"] > 0
+        assert best_rep["power"]["bit_energy_fj"] > 0
+        assert best_rep["power"]["leakage_uw"] > 0
+
+    # Distinct objectives select genuinely distinct optimal trade-offs:
+    assert by_obj["delay"].best.auto_size is True
+    assert by_obj["delay"].best.periph_vt == "slvt"
+    assert by_obj["delay"].best.metrics.min_period_ps <= by_obj["area"].best.metrics.min_period_ps
+    assert by_obj["energy"].best.selective_precharge is True
+    assert by_obj["energy"].best.banks == 2
+    assert by_obj["energy"].best.metrics.read_energy_pj < by_obj["area"].best.metrics.read_energy_pj
+    assert by_obj["edp"].best.metrics.edp_pj_ns <= by_obj["area"].best.metrics.edp_pj_ns
+    assert by_obj["edp"].best.metrics.edp_pj_ns <= by_obj["delay"].best.metrics.edp_pj_ns
+    assert by_obj["edp"].best.metrics.edp_pj_ns <= by_obj["energy"].best.metrics.edp_pj_ns
+
+    # Delay-vs-leakage Pareto front preserves RVT, LVT, and SLVT trade-offs.
+    vt_sweep = search_brom_shapes(
+        1024,
+        148,
+        ways=(4,),
+        banks=(2,),
+        fins=(2,),
+        replica_shares=(4,),
+        periph_vts=(None, "lvt", "slvt"),
+        auto_sizes=(True,),
+        selective_precharges=(True,),
+        objective="delay",
+    )
+    assert {c.periph_vt for c in vt_sweep.pareto} == {None, "lvt", "slvt"}
+    assert vt_sweep.best.periph_vt == "slvt"
+
+
+def test_search_constraint_filters_and_validation_errors():
+    base = search_brom_shapes(
+        1024,
+        148,
+        ways=(4,),
+        banks=(2,),
+        fins=(2,),
+        replica_shares=(4,),
+        periph_vt=(None, "lvt", "slvt"),
+        auto_size=(False, True),
+        selective_precharge=(False, True),
+        objective="energy",
+    )
+    # Tight leakage cap rejects SLVT candidates while keeping RVT/LVT candidates.
+    filtered = search_brom_shapes(
+        1024,
+        148,
+        ways=(4,),
+        banks=(2,),
+        fins=(2,),
+        replica_shares=(4,),
+        periph_vt=(None, "lvt", "slvt"),
+        auto_size=(False, True),
+        selective_precharge=(False, True),
+        objective="delay",
+        max_leakage_uw=5.0,
+        max_min_period_ps=4000.0,
+    )
+    assert filtered.candidates
+    assert all(c.metrics.leakage_uw <= 5.0 for c in filtered.candidates)
+    assert all(c.metrics.min_period_ps <= 4000.0 for c in filtered.candidates)
+    assert any("max_leakage_uw" in r.reason for r in filtered.rejected)
+    assert any("max_min_period_ps" in r.reason for r in filtered.rejected)
+    assert len(filtered.candidates) < len(base.candidates)
+
+    for bad_kwargs in (
+        {"objective": "power"},
+        {"corner": "bogus"},
+        {"read_mode": "async"},
+        {"periph_vt": "ulvt"},
+        {"read_mode": "two_phase", "read_modes": ("two_phase",)},
+        {"periph_vt": "lvt", "periph_vts": ("lvt",)},
+        {"selective_precharge": True, "selective_precharges": (True,)},
+        {"auto_size": True, "auto_sizes": (True,)},
+        {"m5_mesh": True, "m5_meshes": (True,)},
+        {"max_area_um2": 0.0},
+        {"max_clk_q_ps": -1.0},
+        {"max_min_period_ps": float("nan")},
+        {"max_read_energy_pj": 0.0},
+        {"max_leakage_uw": -5.0},
+    ):
+        with pytest.raises(ValueError):
+            search_brom_shapes(256, 148, **bad_kwargs)
+    for bad_type in (
+        {"selective_precharge": 1},
+        {"auto_size": "yes"},
+        {"m5_mesh": None},
+    ):
+        with pytest.raises(TypeError):
+            search_brom_shapes(256, 148, **bad_type)
+
+
+def test_cli_multi_objective_search_reports_and_compiles_winner(tmp_path, capsys):
+    report_path = tmp_path / "edp_search.json"
+    brom_cli_main(
+        [
+            "--search",
+            "--depth",
+            "1024",
+            "--word-bits",
+            "148",
+            "--search-ways",
+            "4,8",
+            "--search-banks",
+            "1,2",
+            "--search-replica-shares",
+            "4",
+            "--search-read-modes",
+            "two_phase,edge_flow_through",
+            "--search-periph-vts",
+            "rvt,lvt",
+            "--search-selective-precharge",
+            "--search-auto-size",
+            "--search-objective",
+            "edp",
+            "--search-corner",
+            "ss",
+            "--search-report",
+            str(report_path),
+        ]
+    )
+    stdout_payload = json.loads(capsys.readouterr().out)
+    file_payload = json.loads(report_path.read_text())
+    assert stdout_payload == file_payload
+    assert file_payload["objective"] == "edp"
+    assert file_payload["corner"] == "slow"
+    assert file_payload["selected"] in file_payload["pareto"]
+    best_params = file_payload["candidates"][0]["parameters"]
+    assert best_params["auto_size"] is True
+    assert best_params["selective_precharge"] is True
+
+    # End-to-end --search + --pattern + --out propagates winning P2 features into manifest.
+    out_dir = tmp_path / "winner_pkg"
+    brom_cli_main(
+        [
+            "--search",
+            "--pattern",
+            "checker",
+            "--depth",
+            "32",
+            "--word-bits",
+            "4",
+            "--search-ways",
+            "4",
+            "--search-banks",
+            "2",
+            "--search-replica-shares",
+            "4",
+            "--search-periph-vts",
+            "rvt,lvt",
+            "--search-selective-precharge",
+            "--search-auto-size",
+            "--search-objective",
+            "delay",
+            "--output-dir",
+            str(out_dir),
+        ]
+    )
+    manifest = json.loads((out_dir / "manifest.json").read_text())
+    assert manifest["auto_size"] is True
+    assert manifest["periph_vt"] == "lvt"
+    assert manifest["banks"] == 2
+    assert (out_dir / "search.json").is_file()
+    assert (out_dir / "macro_tt.lib").is_file()

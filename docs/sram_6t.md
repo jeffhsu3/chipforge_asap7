@@ -220,15 +220,20 @@ upper strips, and the lower half's hang, mirrored, from the lower strips.
 | 8 x 2 | 5.562 x 2.808 | match (19 s) |
 | 16 x 2 | 7.290 x 2.808 | match |
 | 32 x 2 | 10.746 x 2.808 | match |
+| 64 x 2 | 17.658 x 2.808 | match |
 | 16 x 32 | 7.290 x 4.104 | match |
 
 With a column on the upper strips and one, mirrored, under the lower, DRC
 finds nothing in the core. Every finding is one of the two columns' own tile
 findings.
 
-A row's M2 levels hold the literals of up to 32 word slots a side. At 64 the
-build stops with `NotImplementedError`; a larger rank needs its literals on
-other layers, as the 1R1W core does.
+A row's M2 levels hold the literals of up to 64 word slots a side: at 64,
+predecoding puts the side bit in the larger group (`(2, 3)` instead of
+`(3, 2)`), cutting each rank row to 8 literals (4 shared + 4 per side) plus 1
+local `PSN` track — 9 M2 levels in a 324 nm band (`GateRowSpec.m2_levels=9`,
+`rank_band_height`). At 128 word slots a side the build stops with
+`NotImplementedError`; a larger rank needs its literals on other layers, as
+the 1R1W core does.
 
 ### Macro bench
 
@@ -262,6 +267,16 @@ Across corners (64 words x 2 bits, 1 ns), every check passes:
 | typical | 230 ps | 139 ps | 214 ps, 125 ps |
 | slow | 324 ps | 197 ps | 300 ps, 177 ps |
 | fast | 172 ps | 103 ps | 161 ps, 94 ps |
+
+At 64 word slots a side (512 words x 2 bits, 1.5 ns, 7 cycles across both
+sides, twins, and word 511, `--klu --max-step-ps 5`), every check passes with
+zero cell errors across all 1,024 bitcells:
+
+| Corner | CLK to DOUT | Write margin | Column bench hold margin |
+|---|---|---|---|
+| typical | 262.5 ps | 157.8 ps | 583 mV |
+| slow | 373.0 ps | 224.6 ps | 530 mV |
+| fast | 195.3 ps | 117.9 ps | 629 mV |
 
 The drawn replica is about 15 ps slower to `RBLR`'s half-VDD point than the
 lumped model was. Its bitline carries the spine's mux, sense amplifier and
@@ -360,6 +375,7 @@ two rank rows, in the 1R1W core's frame:
 | 8 x 2 | 5.562 x 8.424 | 5.481 | match (2.6 s) |
 | 16 x 2 | 7.290 x 8.424 | 5.778 | match |
 | 32 x 2 | 10.746 x 8.856 | 5.967 | match |
+| 64 x 2 | 17.658 x 11.016 | 5.967 | match |
 | 16 x 32 | 7.290 x 13.176 | 9.018 | match (3.9 s) |
 
 With a column above the band and one, mirrored, below it, DRC finds nothing
@@ -370,7 +386,7 @@ The control end takes most of the band's height. It is not yet packed
 tightly: the one-latch enable row and the last gate row's few gates each
 take a whole row.
 
-Not yet in the band: a rank past 32 word slots a side.
+Not yet in the band: a rank past 64 word slots a side.
 
 ### Replica column
 
@@ -482,6 +498,8 @@ the inputs, each `DOUT` and the supplies.
 | 64 x 3 | 8 | 5.562 x 15.120 | 84.1 um^2 | 0.438 | match (5.7 s) |
 | 128 x 8 | 16 | 7.290 x 20.952 | 152.7 um^2 | 0.149 | match (38 s) |
 | 256 x 2 | 32 | 10.746 x 14.472 | 155.5 um^2 | 0.304 | match (18 s) |
+| 512 x 2 | 64 | 17.658 x 14.472 | 255.5 um^2 | 0.250 | match |
+| 512 x 64 | 64 | 17.658 x 91.800 | 1621.0 um^2 | 0.0495 | DRC + MetalGraph clean |
 | 128 x 32 | 16 | 7.290 x 51.192 | 373.2 um^2 | 0.091 | match (426 s) |
 
 The replica column adds 1.7 to 2.2 um of height to the band: its 1.728 um,
@@ -577,5 +595,5 @@ is turned over (`macro.build_macro` passes each stack its phase).
 ## Next
 
 - The macro bench on the macro's extraction.
-- A rank past 32 word slots a side.
-- LEF, Liberty and the chipforge backend, and a dashboard row.
+- A rank past 64 word slots a side.
+- A dashboard row.

@@ -247,6 +247,8 @@ def build_hero_spec(
     chip_enable: bool = False,
     m5_mesh: bool = False,
     m5_mesh_pitch_um: float = 10.0,
+    periph_vt: Literal["rvt", "lvt", "slvt"] | None = None,
+    skew_sense: bool = False,
 ) -> RomDecoderSpec:
     """Build the drawn ``RomDecoderSpec`` for a hero NOR ROM geometry."""
     array = RomArraySpec(
@@ -266,6 +268,8 @@ def build_hero_spec(
         chip_enable=chip_enable,
         m5_mesh=m5_mesh,
         m5_mesh_pitch_um=m5_mesh_pitch_um,
+        periph_vt=periph_vt,
+        skew_sense=skew_sense,
     )
 
 
@@ -351,18 +355,33 @@ def find_osdi(build_dir: Path | None = None) -> Path:
     return compile_bsimcmg107(src, out)
 
 
+def _spec_vts(spec: RomDecoderSpec) -> tuple[str, ...]:
+    """Return unique device threshold flavors required by ``spec``."""
+    return tuple(
+        dict.fromkeys(
+            (
+                spec.half.bitcell.vt,
+                spec.effective_periph_vt,
+                spec.sense_lane.device_vt("MNA0", "n"),
+            )
+        )
+    )
+
+
 def _write_corner_models(
     corner: SignoffCorner,
-    vt: str,
+    vt: str | Sequence[str],
     out_path: Path,
     model_card: Path | None = None,
 ) -> Path:
     card_path = model_card or find_model_card(corner.card)
     card = card_path.read_text()
+    vts = (vt,) if isinstance(vt, str) else tuple(dict.fromkeys(vt))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(
         "\n".join(
-            translate_asap7_model(card, f"{flavor}_{vt}")
+            translate_asap7_model(card, f"{flavor}_{flavor_vt}")
+            for flavor_vt in vts
             for flavor in ("nmos", "pmos")
         )
     )
@@ -455,12 +474,16 @@ def _sense_and_driver_params(spec: RomDecoderSpec) -> dict[str, Any]:
     return {
         "cell_fins": half.bitcell.fins,
         "vt": half.bitcell.vt,
+        "periph_vt": spec.effective_periph_vt,
+        "skew_sense": spec.skew_sense,
         "half_words": half.words,
         "mux": spec.mux,
         "banks": spec.banks,
         "strap_every": half.strap_every,
         "sense_n_fins": lane.n_fins,
         "sense_p_fins": lane.p_fins,
+        "sense_nand_n_fins": lane.row_spec(1).sense_n_fins,
+        "sense_nand_n_vt": lane.device_vt("MNA0", "n"),
         "nand_n": nand_n,
         "nand_p": nand_p,
         "drv_n": drv_n,
@@ -490,11 +513,13 @@ def _wordline_driver_and_rc_lines(
     vdd: float,
     t_wl_ns: float,
     slew_ps: float,
+    cell_nmos: str | None = None,
     vdd_node: str = "VDD",
     vss_node: str = "0",
 ) -> list[str]:
     """Drawn postdecode NAND + WL inverter + M3/strap/poly RC to the worst row."""
     sl_ns = slew_ps / 1000.0
+    arr_nmos = cell_nmos or nmos
     lines = [
         f"Vpa PA 0 PWL(0 0 {t_wl_ns:g}n 0 {t_wl_ns + sl_ns:g}n {vdd:g})",
         f"Vpb PB 0 {vdd:g}",
@@ -520,7 +545,7 @@ def _wordline_driver_and_rc_lines(
         nf_k = q + (1 if k < rem else 0)
         if nf_k > 0:
             lines.append(
-                f"NWL_LOAD{k} {vss_node} {b} {vss_node} {vss_node} {nmos} "
+                f"NWL_LOAD{k} {vss_node} {b} {vss_node} {vss_node} {arr_nmos} "
                 f"L={GATE_WIDTH}n NFIN={p['cell_fins']} NF={nf_k}"
             )
     if p["banks"] == 2:
@@ -533,7 +558,7 @@ def _wordline_driver_and_rc_lines(
             nf_k = q + (1 if k < rem else 0)
             if nf_k > 0:
                 lines.append(
-                    f"NWLT_LOAD{k} {vss_node} {b} {vss_node} {vss_node} {nmos} "
+                    f"NWLT_LOAD{k} {vss_node} {b} {vss_node} {vss_node} {arr_nmos} "
                     f"L={GATE_WIDTH}n NFIN={p['cell_fins']} NF={nf_k}"
                 )
     # Worst-case strap stack + half-strap poly segment to the far row gate WL_FAR
@@ -549,6 +574,7 @@ def _sense_leaf_and_latch_lines(
     nmos: str,
     pmos: str,
     vdd: float,
+    sense_nmos: str | None = None,
     post_mux_keeper: bool = False,
     keeper_fins: int = 1,
     keeper_stack: int = 2,
@@ -559,6 +585,8 @@ def _sense_leaf_and_latch_lines(
 ) -> list[str]:
     """Drawn post-mux precharge, NAND2 sensor, sample latch, and optional keeper."""
     nf, pf = p["sense_n_fins"], p["sense_p_fins"]
+    snf = p.get("sense_nand_n_fins", nf)
+    sn_model = sense_nmos or nmos
     lines = [
         # Post-mux sense-node precharge PMOS (SAL & SAR)
         f"NMPL SAL PRECHN {vdd_node} {vdd_node} {pmos} L={GATE_WIDTH}n NFIN={pf} NF=1",
@@ -568,8 +596,8 @@ def _sense_leaf_and_latch_lines(
         # NAND2 sensor
         f"NMPA D SAL {vdd_node} {vdd_node} {pmos} L={GATE_WIDTH}n NFIN={pf} NF=1",
         f"NMPB D SAR {vdd_node} {vdd_node} {pmos} L={GATE_WIDTH}n NFIN={pf} NF=1",
-        f"NMNA XN SAL {vss_node} {vss_node} {nmos} L={GATE_WIDTH}n NFIN={nf} NF=1",
-        f"NMNB D SAR XN {vss_node} {nmos} L={GATE_WIDTH}n NFIN={nf} NF=1",
+        f"NMNA XN SAL {vss_node} {vss_node} {sn_model} L={GATE_WIDTH}n NFIN={snf} NF=1",
+        f"NMNB D SAR XN {vss_node} {sn_model} L={GATE_WIDTH}n NFIN={snf} NF=1",
         # Transparent sample latch (SAMPLEL=VDD, SAMPLEB=0 during evaluation)
         f"VSAMPL SAMPLEL 0 {vdd:g}",
         "VSAMPB SAMPLEB 0 0",
@@ -710,7 +738,9 @@ def render_weak_drive_deck(
     p = _sense_and_driver_params(spec)
     vdd = corner.vdd
     half = vdd / 2.0
-    nmos, pmos = f"nmos_{p['vt']}", f"pmos_{p['vt']}"
+    cell_nmos = f"nmos_{p['vt']}"
+    nmos, pmos = f"nmos_{p['periph_vt']}", f"pmos_{p['periph_vt']}"
+    sense_nmos = f"nmos_{p['sense_nand_n_vt']}"
     t_pre_ns = 0.5
     t_wl_ns = 0.6
     end_ns = t_wl_ns + window_ns
@@ -731,7 +761,13 @@ def render_weak_drive_deck(
         f"Vshift_mux YSEL0 YSEL0_EFF {dv_mux_v:g}",
     ]
     lines += _wordline_driver_and_rc_lines(
-        p, nmos=nmos, pmos=pmos, vdd=vdd, t_wl_ns=t_wl_ns, slew_ps=slew_ps
+        p,
+        nmos=nmos,
+        pmos=pmos,
+        cell_nmos=cell_nmos,
+        vdd=vdd,
+        t_wl_ns=t_wl_ns,
+        slew_ps=slew_ps,
     )
     # Precharge PMOS + pass-NMOS on selected bitline BL0
     lines += [
@@ -740,13 +776,13 @@ def render_weak_drive_deck(
     ]
     # Selected bitline distributed RC ladder + W_half - 1 off programmed cells
     bl_lines, far_node = _bitline_ladder_lines(
-        "BL0", "BL0_S", p, nmos=nmos, off_cells=p["half_words"] - 1
+        "BL0", "BL0_S", p, nmos=cell_nmos, off_cells=p["half_words"] - 1
     )
     lines += bl_lines
     # Active far-end read bitcell with series gate-voltage Vt offset (+dvth_cell_mv)
     lines += [
         f"Vshift_cell WL_FAR WL_SEL_EFF {dv_cell_v:g}",
-        f"Ncell_sel {far_node} WL_SEL_EFF 0 0 {nmos} L={GATE_WIDTH}n NFIN={p['cell_fins']} NF=1",
+        f"Ncell_sel {far_node} WL_SEL_EFF 0 0 {cell_nmos} L={GATE_WIDTH}n NFIN={p['cell_fins']} NF=1",
     ]
     # Unselected M - 1 mux ways (off pass-NMOS + discharging unselected bitline)
     if p["mux"] > 1:
@@ -759,11 +795,17 @@ def render_weak_drive_deck(
             f"RBLU_L BLU_S BLU_F {(p['bl_lane_ohm'] + p['bl_m2_ohm']) / unselected_mux_nf:.4f}",
             f"CBLU_S BLU_S 0 {(p['bl_lane_ff'] + p['bl_m2_ff'] / 2.0) * unselected_mux_nf:.4f}f",
             f"CBLU_F BLU_F 0 {(p['bl_m2_ff'] / 2.0) * unselected_mux_nf:.4f}f",
-            (f"NBLU_SEL BLU_F WL_FAR 0 0 {nmos} L={GATE_WIDTH}n "
+            (f"NBLU_SEL BLU_F WL_FAR 0 0 {cell_nmos} L={GATE_WIDTH}n "
             f"NFIN={p['cell_fins']} NF={unselected_mux_nf}"),
         ]
     lines += _sense_leaf_and_latch_lines(
-        p, nmos=nmos, pmos=pmos, vdd=vdd, post_mux_keeper=False, slew_ps=slew_ps
+        p,
+        nmos=nmos,
+        pmos=pmos,
+        sense_nmos=sense_nmos,
+        vdd=vdd,
+        post_mux_keeper=False,
+        slew_ps=slew_ps,
     )
     lines += [
         SOLVER_OPTIONS.strip(),
@@ -818,7 +860,7 @@ def run_weak_drive_point(
 
     def _exec(td: Path) -> WeakDrivePoint:
         models = _write_corner_models(
-            corner, spec.half.bitcell.vt, td / f"{corner.name}.pm"
+            corner, _spec_vts(spec), td / f"{corner.name}.pm"
         )
         deck = render_weak_drive_deck(
             spec,
@@ -1033,7 +1075,9 @@ def render_leakage_droop_deck(
         raise ValueError(f"dvth_leak_mv magnitude must be >= 0, got {dvth_leak_mv}")
     p = _sense_and_driver_params(spec)
     vdd = corner.vdd
-    nmos, pmos = f"nmos_{p['vt']}", f"pmos_{p['vt']}"
+    cell_nmos = f"nmos_{p['vt']}"
+    nmos, pmos = f"nmos_{p['periph_vt']}", f"pmos_{p['periph_vt']}"
+    sense_nmos = f"nmos_{p['sense_nand_n_vt']}"
     t_pre_ns = 0.5
     t_wl_ns = 0.6
     end_ns = t_wl_ns + window_ns
@@ -1085,7 +1129,7 @@ def render_leakage_droop_deck(
         "BL0",
         "BL0_S",
         p,
-        nmos=nmos,
+        nmos=cell_nmos,
         off_cells=p["half_words"] - 1,
         leak_gate_node="G_LEAK_BG",
         outlier_gate_node="G_LEAK_OUT" if outlier_shift_v is not None else None,
@@ -1113,6 +1157,7 @@ def render_leakage_droop_deck(
         p,
         nmos=nmos,
         pmos=pmos,
+        sense_nmos=sense_nmos,
         vdd=vdd,
         post_mux_keeper=post_mux_keeper,
         keeper_fins=keeper_fins,
@@ -1174,7 +1219,7 @@ def run_leakage_droop_point(
 
     def _exec(td: Path) -> LeakageDroopPoint:
         models = _write_corner_models(
-            corner, spec.half.bitcell.vt, td / f"{corner.name}.pm"
+            corner, _spec_vts(spec), td / f"{corner.name}.pm"
         )
         deck = render_leakage_droop_deck(
             spec,
@@ -1794,7 +1839,9 @@ def render_ir_drop_deck(
     p = _sense_and_driver_params(spec)
     vdd = corner.vdd
     half = vdd / 2.0
-    nmos, pmos = f"nmos_{p['vt']}", f"pmos_{p['vt']}"
+    cell_nmos = f"nmos_{p['vt']}"
+    nmos, pmos = f"nmos_{p['periph_vt']}", f"pmos_{p['periph_vt']}"
+    sense_nmos = f"nmos_{p['sense_nand_n_vt']}"
     t_pre_ns = 0.4
     t_wl_ns = 0.5
     end_ns = t_wl_ns + window_ns
@@ -1832,6 +1879,7 @@ def render_ir_drop_deck(
         p,
         nmos=nmos,
         pmos=pmos,
+        cell_nmos=cell_nmos,
         vdd=vdd,
         t_wl_ns=t_wl_ns,
         slew_ps=slew_ps,
@@ -1880,13 +1928,13 @@ def render_ir_drop_deck(
             f"CBL_C{idx}F {bl_f} {quiet_vss} {(c_bl_total * 0.65) * phys_w:.4f}f",
             # Exact unclamped off-bitcell drain loading across W_half - 1 quiet tiles
             (
-                f"NOFF_C{idx} {bl_f} {quiet_vss} {quiet_vss} {quiet_vss} {nmos} "
+                f"NOFF_C{idx} {bl_f} {quiet_vss} {quiet_vss} {quiet_vss} {cell_nmos} "
                 f"L={GATE_WIDTH}n NFIN={p['cell_fins']} NF={off_per_bl * phys_w}"
             ),
             # Active discharging bitcells on the selected wordline tile (with ammeter)
             f"VACT_M{idx} {bl_f} BLC_{idx}_ACT 0",
             (
-                f"NACT_C{idx} BLC_{idx}_ACT WL_FAR {local_vss} {local_vss} {nmos} "
+                f"NACT_C{idx} BLC_{idx}_ACT WL_FAR {local_vss} {local_vss} {cell_nmos} "
                 f"L={GATE_WIDTH}n NFIN={p['cell_fins']} NF={phys_w}"
             ),
         ]
@@ -1899,8 +1947,8 @@ def render_ir_drop_deck(
                     f"L={GATE_WIDTH}n NFIN={p['sense_p_fins']} NF={sense_w}"
                 ),
                 (
-                    f"NMN_D{idx} DC_{idx} {bl_s} {vss_lane} {vss_lane} {nmos} "
-                    f"L={GATE_WIDTH}n NFIN={p['sense_n_fins']} NF={sense_w}"
+                    f"NMN_D{idx} DC_{idx} {bl_s} {vss_lane} {vss_lane} {sense_nmos} "
+                    f"L={GATE_WIDTH}n NFIN={p['sense_nand_n_fins']} NF={sense_w}"
                 ),
                 f"CD_C{idx} DC_{idx} {vss_lane} {2.0 * sense_w:.4f}f",
             ]
@@ -1974,7 +2022,7 @@ def run_ir_drop_analysis(
 
     def _exec(td: Path) -> IrDropResult:
         models = _write_corner_models(
-            corner, spec.half.bitcell.vt, td / f"{corner.name}.pm"
+            corner, _spec_vts(spec), td / f"{corner.name}.pm"
         )
         ideal_deck = render_ir_drop_deck(
             spec, mesh, corner, models=models, osdi=osdi_path, ideal_supply=True
@@ -2109,6 +2157,8 @@ def run_ir_drop_matrix(
     prech_delay: int | None = None,
     chip_enable: bool = False,
     m5_mesh: bool = False,
+    periph_vt: Literal["rvt", "lvt", "slvt"] | None = None,
+    skew_sense: bool = False,
     osdi: Path | None = None,
     jobs: int = 4,
     ngspice: str = "ngspice",
@@ -2145,6 +2195,8 @@ def run_ir_drop_matrix(
                 chip_enable=chip_enable,
                 m5_mesh=m5_mesh,
                 m5_mesh_pitch_um=spec_pitch,
+                periph_vt=periph_vt,
+                skew_sense=skew_sense,
             )
             return run_ir_drop_analysis(
                 spec,
@@ -2195,6 +2247,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--chip-enable", action="store_true")
     parser.add_argument("--m5-mesh", action="store_true")
     parser.add_argument("--m5-strap-pitch-um", type=float, default=None)
+    parser.add_argument(
+        "--periph-vt",
+        choices=("rvt", "lvt", "slvt"),
+        default=None,
+    )
+    parser.add_argument("--skew-sense", action="store_true")
     parser.add_argument("--jobs", type=int, default=6)
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args(argv)
@@ -2224,6 +2282,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     chip_enable=args.chip_enable,
                     m5_mesh=args.m5_mesh,
                     m5_mesh_pitch_um=spec_pitch,
+                    periph_vt=args.periph_vt,
+                    skew_sense=args.skew_sense,
                 )
                 for cname in args.corners:
                     wd_results.append(
@@ -2254,6 +2314,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     chip_enable=args.chip_enable,
                     m5_mesh=args.m5_mesh,
                     m5_mesh_pitch_um=spec_pitch,
+                    periph_vt=args.periph_vt,
+                    skew_sense=args.skew_sense,
                 )
                 for cname in args.corners:
                     for mode in ("uniform", "statistical"):
@@ -2289,6 +2351,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 prech_delay=args.prech_delay,
                 chip_enable=args.chip_enable,
                 m5_mesh=args.m5_mesh,
+                periph_vt=args.periph_vt,
+                skew_sense=args.skew_sense,
                 osdi=osdi,
                 jobs=args.jobs,
             )

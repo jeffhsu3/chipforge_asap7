@@ -1,20 +1,25 @@
 """Parametric write driver: a data latch driving the sense lines through transmission gates.
 
-The released bank's ``write_driver_sram`` is twelve transistors: an inverter
-makes ``DN`` from ``D``; two nFET pass gates, open while write enable is low,
-load ``(D, DN)`` into a cross-coupled latch with 1-fin pFET keepers and full
-nFET pull-downs; and two transmission gates, open while write enable is high,
-put the latch on ``SA``/``SAN``, which the column mux takes to the selected
-bitline pair.  The latch's own pull-downs are the write drivers.
+The released bank's ``write_driver_sram`` is twelve transistors; with local ``D``
+buffering (the default, ``buffered_d=True``, fourteen transistors), a second
+inverter ``INV2`` (``MNIB``/``MPIB``) buffers ``DN`` back to ``DB`` inside the
+cell so ``D`` drives only the input inverter's gates (zero DC current on long
+``DL`` risers) and ``DB`` drives ``MNPD`` locally.  Two nFET pass gates, open
+while write enable is low, load ``(DB, DN)`` into a cross-coupled latch with
+1-fin pFET keepers and full nFET pull-downs; and two transmission gates, open
+while write enable is high, put the latch on ``SA``/``SAN``, which the column
+mux takes to the selected bitline pair.  The latch's own pull-downs are the
+write drivers.
 
 `WriteDriverSpec` draws that on two dense rows of the same ``(n, p)`` row the
 bitline leaf uses, so the two abut.  The bottom row holds everything gated by
-write enable and the inverter; the row above, sharing the VDD rail, holds the
-latch, whose weak keepers are their own one-fin island::
+write enable and the first inverter; the row above, sharing the VDD rail, holds
+the latch (whose weak keepers are their own one-fin island) and ``INV2`` on its
+two right-most columns::
 
-    row 1     .    .    .    W    S    WN   .    .    .    .        latch
-    row 0     D    W    SA   W'   .    WN'  SAN  WN   DN   S        pass, TG, inverter
-    stripe     WRENAN WRENA WRENAN  .    .  WRENAN WRENA WRENAN  D
+    row 1     .    .    .    W    S    WN   .    .    S    DB       latch + INV2
+    row 0     DB   W    SA   W'   .    WN'  SAN  WN   DN   S        pass, TG, INV1
+    stripe     WRENAN WRENA WRENAN  .    .  WRENAN WRENA WRENAN  D/DN
     band        n     n     p                  p     n     n     n+p
 
 ``W``/``WN`` climb from the bottom row to the latch on M3 at the columns their
@@ -85,6 +90,9 @@ class WriteDriverSpec:
         band_height: ``(n_band, p_band)`` of one row, in nm.  The default is
             the bitline leaf's row.
         vt: threshold flavor of every device.
+        buffered_d: insert local inverter ``INV2`` (``MNIB``/``MPIB``,
+            ``DB = !DN``) and feed ``MNPD`` from ``DB`` instead of raw ``D``,
+            so ``D`` is a pure gate input with zero DC contention current.
     """
 
     n_fins: int = 3
@@ -92,6 +100,7 @@ class WriteDriverSpec:
     keeper_fins: int = 1
     band_height: tuple[int, int] = (135, 162)
     vt: Literal["rvt", "lvt", "slvt", "sram"] = "rvt"
+    buffered_d: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "band_height", tuple(self.band_height))
@@ -150,9 +159,10 @@ class WriteDriverSpec:
     @property
     def cell_name(self) -> str:
         vt_tag = "" if self.vt == "rvt" else f"_{self.vt}"
+        buf_tag = "" if self.buffered_d else "_unbuf"
         return (
             f"wrdrv_{self.n_fins}n{self.p_fins}p_k{self.keeper_fins}"
-            f"_h{self.band_height[0]}x{self.band_height[1]}{vt_tag}"
+            f"_h{self.band_height[0]}x{self.band_height[1]}{vt_tag}{buf_tag}"
         )
 
     # ── Columns ───────────────────────────────────────────────────────────────
@@ -230,12 +240,19 @@ class WriteDriverSpec:
     # ── Netlist ───────────────────────────────────────────────────────────────
     @property
     def devices(self) -> tuple[tuple[str, str, str, str, str, int], ...]:
-        """``(name, drain, gate, source, flavor, fins)`` for the twelve transistors."""
+        """``(name, drain, gate, source, flavor, fins)`` for the fourteen (or twelve unbuffered) transistors."""
         n, p, k = self.n_fins, self.p_fins, self.keeper_fins
+        buf = (
+            (("MNIB", "DB", "DN", "VSS", "n", n), ("MPIB", "DB", "DN", "VDD", "p", p))
+            if self.buffered_d
+            else ()
+        )
+        d_pass = "DB" if self.buffered_d else "D"
         return (
             ("MNI", "DN", "D", "VSS", "n", n),
             ("MPI", "DN", "D", "VDD", "p", p),
-            ("MNPD", "W", "WRENAN", "D", "n", n),
+            *buf,
+            ("MNPD", "W", "WRENAN", d_pass, "n", n),
             ("MNPDN", "WN", "WRENAN", "DN", "n", n),
             ("MNW", "W", "WN", "VSS", "n", n),
             ("MNWN", "WN", "W", "VSS", "n", n),
@@ -284,11 +301,12 @@ def build_write_driver(
         else gdspy.Cell(cell_name, exclude_from_current=True)
     )
     bands = spec.bands
-    n0, p0, n1, k1 = (bands[k] for k in ("n0", "p0", "n1", "k1"))
+    n0, p0, p1, n1, k1 = (bands[k] for k in ("n0", "p0", "p1", "n1", "k1"))
     width, height = spec.width, spec.height
     c, g = spec.column_x, spec.gate_x
     seam0, seam1 = spec.stack.seam_ys
-    y_n0, y_p0, y_n1 = via_y(n0, spec.rail_space), via_y(p0, spec.rail_space), via_y(n1, spec.rail_space)
+    y_n0, y_p0 = via_y(n0, spec.rail_space), via_y(p0, spec.rail_space)
+    y_p1, y_n1 = via_y(p1, spec.rail_space), via_y(n1, spec.rail_space)
     lvl = spec.n_level  # 80: the bottom row's n-side track
     tie_d, tie_a, tie_an = spec.tie_levels
     # The latch's ties mirror the upper two about its own seam.
@@ -296,7 +314,7 @@ def build_write_driver(
 
     draw_frame(cell, spec.stack, width, spec.vt)
 
-    # Bottom row.  Two n islands: D -WRENAN- W -WRENA- SA, and
+    # Bottom row.  Two n islands: D/DB -WRENAN- W -WRENA- SA, and
     # SAN -WRENA- WN -WRENAN- DN -D- VSS.  Three p islands: the transmission
     # gate pFETs under their own WRENAN stripes, and the inverter.
     island(cell, n0, [c[0], c[1], c[2]])
@@ -307,6 +325,10 @@ def build_write_driver(
     # Top row: the latch, W -WN- S -W- WN, in both bands; the keepers narrow.
     island(cell, n1, [c[3], c[4], c[5]])
     island(cell, k1, [c[3], c[4], c[5]])
+    if spec.buffered_d:
+        # Local D buffer INV2 (MNIB/MPIB): S -DN- DB in the empty upper-right columns.
+        island(cell, p1, [c[8], c[9]])
+        island(cell, n1, [c[8], c[9]])
     assert c[0] - ISLAND_OVERHANG >= SELECT_X_ENC
 
     draw_rails(cell, spec.stack, width)
@@ -314,6 +336,9 @@ def build_write_driver(
     supply_contact(cell, p0, c[9])
     supply_contact(cell, n1, c[4])
     supply_contact(cell, k1, c[4])
+    if spec.buffered_d:
+        supply_contact(cell, p1, c[8])
+        supply_contact(cell, n1, c[8])
 
     # Pins on M3: SA and SAN the full height so a column can run them through;
     # D, WRENA and WRENAN from their ties up to just short of the top edge.
@@ -330,20 +355,47 @@ def build_write_driver(
         sd_contact(cell, p0, c[column], rail_space=spec.rail_space)
         landing(cell, p0, c[column], rail_space=spec.rail_space)
 
-    # D: the pass gate's source, and the inverter's gates on the far stripe.
-    sd_contact(cell, n0, c[0], rail_space=spec.rail_space)
-    landing(cell, n0, c[0], rail_space=spec.rail_space)
-    m3_column(
-        cell, tx["D"], y_n0 - CAP, height - TOP_CLEARANCE, vias=[tie_d]
-    )  # over its pad's landing too
-    gate_contact(cell, seam0, [g(8)], g(8), tie_d - CAP)
-    m2_track(cell, tie_d, c[0] - PAD, g(8) + PAD, vias=[g(8)])
-    # DN: the inverter's drains, joined on M3 within the column.
-    sd_contact(cell, n0, c[8], rail_space=spec.rail_space)
-    landing(cell, n0, c[8], rail_space=spec.rail_space)
-    sd_contact(cell, p0, c[8], rail_space=spec.rail_space)
-    landing(cell, p0, c[8], rail_space=spec.rail_space)
-    m3_column(cell, c[8], y_n0 - CAP, y_p0 + CAP)
+    if spec.buffered_d:
+        # D: pure gate input to INV1 (MNI/MPI) on g(8), isolated from MNPD's source.
+        m3_column(cell, tx["D"], tie_d - CAP, height - TOP_CLEARANCE, vias=[tie_d])
+        gate_contact(cell, seam0, [g(8)], g(8), tie_d - CAP)
+        m2_track(cell, tie_d, c[0] - PAD, g(8) + PAD, vias=[g(8)])
+        # DN: INV1's drains on c[8], climbing on M3 to INV2's gates on row 1's g(8).
+        sd_contact(cell, n0, c[8], rail_space=spec.rail_space)
+        landing(cell, n0, c[8], rail_space=spec.rail_space)
+        sd_contact(cell, p0, c[8], rail_space=spec.rail_space)
+        landing(cell, p0, c[8], rail_space=spec.rail_space)
+        m3_column(cell, c[8], y_n0 - CAP, tie_w + CAP, vias=[tie_w])
+        gate_contact(cell, seam1, [g(8)], g(8), tie_w - CAP)
+        m2_track(cell, tie_w, c[8] - PAD, g(8) + PAD, vias=[g(8)])
+        # DB: INV2's drains on c[9], across row 1's free upper M2 corridor, down
+        # an internal M3 beside D's pin column, and into MNPD's source on c[0].
+        y_db = (tie_w + HALF + y_n1 - PAD) // 2
+        x_db = c[0] + 40
+        sd_contact(cell, p1, c[9], rail_space=spec.rail_space)
+        landing(cell, p1, c[9], rail_space=spec.rail_space)
+        sd_contact(cell, n1, c[9], rail_space=spec.rail_space)
+        landing(cell, n1, c[9], rail_space=spec.rail_space)
+        m3_column(cell, c[9], y_p1 - CAP, y_n1 + CAP, vias=[y_db])
+        m2_track(cell, y_db, x_db - PAD, c[9] + PAD)
+        m3_column(cell, x_db, y_n0 - CAP, y_db + CAP, vias=[y_n0, y_db])
+        sd_contact(cell, n0, c[0], rail_space=spec.rail_space)
+        m2_track(cell, y_n0, c[0] - PAD, x_db + PAD, vias=[c[0]])
+    else:
+        # D: the pass gate's source, and the inverter's gates on the far stripe.
+        sd_contact(cell, n0, c[0], rail_space=spec.rail_space)
+        landing(cell, n0, c[0], rail_space=spec.rail_space)
+        m3_column(
+            cell, tx["D"], y_n0 - CAP, height - TOP_CLEARANCE, vias=[tie_d]
+        )  # over its pad's landing too
+        gate_contact(cell, seam0, [g(8)], g(8), tie_d - CAP)
+        m2_track(cell, tie_d, c[0] - PAD, g(8) + PAD, vias=[g(8)])
+        # DN: the inverter's drains, joined on M3 within the column.
+        sd_contact(cell, n0, c[8], rail_space=spec.rail_space)
+        landing(cell, n0, c[8], rail_space=spec.rail_space)
+        sd_contact(cell, p0, c[8], rail_space=spec.rail_space)
+        landing(cell, p0, c[8], rail_space=spec.rail_space)
+        m3_column(cell, c[8], y_n0 - CAP, y_p0 + CAP)
 
     # WRENA on the two transmission-gate nFET stripes; WRENAN on the two pass
     # gates and the two transmission-gate pFETs.  Each is one M2 tie with a

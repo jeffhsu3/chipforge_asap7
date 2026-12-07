@@ -38,11 +38,20 @@ def add_sample_receivers(c, latch_groups):
     def strong_inv(group, a, y, strength):
         if strength == 1:
             return gate("inv", group, a, y)
-        start = len(c.devices)
-        c.fet(False, y, a, "VSS", fins=c.n.fins * strength)
-        c.fet(True, y, a, "VDD", fins=c.p.fins * strength)
-        c.group_since(group, start)
-        return list(c.devices[start:])
+        total_n = c.n.fins * strength
+        total_p = c.p.fins * strength
+        if total_n <= 4 and total_p <= 5:
+            start = len(c.devices)
+            c.fet(False, y, a, "VSS", fins=total_n)
+            c.fet(True, y, a, "VDD", fins=total_p)
+            c.group_since(group, start)
+            return list(c.devices[start:])
+        # Fold oversized drivers into DRC-clean <=4-fin parallel fingers (<=4T units).
+        from .sizing import add_sized_inv
+
+        before = len(c.devices)
+        add_sized_inv(c, a, y, max(total_n, total_p), group)
+        return list(c.devices[before:])
 
     for i, names in enumerate(latch_groups):
         if any(len(groups[name]) != 8 for name in names):
@@ -54,18 +63,44 @@ def add_sample_receivers(c, latch_groups):
         local += strong_inv(f"sample_receiver_output_{i}", mid, enable, strength)
         if i == 0:
             inverse = old_bar
-            reused = [
-                replace(
-                    d,
-                    spec=replace(d.spec, fins=d.spec.fins * strength),
-                    nodes=(d.nodes[0], enable, *d.nodes[2:]),
-                )
+            if all(
+                d.spec.fins * strength <= (5 if d.spec.flavor == "p" else 4)
                 for d in complement
-            ]
-            c.placement_groups.append(
-                (f"sample_receiver_complement_{i}", tuple(d.name for d in reused))
-            )
-            local += reused
+            ):
+                reused = [
+                    replace(
+                        d,
+                        spec=replace(d.spec, fins=d.spec.fins * strength),
+                        nodes=(d.nodes[0], enable, *d.nodes[2:]),
+                    )
+                    for d in complement
+                ]
+                c.placement_groups.append(
+                    (f"sample_receiver_complement_{i}", tuple(d.name for d in reused))
+                )
+                local += reused
+            else:
+                reused = [
+                    replace(
+                        d,
+                        spec=replace(d.spec, fins=min(4, d.spec.fins * strength)),
+                        nodes=(d.nodes[0], enable, *d.nodes[2:]),
+                    )
+                    for d in complement
+                ]
+                c.placement_groups.append(
+                    (f"sample_receiver_complement_{i}", tuple(d.name for d in reused))
+                )
+                local += reused
+                rem_fins = max(0, max(d.spec.fins for d in complement) * strength - 4)
+                if rem_fins > 0:
+                    from .sizing import add_sized_inv
+
+                    before = len(c.devices)
+                    add_sized_inv(
+                        c, enable, inverse, rem_fins, f"sample_receiver_complement_{i}_ext"
+                    )
+                    local += list(c.devices[before:])
         else:
             local += strong_inv(
                 f"sample_receiver_complement_{i}", enable, inverse, strength

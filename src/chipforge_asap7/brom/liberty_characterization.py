@@ -1,30 +1,17 @@
-"""Transient measurements that feed the BROM pilot Liberty view.
+"""Transient measurements that feed the BROM Liberty views (full pilot & scalable reduced).
 
-The pilot covers the 4x2, two-fin, RVT, self-timed macro with a registered
-output: one clock, one edge, flop-like semantics. Measurements are
-transistor-level BSIM-CMG 107 transients of the real generated circuit with
-**ideal wires**; no extracted R/C, no coupling, no foundry flow. The emitted
-``.lib`` files are research collateral and record ``timing_qualified: false``.
+Supports two characterization modes:
+* ``full``: full-transistor-netlist BSIM-CMG 107 transients (ideal wires,
+  default for the 4x2..16x* pilot macros).
+* ``reduced``: scalable reduced-netlist BSIM-CMG 107 characterization via
+  :mod:`chipforge_asap7.brom.reduced_timing` (1 watched bit + replica + merged
+  passive loads + FasterCap-calibrated distributed RC ladders, covering
+  ``TT/FF/SS``, ``ways in {1,2,4,8}``, ``banks in {1,2}``, full address-bit
+  setup/hold sweeps, dynamic read energy, and Kirchhoff static DC leakage in
+  seconds per corner up through ``4096x148`` / ``16384x148``).
 
-The measurement plan (all at the default 1 ns cycle grid unless noted):
-
-* ``clock_to_Q``: full activity schedule, slew {2, 5, 10 ps} x load
-  {0, 1, 4 fF} per Q pin, rising- and falling-edge delays reported separately.
-* ``setup/hold`` on every address pin vs. the falling CLK edge: a single-bit
-  transition is moved around the falling edge in one read; both polarities
-  and both bits are exercised. Sampled bound = smallest passing offset in a
-  monotonic suffix (strictly past all failing samples); an unbracketed or
-  non-monotonic sweep is recorded as inconclusive, never as zero.
-* ``minimum pulse width`` high and low: the whole read schedule is re-run
-  with one phase shortened; passing bound = smallest tested width that keeps
-  every regular read functionally correct.
-* ``worst image``: eight programmed images re-run at TT/1 fF/5 ps to record
-  the spread of clock-to-Q delays and failing captures across contents.
-* ``leakage``: DC operating point of the idle macro.
-
-FF corners are refused unless explicitly requested: the FF transients do not
-converge in this flow (see docs/brom_replica.md), so shipping FF tables would
-be fiction; use ``--allow-ff`` to see the failure anyway (it emits no .lib).
+All emitted ``.lib`` files record ``timing_qualified: false`` (research
+collateral, not foundry sign-off).
 """
 from __future__ import annotations
 
@@ -35,10 +22,12 @@ import math  # noqa: F401  (kept for parity with sibling benches)
 import os
 import re
 import subprocess
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import numpy as np
 
@@ -49,6 +38,7 @@ from ..devices.spice import (
 )
 from .abstract import abstract_name
 from .compiler import BromSpec
+from .distribution import size_control_distribution
 from .liberty import (
     INDEX_LOADS_FF,
     INDEX_SLEWS_PS,
@@ -59,13 +49,16 @@ from .liberty import (
 )
 from .replica import ReplicaSpec, self_timed_macro_circuit
 from .timing import TimingConditions, _run_ngspice, pattern_words, settling_delay
+from .wire_rc import size_wire_rc_distribution
 
 __all__ = [
     "measure_corner",
+    "measure_corner_reduced",
     "render_macro_bench",
     "schedule_default",
     "schedule_pulse_width",
     "schedule_setup_hold",
+    "setup_hold_cases",
 ]
 
 #: Setup/hold offsets (ps), relative to the falling CLK edge. Negative: the
@@ -84,6 +77,44 @@ TEST_CASES = {
     "fall_b0": (2, [1, 1, 0, 0, 0]),   # A: 01 -> 00
     "fall_b1": (2, [2, 2, 0, 0, 0]),   # A: 10 -> 00
 }
+
+
+def setup_hold_cases(spec: BromSpec) -> dict[str, tuple[int, list[int]]]:
+    """Single-bit setup/hold transition cases covering ALL ``A[0..ab-1]``.
+
+    Covers column-mux bits (``0..column_bits-1``), CGEN offset bits
+    (``column_bits..column_bits+1``), block low/high spine bits, and the
+    ``banks == 2`` bank-select MSB in both rising and falling polarities.
+    For ``address_bits == 2``, matches :data:`TEST_CASES` identically.
+    """
+    cases: dict[str, tuple[int, list[int]]] = {}
+    for bit in range(spec.address_bits):
+        other = 1 << bit
+        if other >= spec.depth:
+            continue
+        cases[f"rise_b{bit}"] = (2, [0, 0, other, other, other])
+    for bit in range(spec.address_bits):
+        other = 1 << bit
+        if other >= spec.depth:
+            continue
+        cases[f"fall_b{bit}"] = (2, [other, other, 0, 0, 0])
+    return cases
+
+
+def _build_circuit(
+    spec: BromSpec,
+    words: Sequence[int],
+    *,
+    replica: ReplicaSpec | None = None,
+    sized_controls: bool = False,
+    wire_rc_controls: bool = False,
+):
+    c = self_timed_macro_circuit(spec, words, replica=replica or ReplicaSpec())
+    if wire_rc_controls:
+        size_wire_rc_distribution(c)
+    elif sized_controls:
+        size_control_distribution(c)
+    return c
 
 #: Programmed image the pilot uses. Covers both polarities on both bits
 #: across consecutive reads (pattern_words covers neither).
@@ -161,13 +192,24 @@ def schedule_setup_hold(spec, conditions, *, test_case, offset_ps, phase_scale=N
                         startup_precharge_ps=0.0):
     """Single-bit address transition moved around the falling CLK edge.
 
+    ``test_case`` may be a case name in :func:`setup_hold_cases` (covering every
+    address bit ``A[0..ab-1]``), a key in :data:`TEST_CASES`, or an explicit
+    ``(test_cycle, seq)`` tuple.
+
     ``startup_precharge_ps`` prepends the same leading precharge window as
     ``schedule_default``; the default keeps the original schedule unchanged.
     """
 
     scale = phase_scale or conditions.phase_scale
     offset = float(startup_precharge_ps)
-    test_cycle, seq = TEST_CASES[test_case]
+    if isinstance(test_case, tuple):
+        test_cycle, seq = test_case
+    else:
+        cases = setup_hold_cases(spec)
+        if test_case in cases:
+            test_cycle, seq = cases[test_case]
+        else:
+            test_cycle, seq = TEST_CASES[test_case]
     stim, initial = _blank_stim(spec)
     if offset > 0:
         initial["CLK"] = 1
@@ -252,8 +294,14 @@ def render_macro_bench(
     stop_ps,
     klu=False,
     startup_ramp_ps=0.0,
+    replica: ReplicaSpec | None = None,
+    sized_controls: bool = False,
+    wire_rc_controls: bool = False,
 ):
     """Render a self-timed, registered-output macro deck with a given stimulus.
+
+    Supports single- and dual-bank macros (``BL<*>`` vs ``BL_BOT<*>/BL_TOP<*>``),
+    custom ``replica``, bitline keepers, and sized/wire-RC control distribution.
 
     ``startup_ramp_ps`` starts with an all-zero state and ramps the supply
     0 -> vdd over that interval; the macro settles into precharge-parked
@@ -261,7 +309,13 @@ def render_macro_bench(
     guesses don't converge; the .nodeset seeding is skipped.
     """
 
-    c = self_timed_macro_circuit(spec, words, replica=ReplicaSpec())
+    c = _build_circuit(
+        spec,
+        words,
+        replica=replica,
+        sized_controls=sized_controls,
+        wire_rc_controls=wire_rc_controls,
+    )
     by_name = {d.name: d for d in c.devices}
     nets = sorted({n for d in c.devices for n in d.nodes})
     nodes = {net: f"n{i}" for i, net in enumerate(nets)}
@@ -271,7 +325,11 @@ def render_macro_bench(
     osdi_cmd = str(_osdi_command_path(osdi))
     signals = ["CLK", "RESETN"] + [f"A[{bit}]" for bit in range(spec.address_bits)]
     signals += [f"Q[{bit}]" for bit in range(spec.bits)]
-    signals += [f"BL<{i}>" for i in range(spec.columns)]
+    if spec.banks == 2:
+        signals += [f"BL_BOT<{i}>" for i in range(spec.columns)]
+        signals += [f"BL_TOP<{i}>" for i in range(spec.columns)]
+    else:
+        signals += [f"BL<{i}>" for i in range(spec.columns)]
     options = ".options method=gear" + (" klu" if klu else "") + " reltol=1e-3 abstol=1e-12 vntol=1e-6 rshunt=1e15"
     ramped = 0 < startup_ramp_ps < 1000 / max(1, conditions.phase_scale)
     if ramped:
@@ -315,10 +373,19 @@ def render_macro_bench(
                 f"CQ{bit} {nodes[f'Q[{bit}]']} 0 {conditions.output_load_ff:g}f"
             )
     if conditions.bitline_load_ff:
-        for col in range(spec.columns):
-            lines.append(
-                f"CBL{col} {nodes[f'BL<{col}>']} 0 {conditions.bitline_load_ff:g}f"
-            )
+        if spec.banks == 2:
+            for col in range(spec.columns):
+                lines.append(
+                    f"CBLB{col} {nodes[f'BL_BOT<{col}>']} 0 {conditions.bitline_load_ff:g}f"
+                )
+                lines.append(
+                    f"CBLT{col} {nodes[f'BL_TOP<{col}>']} 0 {conditions.bitline_load_ff:g}f"
+                )
+        else:
+            for col in range(spec.columns):
+                lines.append(
+                    f"CBL{col} {nodes[f'BL<{col}>']} 0 {conditions.bitline_load_ff:g}f"
+                )
     # Legal initial state: prefer the logic-derived idle guesses (covers every
     # net, including the SAMPLE distribution loop); the 8-member and register
     # hints are the fallback when no sample distribution is present. Skipped
@@ -368,7 +435,17 @@ def render_macro_bench(
     return "\n".join(lines), signals
 
 
-def render_leakage_deck(spec, conditions, model_card, osdi, startup_ramp_ps=0.0):
+def render_leakage_deck(
+    spec,
+    conditions,
+    model_card,
+    osdi,
+    startup_ramp_ps=0.0,
+    *,
+    replica: ReplicaSpec | None = None,
+    sized_controls: bool = False,
+    wire_rc_controls: bool = False,
+):
     """Idle macro leakage (CLK high = precharge idle).
 
     Without ``startup_ramp_ps`` this is a DC operating point (the .nodeset
@@ -381,7 +458,13 @@ def render_leakage_deck(spec, conditions, model_card, osdi, startup_ramp_ps=0.0)
 
     osdi_cmd = str(_osdi_command_path(Path(osdi)))
     model_card = str(Path(model_card).resolve())
-    c = self_timed_macro_circuit(spec, [0] * spec.depth, replica=ReplicaSpec())
+    c = _build_circuit(
+        spec,
+        [0] * spec.depth,
+        replica=replica,
+        sized_controls=sized_controls,
+        wire_rc_controls=wire_rc_controls,
+    )
     by_name = {d.name: d for d in c.devices}
     nets = sorted({n for d in c.devices for n in d.nodes})
     nodes = {net: f"n{i}" for i, net in enumerate(nets)}
@@ -477,8 +560,19 @@ def _rising_edges(time, net, vdd):
     return edges
 
 
-def render_cap_probe(spec, conditions, model_card, osdi, pin, ramp_ps=1000.0,
-                     startup_ramp_ps=0.0):
+def render_cap_probe(
+    spec,
+    conditions,
+    model_card,
+    osdi,
+    pin,
+    ramp_ps=1000.0,
+    startup_ramp_ps=0.0,
+    *,
+    replica: ReplicaSpec | None = None,
+    sized_controls: bool = False,
+    wire_rc_controls: bool = False,
+):
     """Charge-per-transition probe for one input pin.
 
     Other inputs sit at the macro's idle state (CLK high = precharge,
@@ -493,7 +587,13 @@ def render_cap_probe(spec, conditions, model_card, osdi, pin, ramp_ps=1000.0,
 
     osdi_cmd = str(_osdi_command_path(Path(osdi)))
     model_card = str(Path(model_card).resolve())
-    c = self_timed_macro_circuit(spec, [0] * spec.depth, replica=ReplicaSpec())
+    c = _build_circuit(
+        spec,
+        [0] * spec.depth,
+        replica=replica,
+        sized_controls=sized_controls,
+        wire_rc_controls=wire_rc_controls,
+    )
     by_name = {d.name: d for d in c.devices}
     nets = sorted({n for d in c.devices for n in d.nodes})
     nodes = {net: f"n{i}" for i, net in enumerate(nets)}
@@ -567,8 +667,21 @@ def render_cap_probe(spec, conditions, model_card, osdi, pin, ramp_ps=1000.0,
     return "\n".join(lines)
 
 
-def measure_pin_caps(spec, *, corner, model_card, osdi, timeout_s, out_dir,
-                     ramp_ps=1000.0, ngspice="ngspice", startup_ramp_ps=0.0):
+def measure_pin_caps(
+    spec,
+    *,
+    corner,
+    model_card,
+    osdi,
+    timeout_s,
+    out_dir,
+    ramp_ps=1000.0,
+    ngspice="ngspice",
+    startup_ramp_ps=0.0,
+    replica: ReplicaSpec | None = None,
+    sized_controls: bool = False,
+    wire_rc_controls: bool = False,
+):
     """Pin input capacitance from the delivered charge of a full-swing ramp."""
 
     conditions = TimingConditions(
@@ -581,8 +694,18 @@ def measure_pin_caps(spec, *, corner, model_card, osdi, timeout_s, out_dir,
     models = _prepare_models(Path(model_card), spec.vt, out_dir)
     caps: dict[str, float | None] = {}
     for pin in ["CLK", "RESETN"] + [f"A[{bit}]" for bit in range(spec.address_bits)]:
-        deck = render_cap_probe(spec, conditions, models, osdi, pin, ramp_ps,
-                              startup_ramp_ps=startup_ramp_ps)
+        deck = render_cap_probe(
+            spec,
+            conditions,
+            models,
+            osdi,
+            pin,
+            ramp_ps,
+            startup_ramp_ps=startup_ramp_ps,
+            replica=replica,
+            sized_controls=sized_controls,
+            wire_rc_controls=wire_rc_controls,
+        )
         deck_path = out_dir / f"cap_{pin.replace('[', '_').replace(']', '')}.sp"
         deck_path.write_text(deck)
         log = deck_path.with_suffix(".log")
@@ -726,7 +849,7 @@ def _run_deck(out_dir: Path, name: str, deck: str, signals, stop_s, timeout_s, n
             try:
                 time, traces = _load_waveform(waveform, signals, stop_s)
                 return time, traces, hashlib.sha256(deck.encode()).hexdigest(), True
-            except Exception:
+            except (OSError, RuntimeError, ValueError):
                 pass  # fall through to re-run
     deck_path.write_text(deck)
     _run_ngspice(deck_path, ngspice, [waveform], timeout_s=timeout_s)
@@ -800,25 +923,55 @@ def _offset_bound(results: dict[str, dict[int, bool]], kind: str) -> float | Non
     return float(max(case_bounds))
 
 
-def measure_corner(spec, words, corner, *, model_card, osdi, out, timeout_s,
-                   slews=INDEX_SLEWS_PS, loads=INDEX_LOADS_FF, offsets=OFFSETS_PS,
-                   widths=WIDTHS_PS, ngspice="ngspice", reads=None, klu=False,
-                   startup_ramp_ps=0.0, startup_precharge_ps=0.0, clkq_only=False):
-    """Run every measurement for one corner; returns (characterization, report)."""
+def measure_corner(
+    spec,
+    words,
+    corner,
+    *,
+    model_card,
+    osdi,
+    out,
+    timeout_s,
+    slews=INDEX_SLEWS_PS,
+    loads=INDEX_LOADS_FF,
+    offsets=OFFSETS_PS,
+    widths=WIDTHS_PS,
+    ngspice="ngspice",
+    reads=None,
+    klu=False,
+    startup_ramp_ps=0.0,
+    startup_precharge_ps=0.0,
+    clkq_only=False,
+    replica: ReplicaSpec | None = None,
+    sized_controls: bool = False,
+    wire_rc_controls: bool = False,
+):
+    """Run every measurement for one corner (full netlist); returns (characterization, report)."""
 
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     models = _prepare_models(Path(model_card), spec.vt, out)
+    rep = replica or ReplicaSpec()
     circuit_hash = hashlib.sha256(
-        self_timed_macro_circuit(spec, words, replica=ReplicaSpec()).netlist().encode()
+        _build_circuit(
+            spec,
+            words,
+            replica=rep,
+            sized_controls=sized_controls,
+            wire_rc_controls=wire_rc_controls,
+        )
+        .netlist()
+        .encode()
     ).hexdigest()
     report: dict[str, Any] = {
         "corner": corner.name,
+        "mode": "full",
         "spec": asdict(spec),
+        "replica": asdict(rep),
         "words": list(words),
         "circuit_sha256": circuit_hash,
         "model_card": str(model_card),
-        "model_card_sha256": hashlib.sha256(model_card.read_bytes()).hexdigest(),
+        "model_card_sha256": hashlib.sha256(Path(model_card).read_bytes()).hexdigest(),
         "model_sha256": hashlib.sha256(models.read_bytes()).hexdigest(),
         "osdi_sha256": hashlib.sha256(Path(osdi).read_bytes()).hexdigest(),
         "timing_qualified": False,
@@ -832,9 +985,19 @@ def measure_corner(spec, words, corner, *, model_card, osdi, out, timeout_s,
         try:
             initial, stim, stop_ps, seq = schedule()
             deck, signals = render_macro_bench(
-                spec, words, conditions, str(models), osdi,
-                stim=stim, initial=initial, stop_ps=stop_ps, klu=klu,
+                spec,
+                words,
+                conditions,
+                str(models),
+                osdi,
+                stim=stim,
+                initial=initial,
+                stop_ps=stop_ps,
+                klu=klu,
                 startup_ramp_ps=startup_ramp_ps,
+                replica=rep,
+                sized_controls=sized_controls,
+                wire_rc_controls=wire_rc_controls,
             )
             time, traces, deck_sha, reused = _run_deck(
                 out / name, name, deck, signals, stop_ps * 1e-12, timeout_s, ngspice
@@ -906,9 +1069,10 @@ def measure_corner(spec, words, corner, *, model_card, osdi, out, timeout_s,
         offsets = ()
         widths = ()
 
-    # ---- setup / hold on the address pins vs falling CLK
+    # ---- setup / hold on EVERY address pin A[0..ab-1] vs falling CLK
     setup_results: dict[str, dict[int, bool]] = {}
-    for case in TEST_CASES:
+    sh_cases = setup_hold_cases(spec)
+    for case in sh_cases:
         for offset in offsets:
             conditions = TimingConditions(
                 vdd=corner.voltage,
@@ -920,8 +1084,11 @@ def measure_corner(spec, words, corner, *, model_card, osdi, out, timeout_s,
             time, traces, seq, _ = run(
                 f"setup_{case}_o{offset:+d}",
                 conditions,
-                lambda c=conditions: schedule_setup_hold(
-                    spec, c, test_case=case, offset_ps=offset,
+                lambda c=conditions, cs=case, of=offset: schedule_setup_hold(
+                    spec,
+                    c,
+                    test_case=cs,
+                    offset_ps=of,
                     startup_precharge_ps=startup_precharge_ps,
                 ),
             )
@@ -968,8 +1135,12 @@ def measure_corner(spec, words, corner, *, model_card, osdi, out, timeout_s,
             time, traces, seq, _ = run(
                 f"width_{kind}_{width}",
                 conditions,
-                lambda c=conditions: schedule_pulse_width(
-                    spec, c, kind=kind, width_ps=width, reads=reads,
+                lambda c=conditions, kd=kind, wd=width: schedule_pulse_width(
+                    spec,
+                    c,
+                    kind=kd,
+                    width_ps=wd,
+                    reads=reads,
                     startup_precharge_ps=startup_precharge_ps,
                 ),
             )
@@ -1004,23 +1175,44 @@ def measure_corner(spec, words, corner, *, model_card, osdi, out, timeout_s,
         vdd=corner.voltage, temperature_c=corner.temperature_c, slew_ps=5.0
     )
     leakage_nw = measure_leakage(
-        spec, leakage_conditions, models,
-        osdi=osdi, ngspice=ngspice, timeout_s=timeout_s, out_dir=out,
+        spec,
+        leakage_conditions,
+        models,
+        osdi=osdi,
+        ngspice=ngspice,
+        timeout_s=timeout_s,
+        out_dir=out,
         startup_ramp_ps=startup_ramp_ps,
+        replica=rep,
+        sized_controls=sized_controls,
+        wire_rc_controls=wire_rc_controls,
     )
 
     # ---- input capacitances (charge per full-swing transition; conservative)
     try:
         caps = measure_pin_caps(
-            spec, corner=corner, model_card=model_card, osdi=osdi,
-            timeout_s=timeout_s, out_dir=out / "caps", ngspice=ngspice,
+            spec,
+            corner=corner,
+            model_card=model_card,
+            osdi=osdi,
+            timeout_s=timeout_s,
+            out_dir=out / "caps",
+            ngspice=ngspice,
             startup_ramp_ps=startup_ramp_ps,
+            replica=rep,
+            sized_controls=sized_controls,
+            wire_rc_controls=wire_rc_controls,
         )
-    except Exception as exc:  # retain the failure; omit rather than invent
+    except Exception as exc:  # noqa: BLE001  # retain the failure; omit rather than invent
         caps = {}
         report["input_caps_error"] = str(exc)
     report["input_caps_ff"] = caps
 
+    min_period_ps = (
+        float(mpw_low_ps + mpw_high_ps)
+        if mpw_low_ps is not None and mpw_high_ps is not None
+        else None
+    )
     characterization = CornerCharacterization(
         clk_to_q=clk_to_q,
         setup_ps=setup_ps,
@@ -1030,11 +1222,13 @@ def measure_corner(spec, words, corner, *, model_card, osdi, out, timeout_s,
         leakage_nw=leakage_nw,
         input_caps_ff=caps,
         constraint_qualified=False,
+        min_period_ps=min_period_ps,
     )
     report["setup_ps_bound"] = setup_ps
     report["hold_ps_bound"] = hold_ps
     report["mpw_high_ps_bound"] = mpw_high_ps
     report["mpw_low_ps_bound"] = mpw_low_ps
+    report["min_period_ps"] = min_period_ps
     report["leakage_nw"] = leakage_nw
     report["leakage_basis"] = (
         "transient_settle_average" if startup_ramp_ps > 0 else "dc_operating_point"
@@ -1059,13 +1253,250 @@ def measure_corner(spec, words, corner, *, model_card, osdi, out, timeout_s,
     return characterization, report
 
 
-def measure_leakage(spec, conditions, models, *, osdi, ngspice, timeout_s, out_dir,
-                    startup_ramp_ps=0.0):
+def measure_corner_reduced(
+    spec: BromSpec,
+    corner: LibertyCorner,
+    *,
+    model_card: Path | None = None,
+    osdi: Path,
+    out: Path,
+    timeout_s: float = 600.0,
+    slews: Sequence[float] = INDEX_SLEWS_PS,
+    loads: Sequence[float] = INDEX_LOADS_FF,
+    replica: ReplicaSpec | None = None,
+    sized_controls: bool = False,
+    wire_rc_controls: bool = False,
+    wires: bool = True,
+    jobs: int = 6,
+    resolution: float = 10.0,
+) -> tuple[CornerCharacterization, dict[str, Any]]:
+    """Scalable reduced-netlist characterization (TT/FF/SS, energy, leakage, 3x3 NLDM)."""
+    from . import reduced_timing as rt
+
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    rep = replica or ReplicaSpec()
+    brom_corner = rt.BromCorner(
+        name=rt.normalize_corner(corner.name),
+        card=Path(model_card).name if model_card is not None else corner.model_card,
+        vdd=corner.voltage,
+        temperature_c=corner.temperature_c,
+    )
+    card_path = Path(model_card) if model_card is not None else brom_corner.model_card()
+
+    a, b = rt.read_words(spec)
+    c_rise = rt.build_macro_circuit(
+        spec,
+        rt.worst_words(spec, zero_word=b, watched_bit=0),
+        replica=rep,
+        sized_controls=sized_controls,
+        wire_rc_controls=wire_rc_controls,
+    )
+    c_fall = rt.build_macro_circuit(
+        spec,
+        rt.worst_words(spec, zero_word=a, watched_bit=0),
+        replica=rep,
+        sized_controls=sized_controls,
+        wire_rc_controls=wire_rc_controls,
+    )
+    path_rise = rt._reduce_circuit(spec, c_rise, (a, b), (0,))
+    path_fall = rt._reduce_circuit(spec, c_fall, (a, b), (0,))
+    ep = rt._build_energy_paths(
+        spec,
+        replica=rep,
+        sized_controls=sized_controls,
+        wire_rc_controls=wire_rc_controls,
+    )
+
+    ct = rt.characterize_corner(
+        spec,
+        brom_corner,
+        Path(osdi),
+        out / "reduced",
+        replica=rep,
+        sized_controls=sized_controls,
+        wire_rc_controls=wire_rc_controls,
+        wires=wires,
+        jobs=jobs,
+        resolution=resolution,
+        timeout_s=timeout_s,
+        path_rise=path_rise,
+        path_fall=path_fall,
+        energy_paths=ep,
+        circuit_for_leakage=c_rise,
+    )
+
+    # Measure full 2-D (slew x load) clk_to_q and q_transition tables on reduced netlist.
+    low = max(400.0, round(ct.min_low * 1.35))
+    high = max(400.0, round(ct.min_high * 1.35))
+    clk_cells: dict[tuple[float, float], dict[str, float | None]] = {}
+    tr_cells: dict[tuple[float, float], dict[str, float | None]] = {}
+    clk_report: dict[str, Any] = {}
+    tr_report: dict[str, Any] = {}
+
+    def _run_cell(item: tuple[float, float]) -> tuple[float, float, dict[str, float], dict[str, float]]:
+        slew, load = item
+        if slew == 5.0 and load in ct.loads_ff:
+            idx = ct.loads_ff.index(load)
+            return (
+                slew,
+                load,
+                {"rise": float(ct.clk_q_rise[idx]), "fall": float(ct.clk_q_fall[idx])},
+                {"rise": float(ct.q_rise_slew[idx]), "fall": float(ct.q_fall_slew[idx])},
+            )
+        stim = rt.Stimulus(
+            (a, b, a),
+            low=low,
+            high=high,
+            slew=slew,
+            load_ff=load,
+            max_step=min(1.0, slew / 2.0),
+            tail=high,
+        )
+        w = rt.simulate(
+            spec,
+            path_rise,
+            stim,
+            brom_corner,
+            Path(osdi),
+            ("Q[0]",),
+            out / "grid" / f"s{slew:g}_l{load:g}",
+            wires=wires,
+            replica=rep,
+            timeout_s=timeout_s,
+        )
+        settle = slew / 2.0
+        if spec.registered_output:
+            fall = rt._edge(w, stim.rise(1) + settle, stim.rise(2), rising=False)
+            rise = rt._edge(w, stim.rise(2) + settle, stim.stop, rising=True)
+        else:
+            fall = rt._edge(w, stim.fall(1) + settle, stim.rise(1), rising=False)
+            rise = rt._edge(w, stim.fall(2) + settle, stim.rise(2), rising=True)
+        return (
+            slew,
+            load,
+            {"rise": round(float(rise[0]), 2), "fall": round(float(fall[0]), 2)},
+            {"rise": round(float(rise[1]), 2), "fall": round(float(fall[1]), 2)},
+        )
+
+    grid_pairs = [(s, ld) for s in slews for ld in loads]
+    with ThreadPoolExecutor(max_workers=min(jobs, max(len(grid_pairs), 1))) as pool:
+        for slew, load, c2q_d, tr_d in pool.map(_run_cell, grid_pairs):
+            clk_cells[(slew, load)] = c2q_d
+            tr_cells[(slew, load)] = tr_d
+            clk_report[f"{slew:g}:{load:g}"] = {"worst_ps": c2q_d, "capture_failures": []}
+            tr_report[f"{slew:g}:{load:g}"] = {"worst_ps": tr_d}
+
+    caps: dict[str, float] = {}
+    if ct.clk_cap is not None:
+        caps["CLK"] = ct.clk_cap
+    if ct.resetn_cap is not None:
+        caps["RESETN"] = ct.resetn_cap
+    if ct.address_cap is not None:
+        for bit in range(spec.address_bits):
+            caps[f"A[{bit}]"] = ct.address_cap
+
+    leakage_nw = None if ct.leakage_uw is None else round(ct.leakage_uw * 1000.0, 4)
+    q_toggle_fj: float | None = None
+    if ct.q_rise_energy_fj and ct.q_fall_energy_fj:
+        nom_i = 1 if len(ct.q_rise_energy_fj) > 1 else 0
+        q_toggle_fj = round(
+            0.5 * (ct.q_rise_energy_fj[nom_i] + ct.q_fall_energy_fj[nom_i]), 4
+        )
+
+    characterization = CornerCharacterization(
+        clk_to_q=ClkToQTable(clk_cells),
+        setup_ps=max(0.0, ct.setup),
+        hold_ps=max(0.0, ct.hold),
+        mpw_high_ps=ct.min_high,
+        mpw_low_ps=ct.min_low,
+        leakage_nw=leakage_nw,
+        input_caps_ff=caps,
+        constraint_qualified=False,
+        q_transition=ClkToQTable(tr_cells),
+        min_period_ps=ct.min_period,
+        clk_energy_pj=ct.clk_energy_pj,
+        q_toggle_energy_fj=q_toggle_fj,
+        read_energy_pj=ct.read_energy_pj,
+    )
+    models = _prepare_models(card_path, spec.vt, out)
+    report: dict[str, Any] = {
+        "corner": corner.name,
+        "mode": "reduced",
+        "wires": "estimated" if wires else "ideal",
+        "spec": asdict(spec),
+        "replica": asdict(rep),
+        "circuit_sha256": rt.circuit_digest(
+            spec,
+            replica=rep,
+            sized_controls=sized_controls,
+            wire_rc_controls=wire_rc_controls,
+            path=path_rise,
+        ),
+        "model_card": str(card_path),
+        "model_card_sha256": hashlib.sha256(card_path.read_bytes()).hexdigest(),
+        "model_sha256": hashlib.sha256(models.read_bytes()).hexdigest(),
+        "osdi_sha256": hashlib.sha256(Path(osdi).read_bytes()).hexdigest(),
+        "devices_simulated": len(path_rise.devices),
+        "devices_removed": path_rise.removed,
+        "address_bits_toggled": list(range(spec.address_bits)),
+        "clk_to_q": clk_report,
+        "q_transition": tr_report,
+        "setup_ps_bound": max(0.0, ct.setup),
+        "hold_ps_bound": max(0.0, ct.hold),
+        "setup_ps_raw": ct.setup,
+        "hold_ps_raw": ct.hold,
+        "mpw_high_ps_bound": ct.min_high,
+        "mpw_low_ps_bound": ct.min_low,
+        "min_period_ps": ct.min_period,
+        "leakage_nw": leakage_nw,
+        "leakage_uw": ct.leakage_uw,
+        "leakage_basis": "kirchhoff_dc_operating_point",
+        "read_energy_pj": ct.read_energy_pj,
+        "bit_energy_fj": ct.bit_energy_fj,
+        "clk_energy_pj": ct.clk_energy_pj,
+        "q_rise_energy_fj": list(ct.q_rise_energy_fj or ()),
+        "q_fall_energy_fj": list(ct.q_fall_energy_fj or ()),
+        "q_toggle_energy_fj": q_toggle_fj,
+        "active_power_mw": ct.active_power_mw,
+        "input_caps_ff": caps,
+        "corner_timing": {
+            k: list(v) if isinstance(v, tuple) else v for k, v in asdict(ct).items()
+        },
+        "timing_qualified": False,
+        "extracted": False,
+        "power_source": "measured",
+    }
+    return characterization, report
+
+
+def measure_leakage(
+    spec,
+    conditions,
+    models,
+    *,
+    osdi,
+    ngspice,
+    timeout_s,
+    out_dir,
+    startup_ramp_ps=0.0,
+    replica: ReplicaSpec | None = None,
+    sized_controls: bool = False,
+    wire_rc_controls: bool = False,
+):
     """Idle precharge DC point; power drawn from the supply in nW (or None)."""
 
     out_dir = Path(out_dir)
-    deck = render_leakage_deck(spec, conditions, str(models), osdi,
-                           startup_ramp_ps=startup_ramp_ps)
+    deck = render_leakage_deck(
+        spec,
+        conditions,
+        str(models),
+        osdi,
+        startup_ramp_ps=startup_ramp_ps,
+        replica=replica,
+        sized_controls=sized_controls,
+        wire_rc_controls=wire_rc_controls,
+    )
     deck_path = out_dir / "leakage.sp"
     deck_path.write_text(deck)
     log = out_dir / "leakage.log"
@@ -1095,7 +1526,22 @@ def measure_leakage(spec, conditions, models, *, osdi, ngspice, timeout_s, out_d
     return current_a * conditions.vdd * 1e9
 
 
-def worst_image_scan(spec, *, osdi, out, timeout_s, model_card=None, ngspice="ngspice", reads=None, startup_ramp_ps=0.0, startup_precharge_ps=0.0, klu=False):
+def worst_image_scan(
+    spec,
+    *,
+    osdi,
+    out,
+    timeout_s,
+    model_card=None,
+    ngspice="ngspice",
+    reads=None,
+    startup_ramp_ps=0.0,
+    startup_precharge_ps=0.0,
+    klu=False,
+    replica: ReplicaSpec | None = None,
+    sized_controls: bool = False,
+    wire_rc_controls: bool = False,
+):
     """Re-run the default schedule across candidate images at TT/1 fF/5 ps.
 
     For macros deeper than the 4-word candidate images (i.e. anything larger
@@ -1130,16 +1576,27 @@ def worst_image_scan(spec, *, osdi, out, timeout_s, model_card=None, ngspice="ng
             words = list(image)
         initial, stim, stop_ps, seq = schedule_default(spec, conditions, reads=reads, startup_precharge_ps=startup_precharge_ps)
         deck, signals = render_macro_bench(
-            spec, words, conditions, str(models), osdi,
-            stim=stim, initial=initial, stop_ps=stop_ps, klu=klu,
+            spec,
+            words,
+            conditions,
+            str(models),
+            osdi,
+            stim=stim,
+            initial=initial,
+            stop_ps=stop_ps,
+            klu=klu,
             startup_ramp_ps=startup_ramp_ps,
+            replica=replica,
+            sized_controls=sized_controls,
+            wire_rc_controls=wire_rc_controls,
         )
         name = "worst_" + "_".join(str(w) for w in image)
         try:
             time, traces, _, _ = _run_deck(
                 out / name, name, deck, signals, stop_ps * 1e-12, timeout_s, ngspice
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
+            err: Exception = exc
             loose = deck.replace("abstol=1e-12", "abstol=1e-9")
             wlog = out / name / f"{name}.log"
             if loose != deck and wlog.is_file() and "Timestep too small" in wlog.read_text():
@@ -1156,9 +1613,9 @@ def worst_image_scan(spec, *, osdi, out, timeout_s, model_card=None, ngspice="ng
                         "retry": "abstol=1e-9 after timestep-too-small",
                     })
                     continue
-                except Exception as retry_exc:
-                    exc = retry_exc
-            results.append({"image": image, "error": str(exc)})  # never guess a number
+                except Exception as retry_exc:  # noqa: BLE001
+                    err = retry_exc
+            results.append({"image": image, "error": str(err)})  # never guess a number
             continue
         analysis = analyze_clk_to_q(time, traces, seq, words, spec, corner.voltage)
         captures = check_captures(time, traces, seq, words, spec, corner.voltage)
@@ -1180,6 +1637,10 @@ def _characterization_from_report(report):
     for key, entry in report.get("clk_to_q", {}).items():
         slew, load = (float(x) for x in key.split(":"))
         cells[(slew, load)] = dict(entry["worst_ps"])
+    tr_cells = {}
+    for key, entry in report.get("q_transition", {}).items():
+        slew, load = (float(x) for x in key.split(":"))
+        tr_cells[(slew, load)] = dict(entry["worst_ps"])
     setup_ps = report.get("setup_ps_bound")
     if setup_ps is None and not report.get("inconclusive"):
         # See measure_corner: no setup-side failure observed in the window.
@@ -1193,23 +1654,50 @@ def _characterization_from_report(report):
         leakage_nw=report.get("leakage_nw"),
         input_caps_ff=report.get("input_caps_ff") or {},
         constraint_qualified=False,
+        q_transition=ClkToQTable(tr_cells) if tr_cells else None,
+        min_period_ps=report.get("min_period_ps"),
+        clk_energy_pj=report.get("clk_energy_pj"),
+        q_toggle_energy_fj=report.get("q_toggle_energy_fj"),
+        read_energy_pj=report.get("read_energy_pj"),
     )
 
 
-def main():
+def main(argv: Sequence[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--depth", type=int, default=4)
-    p.add_argument("--bits", type=int, default=2)
-    p.add_argument("--ways", type=int, default=1)
-    p.add_argument("--fins", type=int, default=2)
-    p.add_argument("--vt", default="rvt")
-    p.add_argument("--osdi", required=True)
+    p.add_argument("--word-bits", "--bits", dest="bits", type=int, default=2)
+    p.add_argument("--column-mux", "--ways", dest="ways", type=int, choices=(1, 2, 4, 8), default=1)
+    p.add_argument("--banks", type=int, choices=(1, 2), default=1)
+    p.add_argument("--fins", type=int, choices=(1, 2, 3), default=2)
+    p.add_argument("--vt", choices=("rvt", "lvt", "slvt", "sram"), default="rvt")
+    p.add_argument("--keeper-fins", type=int, choices=(0, 1, 2, 3), default=0)
+    p.add_argument("--keeper-stack", type=int, choices=(1, 2, 3, 4), default=2)
+    p.add_argument("--replica-guard-pairs", type=int, default=4)
+    p.add_argument("--replica-extra-blocks", type=int, default=1)
+    p.add_argument("--replica-share", type=int, default=1)
+    p.add_argument("--sized-controls", action="store_true")
+    p.add_argument("--wire-rc-controls", action="store_true")
+    p.add_argument(
+        "--mode",
+        choices=("auto", "reduced", "full"),
+        default="auto",
+        help="Characterization engine: 'reduced' (scalable, TT/FF/SS), 'full' "
+        "(full-netlist pilot), or 'auto' ('reduced' for depth > 16 or banks == 2)",
+    )
+    p.add_argument(
+        "--no-wires",
+        action="store_true",
+        help="Disable FasterCap-calibrated distributed wire RC ladders in reduced mode",
+    )
+    p.add_argument("--jobs", type=int, default=6, help="Parallel ngspice workers (reduced mode)")
+    p.add_argument("--resolution", type=float, default=10.0, help="Search resolution in ps (reduced mode)")
+    p.add_argument("--osdi", default=None, help="Path to BSIMCMG107.osdi (auto-discovered if omitted)")
     p.add_argument("--model-card-tt")
     p.add_argument("--model-card-ss")
     p.add_argument("--model-card-ff")
     p.add_argument("--allow-ff", action="store_true",
-                   help="Attempt the FF corner anyway (expected to fail convergence)")
-    p.add_argument("--out", required=True)
+                   help="Deprecated compatibility flag (FF is now enabled natively)")
+    p.add_argument("--out", "--output-dir", dest="out", required=True)
     p.add_argument("--timeout-s", type=float, default=600)
     p.add_argument("--skip-worst-image", action="store_true")
     p.add_argument("--skip-liberty", action="store_true",
@@ -1221,23 +1709,42 @@ def main():
                    help="Use the KLU direct solver (much faster on large macros)")
     p.add_argument("--startup-ramp-ps", type=float, default=0.0,
                    help="Start from an all-zero state with a ramped supply "
-                   "(required for non-converging large macros; e.g. 25)")
+                   "(required for non-converging large full-netlist macros; e.g. 25)")
     p.add_argument("--startup-precharge-ps", type=float, default=0.0,
                    help="Hold CLK high for a leading precharge window "
                    "(only with --startup-ramp-ps; e.g. 1100)")
     p.add_argument("--clkq-only", action="store_true",
                    help="Only the clock-to-Q matrix plus leakage/caps; "
-                   "skip the setup/hold and pulse-width sweeps")
+                   "skip the setup/hold and pulse-width sweeps (full mode)")
     p.add_argument("--emit-only", action="store_true",
                    help="Reuse cached corner measurements (report.json); no "
                         "transient re-runs; emits .lib files and runs the "
                         "worst-image scan unless --skip-worst-image is given")
-    p.add_argument("--corners", default="tt,ss")
-    args = p.parse_args()
+    p.add_argument("--corners", default="tt,ff,ss")
+    args = p.parse_args(argv)
+
+    from . import reduced_timing as rt
 
     spec = BromSpec(
-        depth=args.depth, bits=args.bits, ways=args.ways,
-        fins=args.fins, vt=args.vt, registered_output=True,
+        depth=args.depth,
+        bits=args.bits,
+        ways=args.ways,
+        fins=args.fins,
+        vt=args.vt,
+        keeper_fins=args.keeper_fins,
+        keeper_stack=args.keeper_stack,
+        registered_output=True,
+        banks=args.banks,
+    )
+    rep = ReplicaSpec(
+        guard_pairs=args.replica_guard_pairs,
+        extra_blocks=args.replica_extra_blocks,
+        share=args.replica_share,
+    )
+    effective_mode = (
+        ("reduced" if (spec.depth > 16 or spec.banks == 2) else "full")
+        if args.mode == "auto"
+        else args.mode
     )
     words = list(PILOT_WORDS) if spec.depth == 4 else list(pattern_words(spec))
     default_reads = None
@@ -1245,40 +1752,34 @@ def main():
         default_reads = list(range(min(args.reads, spec.depth))) + [0]
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    osdi_path = Path(args.osdi) if args.osdi else rt.default_osdi(out / "_osdi")
 
-    for name in args.corners.split(","):
-        name = name.strip().upper()
-        if name not in CORNERS:
-            p.error(f"unknown corner {name!r}; expected one of {sorted(CORNERS)}")
-        if name == "FF" and not args.allow_ff:
-            p.error(
-                "FF transients do not converge in this flow; pass --allow-ff to spend "
-                "the simulator time anyway (no FF .lib will be emitted)"
-            )
+    corner_names: list[str] = []
+    for raw_name in args.corners.split(","):
+        tok = raw_name.strip().upper()
+        if not tok:
+            continue
+        alias = {"TYPICAL": "TT", "FAST": "FF", "SLOW": "SS"}.get(tok, tok)
+        if alias not in CORNERS:
+            p.error(f"unknown corner {raw_name!r}; expected one of {sorted(CORNERS)}")
+        if alias not in corner_names:
+            corner_names.append(alias)
+    if not corner_names:
+        p.error("at least one corner is required")
 
-    # Resolve the model card per corner: explicit overrides win, otherwise the
-    # released cards next to the default (TT) card.
-    default_card = Path(find_default_model_card())
-    card_for = {
-        "TT": Path(args.model_card_tt) if args.model_card_tt else default_card,
-        "SS": (
-            Path(args.model_card_ss)
-            if args.model_card_ss
-            else default_card.with_name("7nm_SS_160803.pm")
-        ),
-        "FF": (
-            Path(args.model_card_ff)
-            if args.model_card_ff
-            else default_card.with_name("7nm_FF_160803.pm")
-        ),
-    }
-    for name, card in card_for.items():
-        if name in args.corners.upper() and not card.is_file():
-            p.error(f"{name} model card not found: {card}")
+    # Resolve model cards per corner (worktree-aware via reduced_timing.CORNERS).
+    card_override = {"TT": args.model_card_tt, "SS": args.model_card_ss, "FF": args.model_card_ff}
+    card_for: dict[str, Path] = {}
+    for name in corner_names:
+        if card_override[name]:
+            card_for[name] = Path(card_override[name])
+        else:
+            card_for[name] = rt.resolve_corner(name).model_card()
+        if not card_for[name].is_file():
+            p.error(f"{name} model card not found: {card_for[name]}")
 
     results: dict[str, tuple[Any, Any]] = {}
-    for name in args.corners.split(","):
-        name = name.strip().upper()
+    for name in corner_names:
         corner = CORNERS[name]
         if args.emit_only:
             report_path = out / name.lower() / "report.json"
@@ -1287,15 +1788,43 @@ def main():
             report = json.loads(report_path.read_text())
             results[name] = (_characterization_from_report(report), report)
             continue
-        measurements, report = measure_corner(
-            spec, words, corner,
-            model_card=card_for[name],
-            osdi=args.osdi, out=out / name.lower(),
-            timeout_s=args.timeout_s, reads=default_reads, klu=args.klu,
-            startup_ramp_ps=args.startup_ramp_ps,
-            startup_precharge_ps=args.startup_precharge_ps,
-            clkq_only=args.clkq_only,
-        )
+        if effective_mode == "reduced":
+            measurements, report = measure_corner_reduced(
+                spec,
+                corner,
+                model_card=card_for[name],
+                osdi=osdi_path,
+                out=out / name.lower(),
+                timeout_s=args.timeout_s,
+                replica=rep,
+                sized_controls=args.sized_controls,
+                wire_rc_controls=args.wire_rc_controls,
+                wires=not args.no_wires,
+                jobs=args.jobs,
+                resolution=args.resolution,
+            )
+        else:
+            # In full mode on FF, default to KLU + ramped startup if not explicitly given.
+            use_klu = args.klu or (name == "FF")
+            ramp = args.startup_ramp_ps if args.startup_ramp_ps > 0 else (40.0 if name == "FF" else 0.0)
+            prech = args.startup_precharge_ps if args.startup_precharge_ps > 0 else (600.0 if ramp > 0 else 0.0)
+            measurements, report = measure_corner(
+                spec,
+                words,
+                corner,
+                model_card=card_for[name],
+                osdi=osdi_path,
+                out=out / name.lower(),
+                timeout_s=args.timeout_s,
+                reads=default_reads,
+                klu=use_klu,
+                startup_ramp_ps=ramp,
+                startup_precharge_ps=prech,
+                clkq_only=args.clkq_only,
+                replica=rep,
+                sized_controls=args.sized_controls,
+                wire_rc_controls=args.wire_rc_controls,
+            )
         report["corner"] = name
         report["model_card"] = str(card_for[name])
         results[name] = (measurements, report)
@@ -1303,28 +1832,68 @@ def main():
             json.dumps(report, indent=2, default=str) + "\n"
         )
 
+    # Also write multi-corner timing.json consumable directly by brom.package.load_timing_report!
+    timing_bundle: dict[str, Any] = {
+        "format": rt.REPORT_FORMAT if effective_mode == "reduced" else "chipforge-asap7-brom-liberty/1",
+        "mode": effective_mode,
+        "spec": asdict(spec),
+        "replica": asdict(rep),
+        "corners": {
+            rt.normalize_corner(name): rep_dict.get("corner_timing", rep_dict)
+            for name, (_, rep_dict) in results.items()
+        },
+    }
+    (out / "timing.json").write_text(json.dumps(timing_bundle, indent=2, default=str) + "\n")
+
     worst_image = None
-    if not args.skip_worst_image:
+    if not args.skip_worst_image and effective_mode == "full":
+        tt_card = card_for.get("TT") or rt.resolve_corner("TT").model_card()
         worst_image = worst_image_scan(
-            spec, osdi=args.osdi, out=out / "worst_image",
-            timeout_s=args.timeout_s, model_card=card_for["TT"], reads=default_reads,
+            spec,
+            osdi=osdi_path,
+            out=out / "worst_image",
+            timeout_s=args.timeout_s,
+            model_card=tt_card,
+            reads=default_reads,
             startup_ramp_ps=args.startup_ramp_ps,
             startup_precharge_ps=args.startup_precharge_ps,
             klu=args.klu,
+            replica=rep,
+            sized_controls=args.sized_controls,
+            wire_rc_controls=args.wire_rc_controls,
         )
 
     if not args.skip_liberty:
-        from .dense_macro import dense_macro_layout
+        from .views import _default_macro_name, _estimated_geometry_um
 
-        circuit = self_timed_macro_circuit(spec, words, replica=ReplicaSpec())
-        top, physical = dense_macro_layout(circuit)
-        bounds = top.get_bounding_box()
-        area_um2 = float(bounds[1, 0] - bounds[0, 0]) * float(bounds[1, 1] - bounds[0, 1]) / 1e6
-        cell_name = abstract_name(circuit.name)
-        fingerprints = {
-            "physical_sha256": physical["physical_sha256"],
-            "geometry_sha256": physical.get("geometry_sha256", ""),
-        }
+        if effective_mode == "full" and spec.depth <= 64:
+            from .dense_macro import dense_macro_layout
+
+            circuit = _build_circuit(
+                spec,
+                words,
+                replica=rep,
+                sized_controls=args.sized_controls,
+                wire_rc_controls=args.wire_rc_controls,
+            )
+            top, physical = dense_macro_layout(circuit)
+            bounds = top.get_bounding_box()
+            area_um2 = float(bounds[1, 0] - bounds[0, 0]) * float(bounds[1, 1] - bounds[0, 1]) / 1e6
+            cell_name = abstract_name(circuit.name)
+            fingerprints = {
+                "physical_sha256": physical["physical_sha256"],
+                "geometry_sha256": physical.get("geometry_sha256", ""),
+            }
+        else:
+            _, _, _, _, area_um2 = _estimated_geometry_um(
+                spec,
+                self_timed=True,
+                registered_output=True,
+                replica_share=rep.share,
+                extra_blocks=rep.extra_blocks,
+            )
+            cell_name = _default_macro_name(spec, self_timed=True, replica=rep)
+            fingerprints = {}
         for name, (characterization, report) in results.items():
             fingerprints_corner = {
                 **fingerprints,
@@ -1335,17 +1904,21 @@ def main():
             }
             corner = CORNERS[name]
             velocity = {
+                "characterization_mode": effective_mode,
+                "wires": report.get("wires", "ideal"),
                 "setup_falling_basis": report.get(
                     "setup_ps_bound_basis",
-                    "smallest passing setup offset (monotonic suffix)",
+                    "all-bit complement bisection" if effective_mode == "reduced"
+                    else "smallest passing setup offset (monotonic suffix)",
                 ),
                 "hold_falling_basis": (
-                    "smallest closed-latch offset (monotonic suffix; stale capture); "
-                    "measured at 5 ps input slew"
+                    "all-bit complement bisection" if effective_mode == "reduced"
+                    else "smallest closed-latch offset (monotonic suffix; stale capture); measured at 5 ps input slew"
                 ),
                 "clock_to_q_basis": (
-                    "max over all captured edges in the default read schedule; "
-                    "ideal wires; not extracted"
+                    "reduced-netlist BSIM-CMG 107 with FasterCap-calibrated RC ladders"
+                    if effective_mode == "reduced" and not args.no_wires
+                    else "BSIM-CMG 107; ideal wires; not extracted"
                 ),
                 "constraints_qualified": "false",
             }
@@ -1356,7 +1929,7 @@ def main():
                 corner=corner,
                 characterization=characterization,
                 fingerprints=fingerprints_corner,
-                timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                timestamp=datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S"),
                 velocity=velocity,
             )
             lib_path = out / f"{cell_name}_{name.lower()}.lib"
@@ -1367,9 +1940,12 @@ def main():
 
     summary = {
         "cell_name": cell_name,
+        "mode": effective_mode,
         "spec": asdict(spec),
-        "words": words,
+        "replica": asdict(rep),
+        "words": words if len(words) <= 64 else f"<{len(words)} words>",
         "worst_image": worst_image,
+        "timing_report": "timing.json",
         "artifacts": sorted(p.name for p in out.glob("*.lib")),
         "timing_qualified": False,
         "extracted": False,

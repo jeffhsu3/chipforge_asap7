@@ -1,15 +1,19 @@
 """Analytical and layout-verified full-macro shape search for the ASAP7 B-ROM.
 
 Mirrors ``chipforge_asap7.devices.rom_search`` for the blocked-ROM compiler:
-enumerates valid ``(ways, fins, replica_share)`` configurations at fixed
-logical ``(depth, word_bits)``, estimates full-macro footprint and core-area
-efficiency calibrated against ``dense_macro`` (and ``pruned_macro``) geometry
-without building GDS, and optionally verifies exact drawn envelopes via
-``dense_macro_layout``.
+enumerates valid ``(ways, banks, fins, replica_share, read_mode, periph_vt,
+selective_precharge, auto_size, m5_mesh)`` configurations at fixed logical
+``(depth, word_bits)``, estimates full-macro footprint, analytical timing
+(``clk_q_ps``, ``min_period_ps``), dynamic read energy (``read_energy_pj``,
+``bit_energy_fj``), and static leakage (``leakage_uw``) via
+``brom.views.estimate_timing()`` without building GDS, supports multi-objective
+ranking (``area``, ``delay``, ``energy``, ``edp``) and Pareto filtering, and
+optionally verifies exact drawn envelopes via ``dense_macro_layout``.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from math import ceil
@@ -17,15 +21,19 @@ from typing import Any, overload
 
 from ..devices.finfet import FinFETSpec
 from ..optimization import pareto_front
-from .compiler import BLOCK_SIZE, BromSpec, macro_circuit
+from .compiler import BLOCK_SIZE, BromSpec, macro_circuit, spec_feature_tags
 from .dense_bank import ceil_grid
 from .replica import LOAD_GATES, ReplicaSpec, self_timed_macro_circuit
 from .selector import default_selector_plan
+from .views import estimate_timing, normalize_corner
 
 __all__ = [
     "BROM_MAX_SLICE_BITS",
     "BROM_MAX_WORDS",
+    "BROM_SEARCH_OBJECTIVES",
     "BROM_SUPPORTED_BANKS",
+    "BROM_SUPPORTED_PERIPH_VTS",
+    "BROM_SUPPORTED_READ_MODES",
     "BROM_SUPPORTED_WAYS",
     "CORE_AREA_PER_BIT_UM2",
     "CORE_DENSITY_CEILING_MB_PER_MM2",
@@ -41,10 +49,25 @@ __all__ = [
 BROM_SUPPORTED_WAYS: tuple[int, ...] = (1, 2, 4, 8)
 #: Supported selector array bank counts sharing one central periphery.
 BROM_SUPPORTED_BANKS: tuple[int, ...] = (1, 2)
+#: Supported clocked read timing contracts for B-ROM search.
+BROM_SUPPORTED_READ_MODES: tuple[str, ...] = ("two_phase", "edge_flow_through")
+#: Supported peripheral threshold flavors (selector array stays at vt).
+BROM_SUPPORTED_PERIPH_VTS: tuple[str, ...] = ("rvt", "lvt", "slvt")
+#: Supported multi-objective ranking modes.
+BROM_SEARCH_OBJECTIVES: tuple[str, ...] = ("area", "delay", "energy", "edp")
 #: Maximum logical word count supported by one B-ROM macro.
 BROM_MAX_WORDS = 16384
 #: Maximum single-slice word width supported by ChipForge B-ROM macros.
 BROM_MAX_SLICE_BITS = 280
+
+_UNSET: Any = object()
+
+_OBJECTIVE_DESCRIPTIONS: dict[str, str] = {
+    "area": "minimize full B-ROM macro area (maximize density), then aspect imbalance and replica fanout",
+    "delay": "minimize analytical min_period_ps, then clk_q_ps and macro area",
+    "energy": "minimize analytical dynamic read_energy_pj, then leakage_uw and macro area",
+    "edp": "minimize analytical energy-delay product (read_energy_pj * min_period_ps), then macro area and clk_q_ps",
+}
 
 #: 108 nm x 432 nm periodic 4-word selector tile (identical for 1..3 fins).
 _SELECTOR_COL_PITCH_NM = 108
@@ -105,6 +128,27 @@ def _validate_positive_int(name: str, value: Any) -> int:
     return value
 
 
+def _validate_positive_float_opt(name: str, value: float | None) -> float | None:
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0.0
+    ):
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    return float(value)
+
+
+def _validate_objective(objective: str) -> str:
+    if not isinstance(objective, str) or objective not in BROM_SEARCH_OBJECTIVES:
+        raise ValueError(
+            f"objective must be one of {BROM_SEARCH_OBJECTIVES}, got {objective!r}"
+        )
+    return objective
+
+
 def _validate_shape_args(
     depth: int,
     word_bits: int,
@@ -115,11 +159,18 @@ def _validate_shape_args(
     keeper_stack: int,
     replica_share: int,
     replica_extra_blocks: int,
-    replica_guard_pairs: int,
+    replica_guard_pairs: int | None,
     self_timed: bool,
     registered_output: bool,
     pruned: bool,
     banks: int = 1,
+    *,
+    read_mode: str = "two_phase",
+    periph_vt: str | None = None,
+    selective_precharge: bool = False,
+    auto_size: bool = False,
+    m5_mesh: bool = False,
+    chip_enable: bool = False,
 ) -> None:
     _validate_positive_int("depth", depth)
     _validate_positive_int("word_bits", word_bits)
@@ -140,17 +191,32 @@ def _validate_shape_args(
     if isinstance(fins, bool) or not isinstance(fins, int) or fins not in (1, 2, 3):
         raise ValueError(f"fins must be 1, 2, or 3, got {fins!r}")
     FinFETSpec(fins=fins, vt=vt)
+    if periph_vt is not None and (
+        not isinstance(periph_vt, str) or periph_vt not in BROM_SUPPORTED_PERIPH_VTS
+    ):
+        raise ValueError(
+            f"periph_vt must be one of {BROM_SUPPORTED_PERIPH_VTS} or None, got {periph_vt!r}"
+        )
+    if not isinstance(read_mode, str) or read_mode not in BROM_SUPPORTED_READ_MODES:
+        raise ValueError(
+            f"read_mode must be one of {BROM_SUPPORTED_READ_MODES}, got {read_mode!r}"
+        )
     if isinstance(keeper_fins, bool) or not isinstance(keeper_fins, int) or keeper_fins not in (0, 1, 2, 3):
         raise ValueError("keeper_fins must be 0 (disabled), 1, 2 or 3")
     if isinstance(keeper_stack, bool) or not isinstance(keeper_stack, int) or keeper_stack not in (1, 2, 3, 4):
         raise ValueError("keeper_stack must be between 1 and 4")
     _validate_positive_int("replica_share", replica_share)
     _validate_positive_int("replica_extra_blocks", replica_extra_blocks)
-    _validate_positive_int("replica_guard_pairs", replica_guard_pairs)
+    if replica_guard_pairs is not None:
+        _validate_positive_int("replica_guard_pairs", replica_guard_pairs)
     for flag_name, flag_val in (
         ("self_timed", self_timed),
         ("registered_output", registered_output),
         ("pruned", pruned),
+        ("selective_precharge", selective_precharge),
+        ("auto_size", auto_size),
+        ("m5_mesh", m5_mesh),
+        ("chip_enable", chip_enable),
     ):
         if not isinstance(flag_val, bool):
             raise TypeError(f"{flag_name} must be a bool, got {flag_val!r}")
@@ -162,8 +228,32 @@ def _validate_shape_args(
         raise ValueError("pruned B-ROM does not support self_timed=True")
     if pruned and registered_output:
         raise ValueError("pruned B-ROM does not support registered_output=True")
+    if pruned and (
+        read_mode != "two_phase"
+        or periph_vt is not None
+        or selective_precharge
+        or auto_size
+        or m5_mesh
+        or chip_enable
+    ):
+        raise ValueError(
+            "pruned B-ROM does not support edge_flow_through, periph_vt, "
+            "selective_precharge, auto_size, m5_mesh, or chip_enable"
+        )
     if registered_output and not self_timed:
         raise ValueError("registered_output requires self_timed=True")
+    if read_mode == "edge_flow_through" and registered_output:
+        raise ValueError(
+            "edge_flow_through holds Q in the sample latches and omits registered_output"
+        )
+    if read_mode == "edge_flow_through" and not self_timed:
+        raise ValueError("edge_flow_through requires self_timed=True")
+    if chip_enable and not self_timed:
+        raise ValueError("chip_enable requires self_timed=True")
+    if selective_precharge and not self_timed:
+        raise ValueError("selective_precharge requires self_timed=True")
+    if selective_precharge and ways < 2:
+        raise ValueError("selective_precharge requires ways > 1")
 
 
 def _compiler_supports_multi_tap(fins: int = 2, vt: str = "rvt") -> bool:
@@ -193,7 +283,7 @@ def _array_height_nm(total_blocks: int, block_height: int) -> int:
 
 @dataclass(frozen=True)
 class BromMetrics:
-    """Full B-ROM macro envelope, bit density, and selector-core efficiency."""
+    """Full B-ROM macro envelope, bit density, efficiency, and analytical timing/power."""
 
     width_nm: int
     height_nm: int
@@ -210,6 +300,18 @@ class BromMetrics:
     array_y_nm: int = 0
     verified_layout: bool = False
     banks: int = 1
+    read_mode: str = "two_phase"
+    periph_vt: str | None = None
+    selective_precharge: bool = False
+    auto_size: bool = False
+    m5_mesh: bool = False
+    chip_enable: bool = False
+    timing_corner: str = "typical"
+    clk_q_ps: float = 0.0
+    min_period_ps: float = 0.0
+    read_energy_pj: float = 0.0
+    bit_energy_fj: float = 0.0
+    leakage_uw: float = 0.0
 
     @property
     def total_bits(self) -> int:
@@ -241,11 +343,112 @@ class BromMetrics:
         return self.width_nm / self.height_nm if self.height_nm > 0 else 0.0
 
     @property
+    def fmax_ghz(self) -> float:
+        return 1000.0 / self.min_period_ps if self.min_period_ps > 0 else 0.0
+
+    @property
+    def edp_pj_ns(self) -> float:
+        """Analytical energy-delay product (``read_energy_pj * min_period_ps / 1000``)."""
+        return self.read_energy_pj * self.min_period_ps / 1000.0
+
+    @property
     def cost(self) -> tuple[float, float, int]:
         """Minimize full macro area, then aspect imbalance, then replica fanout."""
         aspect = self.aspect_ratio
         imbalance = max(aspect, 1.0 / aspect) if aspect > 0 else float("inf")
         return (self.area_um2, imbalance, self.replica_share)
+
+    def objective_cost(self, objective: str = "area") -> tuple[float, ...]:
+        """Ranking key for ``objective`` in ``('area', 'delay', 'energy', 'edp')``."""
+        obj = _validate_objective(objective)
+        if obj == "area":
+            return self.cost
+        if obj == "delay":
+            return (self.min_period_ps, self.clk_q_ps, self.area_um2)
+        if obj == "energy":
+            return (self.read_energy_pj, self.leakage_uw, self.area_um2)
+        return (self.edp_pj_ns, self.area_um2, self.clk_q_ps)
+
+
+def _estimate_timing_fields(
+    spec: BromSpec | None,
+    *,
+    depth: int,
+    word_bits: int,
+    ways: int,
+    banks: int,
+    fins: int,
+    vt: str,
+    keeper_fins: int,
+    keeper_stack: int,
+    replica_share: int,
+    replica_extra_blocks: int,
+    replica_guard_pairs: int | None,
+    self_timed: bool,
+    registered_output: bool,
+    read_mode: str,
+    periph_vt: str | None,
+    selective_precharge: bool,
+    auto_size: bool,
+    m5_mesh: bool,
+    chip_enable: bool,
+    corner: str,
+) -> tuple[str, float, float, float, float, float]:
+    """Compute ``(corner, clk_q_ps, min_period_ps, read_energy_pj, bit_energy_fj, leakage_uw)``."""
+    canon = normalize_corner(corner)
+    use_spec = spec
+    if use_spec is None:
+        try:
+            use_spec = BromSpec(
+                depth=depth,
+                bits=word_bits,
+                ways=ways,
+                fins=fins,
+                vt=vt,
+                keeper_fins=keeper_fins,
+                keeper_stack=keeper_stack,
+                registered_output=registered_output,
+                banks=banks,
+                periph_vt=periph_vt,
+                chip_enable=chip_enable,
+                read_mode=read_mode,
+                selective_precharge=selective_precharge,
+                m5_mesh=m5_mesh,
+                auto_size=auto_size,
+            )
+        except ValueError:
+            return (canon, 0.0, 0.0, 0.0, 0.0, 0.0)
+    if self_timed:
+        if replica_guard_pairs is None:
+            if auto_size:
+                from .sizing import auto_guard_pairs
+
+                gp = auto_guard_pairs(use_spec)
+            else:
+                gp = 4
+        else:
+            gp = replica_guard_pairs
+        rep: ReplicaSpec | None = ReplicaSpec(
+            guard_pairs=gp, extra_blocks=replica_extra_blocks, share=replica_share
+        )
+    else:
+        rep = None
+    est = estimate_timing(
+        use_spec,
+        canon,
+        self_timed=self_timed,
+        registered_output=registered_output,
+        replica=rep,
+        replica_share=replica_share,
+    )
+    return (
+        canon,
+        round(est.clk_q, 3),
+        round(est.min_period, 3),
+        round(est.read_energy_pj, 6),
+        round(est.bit_energy_fj, 4),
+        round(est.leakage_uw, 6),
+    )
 
 
 def _analytical_brom_metrics(
@@ -259,10 +462,19 @@ def _analytical_brom_metrics(
     keeper_stack: int,
     replica_share: int,
     replica_extra_blocks: int,
+    replica_guard_pairs: int | None = None,
     self_timed: bool,
     registered_output: bool,
     pruned: bool,
     banks: int = 1,
+    read_mode: str = "two_phase",
+    periph_vt: str | None = None,
+    selective_precharge: bool = False,
+    auto_size: bool = False,
+    m5_mesh: bool = False,
+    chip_enable: bool = False,
+    corner: str = "typical",
+    spec: BromSpec | None = None,
 ) -> BromMetrics:
     plan = default_selector_plan(fins, vt)
     blocks = depth // (BLOCK_SIZE * ways)
@@ -271,6 +483,31 @@ def _analytical_brom_metrics(
     right = columns - left
     half_cols = max(left, right)
     address_bits = (depth - 1).bit_length()
+    t_corner, clk_q_ps, min_period_ps, read_e_pj, bit_e_fj, leak_uw = (
+        _estimate_timing_fields(
+            spec,
+            depth=depth,
+            word_bits=word_bits,
+            ways=ways,
+            banks=banks,
+            fins=fins,
+            vt=vt,
+            keeper_fins=keeper_fins,
+            keeper_stack=keeper_stack,
+            replica_share=replica_share,
+            replica_extra_blocks=replica_extra_blocks,
+            replica_guard_pairs=replica_guard_pairs,
+            self_timed=self_timed,
+            registered_output=registered_output,
+            read_mode=read_mode,
+            periph_vt=periph_vt,
+            selective_precharge=selective_precharge,
+            auto_size=auto_size,
+            m5_mesh=m5_mesh,
+            chip_enable=chip_enable,
+            corner=corner,
+        )
+    )
 
     if pruned:
         # Single left-side dual-NOR2 CGEN (~2.5 um) + unified array + margins.
@@ -310,6 +547,18 @@ def _analytical_brom_metrics(
             array_y_nm=array_y_nm,
             verified_layout=False,
             banks=1,
+            read_mode="two_phase",
+            periph_vt=None,
+            selective_precharge=False,
+            auto_size=False,
+            m5_mesh=False,
+            chip_enable=False,
+            timing_corner=t_corner,
+            clk_q_ps=clk_q_ps,
+            min_period_ps=min_period_ps,
+            read_energy_pj=read_e_pj,
+            bit_energy_fj=bit_e_fj,
+            leakage_uw=leak_uw,
         )
 
     # Exact dual-NOR2 dense_cgen + center-spine dense_macro horizontal geometry (nm).
@@ -397,6 +646,15 @@ def _analytical_brom_metrics(
     decoder_area = dec_base + n_bank_risers * _DECODER_AREA_PER_RISER_UM2
     addr_area = address_bits * _ADDR_LATCH_AREA_PER_BIT_UM2
     ctrl_area = _CONTROLLER_AREA_UM2 if self_timed else 0.0
+    if read_mode == "edge_flow_through":
+        ctrl_area += 0.8
+    if chip_enable:
+        ctrl_area += 0.5
+    if selective_precharge:
+        ctrl_area += 1.5 + 0.1 * ways
+    sizing_area = (
+        word_bits * 0.093 + (1.2 if registered_output else 0.0) if auto_size else 0.0
+    )
 
     if self_timed:
         sample_groups = ceil(word_bits / replica_share) + 1
@@ -425,6 +683,7 @@ def _analytical_brom_metrics(
         + decoder_area
         + addr_area
         + ctrl_area
+        + sizing_area
         + sample_area
         + replica_area
     )
@@ -473,6 +732,18 @@ def _analytical_brom_metrics(
         array_y_nm=array_y_nm,
         verified_layout=False,
         banks=banks,
+        read_mode=read_mode,
+        periph_vt=periph_vt,
+        selective_precharge=selective_precharge,
+        auto_size=auto_size,
+        m5_mesh=m5_mesh,
+        chip_enable=chip_enable,
+        timing_corner=t_corner,
+        clk_q_ps=clk_q_ps,
+        min_period_ps=min_period_ps,
+        read_energy_pj=read_e_pj,
+        bit_energy_fj=bit_e_fj,
+        leakage_uw=leak_uw,
     )
 
 
@@ -481,10 +752,11 @@ def _layout_verified_brom_metrics(
     *,
     replica_share: int,
     replica_extra_blocks: int,
-    replica_guard_pairs: int,
+    replica_guard_pairs: int | None,
     self_timed: bool,
     pruned: bool,
     words: Sequence[int] | None,
+    corner: str = "typical",
 ) -> BromMetrics:
     from .dense_macro import dense_macro_layout, prepare_dense_macro
 
@@ -501,8 +773,17 @@ def _layout_verified_brom_metrics(
 
         circuit = pruned_macro_circuit(spec, word_list)
     elif self_timed:
+        if replica_guard_pairs is None:
+            if spec.auto_size:
+                from .sizing import auto_guard_pairs
+
+                gp = auto_guard_pairs(spec)
+            else:
+                gp = 4
+        else:
+            gp = replica_guard_pairs
         replica = ReplicaSpec(
-            guard_pairs=replica_guard_pairs,
+            guard_pairs=gp,
             extra_blocks=replica_extra_blocks,
             share=replica_share,
         )
@@ -533,6 +814,31 @@ def _layout_verified_brom_metrics(
         if bottom_units
         else max(0, array_y_nm // _ROW_HEIGHT_NM - 1)
     )
+    t_corner, clk_q_ps, min_period_ps, read_e_pj, bit_e_fj, leak_uw = (
+        _estimate_timing_fields(
+            spec,
+            depth=spec.depth,
+            word_bits=spec.bits,
+            ways=spec.ways,
+            banks=spec.banks,
+            fins=spec.fins,
+            vt=spec.vt,
+            keeper_fins=spec.keeper_fins,
+            keeper_stack=spec.keeper_stack,
+            replica_share=replica_share,
+            replica_extra_blocks=replica_extra_blocks,
+            replica_guard_pairs=replica_guard_pairs,
+            self_timed=self_timed,
+            registered_output=spec.registered_output,
+            read_mode=spec.read_mode,
+            periph_vt=spec.periph_vt,
+            selective_precharge=spec.selective_precharge,
+            auto_size=spec.auto_size,
+            m5_mesh=spec.m5_mesh,
+            chip_enable=spec.chip_enable,
+            corner=corner,
+        )
+    )
     return BromMetrics(
         width_nm=width_nm,
         height_nm=height_nm,
@@ -549,6 +855,18 @@ def _layout_verified_brom_metrics(
         array_y_nm=array_y_nm,
         verified_layout=True,
         banks=spec.banks,
+        read_mode=spec.read_mode,
+        periph_vt=spec.periph_vt,
+        selective_precharge=spec.selective_precharge,
+        auto_size=spec.auto_size,
+        m5_mesh=spec.m5_mesh,
+        chip_enable=spec.chip_enable,
+        timing_corner=t_corner,
+        clk_q_ps=clk_q_ps,
+        min_period_ps=min_period_ps,
+        read_energy_pj=read_e_pj,
+        bit_energy_fj=bit_e_fj,
+        leakage_uw=leak_uw,
     )
 
 
@@ -564,11 +882,18 @@ def brom_metrics(
     keeper_stack: int | None = None,
     replica_share: int = 1,
     replica_extra_blocks: int = 1,
-    replica_guard_pairs: int = 4,
+    replica_guard_pairs: int | None = None,
     self_timed: bool | None = None,
     registered_output: bool | None = None,
     pruned: bool = False,
     banks: int | None = None,
+    read_mode: str | None = None,
+    periph_vt: str | None = _UNSET,
+    selective_precharge: bool | None = None,
+    auto_size: bool | None = None,
+    m5_mesh: bool | None = None,
+    chip_enable: bool | None = None,
+    corner: str = "typical",
     verify_layout: bool = False,
     words: Sequence[int] | None = None,
 ) -> BromMetrics: ...
@@ -586,11 +911,18 @@ def brom_metrics(
     keeper_stack: int = 2,
     replica_share: int = 1,
     replica_extra_blocks: int = 1,
-    replica_guard_pairs: int = 4,
+    replica_guard_pairs: int | None = None,
     self_timed: bool | None = None,
     registered_output: bool | None = None,
     pruned: bool = False,
     banks: int = 1,
+    read_mode: str = "two_phase",
+    periph_vt: str | None = None,
+    selective_precharge: bool = False,
+    auto_size: bool = False,
+    m5_mesh: bool = False,
+    chip_enable: bool = False,
+    corner: str = "typical",
     verify_layout: bool = False,
     words: Sequence[int] | None = None,
 ) -> BromMetrics: ...
@@ -607,21 +939,30 @@ def brom_metrics(
     keeper_stack: int | None = None,
     replica_share: int = 1,
     replica_extra_blocks: int = 1,
-    replica_guard_pairs: int = 4,
+    replica_guard_pairs: int | None = None,
     self_timed: bool | None = None,
     registered_output: bool | None = None,
     pruned: bool = False,
     banks: int | None = None,
+    read_mode: str | None = None,
+    periph_vt: str | None = _UNSET,
+    selective_precharge: bool | None = None,
+    auto_size: bool | None = None,
+    m5_mesh: bool | None = None,
+    chip_enable: bool | None = None,
+    corner: str = "typical",
     verify_layout: bool = False,
     words: Sequence[int] | None = None,
 ) -> BromMetrics:
-    """Estimate (or layout-verify) full B-ROM macro dimensions and density.
+    """Estimate (or layout-verify) full B-ROM macro dimensions, density, and timing/power.
 
     Accepts either a `BromSpec` instance or ``(depth, word_bits, ...)``.
     When ``verify_layout=False`` (default), runs the fast analytical estimator
     calibrated against real ``dense_macro`` geometry without building GDS.
     When ``verify_layout=True``, builds the actual layout via
     ``dense_macro_layout`` and reports exact GDS bounding-box metrics.
+    Analytical ``clk_q_ps``, ``min_period_ps``, ``read_energy_pj``,
+    ``bit_energy_fj``, and ``leakage_uw`` come from ``brom.views.estimate_timing()``.
     """
     if isinstance(spec_or_depth, BromSpec):
         if word_bits is not None:
@@ -635,7 +976,20 @@ def brom_metrics(
         use_kf = spec.keeper_fins if keeper_fins is None else keeper_fins
         use_ks = spec.keeper_stack if keeper_stack is None else keeper_stack
         use_st = (not pruned) if self_timed is None else self_timed
-        use_reg = spec.registered_output if registered_output is None else registered_output
+        use_rm = spec.read_mode if read_mode is None else read_mode
+        use_pvt = spec.periph_vt if periph_vt is _UNSET else periph_vt
+        use_sp = (
+            spec.selective_precharge
+            if selective_precharge is None
+            else selective_precharge
+        )
+        use_sz = spec.auto_size if auto_size is None else auto_size
+        use_mesh = spec.m5_mesh if m5_mesh is None else m5_mesh
+        use_ce = spec.chip_enable if chip_enable is None else chip_enable
+        if registered_output is None:
+            use_reg = False if use_rm == "edge_flow_through" else spec.registered_output
+        else:
+            use_reg = registered_output
         use_banks = spec.banks if banks is None else banks
     else:
         if word_bits is None:
@@ -649,7 +1003,18 @@ def brom_metrics(
         use_kf = 0 if keeper_fins is None else keeper_fins
         use_ks = 2 if keeper_stack is None else keeper_stack
         use_st = (not pruned) if self_timed is None else self_timed
-        use_reg = (use_st and not pruned) if registered_output is None else registered_output
+        use_rm = "two_phase" if read_mode is None else read_mode
+        use_pvt = None if periph_vt is _UNSET else periph_vt
+        use_sp = False if selective_precharge is None else selective_precharge
+        use_sz = False if auto_size is None else auto_size
+        use_mesh = False if m5_mesh is None else m5_mesh
+        use_ce = False if chip_enable is None else chip_enable
+        if registered_output is None:
+            use_reg = (
+                False if use_rm == "edge_flow_through" else (use_st and not pruned)
+            )
+        else:
+            use_reg = registered_output
         use_banks = 1 if banks is None else banks
 
     _validate_shape_args(
@@ -667,21 +1032,35 @@ def brom_metrics(
         registered_output=use_reg,
         pruned=pruned,
         banks=use_banks,
+        read_mode=use_rm,
+        periph_vt=use_pvt,
+        selective_precharge=use_sp,
+        auto_size=use_sz,
+        m5_mesh=use_mesh,
+        chip_enable=use_ce,
+    )
+
+    spec_matches = (
+        spec is not None
+        and spec.ways == use_ways
+        and spec.fins == use_fins
+        and spec.vt == use_vt
+        and spec.keeper_fins == use_kf
+        and spec.keeper_stack == use_ks
+        and spec.registered_output == use_reg
+        and spec.banks == use_banks
+        and spec.read_mode == use_rm
+        and spec.periph_vt == use_pvt
+        and spec.selective_precharge == use_sp
+        and spec.auto_size == use_sz
+        and spec.m5_mesh == use_mesh
+        and spec.chip_enable == use_ce
     )
 
     if verify_layout:
         build_spec = (
             spec
-            if (
-                spec is not None
-                and spec.ways == use_ways
-                and spec.fins == use_fins
-                and spec.vt == use_vt
-                and spec.keeper_fins == use_kf
-                and spec.keeper_stack == use_ks
-                and spec.registered_output == use_reg
-                and spec.banks == use_banks
-            )
+            if spec_matches and spec is not None
             else BromSpec(
                 depth=depth,
                 bits=bits,
@@ -692,6 +1071,12 @@ def brom_metrics(
                 keeper_stack=use_ks,
                 registered_output=use_reg,
                 banks=use_banks,
+                periph_vt=use_pvt,
+                chip_enable=use_ce,
+                read_mode=use_rm,
+                selective_precharge=use_sp,
+                m5_mesh=use_mesh,
+                auto_size=use_sz,
             )
         )
         return _layout_verified_brom_metrics(
@@ -702,6 +1087,7 @@ def brom_metrics(
             self_timed=use_st,
             pruned=pruned,
             words=words,
+            corner=corner,
         )
 
     return _analytical_brom_metrics(
@@ -714,10 +1100,19 @@ def brom_metrics(
         keeper_stack=use_ks,
         replica_share=replica_share,
         replica_extra_blocks=replica_extra_blocks,
+        replica_guard_pairs=replica_guard_pairs,
         self_timed=use_st,
         registered_output=use_reg,
         pruned=pruned,
         banks=use_banks,
+        read_mode=use_rm,
+        periph_vt=use_pvt,
+        selective_precharge=use_sp,
+        auto_size=use_sz,
+        m5_mesh=use_mesh,
+        chip_enable=use_ce,
+        corner=corner,
+        spec=spec if spec_matches else None,
     )
 
 
@@ -755,6 +1150,30 @@ class BromCandidate:
         return self.metrics.replica_share
 
     @property
+    def read_mode(self) -> str:
+        return self.metrics.read_mode
+
+    @property
+    def periph_vt(self) -> str | None:
+        return self.metrics.periph_vt
+
+    @property
+    def selective_precharge(self) -> bool:
+        return self.metrics.selective_precharge
+
+    @property
+    def auto_size(self) -> bool:
+        return self.metrics.auto_size
+
+    @property
+    def m5_mesh(self) -> bool:
+        return self.metrics.m5_mesh
+
+    @property
+    def chip_enable(self) -> bool:
+        return self.metrics.chip_enable
+
+    @property
     def cell_name(self) -> str:
         mode = (
             "pruned"
@@ -762,9 +1181,25 @@ class BromCandidate:
             else ("selftimed" if self.metrics.self_timed else "phases")
         )
         bank_tag = f"_b{self.banks}" if self.banks > 1 else ""
+        if self.spec is not None:
+            feat_tags = spec_feature_tags(self.spec)
+        else:
+            feat_tags = ""
+            if self.periph_vt is not None and self.periph_vt != "rvt":
+                feat_tags += f"_p{self.periph_vt}"
+            if self.read_mode == "edge_flow_through":
+                feat_tags += "_ft"
+            if self.selective_precharge:
+                feat_tags += "_sp"
+            if self.chip_enable:
+                feat_tags += "_ce"
+            if self.m5_mesh:
+                feat_tags += "_mesh"
+            if self.auto_size:
+                feat_tags += "_sz"
         name = (
             f"brom_{mode}_{self.depth}x{self.bits}"
-            f"_m{self.ways}{bank_tag}_f{self.fins}"
+            f"_m{self.ways}{bank_tag}_f{self.fins}{feat_tags}"
         )
         if self.metrics.registered_output:
             name += "_reg"
@@ -785,6 +1220,12 @@ class BromCandidate:
                 "self_timed": self.metrics.self_timed,
                 "registered_output": self.metrics.registered_output,
                 "pruned": self.pruned,
+                "read_mode": self.read_mode,
+                "periph_vt": self.periph_vt,
+                "selective_precharge": self.selective_precharge,
+                "auto_size": self.auto_size,
+                "m5_mesh": self.m5_mesh,
+                "chip_enable": self.chip_enable,
                 "spec": asdict(self.spec) if self.spec is not None else None,
                 "replica": asdict(self.replica) if self.replica is not None else None,
             },
@@ -797,6 +1238,21 @@ class BromCandidate:
                 "um2_per_bit": self.metrics.um2_per_bit,
                 "efficiency": self.metrics.efficiency,
                 "aspect_ratio": self.metrics.aspect_ratio,
+                "fmax_ghz": self.metrics.fmax_ghz,
+                "edp_pj_ns": self.metrics.edp_pj_ns,
+            },
+            "timing": {
+                "corner": self.metrics.timing_corner,
+                "clk_q_ps": self.metrics.clk_q_ps,
+                "min_period_ps": self.metrics.min_period_ps,
+                "fmax_ghz": self.metrics.fmax_ghz,
+            },
+            "power": {
+                "corner": self.metrics.timing_corner,
+                "read_energy_pj": self.metrics.read_energy_pj,
+                "bit_energy_fj": self.metrics.bit_energy_fj,
+                "leakage_uw": self.metrics.leakage_uw,
+                "edp_pj_ns": self.metrics.edp_pj_ns,
             },
         }
 
@@ -813,6 +1269,12 @@ class BromRejectedShape:
     reason: str
     pruned: bool = False
     banks: int = 1
+    read_mode: str = "two_phase"
+    periph_vt: str | None = None
+    selective_precharge: bool = False
+    auto_size: bool = False
+    m5_mesh: bool = False
+    chip_enable: bool = False
 
 
 @dataclass(frozen=True)
@@ -824,6 +1286,8 @@ class BromShapeSearch:
     candidates: tuple[BromCandidate, ...]
     rejected: tuple[BromRejectedShape, ...]
     verified_layout: bool = False
+    objective: str = "area"
+    corner: str = "typical"
 
     @property
     def best(self) -> BromCandidate:
@@ -836,15 +1300,27 @@ class BromShapeSearch:
     def pareto(self) -> list[BromCandidate]:
         return pareto_front(
             self.candidates,
-            lambda c: (c.metrics.area_um2, c.metrics.replica_share),
+            lambda c: (
+                c.metrics.area_um2,
+                c.metrics.min_period_ps,
+                c.metrics.clk_q_ps,
+                c.metrics.read_energy_pj,
+                c.metrics.leakage_uw,
+                float(c.metrics.replica_share),
+            ),
         )
 
     def report(self) -> dict[str, Any]:
         return {
             "format": "chipforge_asap7.brom_shape_search.v1",
-            "objective": "minimize full B-ROM macro area (maximize density), then aspect imbalance and replica fanout",
+            "objective": self.objective,
+            "objective_description": _OBJECTIVE_DESCRIPTIONS.get(
+                self.objective, _OBJECTIVE_DESCRIPTIONS["area"]
+            ),
+            "corner": self.corner,
             "limits": [
                 "Analytical mode estimates drawn macro bounds calibrated against dense_macro without building GDS.",
+                "Timing, energy, and leakage come from brom.views.estimate_timing() analytical models.",
                 "Candidates require gdscheck DRC, KLayout LVS, and extracted SPICE timing qualification.",
             ],
             "depth": self.depth,
@@ -866,6 +1342,74 @@ def _dedupe_positive_ints(name: str, values: Sequence[int]) -> tuple[int, ...]:
     return items
 
 
+def _resolve_search_axis(
+    singular_name: str,
+    singular: Any,
+    plural_name: str,
+    plural: Any,
+    default: tuple[Any, ...],
+) -> Any:
+    if singular is not _UNSET and plural is not _UNSET:
+        raise ValueError(f"pass either {singular_name} or {plural_name}, not both")
+    if plural is not _UNSET:
+        return plural
+    if singular is not _UNSET:
+        return singular
+    return default
+
+
+def _dedupe_bools(name: str, values: bool | Sequence[bool]) -> tuple[bool, ...]:
+    seq = (values,) if isinstance(values, bool) else values
+    if isinstance(seq, (str, bytes)) or not isinstance(seq, Sequence):
+        raise TypeError(f"{name} must be a bool or sequence of bools, got {values!r}")
+    items = tuple(dict.fromkeys(seq))
+    if not items:
+        raise ValueError(f"{name} must not be empty")
+    if any(not isinstance(v, bool) for v in items):
+        raise TypeError(f"{name} must contain only bools, got {values!r}")
+    return items
+
+
+def _dedupe_read_modes(values: str | Sequence[str]) -> tuple[str, ...]:
+    seq = (values,) if isinstance(values, str) else values
+    if isinstance(seq, bytes) or not isinstance(seq, Sequence):
+        raise TypeError(
+            f"read_mode must be a str or sequence of str, got {values!r}"
+        )
+    items = tuple(dict.fromkeys(seq))
+    if not items or any(
+        not isinstance(v, str) or v not in BROM_SUPPORTED_READ_MODES for v in items
+    ):
+        raise ValueError(
+            f"read_mode must contain values in {BROM_SUPPORTED_READ_MODES}, got {values!r}"
+        )
+    return items
+
+
+def _dedupe_periph_vts(
+    values: str | None | Sequence[str | None],
+) -> tuple[str | None, ...]:
+    if values is None or isinstance(values, str):
+        seq: Sequence[str | None] = (values,)
+    elif isinstance(values, bytes) or not isinstance(values, Sequence):
+        raise TypeError(
+            f"periph_vt must be None, str, or sequence of str/None, got {values!r}"
+        )
+    else:
+        seq = values
+    items = tuple(dict.fromkeys(seq))
+    if not items or any(
+        v is not None
+        and (not isinstance(v, str) or v not in BROM_SUPPORTED_PERIPH_VTS)
+        for v in items
+    ):
+        raise ValueError(
+            f"periph_vt must contain None or values in {BROM_SUPPORTED_PERIPH_VTS}, "
+            f"got {values!r}"
+        )
+    return items
+
+
 def search_brom_shapes(
     depth: int,
     word_bits: int,
@@ -881,35 +1425,59 @@ def search_brom_shapes(
     registered_output: bool | None = None,
     pruned: bool = False,
     replica_extra_blocks: int = 1,
-    replica_guard_pairs: int = 4,
+    replica_guard_pairs: int | None = None,
     max_words: int | None = BROM_MAX_WORDS,
     max_slice_bits: int | None = BROM_MAX_SLICE_BITS,
     verify_layout: bool = False,
     check_compiler: bool = True,
     words: Sequence[int] | None = None,
+    read_mode: str | Sequence[str] = _UNSET,
+    read_modes: Sequence[str] = _UNSET,
+    periph_vt: str | None | Sequence[str | None] = _UNSET,
+    periph_vts: Sequence[str | None] = _UNSET,
+    selective_precharge: bool | Sequence[bool] = _UNSET,
+    selective_precharges: Sequence[bool] = _UNSET,
+    auto_size: bool | Sequence[bool] = _UNSET,
+    auto_sizes: Sequence[bool] = _UNSET,
+    m5_mesh: bool | Sequence[bool] = _UNSET,
+    m5_meshes: Sequence[bool] = _UNSET,
+    chip_enable: bool = False,
+    objective: str = "area",
+    corner: str = "typical",
+    max_area_um2: float | None = None,
+    max_clk_q_ps: float | None = None,
+    max_min_period_ps: float | None = None,
+    max_read_energy_pj: float | None = None,
+    max_leakage_uw: float | None = None,
 ) -> BromShapeSearch:
-    """Enumerate ``(ways, banks, fins, replica_share)`` choices for a ``depth x word_bits`` B-ROM.
+    """Enumerate B-ROM architecture & P2 feature combinations for a ``depth x word_bits`` tile.
 
-    Returns candidates ranked by full-macro area (densest first), along with
-    every rejected configuration and its reason. Invalid physical or compiler
-    combinations are recorded in ``rejected``, not silently clipped.
+    Supports searching over ``ways`` (``1, 2, 4, 8``), ``banks`` (``1, 2``),
+    ``fins``, ``replica_shares``, ``read_mode`` (``two_phase``,
+    ``edge_flow_through``), ``periph_vt`` (``None``, ``rvt``, ``lvt``, ``slvt``),
+    ``selective_precharge``, ``auto_size``, and ``m5_mesh``, with analytical
+    timing (``clk_q_ps``, ``min_period_ps``), dynamic read energy
+    (``read_energy_pj``, ``bit_energy_fj``), and static leakage (``leakage_uw``)
+    from ``brom.views.estimate_timing()``.
 
-    When ``check_compiler=True`` (default), every accepted candidate carries a
-    validated `BromSpec` (and respects the active compiler's latch-up guard).
-    Passing ``check_compiler=False`` enables analytical architectural
-    exploration (e.g., ``2048x148`` or ``4096x148`` with periodic mid-taps)
-    without requiring `verify_layout=True`.
+    Ranks feasible candidates by ``objective`` in ``("area", "delay", "energy",
+    "edp")`` (default ``"area"`` for 100% backwards compatibility) and exposes
+    the multi-objective Pareto front on ``search.pareto``. Invalid physical,
+    compiler, or budget-exceeding combinations are recorded in ``rejected``.
     """
     _validate_positive_int("depth", depth)
     _validate_positive_int("word_bits", word_bits)
+    obj = _validate_objective(objective)
+    canon_corner = normalize_corner(corner)
     if not isinstance(pruned, bool):
         raise TypeError(f"pruned must be a bool, got {pruned!r}")
     use_st = (not pruned) if self_timed is None else self_timed
     if not isinstance(use_st, bool):
         raise TypeError(f"self_timed must be a bool, got {use_st!r}")
-    use_reg = (use_st and not pruned) if registered_output is None else registered_output
-    if not isinstance(use_reg, bool):
-        raise TypeError(f"registered_output must be a bool, got {use_reg!r}")
+    if registered_output is not None and not isinstance(registered_output, bool):
+        raise TypeError(f"registered_output must be a bool, got {registered_output!r}")
+    if not isinstance(chip_enable, bool):
+        raise TypeError(f"chip_enable must be a bool, got {chip_enable!r}")
     if not isinstance(verify_layout, bool):
         raise TypeError(f"verify_layout must be a bool, got {verify_layout!r}")
     if not isinstance(check_compiler, bool):
@@ -924,191 +1492,388 @@ def search_brom_shapes(
         "replica_shares",
         replica_shares if replica_shares is not None else ((1, 4) if use_st else (1,)),
     )
+    read_mode_choices = _dedupe_read_modes(
+        _resolve_search_axis("read_mode", read_mode, "read_modes", read_modes, ("two_phase",))
+    )
+    periph_vt_choices = _dedupe_periph_vts(
+        _resolve_search_axis("periph_vt", periph_vt, "periph_vts", periph_vts, (None,))
+    )
+    sp_choices = _dedupe_bools(
+        "selective_precharge",
+        _resolve_search_axis(
+            "selective_precharge",
+            selective_precharge,
+            "selective_precharges",
+            selective_precharges,
+            (False,),
+        ),
+    )
+    sz_choices = _dedupe_bools(
+        "auto_size",
+        _resolve_search_axis("auto_size", auto_size, "auto_sizes", auto_sizes, (False,)),
+    )
+    mesh_choices = _dedupe_bools(
+        "m5_mesh",
+        _resolve_search_axis("m5_mesh", m5_mesh, "m5_meshes", m5_meshes, (False,)),
+    )
     if max_words is not None:
         _validate_positive_int("max_words", max_words)
     if max_slice_bits is not None:
         _validate_positive_int("max_slice_bits", max_slice_bits)
+    lim_area = _validate_positive_float_opt("max_area_um2", max_area_um2)
+    lim_clk_q = _validate_positive_float_opt("max_clk_q_ps", max_clk_q_ps)
+    lim_min_p = _validate_positive_float_opt("max_min_period_ps", max_min_period_ps)
+    lim_energy = _validate_positive_float_opt("max_read_energy_pj", max_read_energy_pj)
+    lim_leak = _validate_positive_float_opt("max_leakage_uw", max_leakage_uw)
 
     multi_tap_cache: dict[tuple[int, str], bool] = {}
     candidates: list[BromCandidate] = []
     rejected: list[BromRejectedShape] = []
 
+    def reject(
+        way: int,
+        bank_count: int,
+        fin: int,
+        share: int,
+        rm: str,
+        pvt: str | None,
+        sp: bool,
+        sz: bool,
+        mesh: bool,
+        reason: str,
+    ) -> None:
+        rejected.append(
+            BromRejectedShape(
+                depth,
+                word_bits,
+                way,
+                fin,
+                share,
+                reason,
+                pruned=pruned,
+                banks=bank_count,
+                read_mode=rm,
+                periph_vt=pvt,
+                selective_precharge=sp,
+                auto_size=sz,
+                m5_mesh=mesh,
+                chip_enable=chip_enable,
+            )
+        )
+
     for way in way_choices:
         for bank_count in bank_choices:
             for fin in fin_choices:
                 for share in share_choices:
-                    if max_words is not None and depth > max_words:
-                        rejected.append(
-                            BromRejectedShape(
-                                depth,
-                                word_bits,
-                                way,
-                                fin,
-                                share,
-                                f"{depth} words exceed max_words ({max_words})",
-                                pruned=pruned,
-                                banks=bank_count,
-                            )
-                        )
-                        continue
-                    if max_slice_bits is not None and word_bits > max_slice_bits:
-                        rejected.append(
-                            BromRejectedShape(
-                                depth,
-                                word_bits,
-                                way,
-                                fin,
-                                share,
-                                f"{word_bits} bits exceed max_slice_bits ({max_slice_bits})",
-                                pruned=pruned,
-                                banks=bank_count,
-                            )
-                        )
-                        continue
-                    try:
-                        _validate_shape_args(
-                            depth=depth,
-                            word_bits=word_bits,
-                            ways=way,
-                            fins=fin,
-                            vt=vt,
-                            keeper_fins=keeper_fins,
-                            keeper_stack=keeper_stack,
-                            replica_share=share,
-                            replica_extra_blocks=replica_extra_blocks,
-                            replica_guard_pairs=replica_guard_pairs,
-                            self_timed=use_st,
-                            registered_output=use_reg,
-                            pruned=pruned,
-                            banks=bank_count,
-                        )
-                    except ValueError as exc:
-                        rejected.append(
-                            BromRejectedShape(
-                                depth,
-                                word_bits,
-                                way,
-                                fin,
-                                share,
-                                str(exc),
-                                pruned=pruned,
-                                banks=bank_count,
-                            )
-                        )
-                        continue
+                    for rm in read_mode_choices:
+                        for pvt in periph_vt_choices:
+                            for sp in sp_choices:
+                                for sz in sz_choices:
+                                    for mesh in mesh_choices:
+                                        if max_words is not None and depth > max_words:
+                                            reject(
+                                                way,
+                                                bank_count,
+                                                fin,
+                                                share,
+                                                rm,
+                                                pvt,
+                                                sp,
+                                                sz,
+                                                mesh,
+                                                f"{depth} words exceed max_words ({max_words})",
+                                            )
+                                            continue
+                                        if (
+                                            max_slice_bits is not None
+                                            and word_bits > max_slice_bits
+                                        ):
+                                            reject(
+                                                way,
+                                                bank_count,
+                                                fin,
+                                                share,
+                                                rm,
+                                                pvt,
+                                                sp,
+                                                sz,
+                                                mesh,
+                                                f"{word_bits} bits exceed max_slice_bits ({max_slice_bits})",
+                                            )
+                                            continue
+                                        cand_reg = (
+                                            (
+                                                False
+                                                if rm == "edge_flow_through"
+                                                else (use_st and not pruned)
+                                            )
+                                            if registered_output is None
+                                            else registered_output
+                                        )
+                                        try:
+                                            _validate_shape_args(
+                                                depth=depth,
+                                                word_bits=word_bits,
+                                                ways=way,
+                                                fins=fin,
+                                                vt=vt,
+                                                keeper_fins=keeper_fins,
+                                                keeper_stack=keeper_stack,
+                                                replica_share=share,
+                                                replica_extra_blocks=replica_extra_blocks,
+                                                replica_guard_pairs=replica_guard_pairs,
+                                                self_timed=use_st,
+                                                registered_output=cand_reg,
+                                                pruned=pruned,
+                                                banks=bank_count,
+                                                read_mode=rm,
+                                                periph_vt=pvt,
+                                                selective_precharge=sp,
+                                                auto_size=sz,
+                                                m5_mesh=mesh,
+                                                chip_enable=chip_enable,
+                                            )
+                                        except ValueError as exc:
+                                            reject(
+                                                way,
+                                                bank_count,
+                                                fin,
+                                                share,
+                                                rm,
+                                                pvt,
+                                                sp,
+                                                sz,
+                                                mesh,
+                                                str(exc),
+                                            )
+                                            continue
 
-                    spec: BromSpec | None = None
-                    replica_spec: ReplicaSpec | None = (
-                        ReplicaSpec(
-                            guard_pairs=replica_guard_pairs,
-                            extra_blocks=replica_extra_blocks,
-                            share=share,
-                        )
-                        if use_st
-                        else None
-                    )
-                    try:
-                        spec = BromSpec(
-                            depth=depth,
-                            bits=word_bits,
-                            ways=way,
-                            fins=fin,
-                            vt=vt,
-                            keeper_fins=keeper_fins,
-                            keeper_stack=keeper_stack,
-                            registered_output=use_reg,
-                            banks=bank_count,
-                        )
-                    except ValueError as exc:
-                        if check_compiler:
-                            rejected.append(
-                                BromRejectedShape(
-                                    depth,
-                                    word_bits,
-                                    way,
-                                    fin,
-                                    share,
-                                    str(exc),
-                                    pruned=pruned,
-                                    banks=bank_count,
-                                )
-                            )
-                            continue
-                        spec = None
+                                        spec: BromSpec | None = None
+                                        try:
+                                            spec = BromSpec(
+                                                depth=depth,
+                                                bits=word_bits,
+                                                ways=way,
+                                                fins=fin,
+                                                vt=vt,
+                                                keeper_fins=keeper_fins,
+                                                keeper_stack=keeper_stack,
+                                                registered_output=cand_reg,
+                                                banks=bank_count,
+                                                periph_vt=pvt,
+                                                chip_enable=chip_enable,
+                                                read_mode=rm,
+                                                selective_precharge=sp,
+                                                m5_mesh=mesh,
+                                                auto_size=sz,
+                                            )
+                                        except ValueError as exc:
+                                            if check_compiler:
+                                                reject(
+                                                    way,
+                                                    bank_count,
+                                                    fin,
+                                                    share,
+                                                    rm,
+                                                    pvt,
+                                                    sp,
+                                                    sz,
+                                                    mesh,
+                                                    str(exc),
+                                                )
+                                                continue
+                                            spec = None
 
-                    if check_compiler and use_st and spec is not None:
-                        key = (fin, vt)
-                        if key not in multi_tap_cache:
-                            multi_tap_cache[key] = _compiler_supports_multi_tap(fin, vt)
-                        if not multi_tap_cache[key]:
-                            plan = default_selector_plan(fin, vt)
-                            if (
-                                (spec.replica_blocks + replica_extra_blocks) * plan.height
-                                + _SINGLE_TAP_TOP_OFFSET_NM
-                                > _SINGLE_TAP_MAX_HEIGHT_NM
-                            ):
-                                rejected.append(
-                                    BromRejectedShape(
-                                        depth,
-                                        word_bits,
-                                        way,
-                                        fin,
-                                        share,
-                                        "replica exceeds single tap row reach; reduce depth or extra_blocks",
-                                        pruned=pruned,
-                                        banks=bank_count,
-                                    )
-                                )
-                                continue
+                                        if use_st:
+                                            if replica_guard_pairs is not None:
+                                                eff_gp = replica_guard_pairs
+                                            elif sz and spec is not None:
+                                                from .sizing import auto_guard_pairs
 
-                    try:
-                        metrics = brom_metrics(
-                            spec if spec is not None else depth,
-                            None if spec is not None else word_bits,
-                            ways=way,
-                            fins=fin,
-                            vt=vt,
-                            keeper_fins=keeper_fins,
-                            keeper_stack=keeper_stack,
-                            replica_share=share,
-                            replica_extra_blocks=replica_extra_blocks,
-                            replica_guard_pairs=replica_guard_pairs,
-                            self_timed=use_st,
-                            registered_output=use_reg,
-                            pruned=pruned,
-                            banks=bank_count,
-                            verify_layout=verify_layout,
-                            words=words,
-                        )
-                    except ValueError as exc:
-                        rejected.append(
-                            BromRejectedShape(
-                                depth,
-                                word_bits,
-                                way,
-                                fin,
-                                share,
-                                str(exc),
-                                pruned=pruned,
-                                banks=bank_count,
-                            )
-                        )
-                        continue
+                                                eff_gp = auto_guard_pairs(spec)
+                                            else:
+                                                eff_gp = 4
+                                            replica_spec: ReplicaSpec | None = (
+                                                ReplicaSpec(
+                                                    guard_pairs=eff_gp,
+                                                    extra_blocks=replica_extra_blocks,
+                                                    share=share,
+                                                )
+                                            )
+                                        else:
+                                            replica_spec = None
 
-                    candidates.append(
-                        BromCandidate(
-                            spec=spec,
-                            metrics=metrics,
-                            replica=replica_spec,
-                            pruned=pruned,
-                        )
-                    )
+                                        if check_compiler and use_st and spec is not None:
+                                            key = (fin, vt)
+                                            if key not in multi_tap_cache:
+                                                multi_tap_cache[key] = (
+                                                    _compiler_supports_multi_tap(fin, vt)
+                                                )
+                                            if not multi_tap_cache[key]:
+                                                plan = default_selector_plan(fin, vt)
+                                                if (
+                                                    (
+                                                        spec.replica_blocks
+                                                        + replica_extra_blocks
+                                                    )
+                                                    * plan.height
+                                                    + _SINGLE_TAP_TOP_OFFSET_NM
+                                                    > _SINGLE_TAP_MAX_HEIGHT_NM
+                                                ):
+                                                    reject(
+                                                        way,
+                                                        bank_count,
+                                                        fin,
+                                                        share,
+                                                        rm,
+                                                        pvt,
+                                                        sp,
+                                                        sz,
+                                                        mesh,
+                                                        "replica exceeds single tap row reach; reduce depth or extra_blocks",
+                                                    )
+                                                    continue
 
-    candidates.sort(key=lambda c: c.metrics.cost)
+                                        try:
+                                            metrics = brom_metrics(
+                                                spec if spec is not None else depth,
+                                                None if spec is not None else word_bits,
+                                                ways=way,
+                                                fins=fin,
+                                                vt=vt,
+                                                keeper_fins=keeper_fins,
+                                                keeper_stack=keeper_stack,
+                                                replica_share=share,
+                                                replica_extra_blocks=replica_extra_blocks,
+                                                replica_guard_pairs=replica_guard_pairs,
+                                                self_timed=use_st,
+                                                registered_output=cand_reg,
+                                                pruned=pruned,
+                                                banks=bank_count,
+                                                read_mode=rm,
+                                                periph_vt=pvt,
+                                                selective_precharge=sp,
+                                                auto_size=sz,
+                                                m5_mesh=mesh,
+                                                chip_enable=chip_enable,
+                                                corner=canon_corner,
+                                                verify_layout=verify_layout,
+                                                words=words,
+                                            )
+                                        except ValueError as exc:
+                                            reject(
+                                                way,
+                                                bank_count,
+                                                fin,
+                                                share,
+                                                rm,
+                                                pvt,
+                                                sp,
+                                                sz,
+                                                mesh,
+                                                str(exc),
+                                            )
+                                            continue
+
+                                        if lim_area is not None and metrics.area_um2 > lim_area:
+                                            reject(
+                                                way,
+                                                bank_count,
+                                                fin,
+                                                share,
+                                                rm,
+                                                pvt,
+                                                sp,
+                                                sz,
+                                                mesh,
+                                                f"area_um2 ({metrics.area_um2:.2f}) exceeds max_area_um2 ({lim_area:.2f})",
+                                            )
+                                            continue
+                                        if (
+                                            lim_clk_q is not None
+                                            and metrics.clk_q_ps > lim_clk_q
+                                        ):
+                                            reject(
+                                                way,
+                                                bank_count,
+                                                fin,
+                                                share,
+                                                rm,
+                                                pvt,
+                                                sp,
+                                                sz,
+                                                mesh,
+                                                f"clk_q_ps ({metrics.clk_q_ps:.2f}) exceeds max_clk_q_ps ({lim_clk_q:.2f})",
+                                            )
+                                            continue
+                                        if (
+                                            lim_min_p is not None
+                                            and metrics.min_period_ps > lim_min_p
+                                        ):
+                                            reject(
+                                                way,
+                                                bank_count,
+                                                fin,
+                                                share,
+                                                rm,
+                                                pvt,
+                                                sp,
+                                                sz,
+                                                mesh,
+                                                f"min_period_ps ({metrics.min_period_ps:.2f}) exceeds max_min_period_ps ({lim_min_p:.2f})",
+                                            )
+                                            continue
+                                        if (
+                                            lim_energy is not None
+                                            and metrics.read_energy_pj > lim_energy
+                                        ):
+                                            reject(
+                                                way,
+                                                bank_count,
+                                                fin,
+                                                share,
+                                                rm,
+                                                pvt,
+                                                sp,
+                                                sz,
+                                                mesh,
+                                                f"read_energy_pj ({metrics.read_energy_pj:.4f}) exceeds max_read_energy_pj ({lim_energy:.4f})",
+                                            )
+                                            continue
+                                        if (
+                                            lim_leak is not None
+                                            and metrics.leakage_uw > lim_leak
+                                        ):
+                                            reject(
+                                                way,
+                                                bank_count,
+                                                fin,
+                                                share,
+                                                rm,
+                                                pvt,
+                                                sp,
+                                                sz,
+                                                mesh,
+                                                f"leakage_uw ({metrics.leakage_uw:.4f}) exceeds max_leakage_uw ({lim_leak:.4f})",
+                                            )
+                                            continue
+
+                                        candidates.append(
+                                            BromCandidate(
+                                                spec=spec,
+                                                metrics=metrics,
+                                                replica=replica_spec,
+                                                pruned=pruned,
+                                            )
+                                        )
+
+    candidates.sort(key=lambda c: c.metrics.objective_cost(obj))
     return BromShapeSearch(
         depth=depth,
         word_bits=word_bits,
         candidates=tuple(candidates),
         rejected=tuple(rejected),
         verified_layout=verify_layout,
+        objective=obj,
+        corner=canon_corner,
     )

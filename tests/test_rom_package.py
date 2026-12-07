@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import gdspy
@@ -658,9 +660,50 @@ def test_package_takes_measured_corners_and_says_which(tmp_path: Path):
     manifest = json.loads((out / "manifest.json").read_text())
     timing = manifest["timing"]
     assert manifest["timing_qualified"] is False
-    assert timing["corners"]["typical"] == {"source": "spice", "max_low_ps": 200000}
-    assert timing["corners"]["fast"] == {"source": "estimate"}
+    # Margin 1.25 on the report: Q's slower arc at 1 fF, the pulse widths, and
+    # (with no measured period) their sum; a two-phase read's 50%-duty period
+    # is twice its longer pulse.
+    assert timing["corners"]["typical"] == {
+        "source": "spice",
+        "clk_q_ps": 125.0,
+        "min_period_ps": 262.5,
+        "min_low_ps": 187.5,
+        "min_high_ps": 75.0,
+        "required_period_ps": 375.0,
+        "max_low_ps": 200000,
+    }
+    assert timing["corners"]["fast"]["source"] == "estimate"
+    assert timing["corners"]["fast"]["required_period_ps"] > 0
     assert len(timing["report_sha256"]) == 64
+
+
+def _clk_limits(lib: str) -> dict[str, float]:
+    clk = lib[lib.index("pin(CLK)") :]
+    return {
+        key: float(re.search(rf"{key} : ([0-9.]+);", clk).group(1))
+        for key in ("min_pulse_width_low", "min_pulse_width_high", "min_period")
+    }
+
+
+@pytest.mark.parametrize("flow_through", [False, True])
+def test_the_manifest_carries_the_liberty_clock_limits(tmp_path: Path, flow_through):
+    spec = (
+        replace(_small(), register=False, flow_through=True)
+        if flow_through
+        else _small()
+    )
+    assert not write_rom_package(spec, [], tmp_path)
+    corners = json.loads((tmp_path / "manifest.json").read_text())["timing"]["corners"]
+    for corner, suffix in (("typical", "tt"), ("fast", "ff"), ("slow", "ss")):
+        lib = _clk_limits((tmp_path / f"macro_{suffix}.lib").read_text())
+        entry = corners[corner]
+        assert entry["min_period_ps"] == pytest.approx(lib["min_period"], abs=0.01)
+        assert entry["min_low_ps"] == pytest.approx(lib["min_pulse_width_low"], abs=0.01)
+        assert entry["min_high_ps"] == pytest.approx(lib["min_pulse_width_high"], abs=0.01)
+        assert entry["required_period_ps"] == pytest.approx(
+            max(lib["min_period"], 2 * lib["min_pulse_width_low"], 2 * lib["min_pulse_width_high"]),
+            abs=0.02,
+        )
 
 
 def test_package_without_a_report_records_no_measurement(tmp_path: Path):
@@ -1150,6 +1193,26 @@ def test_chip_enable_m5_mesh_package_drc_lvs_and_derived_abstract(
     )
 
 
+def _find_osdi() -> Path:
+    rel = Path("build/brom_timing/model/BSIMCMG107.osdi")
+    local = Path(__file__).resolve().parents[1] / rel
+    if local.is_file():
+        return local
+    try:
+        common = subprocess.check_output(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=Path(__file__).resolve().parent,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        shared = Path(common).resolve().parent / rel
+        if shared.is_file():
+            return shared
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return local
+
+
 def test_spice_measured_chip_enable_package_liberty_and_opensta(
     tmp_path: Path, external_tool
 ):
@@ -1173,7 +1236,7 @@ def test_spice_measured_chip_enable_package_liberty_and_opensta(
 
     sta = shutil.which("sta")
     ngspice = shutil.which("ngspice")
-    osdi = Path(__file__).resolve().parents[1] / "build/brom_timing/model/BSIMCMG107.osdi"
+    osdi = _find_osdi()
     try:
         has_model = TIMING_CORNERS["typical"].model_card().is_file()
     except FileNotFoundError:
@@ -1288,4 +1351,154 @@ def test_spice_measured_chip_enable_package_liberty_and_opensta(
     assert "Endpoint: q[0]" in sta_out
     assert "Startpoint: a[0]" in sta_out
     assert "Startpoint: ce" in sta_out
+
+
+# ── Wave 2C: Row-0 Replica _site_axes + periph_vt & skew_sense Packaging ─────
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "banks"),
+    [(16, 6, 1, 1), (64, 16, 2, 2), (128, 16, 8, 2)],
+    ids=["16x6_m1_b1", "64x16_m2_b2", "128x16_m8_b2"],
+)
+def test_row0_replica_site_axes_preserves_replica_v1s_and_exact_swap_delta(
+    words: int, bits: int, mux: int, banks: int, tmp_path: Path
+):
+    from chipforge_asap7.devices.cli import write_gds
+    from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
+    from chipforge_asap7.devices.rom_package import _TIMESTAMP
+
+    spec = RomDecoderSpec(
+        array=RomArraySpec(words, bits, RomBitcellSpec(fins=1 if mux > 1 else 2)),
+        mux=mux,
+        banks=banks,
+        flow_through=True,
+        edge_pins=True,
+    )
+    assert spec.replica_bit == spec.bot_phys_data_bits
+    assert spec.sense_lane.data_phys_offset == 0
+
+    # Replica bit Y coordinate must NOT appear in programming_sites(spec).
+    rep_y = round(spec.half.site(0, spec.replica_bit)[1], 1)
+    sites_coords = programming_sites(spec)
+    assert all(y != rep_y for _, y in sites_coords)
+    assert len(sites_coords) == words * bits
+
+    # Programmed macro vs abstract GDS differs by EXACTLY len(sites) V1s
+    # (preserving all wl_words replica V1s at physical bit spec.replica_bit).
+    prog_sites = [(w, b) for w in range(words) for b in range(bits) if (w * 3 + b) % 7 == 0]
+    pkg_dir = tmp_path / "pkg"
+    assert not write_rom_package(spec, prog_sites, pkg_dir)
+    manifest = json.loads((pkg_dir / "manifest.json").read_text())
+
+    abs_flat = _flat(pkg_dir / "abstract.gds", manifest["abstract"]["cell"])
+    prog_flat = _flat(pkg_dir / "macro.gds", manifest["top_cell"])
+    assert [k for k in abs_flat if abs_flat[k] != prog_flat[k]] == [V1]
+    assert not abs_flat[V1] - prog_flat[V1]
+    assert len(prog_flat[V1] - abs_flat[V1]) == len(prog_sites)
+
+    _, fresh = write_gds(
+        lambda lib: build_rom(spec, (), name=spec.macro_name, lib=lib),
+        tmp_path / "fresh_abstract.gds",
+        timestamp=_TIMESTAMP,
+    )
+    assert (pkg_dir / "abstract.gds").read_bytes() == fresh.read_bytes()
+
+
+@pytest.mark.parametrize("flow_through", [True, False], ids=["flow_through", "two_phase"])
+@pytest.mark.parametrize("periph_vt", ["lvt", "slvt"])
+def test_periph_vt_and_skew_sense_package_cli_manifest_and_abstract(
+    flow_through: bool, periph_vt: str, tmp_path: Path
+):
+    from chipforge_asap7.devices.rom_package import main as pkg_main
+
+    words, bits = 64, 16
+    img_a = [((w * 37 + 11) & ((1 << bits) - 1)) for w in range(words)]
+    img_b = [((w * 53 + 3) & ((1 << bits) - 1)) for w in range(words)]
+    p_a, p_b = tmp_path / "a.json", tmp_path / "b.json"
+    p_a.write_text(json.dumps(img_a))
+    p_b.write_text(json.dumps(img_b))
+    mode_flags = ["--flow-through"] if flow_through else ["--register", "--keeper"]
+    out_a, out_b = tmp_path / "pkg_a", tmp_path / "pkg_b"
+
+    main(
+        [
+            "--array.words", str(words), "--array.bits", str(bits),
+            "--mux", "2", "--banks", "2", *mode_flags,
+            "--periph-vt", periph_vt, "--skew-sense",
+            "--words", str(p_a), "--package", str(out_a),
+        ]
+    )  # fmt: skip
+    rc = pkg_main(
+        [
+            "--array.words", str(words), "--array.bits", str(bits),
+            "--mux", "2", "--banks", "2", *mode_flags,
+            "--periph-vt", periph_vt, "--skew-sense",
+            "--words", str(p_b), "--package", str(out_b),
+        ]
+    )  # fmt: skip
+    assert rc == 0
+
+    ma = json.loads((out_a / "manifest.json").read_text())
+    mb = json.loads((out_b / "manifest.json").read_text())
+    assert ma["spec"]["periph_vt"] == periph_vt
+    assert ma["spec"]["skew_sense"] is True
+    assert f"_p{periph_vt}_sk" in ma["abstract"]["cell"]
+    assert f"_p{periph_vt}_sk" in ma["top_cell"]
+    assert ma["read"]["contract"] == (
+        "edge_flow_through" if flow_through else "two_phase"
+    )
+    assert ma["top_cell"] != mb["top_cell"]
+    assert ma["abstract"] == mb["abstract"]
+    assert (out_a / "abstract.gds").read_bytes() == (out_b / "abstract.gds").read_bytes()
+    assert (out_a / "abstract.lef").read_bytes() == (out_b / "abstract.lef").read_bytes()
+
+
+@pytest.mark.parametrize("flow_through", [True, False], ids=["flow_through", "two_phase"])
+def test_periph_vt_lvt_skew_sense_package_drc_lvs_and_derived_abstract(
+    flow_through: bool, tmp_path: Path, require_klayout, external_tool
+):
+    from chipforge_asap7.devices.cli import write_gds
+    from chipforge_asap7.devices.rom_bitcell import RomBitcellSpec
+    from chipforge_asap7.devices.rom_package import _TIMESTAMP
+    from chipforge_asap7.verification.drc import find_gdscheck, run_gdscheck
+
+    try:
+        find_gdscheck()
+        found = True
+    except FileNotFoundError:
+        found = False
+    external_tool(found, "gdscheck is not installed (set GDSCHECK)")
+
+    spec = RomDecoderSpec(
+        array=RomArraySpec(64, 16, RomBitcellSpec(fins=1)),
+        mux=2,
+        banks=2,
+        flow_through=flow_through,
+        register=not flow_through,
+        keeper=not flow_through,
+        edge_pins=True,
+        periph_vt="lvt",
+        skew_sense=True,
+    )
+    sites = [(w, b) for w in range(64) for b in range(16) if (w * 3 + b) % 5 == 0]
+    pkg_dir = tmp_path / "lvt_sk_pkg"
+    assert not write_rom_package(spec, sites, pkg_dir, drc=True, lvs=True)
+    manifest = json.loads((pkg_dir / "manifest.json").read_text())
+    macro = manifest["artifacts"]["macro"]
+    assert macro["drc"] == {}
+    assert macro["lvs"] == "passed"
+    assert macro["renamed_pins"] == macro["missing_pins"] == macro["extra_pins"] == []
+    assert manifest["spec"]["periph_vt"] == "lvt"
+    assert manifest["spec"]["skew_sense"] is True
+
+    _, fresh = write_gds(
+        lambda lib: build_rom(spec, (), name=spec.macro_name, lib=lib),
+        tmp_path / "fresh_abstract.gds",
+        timestamp=_TIMESTAMP,
+    )
+    assert (pkg_dir / "abstract.gds").read_bytes() == fresh.read_bytes()
+    assert not run_gdscheck(
+        pkg_dir / "abstract.gds",
+        tmp_path / "abstract_drc",
+        cell_name=manifest["abstract"]["cell"],
+    )
 

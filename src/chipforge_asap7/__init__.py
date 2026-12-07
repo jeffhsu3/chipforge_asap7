@@ -15,7 +15,11 @@ as before.
 """
 
 from . import devices, layout
-from ._chipforge import rom_interface_available, two_port_available
+from ._chipforge import (
+    rom_interface_available,
+    sram_factory_available,
+    two_port_available,
+)
 
 if rom_interface_available():
     from .chipforge_backend import (
@@ -30,6 +34,11 @@ if two_port_available():
     from .chipforge_backend.sram1r1w import register_asap7_1r1w_backend
 
     register_asap7_1r1w_backend()
+
+if sram_factory_available():
+    from .chipforge_backend.sram6t import register_asap7_sram6t_backend
+
+    register_asap7_sram6t_backend()
 
 __all__ = ["devices", "layout"]
 __version__ = "0.1.0"

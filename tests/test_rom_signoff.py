@@ -497,9 +497,35 @@ def test_hero_spec_and_auto_pdn_tier_ce_m5_mesh(
         > m_auto.r_vss_pin_equiv_ohm
     )
 
+    # T0 guard: 16K selective_precharge=True exceeds the 28-stage cap (half_words > 512)
+    with pytest.raises(ValueError, match="28-stage cap"):
+        build_hero_spec(
+            16384,
+            148,
+            8,
+            2,
+            fins=1,
+            strap_every=16,
+            chip_enable=True,
+            selective_precharge=True,
+            m5_mesh=True,
+        )
+    sp_16k_glob = build_hero_spec(
+        16384,
+        148,
+        8,
+        2,
+        fins=1,
+        strap_every=16,
+        chip_enable=True,
+        selective_precharge=False,
+        m5_mesh=True,
+    )
+    assert sp_16k_glob.selective_precharge is False
+
     # Uses spec.m5_mesh_pitch_um when m5_strap_pitch_um is unspecified, and honors override
     sp_dense = build_hero_spec(
-        16384,
+        8192,
         148,
         8,
         2,
@@ -511,7 +537,7 @@ def test_hero_spec_and_auto_pdn_tier_ce_m5_mesh(
         m5_mesh_pitch_um=5.0,
     )
     sp_sparse = build_hero_spec(
-        16384,
+        8192,
         148,
         8,
         2,
@@ -522,17 +548,17 @@ def test_hero_spec_and_auto_pdn_tier_ce_m5_mesh(
         m5_mesh=True,
         m5_mesh_pitch_um=25.0,
     )
-    m_dense = build_power_grid_mesh(sp_dense, geometry_name="16384x148_m8_b2")
-    m_sparse = build_power_grid_mesh(sp_sparse, geometry_name="16384x148_m8_b2")
+    m_dense = build_power_grid_mesh(sp_dense, geometry_name="8192x148_m8_b2")
+    m_sparse = build_power_grid_mesh(sp_sparse, geometry_name="8192x148_m8_b2")
     m_sparse_override = build_power_grid_mesh(
-        sp_sparse, geometry_name="16384x148_m8_b2", m5_strap_pitch_um=5.0
+        sp_sparse, geometry_name="8192x148_m8_b2", m5_strap_pitch_um=5.0
     )
     assert m_dense.r_vss_pin_equiv_ohm < m_sparse.r_vss_pin_equiv_ohm
     assert m_sparse_override.r_vss_pin_equiv_ohm == pytest.approx(
         m_dense.r_vss_pin_equiv_ohm
     )
 
-    # Verify CLI --chip-enable and --m5-mesh flags and auto vs explicit --pdn-tiers
+    # Verify CLI --chip-enable, --m5-mesh, --periph-vt, and --skew-sense flags
     calls: list[dict[str, object]] = []
     monkeypatch.setattr("chipforge_asap7.devices.rom_signoff.find_osdi", lambda: Path("x.osdi"))
 
@@ -554,6 +580,9 @@ def test_hero_spec_and_auto_pdn_tier_ce_m5_mesh(
                 "--selective-precharge",
                 "--chip-enable",
                 "--m5-mesh",
+                "--periph-vt",
+                "lvt",
+                "--skew-sense",
                 "--out",
                 str(out_json),
             ]
@@ -564,7 +593,95 @@ def test_hero_spec_and_auto_pdn_tier_ce_m5_mesh(
     assert calls[0]["chip_enable"] is True
     assert calls[0]["m5_mesh"] is True
     assert calls[0]["selective_precharge"] is True
+    assert calls[0]["periph_vt"] == "lvt"
+    assert calls[0]["skew_sense"] is True
     assert calls[0]["pdn_tiers"] is None
+
+
+def test_periph_vt_and_skew_sense_hero_spec_and_decks(tmp_path: Path) -> None:
+    """``build_hero_spec(..., periph_vt=..., skew_sense=...)`` propagates to all
+    signoff SPICE decks while keeping array bitcells and skewed sense NMOS RVT."""
+    sp_lvt_sk = build_hero_spec(
+        4096,
+        148,
+        8,
+        2,
+        fins=1,
+        strap_every=16,
+        periph_vt="lvt",
+        skew_sense=True,
+    )
+    assert sp_lvt_sk.periph_vt == "lvt"
+    assert sp_lvt_sk.effective_periph_vt == "lvt"
+    assert sp_lvt_sk.skew_sense is True
+    assert sp_lvt_sk.array.bitcell.vt == "rvt"
+    assert "_plvt" in sp_lvt_sk.macro_name and "_sk" in sp_lvt_sk.macro_name
+    assert sp_lvt_sk.sense_lane.row_spec(1).sense_n_fins == 4
+
+    fake_models = tmp_path / "models.pm"
+    fake_osdi = tmp_path / "BSIMCMG107.osdi"
+
+    wd = render_weak_drive_deck(
+        sp_lvt_sk,
+        SIGNOFF_CORNERS["SS_0.63V_125C"],
+        models=fake_models,
+        osdi=fake_osdi,
+    )
+    # Peripherals use LVT; array bitcells stay RVT; skewed NAND2 NMOS uses 4-fin RVT.
+    assert "ND_DP WL_TOP nandout VDD VDD pmos_lvt" in wd
+    assert "NWL_LOAD0 0 WL_M1 0 0 nmos_rvt" in wd
+    assert "Ncell_sel BL0_16 WL_SEL_EFF 0 0 nmos_rvt" in wd
+    assert "NMNM_SEL SAL YSEL0_EFF BL0_S 0 nmos_lvt" in wd
+    assert "NMPA D SAL VDD VDD pmos_lvt" in wd
+    assert "NMNA XN SAL 0 0 nmos_rvt L=20n NFIN=4 NF=1" in wd
+    assert "NMNB D SAR XN 0 nmos_rvt L=20n NFIN=4 NF=1" in wd
+
+    ld = render_leakage_droop_deck(
+        sp_lvt_sk,
+        SIGNOFF_CORNERS["FF_0.77V_125C"],
+        models=fake_models,
+        osdi=fake_osdi,
+        dvth_leak_mv=80.0,
+        post_mux_keeper=True,
+    )
+    assert "NBL0_OFF0 BL0_1 G_LEAK_BG 0 0 nmos_rvt" in ld
+    assert "NMNM_UNS SAL_MUX G_MUX_OFF BL_UNS 0 nmos_lvt" in ld
+    assert "NMNA XN SAL 0 0 nmos_rvt L=20n NFIN=4 NF=1" in ld
+
+    mesh = build_power_grid_mesh(
+        sp_lvt_sk, geometry_name="4096x148_m8_b2", pdn_tier="m5_mesh"
+    )
+    ir = render_ir_drop_deck(
+        sp_lvt_sk,
+        mesh,
+        SIGNOFF_CORNERS["TT_0.70V_25C"],
+        models=fake_models,
+        osdi=fake_osdi,
+    )
+    assert "NACT_C0 BLC_0_ACT WL_FAR" in ir and "nmos_rvt L=20n NFIN=1" in ir
+    assert "NMP_D0 DC_0 BLC_0_S vdd_lane_local vdd_lane_local pmos_lvt" in ir
+    assert "NMN_D0 DC_0 BLC_0_S vss_m3_lane vss_m3_lane nmos_rvt L=20n NFIN=4" in ir
+
+
+def test_spice_weak_drive_periph_vt_lvt_skew_sense_speedup(tmp_path: Path) -> None:
+    """BSIM-CMG 107 weak-drive check: ``periph_vt='lvt', skew_sense=True`` speeds up
+    ``clk_q`` at SS 0.63 V 125 C relative to all-RVT baseline."""
+    osdi = _require_spice()
+    g = HERO_GEOMETRIES[0]  # 1024x148_m2_b1
+    corner = SIGNOFF_CORNERS["SS_0.63V_125C"]
+    sp_base = build_hero_spec(g.words, g.bits, g.mux, g.banks, fins=1)
+    sp_fast = build_hero_spec(
+        g.words, g.bits, g.mux, g.banks, fins=1, periph_vt="lvt", skew_sense=True
+    )
+    p_base = run_weak_drive_point(
+        sp_base, corner, geometry_name=g.name, dvth_cell_mv=0.0, osdi=osdi, work_dir=tmp_path / "base"
+    )
+    p_fast = run_weak_drive_point(
+        sp_fast, corner, geometry_name=g.name, dvth_cell_mv=0.0, osdi=osdi, work_dir=tmp_path / "lvt_sk"
+    )
+    assert p_base.passed_2ns and p_fast.passed_2ns
+    assert p_base.clk_q_ps is not None and p_fast.clk_q_ps is not None
+    assert p_fast.clk_q_ps < p_base.clk_q_ps
 
 
 def test_spice_ir_drop_ce_selective_precharge_m5_mesh_hero(tmp_path: Path) -> None:

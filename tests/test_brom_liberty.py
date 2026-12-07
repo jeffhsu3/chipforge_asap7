@@ -7,6 +7,7 @@ skips when ``sta`` is unavailable (``ASAP7_REQUIRE_TOOLS=1`` fails it).
 """
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -75,13 +76,27 @@ def _render(characterization: CornerCharacterization) -> str:
 def test_emitted_library_carries_arcs_and_honesty_markers():
     text = _render(_characterization())
     assert "NOT A SIGNOFF LIBRARY" in text
-    assert "output_threshold_pct_rise : 90" in text
-    assert "output_threshold_pct_fall : 10" in text
+    assert "input_threshold_pct_rise : 50;" in text
+    assert "input_threshold_pct_fall : 50;" in text
+    assert "output_threshold_pct_rise : 50;" in text
+    assert "output_threshold_pct_fall : 50;" in text
+    assert "slew_lower_threshold_pct_rise : 20;" in text
+    assert "slew_upper_threshold_pct_rise : 80;" in text
+    assert "dont_touch : true;" in text
+    assert "dont_use : true;" in text
+    assert "interface_timing : true;" in text
+    assert "bus (A)" in text and "bus (Q)" in text
     assert "timing_type : rising_edge" in text
+    assert "rise_transition (clkq_template_3x3)" in text
+    assert "fall_transition (clkq_template_3x3)" in text
     assert "timing_type : setup_falling" in text
     assert "timing_type : hold_falling" in text
     assert "timing_type : min_pulse_width" in text
-    assert 'cell (brom_selftimed_4x2_m1_f2_rvt_dense_posedge_g4_e1)' in text
+    assert "min_pulse_width_low : 160;" in text
+    assert "min_pulse_width_high : 320;" in text
+    assert "min_period : 480;" in text
+    assert "internal_power ()" in text
+    assert "cell (brom_selftimed_4x2_m1_f2_rvt_dense_posedge_g4_e1)" in text
     assert "pg_pin (VDD)" in text and "pg_pin (VSS)" in text
     assert "cell_leakage_power : 9.07" in text
     # The table carries the synthetic measurements, indexed as declared.
@@ -441,16 +456,179 @@ def _find_sta() -> Path | None:
 def test_opensta_parses_emitted_library(tmp_path, external_tool):
     sta = _find_sta()
     external_tool(sta is not None, "OpenSTA (sta) is not installed")
+    cell = "brom_selftimed_4x2_m1_f2_rvt_dense_posedge_g4_e1"
     lib = tmp_path / "pilot.lib"
     lib.write_text(_render(_characterization()))
+    top_v = tmp_path / "top.v"
+    top_v.write_text(
+        "module top(input clk, input rn, input [1:0] a, output [1:0] q);\n"
+        f"  {cell} u (.A(a), .CLK(clk), .RESETN(rn), .Q(q));\nendmodule\n"
+    )
     script = tmp_path / "check.tcl"
-    script.write_text(f"read_liberty {lib}\nputs LIB_LOADED\n")
+    script.write_text(
+        f"read_liberty {lib}\n"
+        f"read_verilog {top_v}\n"
+        "link_design top\n"
+        "create_clock -name c -period 2000 [get_ports clk]\n"
+        "set_input_delay 20 -clock c -clock_fall [get_ports a]\n"
+        "set_output_delay 20 -clock c [get_ports q]\n"
+        "report_checks -to [get_ports q[0]] -format short\n"
+        "report_checks -from [get_ports a[0]] -format short\n"
+        "report_check_types -min_pulse_width -verbose\n"
+        "report_check_types -min_period -verbose\n"
+        "set_power_activity -input -activity 0.5\n"
+        "report_power\n"
+        "puts LIB_LOADED\n"
+    )
     result = subprocess.run(
-        [str(sta), str(script)],
+        [str(sta), "-no_init", "-exit", str(script)],
         capture_output=True,
         text=True,
         timeout=60,
         check=False,
     )
-    assert "LIB_LOADED" in result.stdout, result.stdout + result.stderr
-    assert "Error" not in result.stdout
+    out = result.stdout + result.stderr
+    assert result.returncode == 0, out
+    assert "LIB_LOADED" in out, out
+    assert "Warning" not in out and "Error" not in out, out
+    assert "Endpoint: q[0]" in out
+    assert "Startpoint: a[0]" in out
+    assert "required pulse width" in out
+    assert "min period" in out
+    macro_line = next(line for line in out.splitlines() if line.startswith("Macro"))
+    parts = macro_line.split()
+    assert float(parts[1]) > 0 and float(parts[3]) > 0
+
+
+def test_pilot_liberty_passes_chipforge_check_rom_liberty():
+    rom_contract = pytest.importorskip("chipforge.memory.rom_contract")
+    rom_interface = pytest.importorskip("chipforge.memory.rom_interface")
+
+    iface = rom_interface.ROMMacroInterface(
+        read="two_phase",
+        addr_hold_edge="fall",
+        reset=True,
+        in_macro_mux=True,
+        rows_per_bank=4,
+    )
+    text = _render(_characterization())
+    assert (
+        rom_contract.check_rom_liberty(iface, text, clock="CLK", addr="A", data="Q")
+        == []
+    )
+
+
+def test_setup_hold_cases_cover_all_address_bits_including_mux_and_dual_bank():
+    # Pilot 4x2 (2 bits) matches legacy TEST_CASES identically.
+    assert lc.setup_hold_cases(_spec()) == lc.TEST_CASES
+
+    # 128x16 m8 b2 has 7 address bits: A[0..2] column mux, A[3..4] CGEN offset,
+    # A[5] local block, A[6] dual-bank select MSB.
+    spec = BromSpec(
+        depth=128, bits=16, ways=8, fins=2, vt="rvt", registered_output=True, banks=2
+    )
+    cases = lc.setup_hold_cases(spec)
+    assert len(cases) == 2 * spec.address_bits == 14
+    for bit in range(spec.address_bits):
+        assert f"rise_b{bit}" in cases
+        assert f"fall_b{bit}" in cases
+        _, rseq = cases[f"rise_b{bit}"]
+        _, fseq = cases[f"fall_b{bit}"]
+        assert rseq[1] == 0 and rseq[2] == (1 << bit)
+        assert fseq[1] == (1 << bit) and fseq[2] == 0
+
+    cond = lc.TimingConditions(vdd=0.7, temperature_c=25, output_load_ff=1.0, slew_ps=5.0)
+    _, stim, _, seq = lc.schedule_setup_hold(
+        spec, cond, test_case="rise_b6", offset_ps=-15
+    )
+    assert seq == [0, 0, 64, 64, 64]
+    assert [t for t, v in stim["A[6]"] if t == 2200 - 15 and v == 1] == [2185]
+
+
+def test_render_macro_bench_supports_dual_bank_keeper_and_replica_share(tmp_path):
+    from chipforge_asap7.brom import ReplicaSpec
+
+    spec = BromSpec(
+        depth=32,
+        bits=4,
+        ways=2,
+        fins=2,
+        vt="rvt",
+        keeper_fins=1,
+        keeper_stack=2,
+        registered_output=True,
+        banks=2,
+    )
+    words = [i % 16 for i in range(spec.depth)]
+    cond = lc.TimingConditions(
+        vdd=0.7, temperature_c=25, output_load_ff=1.0, bitline_load_ff=0.5, slew_ps=5.0
+    )
+    initial, stim, stop_ps, _ = lc.schedule_default(spec, cond, reads=[0, 31, 0])
+    deck, signals = lc.render_macro_bench(
+        spec,
+        words,
+        cond,
+        str(tmp_path / "models.pm"),
+        tmp_path / "BSIMCMG107.osdi",
+        stim=stim,
+        initial=initial,
+        stop_ps=stop_ps,
+        klu=True,
+        replica=ReplicaSpec(share=2),
+    )
+    assert "BL_BOT<0>" in signals and "BL_TOP<0>" in signals
+    assert "BL<0>" not in signals
+    assert "CBLB0 " in deck and "CBLT0 " in deck
+    assert "klu" in deck
+
+
+def test_characterization_from_report_restores_energy_and_transitions():
+    report = {
+        "clk_to_q": {
+            f"{slew:g}:{load:g}": {"worst_ps": {"rise": 80.0, "fall": 70.0}}
+            for slew in INDEX_SLEWS_PS
+            for load in INDEX_LOADS_FF
+        },
+        "q_transition": {
+            f"{slew:g}:{load:g}": {"worst_ps": {"rise": 8.0, "fall": 6.5}}
+            for slew in INDEX_SLEWS_PS
+            for load in INDEX_LOADS_FF
+        },
+        "setup_ps_bound": 25.0,
+        "hold_ps_bound": 30.0,
+        "mpw_high_ps_bound": 280.0,
+        "mpw_low_ps_bound": 260.0,
+        "min_period_ps": 540.0,
+        "leakage_nw": 42.5,
+        "read_energy_pj": 0.18,
+        "clk_energy_pj": 0.12,
+        "q_toggle_energy_fj": 1.4,
+        "input_caps_ff": {"CLK": 0.8, "RESETN": 0.3, "A[0]": 0.1, "A[1]": 0.1},
+    }
+    ch = _characterization_from_report(report)
+    assert ch.q_transition is not None
+    assert ch.q_transition.value(5.0, 1.0, "rise") == 8.0
+    assert ch.min_period_ps == 540.0
+    assert ch.read_energy_pj == 0.18
+    assert ch.clk_energy_pj == 0.12
+    assert ch.q_toggle_energy_fj == 1.4
+    text = _render(ch)
+    assert "Dynamic internal_power: measured." in text
+    assert "Output transition tables: measured." in text
+
+
+def test_asap7_rom_cli_registers_brom_subcommands(capsys):
+    from chipforge_asap7 import cli
+
+    rom_table = cli.GROUPS["rom"][1]
+    assert isinstance(rom_table, dict)
+    for sub in ("brom", "brom-timing", "brom-reduced-timing", "brom-liberty", "brom-search"):
+        assert sub in rom_table
+    # `asap7 rom brom-search` dispatches to brom.__main__ with --search.
+    status = cli.main(["rom", "brom-search", "--depth", "64", "--word-bits", "16"])
+    assert status == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["format"] == "chipforge_asap7.brom_shape_search.v1"
+    assert payload["selected"]
+    assert payload["candidates"]
+

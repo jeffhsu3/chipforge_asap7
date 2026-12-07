@@ -213,13 +213,17 @@ def parse_macro_name(name: str) -> tuple[int, int] | None:
 
 
 def macro_views(
-    name: str, root: Path | None = None, build: bool = True
+    name: str,
+    root: Path | None = None,
+    build: bool = True,
+    timing_report: Path | None = None,
 ) -> dict[str, Path]:
     """The views of macro `name` (``sram1r1w_<words>x<bits>``) under `root`
     (default ``rom_macros_dir() / "asap7_sram1r1w"``): ``gds``, ``cdl``,
-    ``lef``, ``v`` and each corner's Liberty (``tt``, ``ff``, ``ss``).  With
-    `build`, they are drawn and written if any is missing; without, the
-    paths may not exist."""
+    ``lef``, ``v``, each corner's Liberty (``tt``, ``ff``, ``ss``), and
+    ``manifest`` (``manifest.json``).  With `build`, regenerates if any view or
+    ``manifest.json`` is missing or when `timing_report` is supplied; without,
+    the paths may not exist."""
     from ..sram1r1w.periphery import MacroSpec
     from ..sram1r1w.views import CORNERS, write_views
 
@@ -233,8 +237,14 @@ def macro_views(
     out = (root or rom_macros_dir() / "asap7_sram1r1w") / name
     paths = {k: out / f"{name}.{k}" for k in ("gds", "cdl", "lef", "v")}
     paths |= {c: out / f"{name}_{c}.lib" for c in CORNERS}
-    if build and not all(p.is_file() for p in paths.values()):
-        paths = write_views(MacroSpec(words // 4, bits), out)
+    paths["manifest"] = out / "manifest.json"
+    if build and (timing_report is not None or not all(p.is_file() for p in paths.values())):
+        if timing_report is None:
+            paths = write_views(MacroSpec(words // 4, bits), out)
+        else:
+            paths = write_views(
+                MacroSpec(words // 4, bits), out, timing_report=timing_report
+            )
     return paths
 
 

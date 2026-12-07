@@ -33,8 +33,9 @@ import math
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
+from ..layout.grid import FIN_PITCH
 from ..layout.layers import LAYERS, PIN_LAYERS
 from .rom_decoder import RomDecoderSpec
 from .rom_netlist import (
@@ -51,9 +52,18 @@ if TYPE_CHECKING:
     from .rom_timing import CornerTiming
 
 __all__ = [
+    "CALIBRATED_DELAYS",
+    "CALIBRATED_LIMITS",
     "CORNERS",
+    "ROM_TIMING_CALIBRATION",
+    "LibertyTiming",
     "RomTimingEstimate",
+    "TimingCalibration",
+    "calibration_family",
+    "drawn_pin_columns",
     "estimate_timing",
+    "estimated_pin_columns",
+    "liberty_timing",
     "rom_macro_lef",
     "rom_macro_liberty",
     "rom_macro_verilog",
@@ -79,6 +89,36 @@ _CORNER_PVT: dict[str, tuple[float, float, float, float]] = {
 #: Analytical TT (0.70V, 25C) BSIM-CMG RVT off-leakage per fin, in uW/fin.
 _ARRAY_LEAK_UW_PER_FIN = 17.75e-6
 _PERIPH_LEAK_UW_PER_FIN = 8.5e-6
+#: Effective transistor drive scaling relative to RVT (ASAP7 BSIM-CMG 107).
+#: Lower Vt raises I_on (reducing peripheral stage delay) while wire RC and
+#: RVT bitcell discharge remain unscaled, keeping estimates conservative vs SPICE.
+_VT_DRIVE_SCALE: dict[str, float] = {
+    "rvt": 1.0,
+    "lvt": 1.25,
+    "slvt": 1.45,
+    "sram": 0.80,
+}
+#: Analytical TT (0.70V, 25C) BSIM-CMG off-leakage scaling relative to RVT.
+_VT_LEAK_SCALE: dict[str, float] = {
+    "rvt": 1.0,
+    "lvt": 5.8,
+    "slvt": 55.0,
+    "sram": 0.5,
+}
+#: Conservative bitline-discharge scale when ``skew_sense=True`` raises the
+#: sense NAND2 trip point (keyed by ``spec.effective_periph_vt``).
+_SKEW_DISCHARGE_SCALE: dict[str, float] = {
+    "rvt": 0.93,
+    "lvt": 0.89,
+    "slvt": 0.85,
+    "sram": 0.95,
+}
+
+
+def _model_vt(model_name: str) -> str:
+    """Extract the Vt suffix (``rvt``/``lvt``/``slvt``/``sram``) from a BSIM model name."""
+    _, _, vt = model_name.partition("_")
+    return vt or "rvt"
 #: Multiplies every estimated delay: nothing here has been simulated.
 MARGIN = 1.5
 #: The loads a measured ``Q`` table is indexed by, in fF, as
@@ -93,6 +133,113 @@ OUTPUT_LOAD_FF = 1.0
 DIFFUSION_RATIO = 0.59
 #: No constraint below this: a process-corner safety floor, in ps.
 MIN_CONSTRAINT_PS = 10.0
+#: The read delays a `TimingCalibration` scales, and which of its limits
+#: scales each: ``Q``'s delay and slew, or ``CLK``'s period and pulse widths.
+#: The rest keep `MARGIN`.
+CALIBRATED_DELAYS = {
+    "clk_q": "clk_q",
+    "slew": "clk_q",
+    "min_low": "period",
+    "min_high": "period",
+    "min_period": "period",
+}
+#: The limits a `TimingCalibration` scales separately.
+CALIBRATED_LIMITS = ("clk_q", "period")
+
+
+def calibration_family(spec: RomDecoderSpec) -> str | None:
+    """The macros one `TimingCalibration` scale covers: `spec`'s read and
+    whether it has a column mux, e.g. ``"edge_flow_through/muxed"``.
+
+    SPICE puts the estimate off by different factors with and without a mux:
+    a shallow mux-1 macro, mostly periphery, comes out optimistic, and a deep
+    muxed one, mostly bitline and the sample handshake, pessimistic.  ``None``
+    for a read with no Liberty.
+    """
+    if spec.flow_through:
+        read = "edge_flow_through"
+    elif spec.register:
+        read = "two_phase"
+    else:
+        return None
+    return f"{read}/{'mux1' if spec.mux == 1 else 'muxed'}"
+
+
+@dataclass(frozen=True)
+class TimingCalibration:
+    """The estimate's read delays fitted to SPICE.
+
+    `delay_scale` maps ``(family, corner, limit)`` (``family`` is
+    `calibration_family`'s, ``limit`` one of `CALIBRATED_LIMITS`) to what
+    multiplies the raw estimate of the `CALIBRATED_DELAYS` of that limit at
+    that corner, in place of ``MARGIN`` and ``CORNERS``.  `sel_prech_scale`
+    multiplies the selective-precharge pulse alone.  A macro outside
+    `anchored`, ``family -> (min words, max words, min bits, max bits)``, is
+    extrapolated: its scale is `extrapolation_guard` times larger.  `scripts/fit_rom_timing_calibration.py` fits one from
+    ``tests/data/rom_timing_anchors.json``.
+    """
+
+    id: str
+    delay_scale: dict[tuple[str, str, str], float]
+    sel_prech_scale: float = 1.0
+    anchored: dict[str, tuple[int, int, int, int]] | None = None
+    extrapolation_guard: float = 1.10
+
+    def family(self, spec: RomDecoderSpec) -> str | None:
+        """`spec`'s `calibration_family`, if this calibrates it."""
+        family = calibration_family(spec)
+        covered = all(
+            (family, "typical", limit) in self.delay_scale
+            for limit in CALIBRATED_LIMITS
+        )
+        return family if covered else None
+
+    def extrapolated(self, spec: RomDecoderSpec) -> bool:
+        family = self.family(spec)
+        if family is None or not self.anchored or family not in self.anchored:
+            return True
+        lo_words, hi_words, lo_bits, hi_bits = self.anchored[family]
+        return not (
+            lo_words <= spec.array.words <= hi_words
+            and lo_bits <= spec.array.bits <= hi_bits
+        )
+
+
+#: The calibration `estimate_timing` applies by default; ``None`` is
+#: ``MARGIN`` and ``CORNERS`` alone.  `scripts/fit_rom_timing_calibration.py`
+#: writes it, between the markers, from `rom_calibration.fit_calibration`.
+# BEGIN fitted ROM_TIMING_CALIBRATION
+ROM_TIMING_CALIBRATION: TimingCalibration | None = TimingCalibration(
+    id="spice-30139ede",
+    delay_scale={
+        ("edge_flow_through/mux1", "fast", "clk_q"): 1.424,
+        ("edge_flow_through/mux1", "fast", "period"): 1.406,
+        ("edge_flow_through/mux1", "slow", "clk_q"): 2.518,
+        ("edge_flow_through/mux1", "slow", "period"): 2.408,
+        ("edge_flow_through/mux1", "typical", "clk_q"): 1.78,
+        ("edge_flow_through/mux1", "typical", "period"): 1.757,
+        ("edge_flow_through/muxed", "fast", "clk_q"): 1.284,
+        ("edge_flow_through/muxed", "fast", "period"): 1.019,
+        ("edge_flow_through/muxed", "slow", "clk_q"): 2.068,
+        ("edge_flow_through/muxed", "slow", "period"): 1.652,
+        ("edge_flow_through/muxed", "typical", "clk_q"): 1.604,
+        ("edge_flow_through/muxed", "typical", "period"): 1.273,
+        ("two_phase/muxed", "fast", "clk_q"): 1.239,
+        ("two_phase/muxed", "fast", "period"): 1.15,
+        ("two_phase/muxed", "slow", "clk_q"): 1.893,
+        ("two_phase/muxed", "slow", "period"): 1.999,
+        ("two_phase/muxed", "typical", "clk_q"): 1.548,
+        ("two_phase/muxed", "typical", "period"): 1.437,
+    },
+    sel_prech_scale=0.411,
+    anchored={
+        "edge_flow_through/mux1": (256, 1024, 148, 592),
+        "edge_flow_through/muxed": (4096, 16384, 72, 148),
+        "two_phase/muxed": (1024, 1024, 148, 148),
+    },
+    extrapolation_guard=1.1,
+)
+# END fitted ROM_TIMING_CALIBRATION
 
 
 def _need(spec: RomDecoderSpec) -> None:
@@ -463,9 +610,17 @@ def _flow_through_verilog(spec: RomDecoderSpec, memory: list[int], name: str) ->
     level: the controller's read ends itself, which a zero-delay model of its
     gates would turn into a race.  ``CLK`` rising with ``RESETN`` high (and
     ``CE`` high when ``spec.chip_enable`` is set) latches ``A``, and ``Q`` holds
-    that word until the next enabled read's."""
+    that word until the next enabled read's.
+
+    A ``ce_paced`` model checks the design's read spacing when compiled with
+    ``ROM_READ_EDGES`` defined to it, in clock edges: a read sooner than that
+    after the last one prints an error and leaves ``Q`` unknown."""
     words, bits, ab = spec.array.words, spec.array.bits, spec.address_bits
-    ce_note = "chip-enabled, " if spec.chip_enable else ""
+    ce_note = (
+        "chip-enabled, paced, "
+        if spec.ce_paced
+        else ("chip-enabled, " if spec.chip_enable else "")
+    )
     sp_note = (
         f"selective-precharge (mux={spec.mux}, prech_delay={spec.prech_delay}), "
         if spec.selective_precharge
@@ -493,13 +648,43 @@ def _flow_through_verilog(spec: RomDecoderSpec, memory: list[int], name: str) ->
         "  // CLK rising starts a read of A; the sample latches hold its word",
         "  // until the next read's arrives. Q is unknown until the first read.",
         f"  reg [{bits - 1}:0] sampled;",
-        f"  always @(posedge CLK) if ({read_guard}) sampled <= mem[A];",
+        *(
+            _paced_reads(bits, read_guard)
+            if spec.ce_paced
+            else (f"  always @(posedge CLK) if ({read_guard}) sampled <= mem[A];",)
+        ),
         "  assign Q = sampled;",
         "`endif",
         "endmodule",
         "",
     ]
     return "\n".join(lines)
+
+
+def _paced_reads(bits: int, read_guard: str) -> tuple[str, ...]:
+    """A paced model's reads, checked against ``ROM_READ_EDGES`` if defined."""
+    return (
+        "  // Paced: CE may be high only on edges a read interval apart. Define",
+        "  // ROM_READ_EDGES to the design's spacing in clock edges to check it.",
+        "`ifdef ROM_READ_EDGES",
+        "  integer edge_count = 0;",
+        "  integer last_read = -1;",
+        "  always @(posedge CLK) begin",
+        "    edge_count = edge_count + 1;",
+        f"    if ({read_guard}) begin",
+        "      if (last_read >= 0 && edge_count - last_read < `ROM_READ_EDGES) begin",
+        '        $display("ERROR: %m read %0d clock edges after the last, under %0d",',
+        "                 edge_count - last_read, `ROM_READ_EDGES);",
+        f"        sampled <= {{{bits}{{1'bx}}}};",
+        "      end else",
+        "        sampled <= mem[A];",
+        "      last_read = edge_count;",
+        "    end",
+        "  end",
+        "`else",
+        f"  always @(posedge CLK) if ({read_guard}) sampled <= mem[A];",
+        "`endif",
+    )
 
 
 # ── Liberty ───────────────────────────────────────────────────────────────────
@@ -526,20 +711,36 @@ class RomTimingEstimate:
     ce_cap: float | None = None
     ce_setup: float | None = None
     ce_hold: float | None = None
+    #: With a calibration: its id, whether the macro is outside its anchors,
+    #: and each corner's scale of each of `CALIBRATED_LIMITS` relative to
+    #: typical: ``(corner, clk_q scale, period scale)``.
+    calibration: str | None = None
+    extrapolated: bool = False
+    read_scales: tuple[tuple[str, float, float], ...] | None = None
 
     def at(self, corner: str) -> RomTimingEstimate:
         """The delays and power at `corner`; a capacitance doesn't scale."""
         _, scale = CORNERS[corner]
+        limit_scale = dict(zip(CALIBRATED_LIMITS, (scale, scale), strict=True))
+        for name, *scales in self.read_scales or ():
+            if name == corner:
+                limit_scale = dict(zip(CALIBRATED_LIMITS, scales, strict=True))
         _, _, energy_scale, leakage_scale = _CORNER_PVT[corner]
         values: dict[str, Any] = {}
         for f in fields(self):
             val = getattr(self, f.name)
-            if val is None or f.name == "power_source" or f.name.endswith("_cap"):
+            if (
+                val is None
+                or f.name in ("power_source", "calibration", "extrapolated", "read_scales")
+                or f.name.endswith("_cap")
+            ):
                 values[f.name] = val
             elif f.name.endswith(("_pj", "_fj")):
                 values[f.name] = val * energy_scale
             elif f.name == "leakage_uw":
                 values[f.name] = val * leakage_scale
+            elif f.name in CALIBRATED_DELAYS:
+                values[f.name] = val * limit_scale[CALIBRATED_DELAYS[f.name]]
             else:
                 values[f.name] = val * scale
         return RomTimingEstimate(**values)
@@ -549,8 +750,14 @@ def estimate_timing(
     spec: RomDecoderSpec,
     column_um: dict[str, float] | None = None,
     model: LogicalEffortModel | None = None,
+    *,
+    calibration: TimingCalibration | None | Literal["default"] = "default",
 ) -> RomTimingEstimate:
     """Walk the read's paths through the macro's own transistors.
+
+    The read delays (`CALIBRATED_DELAYS`) carry `calibration`'s scale,
+    ``"default"`` being `ROM_TIMING_CALIBRATION`, when it covers `spec`'s
+    read, and ``MARGIN`` otherwise; the rest carry ``MARGIN``.
 
     Each stage is ``tau * (load / drive + p_inv)``: `load` is the gate and
     diffusion fins on the net and a guess at its wire, `drive` the input
@@ -564,17 +771,36 @@ def estimate_timing(
     its pulses need only arm and set the latch.
 
     With ``selective_precharge``, each read pulses ``PRECH_SELN`` to precharge
-    only the addressed column way (plus the ``prech_delay`` inverter tail)
+    only the addressed column way (plus the ``prech_delay`` RVT inverter tail)
     before ``EVAL`` rises, and removes the post-read global bitline recovery
     from ``min_period`` / ``min_high``; array bitline dynamic switching scales
     from ``mux`` ways to ``1`` way.
+
+    Transistor drive strength and idle leakage reflect each peripheral device's
+    threshold flavor (``periph_vt``: ``"rvt"``/``"lvt"``/``"slvt"``) while wire
+    RC, the RVT bitcell array and selective-precharge ``PL*`` delay chain stay
+    unscaled; ``skew_sense`` conservatively models the higher sense NAND2 trip
+    point on bitline discharge, and ``READY`` / ``SAMPLE`` wire lengths follow
+    the replica and sense-lane geometry.
+
+    The walk cannot see a mux-1 read's precharge race: a macro that loses it
+    raises ``ValueError`` (`chipforge_asap7.devices.rom_timing.check_mux1_precharge`)
+    rather than get timing it would not meet.
     """
     _need(spec)
+    from .rom_timing import check_mux1_precharge
+
+    check_mux1_precharge(spec)
+    if calibration == "default":
+        calibration = ROM_TIMING_CALIBRATION
     model = model or LogicalEffortModel()
     columns = column_um or {}
     c_fin, tau = model.c_fin_fF, model.tau_ps
     gates, diffusion = Counter(), Counter()
     n_side, p_side = Counter(), Counter()
+    n_eff: Counter[str] = Counter()
+    p_eff: Counter[str] = Counter()
+    periph_leak_equiv = 0.0
     # Tally periphery devices directly and add the array's wordline gate load
     # analytically: no path below queries array bitline/floating drains or VSS,
     # avoiding constructing O(words * bits) bitcell Transistor objects.
@@ -590,40 +816,84 @@ def estimate_timing(
         gate = names.get(d.gate, d.gate) if names else d.gate
         drain = names.get(d.drain, d.drain) if names else d.drain
         source = names.get(d.source, d.source) if names else d.source
+        vt = _model_vt(d.model)
+        drive_scale = _VT_DRIVE_SCALE.get(vt, 1.0)
         gates[gate] += d.fins
-        side = n_side if d.model.startswith("n") else p_side
+        is_n = d.model.startswith("n")
+        side = n_side if is_n else p_side
+        eff = n_eff if is_n else p_eff
         diffusion[drain] += d.fins
         diffusion[source] += d.fins
         side[drain] += d.fins
         side[source] += d.fins
+        eff[drain] += d.fins * drive_scale
+        eff[source] += d.fins * drive_scale
+        if not d.gate.endswith("_EDGE_G"):
+            periph_leak_equiv += d.fins * _VT_LEAK_SCALE.get(vt, 1.0)
     wl_bits = spec.cells.bits + (spec.top_cells.bits if spec.banks == 2 else 0)
     wl_fins = wl_bits * spec.array.bitcell.fins
     for w in range(spec.wl_words):
         gates[f"WL<{w}>"] += wl_fins
 
     lane = spec.sense_lane
+    # The replica leaf consumes an extra READY track on its row, so another
+    # row may carry more leaves; pick the fullest row (tie-breaking toward row 0
+    # / WL_far) so S_SAMPLEB / S_SAMPLEL reflect the worst-loaded Q row.
+    worst_row = max(range(lane.rows), key=lambda r: (lane.row_leaves(r), -r))
     across_um = (lane.height + spec.right_x) / 1000
     row_um = spec.right_x / 1000
+    lane_row_um = lane.row_spec(lane.leaves).width / 1000
+    sample_um = (
+        lane.height
+        + (
+            spec.top_sense_lane.height + spec.top_array_y - spec.cells.height
+            if spec.banks == 2
+            else 0
+        )
+    ) / 1000
+    ready_um = (
+        (
+            abs(spec.latch_y - lane.ready_track)
+            + abs(spec.control_pin_x("READY") - lane.ready_x)
+        )
+        / 1000
+        if spec.control
+        else across_um
+    )
 
     def load(net: str, wire_um: float = 0.0, extra_fF: float = 0.0) -> float:
         cap = gates[net] * c_fin + DIFFUSION_RATIO * diffusion[net] * c_fin
         return cap + wire_um * model.wire_cap_fF_per_um + extra_fF
 
     def stage(net: str, wire_um: float = 0.0, extra_fF: float = 0.0) -> float:
-        drive = max(n_side[net], p_side[net], 1)
-        effort = load(net, wire_um, extra_fF) / (2 * drive * c_fin)
-        return tau * (effort + model.p_inv)
+        if n_eff[net] >= p_eff[net]:
+            phys = max(n_side[net], 1)
+            eff_drive = max(n_eff[net], 1.0)
+        else:
+            phys = max(p_side[net], 1)
+            eff_drive = max(p_eff[net], 1.0)
+        vt_mult = eff_drive / phys
+        effort = load(net, wire_um, extra_fF) / (2 * eff_drive * c_fin)
+        return tau * (effort + model.p_inv / vt_mult)
+
+    column = lane.height / 1000
+    sample_branch_cap = (
+        gates["SAMPLE"] * c_fin / spec.banks + column * model.wire_cap_fF_per_um
+    )
+    sample_col_rc = OHM_PER_UM["M3"] * column * sample_branch_cap / 2000
 
     q_um = max((um for pin, um in columns.items() if pin.startswith("Q[")), default=0)
     request = stage("C_REQ")
-    # CLK rises: REQ falls, SAMPLE falls, each row's SAMPLEB rises and its copy
-    # of SAMPLE falls, the register latch opens, and its two inverters drive Q.
+    # CLK rises: REQ falls, SAMPLE falls down the M3 column, each row's SAMPLEB
+    # rises and its copy of SAMPLE falls, the register latch opens, and its two
+    # inverters drive Q.
     clk_q = (
         request
         + stage("C_SN")
-        + stage("SAMPLE", across_um)
-        + stage("S_SAMPLEB_R0", row_um)
-        + stage("S_SAMPLEL_R0", row_um)
+        + stage("SAMPLE", sample_um)
+        + sample_col_rc
+        + stage(f"S_SAMPLEB_R{worst_row}", lane_row_um)
+        + stage(f"S_SAMPLEL_R{worst_row}", lane_row_um)
         + stage("S_RX0")
         + stage("S_RY0")
         + stage("Q[0]", q_um, OUTPUT_LOAD_FF)
@@ -642,16 +912,27 @@ def estimate_timing(
     setup = line - evaluate
 
     # The read: EVAL through the decoder to a wordline, a bit discharges the
-    # bitline, READY rises and SAMPLE opens.
+    # bitline, replica READY rises and SAMPLE opens.
     half = spec.half.words
     fins = spec.array.bitcell.fins
+    periph_drive = _VT_DRIVE_SCALE.get(spec.effective_periph_vt, 1.0)
+    array_drive = _VT_DRIVE_SCALE.get(spec.array.bitcell.vt, 1.0)
     bitline_fF = (
         half * fins * DIFFUSION_RATIO * c_fin + row_um * model.wire_cap_fF_per_um
     )
     mux_pass = (
-        tau * bitline_fF / (2 * (lane.n_fins or 4) * c_fin) if spec.mux > 1 else 0.0
+        tau * bitline_fF / (2 * (lane.n_fins or 4) * periph_drive * c_fin)
+        if spec.mux > 1
+        else 0.0
     )
-    discharge = tau * bitline_fF / (2 * fins * c_fin) + mux_pass
+    skew_scale = (
+        _SKEW_DISCHARGE_SCALE.get(spec.effective_periph_vt, 0.93)
+        if spec.skew_sense
+        else 1.0
+    )
+    discharge = (
+        tau * bitline_fF / (2 * fins * array_drive * c_fin) + mux_pass
+    ) * skew_scale
     wl_cap_um = (
         spec.cells.height + (spec.top_cells.height if spec.banks == 2 else 0)
     ) / 1000
@@ -663,25 +944,30 @@ def estimate_timing(
     wl_branch_cap = load("WL<0>", wl_cap_um) / spec.banks
     wl_rc = OHM_PER_UM["M3"] * wl_branch_um * wl_branch_cap / 2000
     decode = 2 * stage("DW0_N") + stage("WL<0>", wl_cap_um) + wl_rc
-    capture = stage("READY", across_um) + stage("C_SN") + stage("SAMPLE", across_um)
+    capture = (
+        stage("READY", ready_um)
+        + stage("C_SN")
+        + stage("SAMPLE", sample_um)
+        + sample_col_rc
+    )
     t_sel_prech = 0.0
     if spec.selective_precharge:
         # REQ rises -> AL_HOLD (PRECHN) closes address latches -> PRECH_SELN
         # pulses the addressed column way + sense-amp nodes + replica -> replica
-        # READY falls + prech_delay inverter tail sets PDONE -> PRECH_SELN
+        # READY falls + prech_delay RVT inverter tail sets PDONE -> PRECH_SELN
         # releases (break-before-make) before EVAL rises.
         sel_p_fins = lane.row_spec(1).mux_p_fins or lane.p_fins or 4
-        sel_recover = tau * bitline_fF / (2 * sel_p_fins * c_fin)
+        sel_recover = tau * bitline_fF / (2 * sel_p_fins * periph_drive * c_fin)
         t_sel_prech = (
             stage("C_EN")
             + stage("PRECHN", prechn_um)
             + stage("C_PS_EN")
             + stage("C_PS0")
-            + stage("PRECH_SELN", across_um)
-            + stage("S_PRECH_SELL_R0", row_um)
-            + stage("S_PRECHNL0_R0", row_um)
+            + stage("PRECH_SELN", sample_um)
+            + stage(f"S_PRECH_SELL_R{worst_row}", lane_row_um)
+            + stage(f"S_PRECHNL0_R{worst_row}", lane_row_um)
             + sel_recover
-            + stage("READY", across_um)
+            + stage("READY", ready_um)
             + stage("C_READYN")
             + stage("C_P_GO_N")
             + (spec.prech_delay or 4) * stage("C_PL0")
@@ -689,19 +975,21 @@ def estimate_timing(
             + stage("C_PDONEN")
             + stage("C_PDONE")
             + stage("C_PS0")
-            + stage("PRECH_SELN", across_um)
+            + stage("PRECH_SELN", sample_um)
             + stage("C_PRECH_SEL")
         )
+        if calibration is not None:
+            t_sel_prech *= calibration.sel_prech_scale
         read = request + t_sel_prech + evaluate + decode + discharge + capture
         # Post-read drain only (SAMPLE falls, EVAL falls); no global bitline precharge.
-        precharge = request + stage("C_SN") + stage("SAMPLE", across_um) + evaluate
+        precharge = request + stage("C_SN") + stage("SAMPLE", sample_um) + evaluate
     else:
         read = request + evaluate + decode + discharge + capture
         # CLK rises: SAMPLE falls, EVAL falls, PRECHN falls and the bitlines recover
         # through the bitline precharge pFETs.
-        recover = tau * bitline_fF / (2 * (lane.p_fins or 4) * c_fin)
+        recover = tau * bitline_fF / (2 * (lane.p_fins or 4) * periph_drive * c_fin)
         precharge = (
-            request + stage("C_SN") + stage("SAMPLE", across_um) + evaluate + recover
+            request + stage("C_SN") + stage("SAMPLE", sample_um) + evaluate + recover
         )
 
     def pin_cap(net: str, port: str) -> float:
@@ -717,7 +1005,8 @@ def estimate_timing(
         ft_read = edge + t_sel_prech + through + decode + discharge + capture
         clk_q = (
             ft_read
-            + stage("S_SAMPLEL_R0", row_um)
+            + stage(f"S_SAMPLEB_R{worst_row}", lane_row_um)
+            + stage(f"S_SAMPLEL_R{worst_row}", lane_row_um)
             + stage("S_LX0")
             + stage("S_LY0")
             + stage("Q[0]", q_um, OUTPUT_LOAD_FF)
@@ -730,17 +1019,15 @@ def estimate_timing(
         min_period = ft_read + done + precharge
         if spec.sample_feedback:
             # The far receiver must switch and the acknowledgement must traverse
-            # the return wire in both directions of the handshake. Half the
-            # distributed column load contributes to its Elmore time constant.
-            column = lane.height / 1000
-            outward_rc = OHM_PER_UM["M3"] * column * load("SAMPLE", column) / 2000
+            # the return wire in both directions of the handshake. `ft_read`
+            # already includes the rising-edge `sample_col_rc`; add the return
+            # wire plus the falling-edge round trip to `min_period`.
             segments = spec.sample_return_segments
             length = sum(um for _, um in segments)
             ohms, ff = wire_rc(segments, model.wire_cap_fF_per_um)
             return_rc = ohms * ff / 2000
-            receiver = stage(lane.feedback_net, row_um + length)
-            min_period += 2 * (outward_rc + receiver + return_rc) + done
-            clk_q += outward_rc + receiver
+            receiver = stage(lane.feedback_net, lane_row_um + length)
+            min_period += sample_col_rc + 2 * (receiver + return_rc) + done
         # CLK low arms the latch (CLKB, ARMB, ARMED); CLK high sets it.
         min_low = stage("C_CLKB") + stage("C_ARMB") + stage("C_ARMED")
         min_high = edge
@@ -819,10 +1106,10 @@ def estimate_timing(
     prog_array_fins = (
         0.5 * array_active_frac * spec.array.words * spec.array.bits + spec.wl_words
     ) * fins
-    periph_fins = sum(d.fins for d in periphery if not d.gate.endswith("_EDGE_G"))
+    array_vt_scale = _VT_LEAK_SCALE.get(spec.array.bitcell.vt, 1.0)
     leakage_uw = (
-        prog_array_fins * _ARRAY_LEAK_UW_PER_FIN
-        + periph_fins * _PERIPH_LEAK_UW_PER_FIN
+        prog_array_fins * _ARRAY_LEAK_UW_PER_FIN * array_vt_scale
+        + periph_leak_equiv * _PERIPH_LEAK_UW_PER_FIN
     )
 
     ce_cap: float | None = None
@@ -841,14 +1128,35 @@ def estimate_timing(
         ce_setup = max(MARGIN * ce_setup_raw, MIN_CONSTRAINT_PS)
         ce_hold = max(MARGIN * ce_hold_raw, MIN_CONSTRAINT_PS)
 
+    family = calibration.family(spec) if calibration is not None else None
+    calibrated: dict[str, Any] = {}
+    q_margin = period_margin = MARGIN
+    if calibration is not None and family is not None:
+        scales = calibration.delay_scale
+        extrapolated = calibration.extrapolated(spec)
+        guard = calibration.extrapolation_guard if extrapolated else 1.0
+        q_typ, p_typ = (scales[(family, "typical", k)] for k in CALIBRATED_LIMITS)
+        q_margin, period_margin = guard * q_typ, guard * p_typ
+        calibrated = {
+            "calibration": calibration.id,
+            "extrapolated": extrapolated,
+            "read_scales": tuple(
+                (
+                    corner,
+                    scales.get((family, corner, "clk_q"), q_typ * scale) / q_typ,
+                    scales.get((family, corner, "period"), p_typ * scale) / p_typ,
+                )
+                for corner, (_, scale) in CORNERS.items()
+            ),
+        }
     return RomTimingEstimate(
-        clk_q=MARGIN * clk_q,
-        slew=MARGIN * slew,
+        clk_q=q_margin * clk_q,
+        slew=q_margin * slew,
         setup=max(MARGIN * setup, MIN_CONSTRAINT_PS),
         hold=max(MARGIN * hold, MIN_CONSTRAINT_PS),
-        min_low=MARGIN * min_low,
-        min_high=MARGIN * min_high,
-        min_period=MARGIN * min_period,
+        min_low=period_margin * min_low,
+        min_high=period_margin * min_high,
+        min_period=period_margin * min_period,
         clk_cap=pin_cap("CLK", "CLK"),
         resetn_cap=pin_cap("RESETN", "RESETN"),
         address_cap=max(
@@ -862,6 +1170,7 @@ def estimate_timing(
         ce_cap=ce_cap,
         ce_setup=ce_setup,
         ce_hold=ce_hold,
+        **calibrated,
     )
 
 
@@ -905,6 +1214,140 @@ def _measured_attr(measured: Any, *names: str) -> float | None:
     return None
 
 
+@dataclass(frozen=True)
+class LibertyTiming:
+    """What one corner's Liberty tells a design about ``CLK`` and ``Q``, in ps,
+    margin included: the numbers STA will hold the macro to.
+
+    ``clk_q`` is the slower of ``Q``'s rise and fall at `OUTPUT_LOAD_FF`.
+    ``source`` is ``"estimated"`` or ``"spice"``; an estimate's `calibration`
+    names the `TimingCalibration` it carries, if any, and `extrapolated` says
+    the macro is outside that calibration's anchors.  A `paced` macro's
+    ``min_period`` is its `read_interval`, between edges with ``CE`` high,
+    rather than a limit on ``CLK``.
+    """
+
+    corner: str
+    clk_q: float
+    min_period: float
+    min_low: float
+    min_high: float
+    source: str
+    calibration: str | None = None
+    extrapolated: bool = False
+    paced: bool = False
+
+    @property
+    def edge_period(self) -> float:
+        """The shortest 50%-duty clock period the pulse widths allow."""
+        return max(2 * self.min_low, 2 * self.min_high)
+
+    @property
+    def read_interval(self) -> float:
+        """The least time from one read's edge to the next's."""
+        return self.min_period
+
+    @property
+    def required_period(self) -> float:
+        """The shortest 50%-duty clock period that meets every ``CLK`` limit:
+        ``min_period`` and twice each minimum pulse width.  A two-phase read's
+        pulse widths carry the read itself, so they can set it.  A paced
+        macro's ``CLK`` has only its pulse widths (`edge_period`)."""
+        if self.paced:
+            return self.edge_period
+        return max(self.min_period, self.edge_period)
+
+    def period_for(self, read_interval_cycles: int = 1) -> float:
+        """The shortest clock period at which reads `read_interval_cycles`
+        edges apart meet every limit; only a paced macro takes more than one."""
+        if (
+            isinstance(read_interval_cycles, bool)
+            or not isinstance(read_interval_cycles, int)
+            or read_interval_cycles < 1
+        ):
+            raise ValueError(
+                f"read_interval_cycles must be a positive integer, got "
+                f"{read_interval_cycles!r}"
+            )
+        if not self.paced:
+            if read_interval_cycles != 1:
+                raise ValueError(
+                    "only a paced (ce_paced) macro reads on every n-th edge"
+                )
+            return self.required_period
+        return max(self.edge_period, self.read_interval / read_interval_cycles)
+
+    def report(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "clk_q_ps": round(self.clk_q, 2),
+            "min_period_ps": round(self.min_period, 2),
+            "min_low_ps": round(self.min_low, 2),
+            "min_high_ps": round(self.min_high, 2),
+            "required_period_ps": round(self.required_period, 2),
+            **(
+                {
+                    "paced": True,
+                    "edge_period_ps": round(self.edge_period, 2),
+                    "read_interval_ps": round(self.read_interval, 2),
+                }
+                if self.paced
+                else {}
+            ),
+            **(
+                {"calibration": self.calibration, "extrapolated": self.extrapolated}
+                if self.calibration
+                else {}
+            ),
+        }
+
+
+def liberty_timing(
+    spec: RomDecoderSpec,
+    corner: str,
+    estimate: RomTimingEstimate | None = None,
+    measured: CornerTiming | None = None,
+) -> LibertyTiming:
+    """The ``CLK`` limits and ``Q`` delay `rom_macro_liberty` writes for `corner`:
+    from `measured` with `MEASURED_MARGIN` if given, else from `estimate`
+    (`estimate_timing` of `spec` when that is ``None``).  A paced macro's
+    measured read interval is the longer of its ``min_period`` and its paced
+    reads' (`CornerTiming.read_interval`)."""
+    if corner not in CORNERS:
+        raise ValueError(f"corner must be one of {tuple(CORNERS)}, got {corner!r}")
+    if measured is None:
+        t = (estimate or estimate_timing(spec)).at(corner)
+        return LibertyTiming(
+            corner,
+            t.clk_q,
+            t.min_period,
+            t.min_low,
+            t.min_high,
+            "estimated",
+            t.calibration,
+            t.extrapolated,
+            spec.ce_paced,
+        )
+    load = LIBERTY_LOADS_FF.index(OUTPUT_LOAD_FF)
+    period = (
+        measured.min_period
+        if measured.min_period is not None
+        else measured.min_low + measured.min_high
+    )
+    paced = getattr(measured, "read_interval", None)
+    if spec.ce_paced and paced is not None:
+        period = max(period, paced)
+    return LibertyTiming(
+        corner,
+        MEASURED_MARGIN * max(measured.clk_q_rise[load], measured.clk_q_fall[load]),
+        MEASURED_MARGIN * period,
+        MEASURED_MARGIN * measured.min_low,
+        MEASURED_MARGIN * measured.min_high,
+        "spice",
+        paced=spec.ce_paced,
+    )
+
+
 def _constraint(kind: str, value: float, indent: str = "        ") -> str:
     return (
         f'{indent}timing() {{\n{indent}  related_pin : "CLK";\n'
@@ -933,6 +1376,11 @@ def rom_macro_liberty(
     ``Q``'s arc is the whole read, and ``min_period`` carries the read and the
     precharge after it.  ``RESETN`` carries no arc: it is released once, after
     reset, while the clock runs.
+
+    A ``ce_paced`` macro's ``CLK`` has no ``min_period``: it may run at its
+    pulse widths, with ``CE`` high on edges at least the cell's
+    ``rom_read_interval`` (ps) apart.  STA cannot check that spacing; the
+    design keeps it by construction and holds ``Q`` as a multicycle path.
     """
     _need(spec)
     if not (spec.register or spec.flow_through):
@@ -941,14 +1389,16 @@ def rom_macro_liberty(
         )
     suffix, _ = CORNERS[corner]
     vdd_v, temp_c, _, _ = _CORNER_PVT[corner]
-    t = (estimate or estimate_timing(spec)).at(corner)
+    estimate = estimate or estimate_timing(spec)
+    t = estimate.at(corner)
+    limits = liberty_timing(spec, corner, estimate, measured)
+    min_low, min_high, min_period = limits.min_low, limits.min_high, limits.min_period
     ab, bits = spec.address_bits, spec.array.bits
     cell_leakage_line = ""
     clk_power_block = ""
     q_power_block = ""
     if measured is None:
         setup, hold = t.setup, t.hold
-        min_low, min_high, min_period = t.min_low, t.min_high, t.min_period
         q_arcs = (
             _scalar("cell_rise", t.clk_q)
             + _scalar("cell_fall", t.clk_q)
@@ -978,19 +1428,20 @@ def rom_macro_liberty(
                 + _power_scalar("fall_power", t.q_toggle_energy_fj)
                 + "        }\n"
             )
+        calibrated = (
+            ""
+            if t.calibration is None
+            else f"\n * Read delays calibrated to SPICE ({t.calibration}"
+            + (", extrapolated past its anchors" if t.extrapolated else "")
+            + ")."
+        )
         status = (
             "ESTIMATED, NOT CHARACTERIZED\n"
             " * (chipforge_asap7.devices.rom_views).  Power/energy are analytical estimates."
+            + calibrated
         )
     else:
         setup, hold = _guarded(measured.setup), _guarded(measured.hold)
-        min_low = MEASURED_MARGIN * measured.min_low
-        min_high = MEASURED_MARGIN * measured.min_high
-        min_period = MEASURED_MARGIN * (
-            measured.min_period
-            if measured.min_period is not None
-            else measured.min_low + measured.min_high
-        )
         scaled = lambda values: [MEASURED_MARGIN * value for value in values]
         q_arcs = (
             _table("cell_rise", scaled(measured.clk_q_rise))
@@ -1056,6 +1507,17 @@ def rom_macro_liberty(
             " * (chipforge_asap7.devices.rom_timing).  Pin capacitances are estimates.\n"
             f" * CLK may stay low for {limit} before a bitline droops too far.{power_note}"
         )
+    period_line = f"      min_period : {min_period:.2f};\n"
+    paced_define = paced_attr = ""
+    if spec.ce_paced:
+        status += (
+            f"\n * PACED: CLK has no min_period. CE must be high only on edges at least\n"
+            f" * rom_read_interval = {limits.read_interval:.2f} ps apart; Q arrives\n"
+            " * clk_q after such an edge, which STA must treat as a multicycle path."
+        )
+        period_line = ""
+        paced_define = "  define (rom_read_interval, cell, float);\n"
+        paced_attr = f"    rom_read_interval : {limits.read_interval:.2f};\n"
     edge = "rising" if spec.flow_through else "falling"
     ce_pin = ""
     if spec.chip_enable:
@@ -1109,7 +1571,8 @@ def rom_macro_liberty(
         '  time_unit : "1ps";\n  voltage_unit : "1V";\n  current_unit : "1mA";\n'
         '  pulling_resistance_unit : "1kohm";\n  leakage_power_unit : "1nW";\n'
         "  capacitive_load_unit (1, ff);\n"
-        f"  nom_process : 1;\n  nom_temperature : {temp_c:g};\n  nom_voltage : {vdd_v:g};\n"
+        + paced_define
+        + f"  nom_process : 1;\n  nom_temperature : {temp_c:g};\n  nom_voltage : {vdd_v:g};\n"
         "  slew_upper_threshold_pct_fall : 80;\n"
         "  slew_lower_threshold_pct_fall : 20;\n"
         "  slew_upper_threshold_pct_rise : 80;\n"
@@ -1122,11 +1585,12 @@ def rom_macro_liberty(
         + f"  cell({name}) {{\n    area : {area_um2:.4f};\n    dont_touch : true;\n"
         "    dont_use : true;\n    interface_timing : true;\n"
         + cell_leakage_line
+        + paced_attr
         + "    pin(CLK) {\n      direction : input;\n      clock : true;\n"
         f"      capacitance : {t.clk_cap:.3f};\n"
         f"      min_pulse_width_low : {min_low:.2f};\n"
         f"      min_pulse_width_high : {min_high:.2f};\n"
-        f"      min_period : {min_period:.2f};\n"
+        + period_line
         + clk_power_block
         + "    }\n"
         "    pin(RESETN) {\n      direction : input;\n"
@@ -1141,6 +1605,22 @@ def rom_macro_liberty(
 
 
 # ── All of them ───────────────────────────────────────────────────────────────
+def drawn_pin_columns(top: Any) -> dict[str, float]:
+    """Each signal or supply pin's longest drawn M5 column, in um."""
+    return {
+        pin: max(r[3] - r[1] for r in rects) / 1000
+        for pin, rects in _pin_columns(top).items()
+    }
+
+
+def estimated_pin_columns(spec: RomDecoderSpec) -> dict[str, float]:
+    """Each signal pin's M5 column, in um, without drawing the macro: from where
+    its M3 meets the interface down to the macro's bottom edge, one fin pitch
+    below the array.  Within a few hundred nm of `drawn_pin_columns`."""
+    _need(spec)
+    return {pin: (y + FIN_PITCH) / 1000 for pin, (_, y) in spec.interface_points.items()}
+
+
 def rom_macro_views(
     spec: RomDecoderSpec,
     programmed: Iterable[tuple[int, int]],

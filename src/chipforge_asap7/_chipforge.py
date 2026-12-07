@@ -47,6 +47,16 @@ def two_port_available() -> bool:
         return False
 
 
+def sram_factory_available() -> bool:
+    """Whether chipforge has ``chipforge.memory.factory`` for 6T SRAM registration."""
+    if not available():
+        return False
+    try:
+        return find_spec("chipforge.memory.factory") is not None
+    except ImportError:
+        return False
+
+
 def require(feature: str) -> None:
     """Raise a ModuleNotFoundError that names the extra if a module is missing."""
     for name in MODULES:

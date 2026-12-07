@@ -45,6 +45,7 @@ Units are um, nm where named.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -139,17 +140,24 @@ def _cdl_blocks(text: str) -> dict[str, str]:
     return blocks
 
 
+def _riser_xs(entry: float | Sequence[float]) -> tuple[int, ...]:
+    """Riser x-coordinate(s) in nm from a single um value or sequence of um values."""
+    if isinstance(entry, (int, float)):
+        return (round(entry * 1000),)
+    return tuple(sorted(round(x * 1000) for x in entry))
+
+
 def build_stack(
-    cells: CellLibrary, spec: MacroSpec, half: str, entries: dict[str, float],
+    cells: CellLibrary, spec: MacroSpec, half: str, entries: Mapping[str, float | Sequence[float]],
     supply: dict[str, dict[str, int]] | None = None, tracks: int = TRACK_OFFSET,
 ) -> Stack:
     """`half`'s stack, drawn upward from y = 0 (the band's edge).
 
-    `entries` gives the x (um) of each M5 line the band hands over: ``SAE``,
-    ``wrena``, ``wrenan`` and this half's ``DL<i>``; `supply` the macro's
-    supply straps (`supply.straps`), to which each column is tied.  The
-    macro's M4 tracks are `tracks` nm past a multiple of 48 in the stack's
-    frame; each jog takes one.
+    `entries` gives the x (um, or tuple of x for parallel risers) of each M5
+    line the band hands over: ``SAE``, ``wrena``, ``wrenan`` and this half's
+    ``DL<i>``; `supply` the macro's supply straps (`supply.straps`), to which
+    each column is tied.  The macro's M4 tracks are `tracks` nm past a
+    multiple of 48 in the stack's frame; each jog takes one.
     """  # fmt: skip
     gdstk = require_gdstk()
     library = cells.library
@@ -188,8 +196,8 @@ def build_stack(
             supply_ties += column_ties(io_x, supply, y, s.m4_track, spine)
     draw_ties(cell, library, supply_ties)
     obstacles += [t.shape for t in supply_ties]
-    x5 = {net: round(entries[net] * 1000) for net in LOCAL_NETS.values()}
-    track = {i: round(entries[f"DL<{i}>"] * 1000) for i in bits}
+    x5 = {net: _riser_xs(entries[net]) for net in LOCAL_NETS.values()}
+    track = {i: _riser_xs(entries[f"DL<{i}>"])[0] for i in bits}
     vdd_r, vss_r = pin_x("VDD.R"), pin_x("VSS.R")
     # Each column's jogs, as many on the macro's M4 tracks as fit.  A column
     # 1080 nm tall puts every other column's foot 24 nm off the track
@@ -201,9 +209,9 @@ def build_stack(
             "Q": (pin_x("Q"), track[i]),
             "OEB": (pin_x("OEB"), vss_r),
             "OE": (pin_x("OE"), vdd_r),
-            "SAE": (pin_x("SAE"), x5["SAE"]),
-            "WRENAN": (pin_x("WRENAN"), x5["wrenan"]),
-            "WRENA": (pin_x("WRENA"), x5["wrena"]),
+            "SAE": (pin_x("SAE"), *x5["SAE"]),
+            "WRENAN": (pin_x("WRENAN"), *x5["wrenan"]),
+            "WRENA": (pin_x("WRENA"), *x5["wrena"]),
             "D": (pin_x("D"), track[i]),
         }
         for group in (("Q", "OEB", "OE", "SAE"), ("WRENAN", "WRENA", "D")):
@@ -217,24 +225,29 @@ def build_stack(
 
     lines: list[tuple[int, int, int]] = []  # M5: x, y0, y1
     for j, i in enumerate(bits):
-        for key, xs in (("Q", (pin_x("Q"), track[i])), ("OEB", (pin_x("OEB"), vss_r)),
-                        ("OE", (pin_x("OE"), vdd_r)), ("SAE", (pin_x("SAE"), x5["SAE"])),
-                        ("WRENAN", (pin_x("WRENAN"), x5["wrenan"])), ("WRENA", (pin_x("WRENA"), x5["wrena"])),
-                        ("D", (pin_x("D"), track[i]))):  # fmt: skip
+        for key, pin, others in (
+            ("Q", pin_x("Q"), (track[i],)),
+            ("OEB", pin_x("OEB"), (vss_r,)),
+            ("OE", pin_x("OE"), (vdd_r,)),
+            ("SAE", pin_x("SAE"), x5["SAE"]),
+            ("WRENAN", pin_x("WRENAN"), x5["wrenan"]),
+            ("WRENA", pin_x("WRENA"), x5["wrena"]),
+            ("D", pin_x("D"), (track[i],)),
+        ):
             jog = placed[f"{key}@{j}"]
             rect(cell, (um(jog.lo), um(jog.y - 12), um(jog.hi), um(jog.y + 12)), M4)
-            pin, other = xs
             cell.add(gdstk.Reference(via34, (um(pin), um(jog.y))))
-            if key in ("OE", "OEB"):
-                cell.add(gdstk.Reference(via34, (um(other), um(jog.y))))
-            else:
-                cell.add(gdstk.Reference(via45, (um(other), um(jog.y))))
+            via = via34 if key in ("OE", "OEB") else via45
+            for other in others:
+                cell.add(gdstk.Reference(via, (um(other), um(jog.y))))
         q, d = placed[f"Q@{j}"], placed[f"D@{j}"]
         lines.append((track[i], 0, lattice(d.y + 23, j, True)))
         lines.append((track[i], lattice(q.y - 23, j, False), height))
     last = n - 1
     for pin, net in LOCAL_NETS.items():
-        lines.append((x5[net], 0, lattice(placed[f"{pin}@{last}"].y + 23, last, True)))
+        y_top = lattice(placed[f"{pin}@{last}"].y + 23, last, True)
+        for x in x5[net]:
+            lines.append((x, 0, y_top))
     seen: dict[int, list[tuple[int, int]]] = {}
     for x, y0, y1 in lines:
         for a, b in seen.get(x, []):
@@ -252,8 +265,9 @@ def build_stack(
     labels: list[tuple[str, float, float, int]] = []
     for pin, net in THROUGH_PINS.items():
         labels.append((net, um(pin_x(pin)), 0.005, M3))
-    for net, x in x5.items():
-        labels.append((net, um(x), 0.005, M5))
+    for net, xs in x5.items():
+        for x in xs:
+            labels.append((net, um(x), 0.005, M5))
     for i in bits:
         labels.append((f"DL<{i}>", um(track[i]), 0.005, M5))
         labels.append((f"DOUT<{i}>", um(track[i]), um(height - 5), M5))

@@ -89,6 +89,8 @@ from .column import MUX, ColumnSpec, column_netlist, column_pins, io_spec
 
 __all__ = [
     "MacroSpec",
+    "auto_control_fingers",
+    "auto_done_delay",
     "control_row",
     "decode_devices",
     "literal_row",
@@ -125,6 +127,22 @@ HALF_END_NM, BITCELL_NM, STRIP_OVERHANG_NM, SUPPLY_MARGIN_NM = 216, 108, 108, 10
 GATE_PITCH_NM, LATCH_TAP_NM = 54, 108
 
 
+def auto_control_fingers(wordlines: int, bits: int) -> int:
+    """Default controller output driver fingers scaling with ``PRECHN`` fanout."""
+    _ = wordlines
+    if bits <= 16:
+        return 4
+    if bits <= 32:
+        return 8
+    return 12
+
+
+def auto_done_delay(wordlines: int, bits: int) -> int:
+    """Default odd ``done_delay`` inverter count scaling with M5 ``SAE`` riser RC."""
+    _ = wordlines
+    return 9 if bits <= 32 else 13
+
+
 @dataclass(frozen=True)
 class MacroSpec:
     """A ``2 * wordlines * 4`` word by `bits` macro, in two half words.
@@ -134,16 +152,17 @@ class MacroSpec:
         bits: data bits, one split column each; the upper half takes ``ceil(bits / 2)``.
         done_delay: inverters (odd) from ``SAMPLE`` to ``DONE``: how long the
             amplifier stays enabled, and how much of the write pulse follows
-            the replica.
+            the replica.  Defaults via `auto_done_delay`.
         replica_cells: cells discharging the replica bitline.
-        control_fingers: fingers of each controller output driver.
+        control_fingers: fingers of each controller output driver.  Defaults
+            via `auto_control_fingers`.
     """
 
     wordlines: int = 16
     bits: int = 2
-    done_delay: int = 9
+    done_delay: int | None = None
     replica_cells: int = 2
-    control_fingers: int = 4
+    control_fingers: int | None = None
     model: LogicalEffortModel = field(default_factory=LogicalEffortModel, repr=False)
 
     def __post_init__(self) -> None:
@@ -152,8 +171,14 @@ class MacroSpec:
             raise ValueError(f"wordlines must be a power of two, 4 to 512, got {w}")
         if self.bits < 2:
             raise ValueError(f"bits must be at least 2, one per half, got {self.bits}")
+        if self.done_delay is None:
+            object.__setattr__(self, "done_delay", auto_done_delay(w, self.bits))
+        if self.control_fingers is None:
+            object.__setattr__(self, "control_fingers", auto_control_fingers(w, self.bits))
         if self.done_delay < 1 or self.done_delay % 2 == 0:
             raise ValueError(f"done_delay must be odd and positive, got {self.done_delay}")
+        if self.control_fingers < 1:
+            raise ValueError(f"control_fingers must be positive, got {self.control_fingers}")
         if not 1 <= self.replica_cells <= w:
             raise ValueError(f"replica_cells must be 1..{w}, got {self.replica_cells}")
 
@@ -233,6 +258,11 @@ class MacroSpec:
     @property
     def sae_fingers(self) -> tuple[int, ...]:
         return _taper(_fingers(SAE_FINS_PER_BIT * self.bits))
+
+    @property
+    def sae_m5_tracks(self) -> int:
+        """Parallel M5 risers carrying ``SAE`` up each column stack."""
+        return 2 if self.bits > 32 else 1
 
     # ── Rows ──────────────────────────────────────────────────────────────────
     @property
@@ -342,6 +372,13 @@ def _group_line(group: int, value: int) -> str:
     return f"G{group}[{value}]"
 
 
+def _rank_groups(bits: int) -> tuple[int, ...]:
+    """Predecode group widths, smallest first so the top side bit sits in the
+    largest group (e.g. ``(2, 3)`` at 5 upper bits -> 4 + 4 = 8 literals per
+    rank row instead of 8 + 2 = 10)."""
+    return tuple(reversed(_groups(bits)))
+
+
 def _select_name(side: str, net: str, row: int) -> str:
     return f"{net}{'' if side == 'L' else '_R'}[{row}]"
 
@@ -367,7 +404,7 @@ def select_row(spec: MacroSpec) -> GateRowSpec:
     if spec.upper_bits > RANK_BITS:
         loads = spec.slices  # rank gates on each group line, at least
         start = 4
-        for g, width in enumerate(_groups(spec.upper_bits)):
+        for g, width in enumerate(_rank_groups(spec.upper_bits)):
             for v in range(1 << width):
                 lits = tuple(_lit(start + b, v >> b & 1) for b in range(width))
                 line = _group_line(g, v)
@@ -399,7 +436,7 @@ def rank_row(spec: MacroSpec) -> GateRowSpec:
             ins = tuple(_lit(4 + b, v >> b & 1) for b in range(u))
         else:
             ins_list, shift = [], 0
-            for g, width in enumerate(_groups(u)):
+            for g, width in enumerate(_rank_groups(u)):
                 ins_list.append(_group_line(g, v >> shift & ((1 << width) - 1)))
                 shift += width
             ins = tuple(ins_list)

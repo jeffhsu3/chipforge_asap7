@@ -143,11 +143,12 @@ def test_macro_views_are_written_once(tmp_path: Path, monkeypatch):
 
     calls = []
 
-    def fake(spec, out, cells=None):
-        calls.append(spec.name)
+    def fake(spec, out, cells=None, timing_report=None):
+        calls.append((spec.name, timing_report))
         out.mkdir(parents=True, exist_ok=True)
         paths = {k: out / f"{spec.name}.{k}" for k in ("gds", "cdl", "lef", "v")}
         paths |= {c: out / f"{spec.name}_{c}.lib" for c in views.CORNERS}
+        paths["manifest"] = out / "manifest.json"
         for p in paths.values():
             p.write_text("")
         return paths
@@ -155,9 +156,17 @@ def test_macro_views_are_written_once(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(views, "write_views", fake)
     first = macro_views("sram1r1w_64x8", tmp_path)
     assert macro_views("sram1r1w_64x8", tmp_path) == first and calls == [
-        "sram1r1w_64x8"
+        ("sram1r1w_64x8", None)
     ]
     assert first["lef"] == tmp_path / "sram1r1w_64x8" / "sram1r1w_64x8.lef"
+    assert first["manifest"] == tmp_path / "sram1r1w_64x8" / "manifest.json"
+    # Removing manifest.json or supplying timing_report triggers regeneration cleanly.
+    first["manifest"].unlink()
+    macro_views("sram1r1w_64x8", tmp_path)
+    assert len(calls) == 2
+    timing_json = tmp_path / "timing.json"
+    macro_views("sram1r1w_64x8", tmp_path, timing_report=timing_json)
+    assert calls[-1] == ("sram1r1w_64x8", timing_json)
     with pytest.raises(ValueError, match="words"):
         macro_views("sram1r1w_256x8", tmp_path)
 

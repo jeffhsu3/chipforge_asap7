@@ -19,11 +19,13 @@ from chipforge_asap7.devices.rom_timing import (
     REPORT_FORMAT,
     CornerTiming,
     ReadPath,
+    RomCorner,
     Stimulus,
     Waveforms,
     _chip_enable,
     _cycle_energies_pj,
     _droop,
+    _edge,
     _ladders,
     _op_block_nw,
     characterize_corner,
@@ -31,11 +33,14 @@ from chipforge_asap7.devices.rom_timing import (
     load_report,
     measure_energy,
     measure_leakage,
+    paced_read_errors,
+    paced_stimulus,
     read_errors,
     read_path,
     read_sites,
     read_words,
     render_deck,
+    rising_edges,
     search_limit,
     simulate,
     wire_estimates,
@@ -128,7 +133,7 @@ def test_sample_column_drives_one_inverter_per_row():
 def test_latches_clock_from_their_rows_buffers():
     spec = _macro(64, 16)
     by_name = {d.name: d for d in rom_macro_devices(spec, ())}
-    row = spec.sense_lane.plan[0].row
+    row = spec.sense_lane.leaf_plan[0].row
     # The two latches conduct on opposite levels of the row's own clocks.
     assert by_name["MS_MNT_B0"].gate == f"S_SAMPLEL_R{row}"
     assert by_name["MS_MPT_B0"].gate == f"S_SAMPLEB_R{row}"
@@ -287,6 +292,42 @@ def test_q_keeping_the_old_word_is_an_error():
     s = Stimulus((0, 1))
     stuck = [(0.0, 0.7), (s.stop, 0.7)]
     assert [e[:6] for e in read_errors(_waves(s, stuck), s, (1, 0))] == ["read 1"]
+
+
+def test_a_paced_stimulus_enables_one_edge_in_every_few():
+    s = paced_stimulus((5, 9), (9, 5), 3, 300.0)
+    assert s.reads == (5, 9, 9, 9, 5, 5)
+    assert s.ce_reads == (1, 0, 0, 1, 0, 0)
+    assert (s.low, s.high, s.setup, s.edge) == (150.0, 150.0, 150.0, True)
+    assert paced_stimulus((5,), (9,), 1, 1000.0).setup == 200.0
+    with pytest.raises(ValueError, match="every must be at least 1"):
+        paced_stimulus((5,), (9,), 0, 300.0)
+
+
+def test_a_paced_read_is_judged_at_the_next_reads_edge():
+    """Late for the edge after its own is fine; late for the next read's isn't."""
+    s = paced_stimulus((0, 1), (1, 0), 3, 300.0)
+    right = [
+        (0.0, 0.0),
+        (s.rise(2) - 50, 0.0),
+        (s.rise(2), 0.7),  # read 0's word, two edges after its own
+        (s.rise(4), 0.7),
+        (s.rise(4) + 40, 0.0),
+        (s.stop, 0.0),
+    ]
+    assert paced_read_errors(_waves(s, right), s, (1, 0), 3) == []
+    late = [(0.0, 0.0), (s.rise(3) + 40, 0.0), (s.rise(3) + 80, 0.7), (s.stop, 0.7)]
+    errors = paced_read_errors(_waves(s, late), s, (1, 0), 3)
+    assert [e[:6] for e in errors] == ["read 0", "read 1"]
+
+
+def test_rising_edges_counts_each_pulse_once():
+    w = Waveforms(
+        np.array([0.0, 1, 2, 3, 4, 5, 6]),
+        {"SAMPLE": np.array([0.0, 0.7, 0.7, 0.0, 0.3, 0.7, 0.0])},
+        0.7,
+    )
+    assert rising_edges(w, "SAMPLE") == 2
 
 
 # ── Searching for a limit ─────────────────────────────────────────────────────
@@ -467,9 +508,11 @@ def test_registered_droop_uses_selected_mux_way_and_first_threshold_crossing(
         RomArraySpec(64, 16), control=True, register=True, edge_pins=True, mux=2
     )
 
+    expected_pb = spec.sense_lane.phys_bit_of(0, 1)
+
     def simulate_droop(_spec, _path, stimulus, corner, osdi, nets, out, **kwargs):
         assert stimulus.reads == (63,)
-        assert nets == ("BLL<1>", "BLR<1>")
+        assert nets == (f"BLL<{expected_pb}>", f"BLR<{expected_pb}>")
         times = stimulus.fall(0) + np.array([0, 1000, 3000, 6000])
         return Waveforms(
             times,
@@ -558,8 +601,19 @@ def test_dual_bank_mux8_read_path_and_parallel_wl_ladders():
     sites = [(0, 0), (127, 8)]
     path = read_path(spec, sites, (0, 127), (0, 8))
     dev_names = {d.name for d in path.devices}
-    assert any(n.startswith("MAL_W0_B0") for n in dev_names)
-    assert any(n.startswith("MATR_W7_B7") for n in dev_names)
+    assert any(n.startswith(f"MAL_W0_B{spec.replica_bit}") for n in dev_names)
+    assert any(
+        n.startswith(f"MAL_W0_B{spec.sense_lane.phys_bit_of(0, 0)}")
+        for n in dev_names
+    )
+    assert any(
+        n.startswith(f"MAL_W0_B{spec.sense_lane.phys_bit_of(0, 7)}")
+        for n in dev_names
+    )
+    assert any(
+        n.startswith(f"MATR_W7_B{spec.top_sense_lane.phys_bit_of(0, 7)}")
+        for n in dev_names
+    )
     assert any(n.startswith("MS_") for n in dev_names)
     assert any(n.startswith("MST_") for n in dev_names)
     rc, devices, _ = _ladders(spec, path)
@@ -878,6 +932,7 @@ def test_block_static_leakage_matches_flat_macro_and_scales_across_corners(
     }
     for b in range(4):
         v = float(b % 2)
+        pb = spec.sense_lane.phys_bit_of(b)
         ns.update(
             {
                 f"S_LX{b}": v,
@@ -885,8 +940,8 @@ def test_block_static_leakage_matches_flat_macro_and_scales_across_corners(
                 f"S_LQ{b}": v,
                 f"Q[{b}]": v,
                 f"D<{b}>": 0.0,
-                f"BLL<{b}>": 1.0,
-                f"BLR<{b}>": 1.0,
+                f"BLL<{pb}>": 1.0,
+                f"BLR<{pb}>": 1.0,
             }
         )
     rep = spec.sense_lane.replica_leaf
@@ -1060,12 +1115,14 @@ def test_selective_precharge_four_cycle_way_switch_stress(
     wl_nets = sorted({f"WL<{wl}>" for wl in wls}) + sorted(
         {f"WL<{wl}>@T4" for wl in wls}
     )
+    bot_phys = [spec.sense_lane.phys_bit_of(0, w) for w in range(mux)]
+    top_phys = [spec.top_sense_lane.phys_bit_of(0, w) for w in range(mux)]
     watch = [
         "Q[0]",
         f"Q[{top_bit}]",
         *wl_nets,
-        *(f"BLL<{w}>" for w in range(mux)),
-        *(f"BLLT<{w}>" for w in range(mux)),
+        *(f"BLL<{pb}>" for pb in bot_phys),
+        *(f"BLLT<{pb}>" for pb in top_phys),
     ]
 
     def _check_corner(cname: str) -> None:
@@ -1095,19 +1152,25 @@ def test_selective_precharge_four_cycle_way_switch_stress(
             assert t_wl is not None and t_wlt is not None, (cname, k)
 
             # Selected BL<k> reaches >= 0.90 VDD before WL crosses 0.5 VDD.
-            assert w.at(f"BLL<{wk}>", t_wl) >= 0.90 * w.vdd, (cname, "bot", k)
-            assert w.at(f"BLLT<{wk}>", t_wlt) >= 0.90 * w.vdd, (cname, "top", k)
+            assert w.at(f"BLL<{bot_phys[wk]}>", t_wl) >= 0.90 * w.vdd, (cname, "bot", k)
+            assert w.at(f"BLLT<{top_phys[wk]}>", t_wlt) >= 0.90 * w.vdd, (
+                cname,
+                "top",
+                k,
+            )
 
             # Steady-state discharged unselected BL<j!=k> stays < 0.10 VDD.
             mask = (w.time >= t0) & (w.time <= t_idle_end)
             for j in range(mux):
                 if j == wk:
                     continue
-                if w.at(f"BLL<{j}>", t0) < 0.10 * w.vdd:
-                    v_max = float(np.max(w.traces[f"BLL<{j}>"][mask])) / w.vdd
+                b_net = f"BLL<{bot_phys[j]}>"
+                t_net = f"BLLT<{top_phys[j]}>"
+                if w.at(b_net, t0) < 0.10 * w.vdd:
+                    v_max = float(np.max(w.traces[b_net][mask])) / w.vdd
                     assert v_max < 0.10, (cname, "bot", k, j, v_max)
-                if w.at(f"BLLT<{j}>", t0) < 0.10 * w.vdd:
-                    vt_max = float(np.max(w.traces[f"BLLT<{j}>"][mask])) / w.vdd
+                if w.at(t_net, t0) < 0.10 * w.vdd:
+                    vt_max = float(np.max(w.traces[t_net][mask])) / w.vdd
                     assert vt_max < 0.10, (cname, "top", k, j, vt_max)
 
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -1598,3 +1661,346 @@ def test_chip_enable_characterize_corner_and_disabled_read_energy(tmp_path: Path
     assert ct_no_ce.ce_cap is None
     assert ct_no_ce.ce_setup is None
     assert ct_no_ce.ce_hold is None
+
+
+# ── Wave 2A: Row-0 replica, periph_vt, and skew_sense SPICE verification ─────
+def test_row0_replica_ready_ladder_and_periph_vt_models():
+    """Lockstep verification of replica placement, READY M5 RC ladder,
+    phys_bit_of indexing, mixed-Vt periphery/RVT-array/RVT-PL* models, and
+    skew_sense NMOS tapering."""
+    spec = RomDecoderSpec(
+        RomArraySpec(128, 16, RomBitcellSpec(fins=1), strap_every=64),
+        mux=8,
+        banks=2,
+        flow_through=True,
+        edge_pins=True,
+        selective_precharge=True,
+        periph_vt="lvt",
+        skew_sense=True,
+    )
+    lane = spec.sense_lane
+    top_lane = spec.top_sense_lane
+    assert spec.replica_bit == spec.bot_phys_data_bits
+    assert lane.replica_row == lane.rows - 1
+    assert lane.data_phys_offset == 0
+    assert lane.phys_bit_of(0, 0) == 0
+    assert lane.phys_bit_of(0, 7) == 7
+    assert top_lane.phys_bit_of(0, 0) == 0
+
+    top_bit = spec.bot_bits
+    sites = read_sites(spec)
+    a, b = read_words(spec)
+    path = read_path(spec, sites, (a, b), (0, top_bit))
+    names = {d.name for d in path.devices}
+    assert f"MAL_W0_B{spec.replica_bit}" in names
+    for w in range(spec.mux):
+        assert f"MAL_W0_B{lane.phys_bit_of(0, w)}" in names
+        assert f"MATL_W0_B{top_lane.phys_bit_of(0, w)}" in names
+
+    # READY ladder places replica leaf at step 0 ("READY") and controller at step 4 ("READY@4"),
+    # and wire_estimates reflects the compact top-row-to-channel M5 riser height (~0.9 um).
+    rc, devs, _ = _ladders(spec, path)
+    rc_nodes = {n for _, na, nb, _ in rc for n in (na, nb)}
+    assert "READY" in rc_nodes and "READY@4" in rc_nodes
+    rep = lane.replica_leaf
+    rep_ready_nets = {
+        n
+        for d in devs
+        if d.name.endswith(f"_B{rep}") and d.name.startswith("MS_")
+        for n in (d.drain, d.gate, d.source)
+        if n.startswith("READY")
+    }
+    ctrl_ready_nets = {
+        d.gate for d in devs if d.name.startswith("MC_") and d.gate.startswith("READY")
+    }
+    assert rep_ready_nets == {"READY"}
+    assert ctrl_ready_nets == {"READY@4"}
+    r_ready, _ = wire_estimates(spec)[r"READY"]
+    assert 0 < r_ready < 2000.0
+
+    # Mixed-Vt model integrity: bitcell array, PL* delay chain, and skewed sense
+    # NAND2 NMOS stay strictly RVT while peripheral logic uses LVT.
+    by_name = {d.name: d for d in path.devices}
+    assert all(
+        d.model == "nmos_rvt" for d in path.devices if d.name.startswith("MA")
+    )
+    pl_devs = [
+        d for d in path.devices if d.name.startswith("MC_") and "_PL" in d.name
+    ]
+    assert pl_devs and all(d.model.endswith("_rvt") for d in pl_devs)
+    assert by_name["MS_MNA_B0"].model == "nmos_rvt" and by_name["MS_MNA_B0"].fins == 4
+    assert by_name["MS_MNB_B0"].model == "nmos_rvt" and by_name["MS_MNB_B0"].fins == 4
+    assert by_name["MS_MPA_B0"].model == "pmos_lvt" and by_name["MS_MPA_B0"].fins == 12
+    assert by_name["MS_MPB_B0"].model == "pmos_lvt" and by_name["MS_MPB_B0"].fins == 12
+    assert any(
+        d.name.startswith("MC_") and "_SAMPLE_" in d.name and d.model.endswith("_lvt")
+        for d in path.devices
+    )
+    assert any(
+        d.name.startswith("MDW0_") and d.model.endswith("_lvt") for d in path.devices
+    )
+
+    # circuit_digest distinguishes periph_vt and skew_sense variants.
+    base_kw = {
+        "array": RomArraySpec(64, 16, RomBitcellSpec(fins=1), strap_every=64),
+        "mux": 2,
+        "banks": 2,
+        "flow_through": True,
+        "edge_pins": True,
+    }
+    digests = {
+        circuit_digest(RomDecoderSpec(**base_kw, periph_vt=pvt, skew_sense=sk))
+        for pvt, sk in [(None, False), ("lvt", False), ("lvt", True), ("slvt", True)]
+    }
+    assert len(digests) == 4
+
+
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "periph_vt", "flow_through", "selective_precharge"),
+    [
+        (64, 16, 2, "lvt", True, False),
+        (64, 16, 2, "slvt", True, True),
+        (64, 16, 2, "lvt", False, False),
+        (64, 16, 2, "slvt", False, True),
+        (128, 16, 8, "lvt", True, False),
+        (128, 16, 8, "slvt", True, True),
+        (128, 16, 8, "lvt", False, False),
+        (128, 16, 8, "slvt", False, True),
+    ],
+    ids=[
+        "64x16_m2_lvt_sk_g_ft",
+        "64x16_m2_slvt_sk_s_ft",
+        "64x16_m2_lvt_sk_g_reg",
+        "64x16_m2_slvt_sk_s_reg",
+        "128x16_m8_lvt_sk_g_ft",
+        "128x16_m8_slvt_sk_s_ft",
+        "128x16_m8_lvt_sk_g_reg",
+        "128x16_m8_slvt_sk_s_reg",
+    ],
+)
+def test_periph_vt_and_skew_sense_reads_and_ff_125c_noise_margin(
+    words: int,
+    bits: int,
+    mux: int,
+    periph_vt: str,
+    flow_through: bool,
+    selective_precharge: bool,
+    tmp_path: Path,
+):
+    """64x16 M=2 b=2 and 128x16 M=8 b=2 with periph_vt=lvt/slvt and skew_sense=True
+    (flow_through and register+keeper, global and selective precharge) pass
+    TT/FF/SS functional reads and FF 125C read-0 sense noise margin."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    osdi = _spice()
+    spec = RomDecoderSpec(
+        RomArraySpec(words, bits, RomBitcellSpec(fins=1), strap_every=64),
+        mux=mux,
+        banks=2,
+        flow_through=flow_through,
+        register=not flow_through,
+        keeper=not flow_through,
+        selective_precharge=selective_precharge,
+        edge_pins=True,
+        periph_vt=periph_vt,
+        skew_sense=True,
+    )
+    a, b = read_words(spec)
+    reads = (a, b, a)
+    expected = (1, 0, 1)
+    top_bit = spec.bot_bits
+    wl_b = b & (spec.wl_words - 1)
+    sites = [
+        (w, bit)
+        for w in range(words)
+        for bit in range(bits)
+        if not (bit in (0, top_bit) and w == b)
+    ]
+    path = read_path(spec, sites, (a, b), (0, top_bit))
+    watch = ["Q[0]", f"Q[{top_bit}]", "D<0>", f"WL<{wl_b}>", "SAMPLE@4"]
+    corners = {
+        "typical": CORNERS["typical"],
+        "fast": CORNERS["fast"],
+        "slow": CORNERS["slow"],
+        "fast_hot": RomCorner("fast_hot", "7nm_FF_160803.pm", 0.77, 125.0),
+    }
+
+    def _check(cname: str) -> None:
+        corner = corners[cname]
+        half_p = 1200.0 if cname == "slow" else 900.0
+        stim = Stimulus(reads, low=half_p, high=half_p, edge=flow_through)
+        w = simulate(spec, path, stim, corner, osdi, watch, tmp_path / cname)
+        for q_net in ("Q[0]", f"Q[{top_bit}]"):
+            assert read_errors(w, stim, expected, net=q_net) == [], (cname, q_net)
+            for k, want in enumerate(expected):
+                when = stim.stop if k + 1 == len(expected) else stim.rise(k + 1)
+                vq = w.at(q_net, when) / w.vdd
+                if want:
+                    assert vq >= 0.90, (cname, q_net, k, vq)
+                else:
+                    assert vq <= 0.10, (cname, q_net, k, vq)
+
+        if cname == "fast_hot":
+            # Verify skewed sense NAND2 read-0 noise margin at FF 0.77V 125C:
+            # from WL<b> rising until SAMPLE opens the latch, D<0> stays well
+            # below the sense trip point despite worst-case bitline leakage.
+            t0 = stim.rise(1) if flow_through else stim.fall(1)
+            t1 = stim.rise(2) if flow_through else stim.fall(2)
+            t_wl = w.crossing(f"WL<{wl_b}>", t0, t1, rising=True, level=0.5)
+            assert t_wl is not None, (cname, t0, t1)
+            t_smp = w.crossing("SAMPLE@4", t_wl, t1, rising=True, level=0.5)
+            assert t_smp is not None, (cname, t_wl, t1)
+            mask = (w.time >= t_wl) & (w.time <= t_smp)
+            d0_peak = float(np.max(w.traces["D<0>"][mask])) / w.vdd
+            assert d0_peak < 0.15, (
+                f"FF 125C read-0 D<0> noise peak {d0_peak:.3f} VDD >= 0.15"
+            )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(_check, c) for c in corners]
+        for f in futs:
+            f.result()
+
+
+def test_periph_vt_skew_sense_ss_speedup_energy_leakage_and_characterize(
+    tmp_path: Path,
+):
+    """periph_vt='lvt' + skew_sense=True is measurably faster than RVT baseline
+    on 128x16 f1 M=8 b=2 in SS SPICE; leakage scales cleanly (RVT < LVT < SLVT)
+    and matches flat DC OP; energy and characterize_corner complete cleanly."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    osdi = _spice()
+    ss = CORNERS["slow"]
+    tt = CORNERS["typical"]
+    ff_hot = RomCorner("fast_hot", "7nm_FF_160803.pm", 0.77, 125.0)
+
+    def _spec128(pvt: str | None, sk: bool) -> RomDecoderSpec:
+        return RomDecoderSpec(
+            RomArraySpec(128, 16, RomBitcellSpec(fins=1), strap_every=64),
+            mux=8,
+            banks=2,
+            flow_through=True,
+            edge_pins=True,
+            periph_vt=pvt,
+            skew_sense=sk,
+        )
+
+    specs = {
+        "rvt": _spec128(None, False),
+        "lvt_sk": _spec128("lvt", True),
+        "slvt_sk": _spec128("slvt", True),
+    }
+
+    def _measure_ss_clk_q(tag: str, sp: RomDecoderSpec) -> tuple[str, float, float]:
+        a, b = read_words(sp)
+        path = read_path(sp, read_sites(sp), (a, b), (0,))
+        stim = Stimulus((a, b, a), low=1200.0, high=1200.0, tail=1200.0, edge=True)
+        w = simulate(sp, path, stim, ss, osdi, ("Q[0]",), tmp_path / f"ss_{tag}")
+        assert read_errors(w, stim, (1, 0, 1)) == [], tag
+        settle = stim.slew / 2
+        r_d, _ = _edge(w, stim.rise(2) + settle, stim.stop, rising=True)
+        f_d, _ = _edge(w, stim.rise(1) + settle, stim.rise(2), rising=False)
+        assert r_d is not None and f_d is not None
+        return tag, r_d, f_d
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        clkq_res = {
+            tag: (r_d, f_d)
+            for tag, r_d, f_d in pool.map(
+                lambda kv: _measure_ss_clk_q(kv[0], kv[1]), specs.items()
+            )
+        }
+
+    rvt_worst = max(clkq_res["rvt"])
+    lvt_worst = max(clkq_res["lvt_sk"])
+    slvt_worst = max(clkq_res["slvt_sk"])
+    assert lvt_worst < rvt_worst * 0.90, (
+        f"expected lvt+sk SS clk_q ({lvt_worst:.1f} ps) < 0.90 * rvt ({rvt_worst:.1f} ps)"
+    )
+    assert slvt_worst < lvt_worst, (
+        f"expected slvt+sk SS clk_q ({slvt_worst:.1f} ps) < lvt+sk ({lvt_worst:.1f} ps)"
+    )
+
+    # Leakage ordering across periph_vt at TT 25C and FF 125C.
+    for cname, corner in (("tt25", tt), ("ff125", ff_hot)):
+        lks = {
+            tag: measure_leakage(
+                sp, corner, osdi, tmp_path / f"lk_{cname}_{tag}", jobs=4
+            )
+            for tag, sp in specs.items()
+        }
+        assert 0.0 < lks["rvt"] < lks["lvt_sk"] < lks["slvt_sk"], (cname, lks)
+
+    # Block vs flat leakage agreement on 16x4 with periph_vt="lvt", skew_sense=True.
+    sp16 = RomDecoderSpec(
+        RomArraySpec(16, 4),
+        flow_through=True,
+        edge_pins=True,
+        periph_vt="lvt",
+        skew_sense=True,
+    )
+    lk_blk = measure_leakage(sp16, tt, osdi, tmp_path / "lk16_blk", jobs=4)
+    sites16 = [(w, b) for w in range(16) for b in range(4) if (w + b) % 2 == 0]
+    flat16 = [
+        d
+        for d in rom_macro_devices(sp16, sites16)
+        if not d.name.startswith(("MAL_ISO", "MAR_ISO", "MATL_ISO", "MATR_ISO"))
+        and not d.gate.endswith("_EDGE_G")
+    ]
+    fixed16 = {
+        "CLK": 0.0,
+        "RESETN": 1.0,
+        **{f"A[{i}]": 0.0 for i in range(sp16.address_bits)},
+    }
+    ns16: dict[str, float] = {
+        "PRECHN": 0.0,
+        "EVAL": 0.0,
+        "SAMPLE": 0.0,
+        "READY": 0.0,
+        "C_REQ": 0.0,
+        "C_REQB": 1.0,
+        "C_SET": 0.0,
+        "C_ARMED": 1.0,
+        f"BLL<{sp16.replica_bit}>": 1.0,
+        f"BLR<{sp16.replica_bit}>": 1.0,
+    }
+    for b in range(4):
+        v = float(b % 2)
+        pb = sp16.sense_lane.phys_bit_of(b)
+        ns16.update(
+            {
+                f"S_LX{b}": v,
+                f"S_LY{b}": 1.0 - v,
+                f"S_LQ{b}": v,
+                f"Q[{b}]": v,
+                f"D<{b}>": 0.0,
+                f"BLL<{pb}>": 1.0,
+                f"BLR<{pb}>": 1.0,
+            }
+        )
+    lk_flat = (
+        _op_block_nw(flat16, fixed16, tt, osdi, tmp_path / "lk16_flat", nodesets=ns16)
+        / 1000.0
+    )
+    assert abs(lk_blk - lk_flat) / lk_flat < 0.10, (lk_blk, lk_flat)
+
+    # characterize_corner (including measure_energy + measure_leakage) on
+    # 64x16 f1 M=2 b=2 with periph_vt="lvt", skew_sense=True, selective_precharge=True.
+    sp64 = RomDecoderSpec(
+        RomArraySpec(64, 16, RomBitcellSpec(fins=1), strap_every=64),
+        mux=2,
+        banks=2,
+        flow_through=True,
+        selective_precharge=True,
+        edge_pins=True,
+        periph_vt="lvt",
+        skew_sense=True,
+    )
+    ct = characterize_corner(
+        sp64, tt, osdi, tmp_path / "char64_lvt_sk", jobs=8, resolution=40.0
+    )
+    assert ct.clk_q_rise[0] > 0 and ct.clk_q_fall[0] > 0
+    assert ct.min_period is not None and ct.min_period > 0
+    assert ct.read_energy_pj is not None and ct.read_energy_pj > 0
+    assert ct.leakage_uw is not None and ct.leakage_uw > 0

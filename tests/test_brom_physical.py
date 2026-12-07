@@ -47,6 +47,19 @@ CELLS = {
     "phases-16x3-m4-f1-lvt": macro(
         macro_circuit, BromSpec(16, 3, ways=4, fins=1, vt="lvt")
     ),
+    "phases-16x4-m2": macro(macro_circuit, BromSpec(16, 4, ways=2, fins=2)),
+    "selftimed-32x4-m2-b2-registered": macro(
+        self_timed_macro_circuit,
+        BromSpec(32, 4, ways=2, banks=2, fins=2, registered_output=True),
+    ),
+    "selftimed-64x4-m8-registered-autosize": macro(
+        self_timed_macro_circuit,
+        BromSpec(64, 4, ways=8, banks=1, fins=2, registered_output=True, auto_size=True),
+    ),
+    "selftimed-64x4-m8-b2-registered": macro(
+        self_timed_macro_circuit,
+        BromSpec(64, 4, ways=8, banks=2, fins=2, registered_output=True),
+    ),
     "clocked-16x1-m4-f3-registered-sized": macro(
         clocked_macro_circuit,
         BromSpec(16, 1, ways=4, fins=3, registered_output=True),
@@ -90,7 +103,12 @@ def test_drc_and_lvs(name, tmp_path, asap7_drc, require_klayout):
     lib.write_gds(str(gds))
     ref.write_text(c.lvs_reference())
     result = run_lvs(
-        gds, ref, tmp_path / "lvs", cell_name=top.name, merge_fin_diffusion=True
+        gds,
+        ref,
+        tmp_path / "lvs",
+        cell_name=top.name,
+        merge_fin_diffusion=True,
+        flat=True,
     )
     assert result.matched, result.log.read_text()
     assert not any(
@@ -102,3 +120,102 @@ def test_drc_and_lvs(name, tmp_path, asap7_drc, require_klayout):
         if line.startswith("* pin ")
     }
     assert pins == set(c.pins)
+
+
+def test_flat_lvs_negative_controls(tmp_path, require_klayout):
+    """Negative controls: mutated ROM bit, swapped signal net, or missing transistor
+    in the reference CDL MUST fail flat KLayout LVS (mirroring test_rom_macro_lvs.py)."""
+    from chipforge_asap7.verification.lvs import run_lvs
+
+    spec = BromSpec(16, 4, ways=2, fins=2, registered_output=True)
+    words = [(i * 5 + 3) & 0xF for i in range(spec.depth)]
+    c = self_timed_macro_circuit(spec, words)
+    lib = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
+    top = build_macro(c, lib=lib)
+    gds = tmp_path / "dut.gds"
+    lib.write_gds(str(gds))
+
+    good_cdl = c.lvs_reference()
+    good_ref = tmp_path / "good.spice"
+    good_ref.write_text(good_cdl)
+    good = run_lvs(
+        gds,
+        good_ref,
+        tmp_path / "lvs_good",
+        cell_name=top.name,
+        merge_fin_diffusion=True,
+        flat=True,
+    )
+    assert good.matched, good.log.read_text()
+
+    # 1. Single-bit programming mismatch in reference CDL must fail flat LVS.
+    bad_words = list(words)
+    bad_words[0] ^= 0b0001
+    c_bad_bit = self_timed_macro_circuit(spec, bad_words)
+    bad_bit_cdl = c_bad_bit.lvs_reference().replace(c_bad_bit.name, c.name)
+    assert bad_bit_cdl != good_cdl
+    ref_bit = tmp_path / "bad_bit.spice"
+    ref_bit.write_text(bad_bit_cdl)
+    res_bit = run_lvs(
+        gds,
+        ref_bit,
+        tmp_path / "lvs_bad_bit",
+        cell_name=top.name,
+        merge_fin_diffusion=True,
+        flat=True,
+    )
+    assert not res_bit.matched, "mutated programmed bit must fail flat LVS"
+
+    # 2. Swapped bitline net between readout columns in reference CDL must fail flat LVS.
+    lines = good_cdl.splitlines()
+    swapped_lines: list[str] = []
+    swapped = False
+    for line in lines:
+        tokens = line.split()
+        if (
+            not swapped
+            and tokens
+            and tokens[0].startswith("M")
+            and "BL<0>" in tokens[1:5]
+        ):
+            new_tokens = [
+                "BL<1>" if (idx in (1, 2, 3, 4) and tok == "BL<0>") else tok
+                for idx, tok in enumerate(tokens)
+            ]
+            swapped_lines.append(" ".join(new_tokens))
+            swapped = True
+        else:
+            swapped_lines.append(line)
+    assert swapped
+    ref_swap = tmp_path / "bad_swap.spice"
+    ref_swap.write_text("\n".join(swapped_lines) + "\n")
+    res_swap = run_lvs(
+        gds,
+        ref_swap,
+        tmp_path / "lvs_bad_swap",
+        cell_name=top.name,
+        merge_fin_diffusion=True,
+        flat=True,
+    )
+    assert not res_swap.matched, "swapped bitline connection must fail flat LVS"
+
+    # 3. Missing transistor in reference CDL must fail flat LVS.
+    dropped_lines: list[str] = []
+    dropped = False
+    for line in lines:
+        if not dropped and line.startswith("M"):
+            dropped = True
+            continue
+        dropped_lines.append(line)
+    assert dropped
+    ref_drop = tmp_path / "bad_drop.spice"
+    ref_drop.write_text("\n".join(dropped_lines) + "\n")
+    res_drop = run_lvs(
+        gds,
+        ref_drop,
+        tmp_path / "lvs_bad_drop",
+        cell_name=top.name,
+        merge_fin_diffusion=True,
+        flat=True,
+    )
+    assert not res_drop.matched, "dropped transistor in CDL must fail flat LVS"
