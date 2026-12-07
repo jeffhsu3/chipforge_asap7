@@ -142,6 +142,49 @@ over load. Pin capacitances are still estimates. A corner the report doesn't
 have keeps the estimate, and each file's header says which it is. The manifest
 records the report's hash and each corner's source and `max_low_ps`.
 
+## The calibrated estimate
+
+Without a `--timing` report, a Liberty's read delays come from the estimate
+scaled to SPICE rather than from its 1.5 margin. That covers `clk_q`, `Q`'s
+slew, `min_period` and the pulse widths. Setup, hold and the chip-enable
+constraints keep the 1.5 margin.
+
+The scales are fitted to anchors: macros the compiler built and `rom_timing`
+characterized, kept in `tests/data/rom_timing_anchors.json`. Each scale is the
+smallest that puts every anchor's estimate at least 1.05 times the Liberty its
+measurement would ship, which is the measurement times 1.25.
+`scripts/fit_rom_timing_calibration.py collect` gathers anchors from
+`--characterize` reports, and `fit --write` refits and writes
+`ROM_TIMING_CALIBRATION` into `rom_views.py`.
+
+The scales are per family: the read, and whether the macro has a column mux.
+One scale for every shape doesn't fit. The estimate is optimistic for a shallow
+mux-1 macro, which is mostly periphery. It is pessimistic for a deep muxed
+one, which is mostly bitline and the sample handshake. A single safe scale
+made every deep macro slower than the old margin did.
+
+The scales at typical / slow:
+
+| Family | Anchors | `clk_q` | Period |
+|---|---|---:|---:|
+| Flow-through, mux > 1 | 4096x72 m4 (also with selective precharge), 4096x148 m4 lvt+skew, 4096x148 m8 b2, 8192x72 m8 b2, 16384x72 m8 b2 | 1.60 / 2.07 | 1.27 / 1.65 |
+| Flow-through, mux 1 | 256x148 | 1.78 / 2.52 | 1.76 / 2.41 |
+| Two-phase, mux > 1 | 1024x148 m2 | 1.55 / 1.89 | 1.44 / 2.00 |
+| Margin alone, before | | 1.50 / 2.16 | 1.50 / 2.16 |
+
+- **Deep muxed macros** now ship a period 15% shorter at typical and 24% shorter
+  at slow. Across their anchors the Liberty is 1.05–1.32 times the measurement
+  times 1.25.
+- **Mux-1 flow-through macros** ship 11–19% slower than before. The old margin
+  had them above the bare measurement but under the measurement times 1.25.
+- **Selective precharge** has its own scale, 0.41.
+- **A corner no anchor measured** takes typical's scale times 0.80 (fast) or
+  1.44 (slow).
+- **Macros outside the anchors.** A macro outside its family's anchored words
+  and bits gets scales 10% larger, and its Liberty header and manifest say it
+  is extrapolated. A family with no anchors keeps the 1.5 margin; two-phase
+  mux 1 is the one family without anchors.
+
 ## Limits to design around
 
 **Without `--keeper`, don't stop `CLK` low for long.** While `CLK` is low, a
@@ -247,6 +290,9 @@ read's register. A path from `Q` longer than that sets the period instead.
 Liberty's estimate is at or above the measurement at each size: `clk_q` 448
 against 446.6 at 256x148 and 942 against 832.4 at 1024x148, `min_period` 650
 against 569.6 and 1319 against 1078.4. Without the margin it is 25–35% short.
+Against the measurement times 1.25, which a measured Liberty ships, the margin
+fell short, so the calibration now gives mux-1 macros larger scales (see "The
+calibrated estimate").
 
 The flow-through read has no register, so it has no keeper either: the
 bitlines are precharged except while a read runs.
@@ -306,6 +352,7 @@ with `LlamaChipSpec.rom_meet_clock` (or `NorRomOptions.target_period_ps`, or
 into the deepest banks that meet the clock, builds each with the planner's
 shape, and checks the built macro's `required_period_ps` against the target.
 
-**The estimate is what the search sees.** It is pessimistic for deep macros:
-25–35% slower than the measurement times 1.25. A target the estimate misses
-may still be met by a measured Liberty, which `--timing` then ships.
+**The estimate is what the search sees.** It is the calibrated estimate (see
+"The calibrated estimate"). Across the deep muxed anchors it is 5–32% over the
+measurement times 1.25. A target the estimate misses may still be met by a
+measured Liberty, which `--timing` then ships.

@@ -737,6 +737,11 @@ def write_rom_package(
             "slack_ps": round(period - limits.required_period, 2),
             "met": met,
             "source": limits.source,
+            **(
+                {"calibration": limits.calibration, "extrapolated": limits.extrapolated}
+                if limits.calibration
+                else {}
+            ),
         }
         failed = not met
 

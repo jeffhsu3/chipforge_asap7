@@ -1651,10 +1651,12 @@ def measure_energy(
     a, b = read_words(spec)
     ep = energy_paths or _energy_paths(spec)
     if low is None or high is None:
-        guess = estimate_timing(replace(spec, flow_through=False)).at(corner.name)
+        guess = estimate_timing(
+            replace(spec, flow_through=False), calibration=None
+        ).at(corner.name)
         if spec.selective_precharge:
             if spec.flow_through:
-                ft_guess = estimate_timing(spec).at(corner.name)
+                ft_guess = estimate_timing(spec, calibration=None).at(corner.name)
                 half_p = max(
                     600.0,
                     round(
@@ -2245,11 +2247,13 @@ def characterize_corner(
     # A cycle long enough to read, from the estimate and then by doubling.
     edge = spec.flow_through
     if edge:
-        ft_guess = estimate_timing(spec).at(corner.name)
+        ft_guess = estimate_timing(spec, calibration=None).at(corner.name)
         half_p = max(400.0, round(ft_guess.min_period / 2))
         low, high = half_p, half_p
     else:
-        guess = estimate_timing(replace(spec, flow_through=False)).at(corner.name)
+        guess = estimate_timing(
+            replace(spec, flow_through=False), calibration=None
+        ).at(corner.name)
         low = max(400.0, round(guess.min_low))
         high = max(400.0, round(guess.min_high))
     for _ in range(4):

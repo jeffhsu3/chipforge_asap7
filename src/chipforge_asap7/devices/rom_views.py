@@ -33,7 +33,7 @@ import math
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..layout.grid import FIN_PITCH
 from ..layout.layers import LAYERS, PIN_LAYERS
@@ -52,9 +52,14 @@ if TYPE_CHECKING:
     from .rom_timing import CornerTiming
 
 __all__ = [
+    "CALIBRATED_DELAYS",
+    "CALIBRATED_LIMITS",
     "CORNERS",
+    "ROM_TIMING_CALIBRATION",
     "LibertyTiming",
     "RomTimingEstimate",
+    "TimingCalibration",
+    "calibration_family",
     "drawn_pin_columns",
     "estimate_timing",
     "estimated_pin_columns",
@@ -128,6 +133,113 @@ OUTPUT_LOAD_FF = 1.0
 DIFFUSION_RATIO = 0.59
 #: No constraint below this: a process-corner safety floor, in ps.
 MIN_CONSTRAINT_PS = 10.0
+#: The read delays a `TimingCalibration` scales, and which of its limits
+#: scales each: ``Q``'s delay and slew, or ``CLK``'s period and pulse widths.
+#: The rest keep `MARGIN`.
+CALIBRATED_DELAYS = {
+    "clk_q": "clk_q",
+    "slew": "clk_q",
+    "min_low": "period",
+    "min_high": "period",
+    "min_period": "period",
+}
+#: The limits a `TimingCalibration` scales separately.
+CALIBRATED_LIMITS = ("clk_q", "period")
+
+
+def calibration_family(spec: RomDecoderSpec) -> str | None:
+    """The macros one `TimingCalibration` scale covers: `spec`'s read and
+    whether it has a column mux, e.g. ``"edge_flow_through/muxed"``.
+
+    SPICE puts the estimate off by different factors with and without a mux:
+    a shallow mux-1 macro, mostly periphery, comes out optimistic, and a deep
+    muxed one, mostly bitline and the sample handshake, pessimistic.  ``None``
+    for a read with no Liberty.
+    """
+    if spec.flow_through:
+        read = "edge_flow_through"
+    elif spec.register:
+        read = "two_phase"
+    else:
+        return None
+    return f"{read}/{'mux1' if spec.mux == 1 else 'muxed'}"
+
+
+@dataclass(frozen=True)
+class TimingCalibration:
+    """The estimate's read delays fitted to SPICE.
+
+    `delay_scale` maps ``(family, corner, limit)`` (``family`` is
+    `calibration_family`'s, ``limit`` one of `CALIBRATED_LIMITS`) to what
+    multiplies the raw estimate of the `CALIBRATED_DELAYS` of that limit at
+    that corner, in place of ``MARGIN`` and ``CORNERS``.  `sel_prech_scale`
+    multiplies the selective-precharge pulse alone.  A macro outside
+    `anchored`, ``family -> (min words, max words, min bits, max bits)``, is
+    extrapolated: its scale is `extrapolation_guard` times larger.  `scripts/fit_rom_timing_calibration.py` fits one from
+    ``tests/data/rom_timing_anchors.json``.
+    """
+
+    id: str
+    delay_scale: dict[tuple[str, str, str], float]
+    sel_prech_scale: float = 1.0
+    anchored: dict[str, tuple[int, int, int, int]] | None = None
+    extrapolation_guard: float = 1.10
+
+    def family(self, spec: RomDecoderSpec) -> str | None:
+        """`spec`'s `calibration_family`, if this calibrates it."""
+        family = calibration_family(spec)
+        covered = all(
+            (family, "typical", limit) in self.delay_scale
+            for limit in CALIBRATED_LIMITS
+        )
+        return family if covered else None
+
+    def extrapolated(self, spec: RomDecoderSpec) -> bool:
+        family = self.family(spec)
+        if family is None or not self.anchored or family not in self.anchored:
+            return True
+        lo_words, hi_words, lo_bits, hi_bits = self.anchored[family]
+        return not (
+            lo_words <= spec.array.words <= hi_words
+            and lo_bits <= spec.array.bits <= hi_bits
+        )
+
+
+#: The calibration `estimate_timing` applies by default; ``None`` is
+#: ``MARGIN`` and ``CORNERS`` alone.  `scripts/fit_rom_timing_calibration.py`
+#: writes it, between the markers, from `rom_calibration.fit_calibration`.
+# BEGIN fitted ROM_TIMING_CALIBRATION
+ROM_TIMING_CALIBRATION: TimingCalibration | None = TimingCalibration(
+    id="spice-ca8f7494",
+    delay_scale={
+        ("edge_flow_through/mux1", "fast", "clk_q"): 1.424,
+        ("edge_flow_through/mux1", "fast", "period"): 1.406,
+        ("edge_flow_through/mux1", "slow", "clk_q"): 2.518,
+        ("edge_flow_through/mux1", "slow", "period"): 2.408,
+        ("edge_flow_through/mux1", "typical", "clk_q"): 1.78,
+        ("edge_flow_through/mux1", "typical", "period"): 1.757,
+        ("edge_flow_through/muxed", "fast", "clk_q"): 1.284,
+        ("edge_flow_through/muxed", "fast", "period"): 1.019,
+        ("edge_flow_through/muxed", "slow", "clk_q"): 2.068,
+        ("edge_flow_through/muxed", "slow", "period"): 1.652,
+        ("edge_flow_through/muxed", "typical", "clk_q"): 1.604,
+        ("edge_flow_through/muxed", "typical", "period"): 1.273,
+        ("two_phase/muxed", "fast", "clk_q"): 1.239,
+        ("two_phase/muxed", "fast", "period"): 1.15,
+        ("two_phase/muxed", "slow", "clk_q"): 1.893,
+        ("two_phase/muxed", "slow", "period"): 1.999,
+        ("two_phase/muxed", "typical", "clk_q"): 1.548,
+        ("two_phase/muxed", "typical", "period"): 1.437,
+    },
+    sel_prech_scale=0.411,
+    anchored={
+        "edge_flow_through/mux1": (256, 256, 148, 148),
+        "edge_flow_through/muxed": (4096, 16384, 72, 148),
+        "two_phase/muxed": (1024, 1024, 148, 148),
+    },
+    extrapolation_guard=1.1,
+)
+# END fitted ROM_TIMING_CALIBRATION
 
 
 def _need(spec: RomDecoderSpec) -> None:
@@ -561,20 +673,36 @@ class RomTimingEstimate:
     ce_cap: float | None = None
     ce_setup: float | None = None
     ce_hold: float | None = None
+    #: With a calibration: its id, whether the macro is outside its anchors,
+    #: and each corner's scale of each of `CALIBRATED_LIMITS` relative to
+    #: typical: ``(corner, clk_q scale, period scale)``.
+    calibration: str | None = None
+    extrapolated: bool = False
+    read_scales: tuple[tuple[str, float, float], ...] | None = None
 
     def at(self, corner: str) -> RomTimingEstimate:
         """The delays and power at `corner`; a capacitance doesn't scale."""
         _, scale = CORNERS[corner]
+        limit_scale = dict(zip(CALIBRATED_LIMITS, (scale, scale), strict=True))
+        for name, *scales in self.read_scales or ():
+            if name == corner:
+                limit_scale = dict(zip(CALIBRATED_LIMITS, scales, strict=True))
         _, _, energy_scale, leakage_scale = _CORNER_PVT[corner]
         values: dict[str, Any] = {}
         for f in fields(self):
             val = getattr(self, f.name)
-            if val is None or f.name == "power_source" or f.name.endswith("_cap"):
+            if (
+                val is None
+                or f.name in ("power_source", "calibration", "extrapolated", "read_scales")
+                or f.name.endswith("_cap")
+            ):
                 values[f.name] = val
             elif f.name.endswith(("_pj", "_fj")):
                 values[f.name] = val * energy_scale
             elif f.name == "leakage_uw":
                 values[f.name] = val * leakage_scale
+            elif f.name in CALIBRATED_DELAYS:
+                values[f.name] = val * limit_scale[CALIBRATED_DELAYS[f.name]]
             else:
                 values[f.name] = val * scale
         return RomTimingEstimate(**values)
@@ -584,8 +712,14 @@ def estimate_timing(
     spec: RomDecoderSpec,
     column_um: dict[str, float] | None = None,
     model: LogicalEffortModel | None = None,
+    *,
+    calibration: TimingCalibration | None | Literal["default"] = "default",
 ) -> RomTimingEstimate:
     """Walk the read's paths through the macro's own transistors.
+
+    The read delays (`CALIBRATED_DELAYS`) carry `calibration`'s scale,
+    ``"default"`` being `ROM_TIMING_CALIBRATION`, when it covers `spec`'s
+    read, and ``MARGIN`` otherwise; the rest carry ``MARGIN``.
 
     Each stage is ``tau * (load / drive + p_inv)``: `load` is the gate and
     diffusion fins on the net and a guess at its wire, `drive` the input
@@ -612,6 +746,8 @@ def estimate_timing(
     the replica and sense-lane geometry.
     """
     _need(spec)
+    if calibration == "default":
+        calibration = ROM_TIMING_CALIBRATION
     model = model or LogicalEffortModel()
     columns = column_um or {}
     c_fin, tau = model.c_fin_fF, model.tau_ps
@@ -797,6 +933,8 @@ def estimate_timing(
             + stage("PRECH_SELN", sample_um)
             + stage("C_PRECH_SEL")
         )
+        if calibration is not None:
+            t_sel_prech *= calibration.sel_prech_scale
         read = request + t_sel_prech + evaluate + decode + discharge + capture
         # Post-read drain only (SAMPLE falls, EVAL falls); no global bitline precharge.
         precharge = request + stage("C_SN") + stage("SAMPLE", sample_um) + evaluate
@@ -945,14 +1083,35 @@ def estimate_timing(
         ce_setup = max(MARGIN * ce_setup_raw, MIN_CONSTRAINT_PS)
         ce_hold = max(MARGIN * ce_hold_raw, MIN_CONSTRAINT_PS)
 
+    family = calibration.family(spec) if calibration is not None else None
+    calibrated: dict[str, Any] = {}
+    q_margin = period_margin = MARGIN
+    if calibration is not None and family is not None:
+        scales = calibration.delay_scale
+        extrapolated = calibration.extrapolated(spec)
+        guard = calibration.extrapolation_guard if extrapolated else 1.0
+        q_typ, p_typ = (scales[(family, "typical", k)] for k in CALIBRATED_LIMITS)
+        q_margin, period_margin = guard * q_typ, guard * p_typ
+        calibrated = {
+            "calibration": calibration.id,
+            "extrapolated": extrapolated,
+            "read_scales": tuple(
+                (
+                    corner,
+                    scales.get((family, corner, "clk_q"), q_typ * scale) / q_typ,
+                    scales.get((family, corner, "period"), p_typ * scale) / p_typ,
+                )
+                for corner, (_, scale) in CORNERS.items()
+            ),
+        }
     return RomTimingEstimate(
-        clk_q=MARGIN * clk_q,
-        slew=MARGIN * slew,
+        clk_q=q_margin * clk_q,
+        slew=q_margin * slew,
         setup=max(MARGIN * setup, MIN_CONSTRAINT_PS),
         hold=max(MARGIN * hold, MIN_CONSTRAINT_PS),
-        min_low=MARGIN * min_low,
-        min_high=MARGIN * min_high,
-        min_period=MARGIN * min_period,
+        min_low=period_margin * min_low,
+        min_high=period_margin * min_high,
+        min_period=period_margin * min_period,
         clk_cap=pin_cap("CLK", "CLK"),
         resetn_cap=pin_cap("RESETN", "RESETN"),
         address_cap=max(
@@ -966,6 +1125,7 @@ def estimate_timing(
         ce_cap=ce_cap,
         ce_setup=ce_setup,
         ce_hold=ce_hold,
+        **calibrated,
     )
 
 
@@ -1015,7 +1175,9 @@ class LibertyTiming:
     margin included: the numbers STA will hold the macro to.
 
     ``clk_q`` is the slower of ``Q``'s rise and fall at `OUTPUT_LOAD_FF`.
-    ``source`` is ``"estimated"`` or ``"spice"``.
+    ``source`` is ``"estimated"`` or ``"spice"``; an estimate's `calibration`
+    names the `TimingCalibration` it carries, if any, and `extrapolated` says
+    the macro is outside that calibration's anchors.
     """
 
     corner: str
@@ -1024,6 +1186,8 @@ class LibertyTiming:
     min_low: float
     min_high: float
     source: str
+    calibration: str | None = None
+    extrapolated: bool = False
 
     @property
     def required_period(self) -> float:
@@ -1040,6 +1204,11 @@ class LibertyTiming:
             "min_low_ps": round(self.min_low, 2),
             "min_high_ps": round(self.min_high, 2),
             "required_period_ps": round(self.required_period, 2),
+            **(
+                {"calibration": self.calibration, "extrapolated": self.extrapolated}
+                if self.calibration
+                else {}
+            ),
         }
 
 
@@ -1057,7 +1226,14 @@ def liberty_timing(
     if measured is None:
         t = (estimate or estimate_timing(spec)).at(corner)
         return LibertyTiming(
-            corner, t.clk_q, t.min_period, t.min_low, t.min_high, "estimated"
+            corner,
+            t.clk_q,
+            t.min_period,
+            t.min_low,
+            t.min_high,
+            "estimated",
+            t.calibration,
+            t.extrapolated,
         )
     load = LIBERTY_LOADS_FF.index(OUTPUT_LOAD_FF)
     period = (
@@ -1150,9 +1326,17 @@ def rom_macro_liberty(
                 + _power_scalar("fall_power", t.q_toggle_energy_fj)
                 + "        }\n"
             )
+        calibrated = (
+            ""
+            if t.calibration is None
+            else f"\n * Read delays calibrated to SPICE ({t.calibration}"
+            + (", extrapolated past its anchors" if t.extrapolated else "")
+            + ")."
+        )
         status = (
             "ESTIMATED, NOT CHARACTERIZED\n"
             " * (chipforge_asap7.devices.rom_views).  Power/energy are analytical estimates."
+            + calibrated
         )
     else:
         setup, hold = _guarded(measured.setup), _guarded(measured.hold)
