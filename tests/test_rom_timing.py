@@ -33,11 +33,14 @@ from chipforge_asap7.devices.rom_timing import (
     load_report,
     measure_energy,
     measure_leakage,
+    paced_read_errors,
+    paced_stimulus,
     read_errors,
     read_path,
     read_sites,
     read_words,
     render_deck,
+    rising_edges,
     search_limit,
     simulate,
     wire_estimates,
@@ -289,6 +292,42 @@ def test_q_keeping_the_old_word_is_an_error():
     s = Stimulus((0, 1))
     stuck = [(0.0, 0.7), (s.stop, 0.7)]
     assert [e[:6] for e in read_errors(_waves(s, stuck), s, (1, 0))] == ["read 1"]
+
+
+def test_a_paced_stimulus_enables_one_edge_in_every_few():
+    s = paced_stimulus((5, 9), (9, 5), 3, 300.0)
+    assert s.reads == (5, 9, 9, 9, 5, 5)
+    assert s.ce_reads == (1, 0, 0, 1, 0, 0)
+    assert (s.low, s.high, s.setup, s.edge) == (150.0, 150.0, 150.0, True)
+    assert paced_stimulus((5,), (9,), 1, 1000.0).setup == 200.0
+    with pytest.raises(ValueError, match="every must be at least 1"):
+        paced_stimulus((5,), (9,), 0, 300.0)
+
+
+def test_a_paced_read_is_judged_at_the_next_reads_edge():
+    """Late for the edge after its own is fine; late for the next read's isn't."""
+    s = paced_stimulus((0, 1), (1, 0), 3, 300.0)
+    right = [
+        (0.0, 0.0),
+        (s.rise(2) - 50, 0.0),
+        (s.rise(2), 0.7),  # read 0's word, two edges after its own
+        (s.rise(4), 0.7),
+        (s.rise(4) + 40, 0.0),
+        (s.stop, 0.0),
+    ]
+    assert paced_read_errors(_waves(s, right), s, (1, 0), 3) == []
+    late = [(0.0, 0.0), (s.rise(3) + 40, 0.0), (s.rise(3) + 80, 0.7), (s.stop, 0.7)]
+    errors = paced_read_errors(_waves(s, late), s, (1, 0), 3)
+    assert [e[:6] for e in errors] == ["read 0", "read 1"]
+
+
+def test_rising_edges_counts_each_pulse_once():
+    w = Waveforms(
+        np.array([0.0, 1, 2, 3, 4, 5, 6]),
+        {"SAMPLE": np.array([0.0, 0.7, 0.7, 0.0, 0.3, 0.7, 0.0])},
+        0.7,
+    )
+    assert rising_edges(w, "SAMPLE") == 2
 
 
 # ── Searching for a limit ─────────────────────────────────────────────────────

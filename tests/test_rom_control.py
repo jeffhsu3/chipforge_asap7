@@ -1134,6 +1134,45 @@ def test_chip_enable_edge_latches_on_rising_clk_and_ignores_mid_high_toggle(
     assert c.value["REQ"] == 1
 
 
+@pytest.mark.parametrize("ce_at_edges", [(0, 0, 0), (1, 1, 1), (1, 0, 1)])
+def test_a_paced_read_ignores_the_clock_until_it_drains(ce_at_edges):
+    """A clock faster than the read: CE gates which edges start one.
+
+    Edges that come while a read is under way start nothing, whatever CE
+    holds, so the read keeps its wordline and samples once; after it drains a
+    CE-low edge still starts nothing and the next CE-high edge exactly one.
+    """
+    c = _Controller(RomControlSpec(edge=True, done_delay=3, chip_enable=True))
+    reads = 0
+
+    def step(**inputs: int) -> None:
+        nonlocal reads
+        before = c.value.get("REQ", 0)
+        c.step(RESETN=1, **inputs)
+        reads += before == 0 and c.value["REQ"] == 1
+
+    c.step(CLK=0, RESETN=0, CE=0, READY=0)
+    step(CLK=0, CE=1, READY=0)
+    step(CLK=1, CE=1, READY=0)
+    assert reads == 1 and c.outputs() == (1, 1, 0)
+    for ce in ce_at_edges:
+        # CE pulses high in each low phase, where its latch is open, then
+        # takes this edge's value.
+        step(CLK=0, CE=1, READY=0)
+        step(CLK=0, CE=ce, READY=0)
+        step(CLK=1, CE=ce, READY=0)
+        assert (c.value["REQ"], c.value["ARMED"], c.value["SET"]) == (1, 0, 0)
+        assert c.outputs() == (1, 1, 0)  # still the first read: wordline on
+    step(CLK=1, CE=0, READY=1)
+    assert c.outputs() == (0, 0, 0) and c.value["REQ"] == 0  # sampled, drained
+    step(CLK=0, CE=0, READY=0)
+    step(CLK=1, CE=0, READY=0)
+    assert c.value["REQ"] == 0 and c.value["ARMED"] == 1 and reads == 1
+    step(CLK=0, CE=1, READY=0)
+    step(CLK=1, CE=1, READY=0)
+    assert reads == 2 and c.outputs() == (1, 1, 0)
+
+
 @pytest.mark.parametrize("selective_precharge", [False, True])
 def test_chip_enable_level_latches_on_falling_clk_and_ignores_mid_low_toggle(
     selective_precharge: bool,

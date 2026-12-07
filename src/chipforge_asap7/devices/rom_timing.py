@@ -1491,6 +1491,161 @@ def search_limit(
     return high
 
 
+# ── Paced reads ───────────────────────────────────────────────────────────────
+def paced_stimulus(
+    reads: Sequence[int],
+    others: Sequence[int],
+    every: int,
+    period: float,
+    *,
+    setup: float = 200.0,
+) -> Stimulus:
+    """Flow-through reads of `reads` on a clock `every` times as fast.
+
+    ``CE`` is high at every `every`-th rising edge only.  The edges between
+    have ``CE`` low and the address of ``others[k]``, the word opposite read
+    k's, so a read one of them started would show on ``Q``.  The address and
+    ``CE`` turn half a period (at most `setup`) before each edge.
+    """
+    if every < 1:
+        raise ValueError(f"every must be at least 1, got {every}")
+    cycles: list[int] = []
+    enables: list[int] = []
+    for word, other in zip(reads, others, strict=True):
+        cycles += [word, *([other] * (every - 1))]
+        enables += [1, *([0] * (every - 1))]
+    half = period / 2
+    return Stimulus(
+        tuple(cycles),
+        low=half,
+        high=half,
+        setup=min(setup, half),
+        edge=True,
+        ce_reads=tuple(enables),
+    )
+
+
+def paced_read_errors(
+    w: Waveforms,
+    stimulus: Stimulus,
+    expected: Sequence[int],
+    every: int,
+    net: str = "Q[0]",
+) -> list[str]:
+    """What is wrong with `net` over a `paced_stimulus`; empty if nothing is.
+
+    Read k's word has to be on `net` when the clock rises for read k + 1,
+    `every` edges later: the last edge a reader can take it at before the
+    next read may change it.
+    """
+    errors = []
+    swing = LEVEL_TOLERANCE * w.vdd
+    for k, want in enumerate(expected):
+        due = (k + 1) * every
+        when = stimulus.rise(due) if due < len(stimulus.reads) else stimulus.stop
+        value = w.at(net, when)
+        if abs(value - want * w.vdd) > swing:
+            errors.append(
+                f"read {k}: {net} is {value:.3f} V at {when:g} ps, not {want}"
+            )
+    return errors
+
+
+def rising_edges(w: Waveforms, net: str, *, level: float = 0.5) -> int:
+    """How many times `net` rises through `level` of VDD."""
+    above = w.traces[net] >= level * w.vdd
+    return int(np.count_nonzero(above[1:] & ~above[:-1]))
+
+
+@dataclass(frozen=True)
+class PacedRead:
+    """The fastest clock reads every `every`-th edge at, from `find_read_interval`."""
+
+    every: int
+    period_ps: float
+    #: Clock to ``Q[0]`` falling at that clock, from read 1's edge.
+    clk_q_ps: float | None
+
+    @property
+    def read_interval_ps(self) -> float:
+        return self.every * self.period_ps
+
+
+def find_read_interval(
+    spec: RomDecoderSpec,
+    corner: RomCorner,
+    osdi: Path,
+    out: Path,
+    *,
+    every: int,
+    jobs: int = 6,
+    resolution: float = 10.0,
+    timeout_s: float = 3600,
+    path: ReadPath | None = None,
+) -> PacedRead:
+    """The shortest clock period at which reads on every `every`-th edge pass.
+
+    The macro needs ``chip_enable`` and ``flow_through``.  A read passes when
+    its word is on ``Q[0]`` by the next read's edge and ``SAMPLE`` pulsed once
+    per read: an edge with ``CE`` low that started a read fails it.  The
+    period is found to `resolution` / `every`, so ``every * period`` (the
+    read interval) is found to `resolution`.
+    """
+    if not (spec.chip_enable and spec.flow_through):
+        raise ValueError("a paced read needs a flow-through macro with chip_enable")
+    a, b = read_words(spec)
+    reads, others, expected = (a, b, a), (b, a, b), (1, 0, 1)
+    path = path or read_path(spec, read_sites(spec), (a, b), (0,))
+    numbers = itertools.count()
+
+    def run(period: float) -> tuple[Stimulus, Waveforms]:
+        stimulus = paced_stimulus(reads, others, every, period)
+        w = simulate(
+            spec, path, stimulus, corner, osdi, ("Q[0]", "SAMPLE"),
+            out / f"run{next(numbers):03d}", timeout_s=timeout_s,
+        )  # fmt: skip
+        return stimulus, w
+
+    def good(period: float) -> bool:
+        try:
+            stimulus, w = run(period)
+        except (RuntimeError, subprocess.TimeoutExpired):
+            return False
+        return not paced_read_errors(w, stimulus, expected, every) and (
+            rising_edges(w, "SAMPLE") == len(reads)
+        )
+
+    guess = estimate_timing(spec, calibration=None).at(corner.name).min_period
+    high = max(100.0, 1.5 * guess / every)
+    for _ in range(4):
+        if good(high):
+            break
+        high *= 2
+    else:
+        raise RuntimeError(
+            f"no paced read passed every {every} edges at the {corner.name} corner, "
+            f"up to a {high:g} ps clock"
+        )
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+
+        def passes(values: Sequence[float]) -> list[bool]:
+            return list(pool.map(good, values))
+
+        period = search_limit(
+            passes,
+            10.0,
+            high,
+            points=max(2, min(jobs, 5)),
+            resolution=resolution / every,
+        )
+    stimulus, w = run(period)
+    settle = stimulus.slew / 2
+    clk_q, _ = _edge(
+        w, stimulus.rise(every) + settle, stimulus.rise(2 * every), rising=False
+    )
+    return PacedRead(every, period, clk_q)
+
+
 def default_osdi(build: Path) -> Path:
     """BSIM-CMG's OSDI library under `build`, compiled the first time."""
     output = build / "BSIMCMG107.osdi"
