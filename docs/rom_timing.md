@@ -253,6 +253,8 @@ receives the pulse. Once the controller clears the request,
 about 20 ps, the latches did not flip `Q` at 256x148. At 9 they did at
 typical, and 15, about 60 ps, read at every corner up to 1024x148.
 `RomControlSpec.done_delay` and `RomDecoderSpec.done_delay` default to 15.
+A wide mux-1 bank needs more at the fast corner, where the chain is quickest
+and the wire to the far latch is not: see "Wide mux-1 banks" below.
 
 The 4:1 muxed 4096 × 148 macro with one-fin bitcells and a 64-row strap
 interval passed the reduced BSIM-CMG read at the following estimated Liberty
@@ -298,6 +300,51 @@ calibrated estimate").
 
 The flow-through read has no register, so it has no keeper either: the
 bitlines are precharged except while a read runs.
+
+## Wide mux-1 banks
+
+A mux-1 bank much wider than 148 bits, such as a slice near core's 280-bit
+limit or a paced macro holding several words per row, meets two limits that
+the estimate can't see. The fast corner sets both. Each run below read words
+0, 1023 and 0 on `Q[0]` in the reduced netlist, at 1024 words and 3 ns per
+read.
+
+**Precharge.** At mux 1 the controller's `PRECHN` drives every bitline's
+precharge pFET with no buffer. When its far end rises too late, the near
+replica ends the read while the far bitlines are still precharging, and no
+`done_delay` saves it. `estimate_timing` refuses a mux-1 macro whose `PRECHN`
+RC, from `wire_estimates`, is over 235 ps
+(`rom_timing.MUX1_PRECHN_RC_LIMIT_PS`), and the search then picks two banks
+or a mux.
+
+| Shape | `PRECHN` RC (ps) | Result |
+|---|---:|---|
+| 592 bits, 2 banks, 1 fin | 159 | reads at every corner |
+| 280 bits, 2 fins, 64-row straps | 187 | reads at every corner |
+| 280 bits, 2 fins, 16-row straps | 229 | reads at fast |
+| 400 bits, 1 fin | 251 | reads at typical and slow; fails at fast, far latch fully open |
+| 480 bits, 1 fin | 339 | fails at typical |
+| 592 bits, 1 fin | 480 | never reads |
+
+**`done_delay`.** Without the far-row handshake the chain must outlast
+`SAMPLE` reaching the farthest latch. Fast's chain is shortest and the wire
+isn't faster, so a short chain there leaves the far latch partly or wholly
+shut:
+
+| Shape | Bank (µm) | `done_delay` at fast |
+|---|---:|---|
+| 148 bits, 2 fins | 12.4 | 15 reads |
+| 198 bits, 1 fin | 11.3 | 15 reads |
+| 198 bits, 2 fins | 16.5 | 15 reads |
+| 222 bits, 2 fins, 16-row straps | 19.3 | 15 fails, far latch shut |
+| 280 bits, 2 fins | 23.3 | 15 fails, far latch shut; 27, 31, 41 read |
+| 592 bits, 2 banks, 1 fin | 16.7 | 21 and 23 fail; 25 and 27 read |
+
+`auto_done_delay` (`--auto-done-delay`) is fitted to fast for mux 1: 27 at
+1024x592 b2 and 35 at 1024x280 with 2 fins. Otherwise a macro keeps the
+`done_delay` it is given, 15 by default, **so a mux-1 bank of more than about
+200 bits at 2 fins does not read at fast with the default.** Pass
+`--auto-done-delay`, or a `--done-delay`, for one.
 
 ## A clock target
 

@@ -569,6 +569,15 @@ def auto_done_delay(
     Trims excess read-to-sample hold time while preserving positive TT/FF/SS
     read-to-sample margin across ``(words, bits, mux, banks, fins)``.
 
+    Without the far-row handshake (mux 1) the chain must outlast ``SAMPLE``
+    reaching the farthest latch, which grows with the bank and does not
+    speed up with the transistors: fast is the corner that needs the most
+    stages.  Wide mux-1 macros need more than the default 15.  At 1024 words
+    and the fast corner: 1024x592 at two banks (1 fin, 64-row straps) fails a
+    read at 23 and reads at 25 and 27; 1024x280 at 2 fins never opens its
+    far latch at 15 and reads at 31 and 41; 1024x148 at 2 fins and 1024x198
+    at 1 fin read at 15.
+
     Can be called with a `RomDecoderSpec` as `spec` or with explicit keyword
     arguments ``words``, ``bits``, ``mux``, ``banks``, ``fins``.
     """
@@ -615,10 +624,11 @@ def auto_done_delay(
 
     # Without sample_feedback (mux == 1), DONE starts directly from SN inside
     # the controller, so the inverter chain must outlast SAMPLE M3 column RC +
-    # row M2 RC + latch switching across TT/FF/SS.
-    stages = 5 + int(bank_h_um * 0.85) + (2 if wl_words >= 1024 else 0)
-    stages = max(5, min(15, stages))
-    return stages if stages % 2 == 1 else min(15, stages + 1)
+    # row M2 RC + latch switching across TT/FF/SS.  The slope is fast's: 27 at
+    # 1024x592 b2 (25 reads, 23 fails) and 35 at 1024x280 f2 (31 reads).
+    stages = 5 + int(bank_h_um * 1.2) + (2 if wl_words >= 1024 else 0)
+    stages = max(5, stages)
+    return stages if stages % 2 == 1 else stages + 1
 
 
 def auto_prech_delay(

@@ -593,6 +593,34 @@ def test_a_flow_through_estimate_needs_only_its_period():
     assert t.required_period == t.min_period
 
 
+def test_an_unbuffered_prechn_too_slow_to_read_is_refused():
+    from chipforge_asap7.devices.rom_timing import (
+        MUX1_PRECHN_RC_LIMIT_PS,
+        mux1_precharge_rc,
+    )
+
+    def wide(bits: int, banks: int = 1, fins: int = 1, strap: int = 64, mux: int = 1):
+        return RomDecoderSpec(
+            RomArraySpec(
+                1024, bits, strap_every=strap, bitcell=RomBitcellSpec(fins=fins)
+            ),
+            flow_through=True,
+            edge_pins=True,
+            banks=banks,
+            mux=mux,
+        )
+
+    # SPICE at 1024 words and the fast corner: 280 bits at 2 fins reads, 400
+    # at 1 fin does not; a second bank brings 592 back.
+    assert mux1_precharge_rc(wide(280, fins=2, strap=16)) <= MUX1_PRECHN_RC_LIMIT_PS
+    assert mux1_precharge_rc(wide(400)) > MUX1_PRECHN_RC_LIMIT_PS
+    assert mux1_precharge_rc(wide(592, banks=2)) <= MUX1_PRECHN_RC_LIMIT_PS
+    assert mux1_precharge_rc(wide(148, mux=4)) is None
+    with pytest.raises(ValueError, match="unbuffered PRECHN"):
+        estimate_timing(wide(592))
+    estimate_timing(wide(592, banks=2))
+
+
 def test_liberty_timing_refuses_an_unknown_corner():
     with pytest.raises(ValueError, match="corner"):
         liberty_timing(_spec(), "nominal")

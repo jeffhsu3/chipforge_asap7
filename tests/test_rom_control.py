@@ -416,9 +416,14 @@ def test_auto_done_delay_is_odd_and_scales_with_macro_geometry():
     m2 = auto_done_delay(words=1024, bits=148, mux=2, banks=1, fins=1)
     m8_b2 = auto_done_delay(words=8192, bits=148, mux=8, banks=2, fins=1)
     for d in (small_m1, tall_m1, m2, m8_b2):
-        assert d >= 3 and d % 2 == 1 and d <= 15
+        assert d >= 3 and d % 2 == 1
     assert small_m1 < tall_m1
     assert m2 < 15 and m8_b2 < 15
+    # A wide mux-1 bank outgrows the default 15: 1024x592 at two banks fails
+    # a fast-corner read at 23 and reads at 25.
+    wide_b2 = auto_done_delay(words=1024, bits=592, mux=1, banks=2, fins=1)
+    assert wide_b2 % 2 == 1 and wide_b2 >= 25
+    assert auto_done_delay(words=1024, bits=400, mux=1, banks=1, fins=1) > 15
     with pytest.raises(ValueError, match="mux must be one of"):
         auto_done_delay(words=64, bits=16, mux=3)
     with pytest.raises(ValueError, match="banks must be 1 or 2"):

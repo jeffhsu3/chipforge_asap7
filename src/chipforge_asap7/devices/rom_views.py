@@ -744,8 +744,15 @@ def estimate_timing(
     unscaled; ``skew_sense`` conservatively models the higher sense NAND2 trip
     point on bitline discharge, and ``READY`` / ``SAMPLE`` wire lengths follow
     the replica and sense-lane geometry.
+
+    The walk cannot see a mux-1 read's precharge race: a macro that loses it
+    raises ``ValueError`` (`chipforge_asap7.devices.rom_timing.check_mux1_precharge`)
+    rather than get timing it would not meet.
     """
     _need(spec)
+    from .rom_timing import check_mux1_precharge
+
+    check_mux1_precharge(spec)
     if calibration == "default":
         calibration = ROM_TIMING_CALIBRATION
     model = model or LogicalEffortModel()

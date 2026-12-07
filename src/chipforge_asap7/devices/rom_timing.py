@@ -415,6 +415,44 @@ def _bridge_rc(spec: RomDecoderSpec) -> dict[str, tuple[float, float, float, flo
     return out
 
 
+#: The slowest unbuffered ``PRECHN`` a mux-1 read survives, as its estimated
+#: wire RC (`wire_estimates`, ohms x fF) in ps.  At mux 1 the controller drives
+#: every bitline's precharge pFET straight from ``PRECHN``; when its far end
+#: rises too late the near replica ends the read before the far bitlines stop
+#: precharging.  The fast corner, whose replica is quickest, is the one that
+#: loses.  In SPICE at 1024 words: 280 bits at 2 fins reads at every corner
+#: with 64-row straps (187 ps) and at fast with 16-row straps (229 ps); 400
+#: bits at 1 fin (251 ps) reads at typical and slow but not at fast, with its
+#: far latch fully open; 480 (339 ps) and 592 bits (480 ps) never read.  A
+#: second bank (592 bits: 159 ps) or column muxing, whose rows buffer
+#: ``PRECHN``, brings a wide macro back under it.
+MUX1_PRECHN_RC_LIMIT_PS = 235.0
+
+
+def mux1_precharge_rc(spec: RomDecoderSpec) -> float | None:
+    """The estimated RC in ps of the ``PRECHN`` a mux-1 controller drives to
+    every precharge pFET, or ``None`` where rows buffer it (``mux > 1``) or no
+    controller drives it."""
+    if spec.mux != 1 or not spec.control:
+        return None
+    ohms, ff = wire_estimates(spec)["PRECHN"]
+    return ohms * ff / 1000
+
+
+def check_mux1_precharge(spec: RomDecoderSpec) -> None:
+    """Refuse a mux-1 macro whose unbuffered ``PRECHN`` is too slow to read
+    (`MUX1_PRECHN_RC_LIMIT_PS`)."""
+    rc = mux1_precharge_rc(spec)
+    if rc is not None and rc > MUX1_PRECHN_RC_LIMIT_PS:
+        raise ValueError(
+            f"a {spec.array.words}x{spec.array.bits} mux-1 macro at {spec.banks} "
+            f"bank(s) drives its precharge pFETs through an unbuffered PRECHN of "
+            f"about {rc:.0f} ps RC, over the {MUX1_PRECHN_RC_LIMIT_PS:g} ps that "
+            "reads: the replica ends the read before the far bitlines stop "
+            "precharging; use banks=2 or mux > 1"
+        )
+
+
 def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
     """Ohms and fF of each long net's patterns, by a regular expression on its name.
 
