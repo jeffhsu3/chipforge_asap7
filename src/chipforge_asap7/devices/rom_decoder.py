@@ -385,6 +385,7 @@ class _SlotSpec:
 #: ``predecode`` and ``lane`` are on by default; turning one off is a choice,
 #: and a part that needs it says so instead.
 _NEEDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("ce_paced", ("chip_enable", "edge_pins")),
     ("m5_mesh", ("edge_pins",)),
     ("flow_through", ("control",)),
     ("chip_enable", ("control",)),
@@ -504,6 +505,16 @@ class RomDecoderSpec:
             ``CLK`` rising (`flow_through=True`) or ``CLK`` falling
             (`flow_through=False`) to inhibit reads cleanly when ``CE=0``.
             Turns on control.
+        ce_paced: ship the macro for a clock faster than its read: ``CLK``
+            may run at its pulse widths alone, and ``CE`` is high on edges at
+            least a read interval (the Liberty's ``min_period``, which a paced
+            Liberty names ``rom_read_interval``) apart.  An edge with ``CE``
+            low starts nothing, and one during a read is absorbed
+            (`chipforge_asap7.devices.rom_control`).  The macro is the same
+            circuit; its Liberty, manifest and name differ.  Its done_delay
+            is at least `auto_done_delay`'s, which a wide paced macro needs
+            at the fast corner.  Needs ``flow_through``; turns on chip_enable
+            and edge_pins.
         m5_mesh: reinforce macro supply distribution with periodic vertical M3
             ``VSS`` risers on array tile source columns and obstacle-aware
             full-height M5 ``VSS`` and ``VDD`` supply straps over the array.
@@ -553,6 +564,7 @@ class RomDecoderSpec:
     selective_precharge: bool = False
     prech_delay: int | None = None
     chip_enable: bool = False
+    ce_paced: bool = False
     m5_mesh: bool = False
     m5_mesh_pitch_um: float = 10.0
     periph_vt: Literal["rvt", "lvt", "slvt"] | None = None
@@ -571,6 +583,12 @@ class RomDecoderSpec:
             raise TypeError(f"skew_sense must be a bool, got {self.skew_sense!r}")
         if not isinstance(self.chip_enable, bool):
             raise TypeError(f"chip_enable must be a bool, got {self.chip_enable!r}")
+        if not isinstance(self.ce_paced, bool):
+            raise TypeError(f"ce_paced must be a bool, got {self.ce_paced!r}")
+        if self.ce_paced and not self.flow_through:
+            raise ValueError(
+                "a paced read is a flow-through read: ce_paced needs flow_through"
+            )
         if not isinstance(self.m5_mesh, bool):
             raise TypeError(f"m5_mesh must be a bool, got {self.m5_mesh!r}")
         if (
@@ -681,6 +699,10 @@ class RomDecoderSpec:
                 self,
                 "done_delay",
                 auto_done_delay(self) if self.flow_through else 15,
+            )
+        if self.ce_paced:
+            object.__setattr__(
+                self, "done_delay", max(self.done_delay, auto_done_delay(self))
             )
         if self.driver_fingers is None:
             default_df = self._default_driver_fingers()
@@ -2930,7 +2952,7 @@ class RomDecoderSpec:
             f"{f'_c{self.control_fingers}' if self.control else ''}"
             f"{f'_ft{self.done_delay}' if self.flow_through else ''}{'_ack' if self.sample_feedback else ''}"
             f"{f'_sp{self.prech_delay}' if self.selective_precharge else ''}"
-            f"{'_ce' if self.chip_enable else ''}"
+            f"{'_ce' if self.chip_enable else ''}{'_cp' if self.ce_paced else ''}"
             f"{'_pins' if self.edge_pins else ''}"
             f"{mesh_tag}{periph_vt_tag}{skew_tag}{tag}"
         )
@@ -4038,6 +4060,28 @@ def main(argv: list[str] | None = None) -> None:
                 "With --target-period-ps, print the plan as JSON and build "
                 "nothing; exit 1 if the target cannot be met.",
             ),
+            Option(
+                "read_interval_cycles",
+                int,
+                1,
+                "With --target-period-ps and --ce-paced: clock edges between "
+                "reads (S); the read interval must fit S periods.",
+            ),
+            Option(
+                "capture_cycles",
+                int | None,
+                None,
+                "With --target-period-ps and --ce-paced: clock edges from a read "
+                "to the one that captures Q (C); clk_q plus --capture-margin-ps "
+                "must fit C periods.",
+            ),
+            Option(
+                "capture_margin_ps",
+                float,
+                0.0,
+                "What --capture-cycles leaves after clk_q, in ps: the capture "
+                "path's wire, mux and setup.",
+            ),
         ),
     )
     spec: RomDecoderSpec = args.spec
@@ -4181,6 +4225,7 @@ def main(argv: list[str] | None = None) -> None:
                 else {
                     "period_ps": target_plan.target_period_ps,
                     "corner": target_plan.corner,
+                    **_paced_target(args),
                 }
             ),
         )
@@ -4271,6 +4316,18 @@ def main(argv: list[str] | None = None) -> None:
         )
 
 
+def _paced_target(args: Any) -> dict[str, Any]:
+    """A paced clock target's extra terms from ``--read-interval-cycles`` and
+    ``--capture-cycles``, as `write_rom_package` takes them."""
+    out: dict[str, Any] = {}
+    if args.read_interval_cycles != 1:
+        out["read_interval_cycles"] = args.read_interval_cycles
+    if args.capture_cycles is not None:
+        out["capture_cycles"] = args.capture_cycles
+        out["capture_margin_ps"] = args.capture_margin_ps
+    return out
+
+
 def _plan_target(args: Any, spec: RomDecoderSpec, size_options: Any) -> Any:
     """Choose `spec`'s shape for ``--target-period-ps``; print it, and with
     ``--plan-only`` print the plan as JSON.  An unmet target exits 1 with the
@@ -4287,16 +4344,25 @@ def _plan_target(args: Any, spec: RomDecoderSpec, size_options: Any) -> Any:
             "--target-period-ps chooses the shape itself: it does not combine "
             "with --search, --pack, --auto-size or --wl-load-ff"
         )
+    paced = _paced_target(args)
+    max_clk_q = (
+        None
+        if "capture_cycles" not in paced
+        else paced["capture_cycles"] * args.target_period_ps - args.capture_margin_ps
+    )
     try:
         plan = plan_rom_target(
-            spec, args.target_period_ps, corner=args.target_corner, jobs=args.jobs
-        )
+            spec, args.target_period_ps, corner=args.target_corner, jobs=args.jobs,
+            read_interval_cycles=args.read_interval_cycles, max_clk_q_ps=max_clk_q,
+        )  # fmt: skip
     except RomTargetError as exc:
         words = max_words_for_target(
             replace(spec, array=replace(spec.array, words=spec.array.words // 2)),
             args.target_period_ps,
             corner=args.target_corner,
             jobs=args.jobs,
+            read_interval_cycles=args.read_interval_cycles,
+            max_clk_q_ps=max_clk_q,
         ) if spec.array.words >= 32 else 0  # fmt: skip
         hint = (
             f"; banks of {words} words would meet it"
@@ -4315,7 +4381,14 @@ def _plan_target(args: Any, spec: RomDecoderSpec, size_options: Any) -> Any:
         f"✓ target {plan.target_period_ps:g} ps at {plan.corner}: "
         f"m{best.spec.mux} b{best.spec.banks} f{best.spec.array.bitcell.fins} "
         f"{best.spec.effective_periph_vt}{'+skew' if best.spec.skew_sense else ''} "
-        f"needs {t.required_period:.0f} ps (clk_q {t.clk_q:.0f} ps), "
+        f"needs {t.period_for(plan.read_interval_cycles):.0f} ps (clk_q {t.clk_q:.0f} ps"
+        + (
+            f", read interval {t.read_interval:.0f} ps over "
+            f"{plan.read_interval_cycles} edges"
+            if plan.read_interval_cycles > 1
+            else ""
+        )
+        + "), "
         f"{best.metrics.area_um2:.1f} um²; {len(plan.candidates)} evaluated",
         file=sys.stderr if args.plan_only else sys.stdout,
     )

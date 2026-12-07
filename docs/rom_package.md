@@ -89,6 +89,21 @@ from the interface it declares. Without `--register`, `Q` follows the sample
 latches into the next cycle, which is no read core supports, and `read` is
 `null`.
 
+A paced macro (`--ce-paced`, see `docs/rom_timing.md`, "Paced reads") says so,
+with each corner's read interval (here estimated, at 1024x592 b2):
+
+```json
+"read": {"contract": "edge_flow_through", "latency": 1, "addr_hold_edge": "rise",
+         "reset": {"pin": "RESETN", "active": "low"},
+         "chip_enable": {"pin": "CE", "active": "high"}, "ce_paced": true,
+         "read_interval_ps": {"typical": 1824.3, "fast": 1459.9, "slow": 2500.3}}
+```
+
+Its clock target may give `read_interval_cycles` (`S`), `capture_cycles`
+(`C`) and `capture_margin_ps`. The `target` block then adds
+`edge_period_ps`, `read_interval_ps` and, with `C`, `capture_slack_ps`, and
+`required_period_ps` is the period that `S` edges between reads need.
+
 ## Checks
 
 | Flag | Runs | Recorded in `artifacts.macro` |

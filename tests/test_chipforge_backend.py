@@ -1988,3 +1988,83 @@ def test_nor_rom_max_words_never_shrinks_as_the_target_loosens(monkeypatch, tmp_
     loose = nor_rom.nor_rom_max_words(16, target_period_ps=1e6, **opts)
     assert 256 <= tight <= loose == 1024
     assert nor_rom.nor_rom_max_words(16, target_period_ps=10.0, **opts) == 0
+
+
+def test_a_paced_nor_rom_bank_is_wide_chip_enabled_and_named(monkeypatch, tmp_path):
+    nor_rom = _load_nor_rom(monkeypatch, tmp_path)
+    opts = {"fins": 1, "strap_every": 64}
+    name = nor_rom.nor_rom_lunit_name(256, 148, ce_paced=True, **opts)
+    assert name.endswith("_f1_s64_ce_cp")
+    assert (
+        nor_rom.nor_rom_lunit_name(256, 148, chip_enable=True, ce_paced=True, **opts)
+        == name
+    )
+    spec = nor_rom.nor_rom_spec(1024, 592, banks=2, ce_paced=True, **opts)
+    assert spec.ce_paced and spec.chip_enable and spec.flow_through
+    assert spec.done_delay >= 25  # 1024x592 b2 fails a fast-corner read at 23
+    with pytest.raises(ValueError, match="NOR_ROM_MAX_SLICE_BITS"):
+        nor_rom.nor_rom_spec(1024, 592, banks=2, **opts)
+    with pytest.raises(ValueError, match="NOR_ROM_MAX_PACED_BITS"):
+        nor_rom.nor_rom_spec(1024, 600, banks=2, ce_paced=True, **opts)
+    with pytest.raises(ValueError, match="edge_flow_through"):
+        nor_rom.nor_rom_spec(256, 148, read_mode="two_phase", ce_paced=True, **opts)
+    with pytest.raises(TypeError, match="ce_paced must be a bool"):
+        nor_rom.nor_rom_lunit_name(256, 148, ce_paced=1)
+
+
+def test_a_paced_plan_reads_every_s_edges_from_two_banks(monkeypatch, tmp_path):
+    nor_rom = _load_nor_rom(monkeypatch, tmp_path)
+    opts = {"fins": 1, "strap_every": 64, "ce_paced": True}
+    plan = nor_rom.plan_nor_rom(
+        1024, 592, target_period_ps=700.0, read_interval_cycles=4, **opts
+    )
+    assert plan.met and plan.read_interval_cycles == 4
+    # One bank's unbuffered PRECHN never reads at this width.
+    assert plan.spec.mux == 1 and plan.spec.banks == 2
+    assert plan.geometry["ce-paced"] is True and plan.geometry["banks"] == 2
+    assert plan.read_interval_ps <= 4 * 700.0
+    # The pulse widths are far shorter than a quarter of the read.
+    assert plan.required_period_ps == pytest.approx(plan.read_interval_ps / 4)
+    rebuilt = nor_rom.nor_rom_spec(1024, 592, **plan.spec_kwargs)
+    assert rebuilt.cell_name == plan.spec.cell_name
+    assert any("unbuffered PRECHN" in r["reason"] for r in plan.report["rejected"])
+
+
+def test_a_burst_needs_a_paced_bank_and_a_chipforge_that_takes_it(
+    monkeypatch, tmp_path
+):
+    nor_rom = _load_nor_rom(monkeypatch, tmp_path)
+    with pytest.raises(ValueError, match="does not support burst_words"):
+        nor_rom.asap7_nor_rom_interface(256, tmp_path, chip_enable=True, burst_words=4)
+    with pytest.raises(ValueError, match="power of two"):
+        nor_rom.asap7_nor_rom_interface(256, tmp_path, chip_enable=True, burst_words=3)
+    with pytest.raises(ValueError, match="chip_enable=True"):
+        nor_rom.asap7_nor_rom_interface(256, tmp_path, burst_words=4)
+    with pytest.raises(ValueError, match="burst_capture"):
+        nor_rom.asap7_nor_rom_interface(
+            256, tmp_path, chip_enable=True, burst_words=4, burst_capture=5
+        )
+    plain = nor_rom.asap7_nor_rom_interface(256, tmp_path, chip_enable=True)
+    assert not hasattr(plain, "burst_words")
+
+    @dataclass(frozen=True)
+    class _BurstInterface:
+        read: str
+        addr_hold_edge: str
+        reset: bool
+        in_macro_mux: bool
+        rows_per_bank: int
+        collateral: Any
+        lane_cells: bool = False
+        chip_enable: bool = False
+        output_reg: bool = False
+        burst_words: int = 1
+        burst_capture: int | None = None
+        burst_issue_reg: bool = True
+
+    monkeypatch.setattr(nor_rom, "ROMMacroInterface", _BurstInterface)
+    burst = nor_rom.asap7_nor_rom_interface(
+        256, tmp_path, chip_enable=True, burst_words=4, burst_capture=3
+    )
+    assert burst.burst_words == 4 and burst.burst_capture == 3
+    assert burst.burst_issue_reg is True

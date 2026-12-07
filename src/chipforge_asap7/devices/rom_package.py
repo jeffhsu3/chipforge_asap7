@@ -84,6 +84,10 @@ def read_contract(spec: RomDecoderSpec) -> dict[str, Any] | None:
     after A launched.  With ``flow_through`` CLK rising latches A and starts the
     read, and Q takes the word before the next rise: one cycle after A
     launched, as the L-Unit sees it, with A held to the rise.
+
+    A ``ce_paced`` macro's record says so (``"ce_paced": true``): its clock
+    may be faster than a read, with ``CE`` high only on edges a read interval
+    apart, and `write_rom_package` adds each corner's ``read_interval_ps``.
     """
     if spec.flow_through:
         contract, hold = "edge_flow_through", "rise"
@@ -99,6 +103,8 @@ def read_contract(spec: RomDecoderSpec) -> dict[str, Any] | None:
     }
     if spec.chip_enable:
         out["chip_enable"] = {"pin": "CE", "active": "high"}
+    if spec.ce_paced:
+        out["ce_paced"] = True
     return out
 
 
@@ -526,7 +532,12 @@ def write_rom_package(
     already-written abstract (the manifest still records the abstract metadata
     and fingerprints).  `target` is a clock target, ``{"period_ps": ...,
     "corner": ...}``: the manifest records whether the Liberty that ships meets
-    it, and a target it misses fails the run like a check.
+    it, and a target it misses fails the run like a check.  A ``ce_paced``
+    macro's target may add ``"read_interval_cycles"`` (S, the edges between
+    reads; default 1), ``"capture_cycles"`` (C, the edges from a read to the
+    one that captures ``Q``) and ``"capture_margin_ps"`` (default 0): it is
+    met when the pulse widths fit the period, the read interval fits S
+    periods and, with C, clk_q plus the margin fits C periods.
     """
     from .rom_netlist import rom_macro_cdl, rom_macro_devices, rom_macro_ports
     from .rom_timing import load_report
@@ -538,6 +549,12 @@ def write_rom_package(
         rom_macro_views,
     )
 
+    if target is not None and not spec.ce_paced:
+        for key in ("read_interval_cycles", "capture_cycles", "capture_margin_ps"):
+            if key in target and not (
+                key == "read_interval_cycles" and target[key] == 1
+            ):
+                raise ValueError(f"a clock target's {key} needs a ce_paced macro")
     sites = sorted(set(programmed))
     measured = load_report(timing, spec) if timing is not None else {}
     out.mkdir(parents=True, exist_ok=True)
@@ -609,6 +626,12 @@ def write_rom_package(
             f"CE active high (sampled on CLK {ce_edge}; "
             "CE=0 inhibits read and holds Q); RESETN active low"
         )
+        if spec.ce_paced:
+            ce_clause = ce_clause.replace(
+                "CE=0 inhibits read and holds Q",
+                "CE=0 inhibits read and holds Q; paced: CE high only on edges a "
+                "read interval apart, CLK limited by its pulse widths alone",
+            )
         interface = interface.replace("RESETN active low", ce_clause, 1)
     abstract = _write_abstract(
         spec,
@@ -718,6 +741,11 @@ def write_rom_package(
         "abstract": abstract,
     }
 
+    if spec.ce_paced:
+        report["read"]["read_interval_ps"] = {
+            corner: round(limits.read_interval, 2) for corner, limits in shipped.items()
+        }
+
     failed = False
     if target is not None:
         corner = target.get("corner", "slow")
@@ -728,13 +756,33 @@ def write_rom_package(
             )
         limits = shipped[corner]
         period = float(target["period_ps"])
-        met = limits.required_period <= period
+        every = int(target.get("read_interval_cycles", 1))
+        required = limits.period_for(every)
+        met = required <= period
+        paced: dict[str, Any] = {}
+        if spec.ce_paced:
+            paced = {
+                "read_interval_cycles": every,
+                "edge_period_ps": round(limits.edge_period, 2),
+                "read_interval_ps": round(limits.read_interval, 2),
+            }
+            capture = target.get("capture_cycles")
+            if capture is not None:
+                margin = float(target.get("capture_margin_ps", 0.0))
+                capture_slack = int(capture) * period - (limits.clk_q + margin)
+                met = met and capture_slack >= 0
+                paced |= {
+                    "capture_cycles": int(capture),
+                    "capture_margin_ps": margin,
+                    "capture_slack_ps": round(capture_slack, 2),
+                }
         report["target"] = {
             "period_ps": period,
             "corner": corner,
-            "required_period_ps": round(limits.required_period, 2),
+            "required_period_ps": round(required, 2),
             "clk_q_ps": round(limits.clk_q, 2),
-            "slack_ps": round(period - limits.required_period, 2),
+            "slack_ps": round(period - required, 2),
+            **paced,
             "met": met,
             "source": limits.source,
             **(

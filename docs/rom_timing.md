@@ -405,3 +405,55 @@ shape, and checks the built macro's `required_period_ps` against the target.
 "The calibrated estimate"). Across the deep muxed anchors it is 5–32% over the
 measurement times 1.25. A target the estimate misses may still be met by a
 measured Liberty, which `--timing` then ships.
+
+## Paced reads
+
+`--ce-paced` ships a flow-through macro with chip enable for a clock faster
+than its read. The circuit is the same; the name gains `_cp`. The design
+raises `CE` only on edges at least a read interval `R` apart, `S` edges at a
+clock period `T`, and takes `Q` `C` edges after the edge that started the
+read. Core's burst adapter keeps that contract for a macro holding `m` words
+per row.
+
+```sh
+asap7-rom --array.words 1024 --array.bits 592 --banks 2 --flow-through \
+    --ce-paced --array.bitcell.fins 1 --array.strap-every 64 \
+    --target-period-ps 630 --read-interval-cycles 4 --capture-cycles 4 \
+    --capture-margin-ps 80 --words words.json --package out/macro
+```
+
+**What the controller does with the extra edges.** An edge with `CE` low
+starts nothing: the `CE` latch is transparent while `CLK` is low and `SET`
+needs it. An edge with `CE` high during a read is absorbed by the request
+latch. `tests/test_rom_control.py` checks both at the switch level. In SPICE,
+the paced read (`rom_timing.find_read_interval`) puts the other word's address
+on every `CE`-low edge, so a read started there would flip `Q`.
+
+**The Liberty.** `CLK` keeps its pulse widths and loses `min_period`. The cell
+carries `R` as `rom_read_interval`, declared with
+`define (rom_read_interval, cell, float)`, and the header says the macro is
+paced. `Q`'s arc is still `clk_q` from a `CE`-high edge, and STA has to treat
+that path as a `C`-cycle multicycle. Nothing in the Liberty lets STA check the
+spacing, so the design keeps it by construction. The model checks it when
+compiled with `+define+ROM_READ_EDGES=S`: a read sooner than `S` edges after the
+last prints an error and leaves `Q` unknown.
+
+**The target rule.** A paced macro meets `T` when
+`max(2*min_pulse_width_low, 2*min_pulse_width_high, R/S) <= T` and, with
+`--capture-cycles C`, `clk_q + --capture-margin-ps <= C*T`. The search
+(`plan_rom_target(..., read_interval_cycles=S)`) and the manifest's `target`
+block use that rule. A plain macro refuses `S > 1`.
+
+**Measured.** At 1024x592 mux 1, 2 banks, `--done-delay 25`, the shortest read
+interval was the same with `CE` high on every edge, every second and every
+fourth: 1276 ps at typical and 1771 ps at slow. `clk_q` was about 990 and
+1330 ps. At each `S`, `S-1` edges at `S`'s clock failed. With the
+measurement's 1.25, `S = 4` gives about 560 ps at slow. That is the burst
+shape for 4096x148 at `m = 4`, whose best plain macro ships about 1775 ps.
+`--characterize` on a paced macro also measures `R` with `CE` high every other
+edge, and its Liberty ships the longer of that and `min_period`.
+
+A paced macro is wide, `m` words per row at mux 1, since a column mux would
+widen the array again. See "Wide mux-1 banks": its `done_delay` is at least
+`auto_done_delay`'s, and the search gives it two banks where one bank's
+`PRECHN` would be too slow.

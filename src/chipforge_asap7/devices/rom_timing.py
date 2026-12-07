@@ -1423,6 +1423,10 @@ class CornerTiming:
     ``q_{rise,fall}_energy_fj`` split internal energy for Liberty tables,
     ``leakage_uw`` is total idle static leakage in uW, and ``active_power_mw``
     is total power at maximum frequency (``1 / min_period``) in mW.
+
+    ``read_interval`` is a paced (``ce_paced``) macro's: the shortest time
+    between reads with ``CE`` high on every other edge (`find_read_interval`),
+    or ``None``.
     """
 
     clk_q_rise: tuple[float, ...]
@@ -1450,6 +1454,7 @@ class CornerTiming:
     ce_cap: float | None = None
     ce_setup: float | None = None
     ce_hold: float | None = None
+    read_interval: float | None = None
 
 
 @dataclass(frozen=True)
@@ -2415,7 +2420,8 @@ def characterize_corner(
     A read of the two furthest words back and forth takes ``Q[0]`` both ways.
     Every limit is searched with the others relaxed, so they don't add: a
     period at both minimums together has not been run.  Also measures full-macro
-    scaled dynamic read energy and idle static leakage.
+    scaled dynamic read energy and idle static leakage, and a paced
+    (``ce_paced``) macro's read interval with ``CE`` high on every other edge.
     """
     a, b = read_words(spec)
     reads = (a, b, a)
@@ -2718,6 +2724,13 @@ def characterize_corner(
             ce_setup = f_ce_setup.result() if f_ce_setup is not None else None
             ce_hold = f_ce_hold.result() if f_ce_hold is not None else None
 
+    read_interval = None
+    if spec.ce_paced:
+        paced = find_read_interval(
+            spec, corner, osdi, out / "paced", every=2, jobs=jobs,
+            resolution=resolution, timeout_s=timeout_s, path=path,
+        )  # fmt: skip
+        read_interval = paced.read_interval_ps
     eff_period = min_period if min_period is not None else (min_low + min_high)
     active_power_mw = energy.read_energy_pj / eff_period * 1000.0 + leakage_uw * 1e-3
     return CornerTiming(
@@ -2746,6 +2759,7 @@ def characterize_corner(
         ce_cap=None if ce_cap is None else round(ce_cap, 3),
         ce_setup=None if ce_setup is None else round(ce_setup, 2),
         ce_hold=None if ce_hold is None else round(ce_hold, 2),
+        read_interval=None if read_interval is None else round(read_interval, 2),
     )
 
 

@@ -24,6 +24,13 @@ contracts of docs/rom_macro_contract.md:
   precharges, CLK falling latches A and evaluates during CLK low (with keepers
   for hold immunity), and Q updates on CLK rising with a short ``CLK->Q``.
 
+A paced bank (``ce_paced=True``, ``asap7-rom --ce-paced``) is the same
+flow-through circuit shipped for a clock faster than its read: ``CE`` is high
+only on edges at least its Liberty's ``rom_read_interval`` apart, which a
+burst adapter in core keeps (``burst_words``), and ``CLK`` has no
+``min_period``.  A paced bank is up to `NOR_ROM_MAX_PACED_BITS` wide: it
+holds several words of a burst in one row.
+
 RESETN must be released before the first read. The compiler's decoder needs a
 power-of-two word count, so depth comes from `nor_rom_depth`, not the 1-1.5-2
 catalog.
@@ -69,6 +76,7 @@ NOR_ROM_DEFAULT_FINS = 2
 NOR_ROM_DEFAULT_STRAP_EVERY = 16
 NOR_ROM_DEFAULT_BANKS = 1
 NOR_ROM_DEFAULT_CHIP_ENABLE = False
+NOR_ROM_DEFAULT_CE_PACED = False
 NOR_ROM_DEFAULT_SELECTIVE_PRECHARGE = False
 NOR_ROM_DEFAULT_M5_MESH = False
 NOR_ROM_DEFAULT_READ_MODE: Literal["edge_flow_through", "two_phase"] = (
@@ -82,6 +90,9 @@ NOR_ROM_MIN_WORDS = 16
 NOR_ROM_MAX_WORDS = 16384
 #: Widest macro a word is split into (M5/M6 pin escape supports up to 280 bits).
 NOR_ROM_MAX_SLICE_BITS = 280
+#: Widest paced macro, which holds a burst of words per row: a 1024x592 mux-1
+#: macro escapes every pin DRC and LVS clean, at one or two banks.
+NOR_ROM_MAX_PACED_BITS = 592
 
 
 def _resolve_read_mode(
@@ -129,7 +140,10 @@ def _validate_nor_rom_bools(
     m5_mesh: bool = NOR_ROM_DEFAULT_M5_MESH,
     skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
     output_reg: bool = NOR_ROM_DEFAULT_OUTPUT_REG,
+    ce_paced: bool = NOR_ROM_DEFAULT_CE_PACED,
 ) -> None:
+    if not isinstance(ce_paced, bool):
+        raise TypeError(f"NOR ROM ce_paced must be a bool, got {ce_paced!r}")
     if not isinstance(chip_enable, bool):
         raise TypeError(f"NOR ROM chip_enable must be a bool, got {chip_enable!r}")
     if not isinstance(selective_precharge, bool):
@@ -156,6 +170,7 @@ def _validate_nor_rom_options(
     periph_vt: Literal["rvt", "lvt", "slvt"] | None = NOR_ROM_DEFAULT_PERIPH_VT,
     skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
     output_reg: bool = NOR_ROM_DEFAULT_OUTPUT_REG,
+    ce_paced: bool = NOR_ROM_DEFAULT_CE_PACED,
 ) -> None:
     _validate_nor_rom_bools(
         chip_enable=chip_enable,
@@ -163,6 +178,7 @@ def _validate_nor_rom_options(
         m5_mesh=m5_mesh,
         skew_sense=skew_sense,
         output_reg=output_reg,
+        ce_paced=ce_paced,
     )
     _validate_nor_rom_periph_vt(periph_vt)
     if isinstance(column_mux, bool) or column_mux not in NOR_ROM_WAYS:
@@ -222,6 +238,7 @@ def nor_rom_lunit_name(
     periph_vt: Literal["rvt", "lvt", "slvt"] | None = NOR_ROM_DEFAULT_PERIPH_VT,
     skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
     output_reg: bool = NOR_ROM_DEFAULT_OUTPUT_REG,
+    ce_paced: bool = NOR_ROM_DEFAULT_CE_PACED,
 ) -> str:
     """The name of the L-Unit macro hardened on a NOR ROM bank.
 
@@ -231,7 +248,8 @@ def nor_rom_lunit_name(
     strap_every=64, banks=2, selective_precharge=True, chip_enable=True,
     m5_mesh=True, read_mode="two_phase", periph_vt="lvt"|"slvt",
     skew_sense=True, output_reg=True``) append deterministic suffixes before
-    any ``_x{lanes}``.
+    any ``_x{lanes}``.  ``ce_paced=True`` turns on chip enable and appends
+    ``_ce_cp``.
     """
     _validate_nor_rom_options(
         column_mux,
@@ -244,6 +262,7 @@ def nor_rom_lunit_name(
         periph_vt=periph_vt,
         skew_sense=skew_sense,
         output_reg=output_reg,
+        ce_paced=ce_paced,
     )
     resolved_mode = _resolve_read_mode(read_mode, flow_through)
     name = f"LUnitNORROM_asap7_Macro_d{depth}_in{input_size}"
@@ -259,8 +278,10 @@ def nor_rom_lunit_name(
         name += f"_b{banks}"
     if selective_precharge:
         name += "_sp"
-    if chip_enable:
+    if chip_enable or ce_paced:
         name += "_ce"
+    if ce_paced:
+        name += "_cp"
     if m5_mesh:
         name += "_mesh"
     if resolved_mode == "two_phase":
@@ -290,12 +311,15 @@ def nor_rom_spec(
     flow_through: bool | None = None,
     periph_vt: Literal["rvt", "lvt", "slvt"] | None = NOR_ROM_DEFAULT_PERIPH_VT,
     skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
+    ce_paced: bool = NOR_ROM_DEFAULT_CE_PACED,
 ) -> RomDecoderSpec:
     """Build the edge-pinned `RomDecoderSpec` for one bank slice.
 
     Defaults to ``read_mode="edge_flow_through"`` (``flow_through=True``).
     With ``read_mode="two_phase"`` (or ``flow_through=False``), sets
     ``flow_through=False, register=True, keeper=True`` for hold immunity.
+    ``ce_paced=True`` needs the flow-through read, turns on chip enable and
+    allows up to `NOR_ROM_MAX_PACED_BITS` bits.
     """
     _validate_nor_rom_options(
         column_mux,
@@ -307,14 +331,23 @@ def nor_rom_spec(
         m5_mesh=m5_mesh,
         periph_vt=periph_vt,
         skew_sense=skew_sense,
+        ce_paced=ce_paced,
     )
     resolved_mode = _resolve_read_mode(read_mode, flow_through)
     is_flow_through = resolved_mode == "edge_flow_through"
+    if ce_paced and not is_flow_through:
+        raise ValueError(
+            "a paced NOR ROM (ce_paced) needs read_mode='edge_flow_through'"
+        )
     if words > NOR_ROM_MAX_WORDS:
         raise ValueError(
             f"{words} words exceed NOR_ROM_MAX_WORDS ({NOR_ROM_MAX_WORDS})"
         )
-    if bits > NOR_ROM_MAX_SLICE_BITS:
+    if ce_paced and bits > NOR_ROM_MAX_PACED_BITS:
+        raise ValueError(
+            f"{bits} bits exceed NOR_ROM_MAX_PACED_BITS ({NOR_ROM_MAX_PACED_BITS})"
+        )
+    if not ce_paced and bits > NOR_ROM_MAX_SLICE_BITS:
         raise ValueError(
             f"{bits} bits exceed NOR_ROM_MAX_SLICE_BITS ({NOR_ROM_MAX_SLICE_BITS})"
         )
@@ -335,7 +368,8 @@ def nor_rom_spec(
         edge_pins=True,
         mux=column_mux,
         banks=banks,
-        chip_enable=chip_enable,
+        chip_enable=chip_enable or ce_paced,
+        ce_paced=ce_paced,
         selective_precharge=selective_precharge,
         m5_mesh=m5_mesh,
         periph_vt=periph_vt,
@@ -351,7 +385,9 @@ class NorRomPlan:
     the numbers are the fastest shape's and ``spec`` is ``None``.  ``geometry``
     uses core's ``NorDepthPlan.geometry`` flag keys and ``spec_kwargs`` the
     `nor_rom_spec` / `nor_rom_lunit_name` keyword arguments, so either rebuilds
-    the same macro.
+    the same macro.  A paced plan's ``required_period_ps`` is the period its
+    reads ``read_interval_cycles`` edges apart need, and ``read_interval_ps``
+    its read interval.
     """
 
     words: int
@@ -367,6 +403,8 @@ class NorRomPlan:
     spec_kwargs: dict[str, Any] = field(compare=False)
     notes: tuple[str, ...] = ()
     report: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
+    read_interval_cycles: int = 1
+    read_interval_ps: float | None = None
 
 
 def _plan_geometry(spec: RomDecoderSpec) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -382,6 +420,8 @@ def _plan_geometry(spec: RomDecoderSpec) -> tuple[dict[str, Any], dict[str, Any]
         geometry["selective-precharge"] = True
     if spec.chip_enable:
         geometry["chip-enable"] = True
+    if spec.ce_paced:
+        geometry["ce-paced"] = True
     if vt != "rvt":
         geometry["periph-vt"] = vt
     if spec.skew_sense:
@@ -400,6 +440,8 @@ def _plan_geometry(spec: RomDecoderSpec) -> tuple[dict[str, Any], dict[str, Any]
         "periph_vt": None if vt == "rvt" else vt,
         "skew_sense": spec.skew_sense,
     }
+    if spec.ce_paced:
+        kwargs["ce_paced"] = True
     return geometry, kwargs
 
 
@@ -421,6 +463,8 @@ def plan_nor_rom(
     periph_vt: Literal["rvt", "lvt", "slvt"] | None = NOR_ROM_DEFAULT_PERIPH_VT,
     skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
     jobs: int = 1,
+    ce_paced: bool = NOR_ROM_DEFAULT_CE_PACED,
+    read_interval_cycles: int = 1,
 ) -> NorRomPlan:
     """The smallest `words` x `bits` bank whose Liberty meets `target_period_ps`
     at `corner` (`chipforge_asap7.devices.rom_search.plan_rom_target`).
@@ -428,9 +472,11 @@ def plan_nor_rom(
     Column mux and banks are chosen; ``periph_vt``/``skew_sense`` are where the
     periphery starts and may only be raised; selective precharge is dropped
     only if nothing meets the target with it.  Everything else, including the
-    read contract and pins, is as given.  Does not raise for a missed target:
-    ``met`` is False and the numbers are the fastest shape's.  Cached per
-    process.
+    read contract and pins, is as given.  A paced bank (``ce_paced``) read
+    every `read_interval_cycles` edges needs only its pulse widths to fit the
+    period and its read interval to fit that many periods.  Does not raise for
+    a missed target: ``met`` is False and the numbers are the fastest shape's.
+    Cached per process.
     """
     from ..devices.rom_search import RomTargetError, plan_rom_target
 
@@ -449,6 +495,7 @@ def plan_nor_rom(
         read_mode=read_mode,
         periph_vt=periph_vt,
         skew_sense=skew_sense,
+        ce_paced=ce_paced,
     )
     try:
         plan = plan_rom_target(
@@ -458,6 +505,7 @@ def plan_nor_rom(
             max_clk_q_ps=max_clk_q_ps,
             selective_precharge=selective_precharge,
             jobs=jobs,
+            read_interval_cycles=read_interval_cycles,
         )
         chosen, met = plan.best, True
     except RomTargetError as exc:
@@ -472,7 +520,7 @@ def plan_nor_rom(
         target_period_ps=float(target_period_ps),
         corner=plan.corner,
         met=met,
-        required_period_ps=chosen.timing.required_period,
+        required_period_ps=chosen.timing.period_for(read_interval_cycles),
         clk_q_ps=chosen.timing.clk_q,
         area_um2=chosen.metrics.area_um2,
         spec=chosen.spec if met else None,
@@ -480,6 +528,8 @@ def plan_nor_rom(
         spec_kwargs=kwargs,
         notes=plan.notes,
         report=plan.report(),
+        read_interval_cycles=read_interval_cycles,
+        read_interval_ps=chosen.timing.read_interval if ce_paced else None,
     )
 
 
@@ -547,6 +597,9 @@ def asap7_nor_rom_interface(
     periph_vt: Literal["rvt", "lvt", "slvt"] | None = NOR_ROM_DEFAULT_PERIPH_VT,
     skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
     output_reg: bool = NOR_ROM_DEFAULT_OUTPUT_REG,
+    burst_words: int = 1,
+    burst_capture: int | None = None,
+    burst_issue_reg: bool = True,
 ) -> ROMMacroInterface:
     """Interface for one NOR ROM bank of ``rows_per_bank`` words (one bank per lane
     of a ``lanes``-lane L-Unit, each with its own cells).
@@ -554,6 +607,12 @@ def asap7_nor_rom_interface(
     Supports both ``read_mode="edge_flow_through"`` (``addr_hold_edge="rise"``,
     default) and ``read_mode="two_phase"`` (``addr_hold_edge="fall"``), plus
     optional ``output_reg=True`` when supported by the installed ``chipforge``.
+
+    ``burst_words > 1`` puts a paced bank (``ce_paced``) behind core's burst
+    adapter: each macro row holds that many words, fetched with ``CE`` on a
+    group change and captured ``burst_capture`` edges later, a register ahead
+    of the macro if ``burst_issue_reg``.  It needs the flow-through read, chip
+    enable and an installed ``chipforge`` whose interface takes them.
     """
     _validate_nor_rom_bools(
         chip_enable=chip_enable,
@@ -565,6 +624,30 @@ def asap7_nor_rom_interface(
     _validate_nor_rom_periph_vt(periph_vt)
     resolved_mode = _resolve_read_mode(read_mode, flow_through)
     addr_hold_edge = "rise" if resolved_mode == "edge_flow_through" else "fall"
+    if (
+        isinstance(burst_words, bool)
+        or not isinstance(burst_words, int)
+        or burst_words < 1
+        or burst_words & (burst_words - 1)
+    ):
+        raise ValueError(
+            f"burst_words must be a power of two >= 1, got {burst_words!r}"
+        )
+    if burst_words > 1:
+        if resolved_mode != "edge_flow_through" or not chip_enable:
+            raise ValueError(
+                "a burst (burst_words > 1) reads a paced bank: it needs "
+                "read_mode='edge_flow_through' and chip_enable=True"
+            )
+        if burst_capture is not None and (
+            isinstance(burst_capture, bool)
+            or not isinstance(burst_capture, int)
+            or not 1 <= burst_capture <= burst_words
+        ):
+            raise ValueError(
+                f"burst_capture must be 1..burst_words ({burst_words}), "
+                f"got {burst_capture!r}"
+            )
     kwargs: dict[str, Any] = {
         "read": resolved_mode,
         "addr_hold_edge": addr_hold_edge,
@@ -585,6 +668,17 @@ def asap7_nor_rom_interface(
     elif output_reg:
         raise ValueError(
             "installed chipforge ROMMacroInterface does not support output_reg=True"
+        )
+    burst = {
+        "burst_words": burst_words,
+        "burst_capture": burst_capture,
+        "burst_issue_reg": burst_issue_reg,
+    }
+    if all(_interface_supports_param(name) for name in burst):
+        kwargs |= burst
+    elif burst_words > 1:
+        raise ValueError(
+            "installed chipforge ROMMacroInterface does not support burst_words > 1"
         )
     return ROMMacroInterface(**kwargs)
 
@@ -620,6 +714,9 @@ def register_asap7_nor_rom_backend(
     periph_vt: Literal["rvt", "lvt", "slvt"] | None = NOR_ROM_DEFAULT_PERIPH_VT,
     skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
     output_reg: bool = NOR_ROM_DEFAULT_OUTPUT_REG,
+    burst_words: int = 1,
+    burst_capture: int | None = None,
+    burst_issue_reg: bool = True,
 ) -> ROMMacroInterface:
     """Register (or re-register) ``rom_macro_backend="asap7_nor_rom"``.
 
@@ -637,6 +734,9 @@ def register_asap7_nor_rom_backend(
         periph_vt=periph_vt,
         skew_sense=skew_sense,
         output_reg=output_reg,
+        burst_words=burst_words,
+        burst_capture=burst_capture,
+        burst_issue_reg=burst_issue_reg,
     )
     register_rom_macro_interface(ASAP7_NOR_ROM_BACKEND, interface)
     return interface

@@ -610,9 +610,17 @@ def _flow_through_verilog(spec: RomDecoderSpec, memory: list[int], name: str) ->
     level: the controller's read ends itself, which a zero-delay model of its
     gates would turn into a race.  ``CLK`` rising with ``RESETN`` high (and
     ``CE`` high when ``spec.chip_enable`` is set) latches ``A``, and ``Q`` holds
-    that word until the next enabled read's."""
+    that word until the next enabled read's.
+
+    A ``ce_paced`` model checks the design's read spacing when compiled with
+    ``ROM_READ_EDGES`` defined to it, in clock edges: a read sooner than that
+    after the last one prints an error and leaves ``Q`` unknown."""
     words, bits, ab = spec.array.words, spec.array.bits, spec.address_bits
-    ce_note = "chip-enabled, " if spec.chip_enable else ""
+    ce_note = (
+        "chip-enabled, paced, "
+        if spec.ce_paced
+        else ("chip-enabled, " if spec.chip_enable else "")
+    )
     sp_note = (
         f"selective-precharge (mux={spec.mux}, prech_delay={spec.prech_delay}), "
         if spec.selective_precharge
@@ -640,13 +648,43 @@ def _flow_through_verilog(spec: RomDecoderSpec, memory: list[int], name: str) ->
         "  // CLK rising starts a read of A; the sample latches hold its word",
         "  // until the next read's arrives. Q is unknown until the first read.",
         f"  reg [{bits - 1}:0] sampled;",
-        f"  always @(posedge CLK) if ({read_guard}) sampled <= mem[A];",
+        *(
+            _paced_reads(bits, read_guard)
+            if spec.ce_paced
+            else (f"  always @(posedge CLK) if ({read_guard}) sampled <= mem[A];",)
+        ),
         "  assign Q = sampled;",
         "`endif",
         "endmodule",
         "",
     ]
     return "\n".join(lines)
+
+
+def _paced_reads(bits: int, read_guard: str) -> tuple[str, ...]:
+    """A paced model's reads, checked against ``ROM_READ_EDGES`` if defined."""
+    return (
+        "  // Paced: CE may be high only on edges a read interval apart. Define",
+        "  // ROM_READ_EDGES to the design's spacing in clock edges to check it.",
+        "`ifdef ROM_READ_EDGES",
+        "  integer edge_count = 0;",
+        "  integer last_read = -1;",
+        "  always @(posedge CLK) begin",
+        "    edge_count = edge_count + 1;",
+        f"    if ({read_guard}) begin",
+        "      if (last_read >= 0 && edge_count - last_read < `ROM_READ_EDGES) begin",
+        '        $display("ERROR: %m read %0d clock edges after the last, under %0d",',
+        "                 edge_count - last_read, `ROM_READ_EDGES);",
+        f"        sampled <= {{{bits}{{1'bx}}}};",
+        "      end else",
+        "        sampled <= mem[A];",
+        "      last_read = edge_count;",
+        "    end",
+        "  end",
+        "`else",
+        f"  always @(posedge CLK) if ({read_guard}) sampled <= mem[A];",
+        "`endif",
+    )
 
 
 # ── Liberty ───────────────────────────────────────────────────────────────────
@@ -1184,7 +1222,9 @@ class LibertyTiming:
     ``clk_q`` is the slower of ``Q``'s rise and fall at `OUTPUT_LOAD_FF`.
     ``source`` is ``"estimated"`` or ``"spice"``; an estimate's `calibration`
     names the `TimingCalibration` it carries, if any, and `extrapolated` says
-    the macro is outside that calibration's anchors.
+    the macro is outside that calibration's anchors.  A `paced` macro's
+    ``min_period`` is its `read_interval`, between edges with ``CE`` high,
+    rather than a limit on ``CLK``.
     """
 
     corner: str
@@ -1195,13 +1235,47 @@ class LibertyTiming:
     source: str
     calibration: str | None = None
     extrapolated: bool = False
+    paced: bool = False
+
+    @property
+    def edge_period(self) -> float:
+        """The shortest 50%-duty clock period the pulse widths allow."""
+        return max(2 * self.min_low, 2 * self.min_high)
+
+    @property
+    def read_interval(self) -> float:
+        """The least time from one read's edge to the next's."""
+        return self.min_period
 
     @property
     def required_period(self) -> float:
         """The shortest 50%-duty clock period that meets every ``CLK`` limit:
         ``min_period`` and twice each minimum pulse width.  A two-phase read's
-        pulse widths carry the read itself, so they can set it."""
-        return max(self.min_period, 2 * self.min_low, 2 * self.min_high)
+        pulse widths carry the read itself, so they can set it.  A paced
+        macro's ``CLK`` has only its pulse widths (`edge_period`)."""
+        if self.paced:
+            return self.edge_period
+        return max(self.min_period, self.edge_period)
+
+    def period_for(self, read_interval_cycles: int = 1) -> float:
+        """The shortest clock period at which reads `read_interval_cycles`
+        edges apart meet every limit; only a paced macro takes more than one."""
+        if (
+            isinstance(read_interval_cycles, bool)
+            or not isinstance(read_interval_cycles, int)
+            or read_interval_cycles < 1
+        ):
+            raise ValueError(
+                f"read_interval_cycles must be a positive integer, got "
+                f"{read_interval_cycles!r}"
+            )
+        if not self.paced:
+            if read_interval_cycles != 1:
+                raise ValueError(
+                    "only a paced (ce_paced) macro reads on every n-th edge"
+                )
+            return self.required_period
+        return max(self.edge_period, self.read_interval / read_interval_cycles)
 
     def report(self) -> dict[str, Any]:
         return {
@@ -1211,6 +1285,15 @@ class LibertyTiming:
             "min_low_ps": round(self.min_low, 2),
             "min_high_ps": round(self.min_high, 2),
             "required_period_ps": round(self.required_period, 2),
+            **(
+                {
+                    "paced": True,
+                    "edge_period_ps": round(self.edge_period, 2),
+                    "read_interval_ps": round(self.read_interval, 2),
+                }
+                if self.paced
+                else {}
+            ),
             **(
                 {"calibration": self.calibration, "extrapolated": self.extrapolated}
                 if self.calibration
@@ -1227,7 +1310,9 @@ def liberty_timing(
 ) -> LibertyTiming:
     """The ``CLK`` limits and ``Q`` delay `rom_macro_liberty` writes for `corner`:
     from `measured` with `MEASURED_MARGIN` if given, else from `estimate`
-    (`estimate_timing` of `spec` when that is ``None``)."""
+    (`estimate_timing` of `spec` when that is ``None``).  A paced macro's
+    measured read interval is the longer of its ``min_period`` and its paced
+    reads' (`CornerTiming.read_interval`)."""
     if corner not in CORNERS:
         raise ValueError(f"corner must be one of {tuple(CORNERS)}, got {corner!r}")
     if measured is None:
@@ -1241,6 +1326,7 @@ def liberty_timing(
             "estimated",
             t.calibration,
             t.extrapolated,
+            spec.ce_paced,
         )
     load = LIBERTY_LOADS_FF.index(OUTPUT_LOAD_FF)
     period = (
@@ -1248,6 +1334,9 @@ def liberty_timing(
         if measured.min_period is not None
         else measured.min_low + measured.min_high
     )
+    paced = getattr(measured, "read_interval", None)
+    if spec.ce_paced and paced is not None:
+        period = max(period, paced)
     return LibertyTiming(
         corner,
         MEASURED_MARGIN * max(measured.clk_q_rise[load], measured.clk_q_fall[load]),
@@ -1255,6 +1344,7 @@ def liberty_timing(
         MEASURED_MARGIN * measured.min_low,
         MEASURED_MARGIN * measured.min_high,
         "spice",
+        paced=spec.ce_paced,
     )
 
 
@@ -1286,6 +1376,11 @@ def rom_macro_liberty(
     ``Q``'s arc is the whole read, and ``min_period`` carries the read and the
     precharge after it.  ``RESETN`` carries no arc: it is released once, after
     reset, while the clock runs.
+
+    A ``ce_paced`` macro's ``CLK`` has no ``min_period``: it may run at its
+    pulse widths, with ``CE`` high on edges at least the cell's
+    ``rom_read_interval`` (ps) apart.  STA cannot check that spacing; the
+    design keeps it by construction and holds ``Q`` as a multicycle path.
     """
     _need(spec)
     if not (spec.register or spec.flow_through):
@@ -1412,6 +1507,17 @@ def rom_macro_liberty(
             " * (chipforge_asap7.devices.rom_timing).  Pin capacitances are estimates.\n"
             f" * CLK may stay low for {limit} before a bitline droops too far.{power_note}"
         )
+    period_line = f"      min_period : {min_period:.2f};\n"
+    paced_define = paced_attr = ""
+    if spec.ce_paced:
+        status += (
+            f"\n * PACED: CLK has no min_period. CE must be high only on edges at least\n"
+            f" * rom_read_interval = {limits.read_interval:.2f} ps apart; Q arrives\n"
+            " * clk_q after such an edge, which STA must treat as a multicycle path."
+        )
+        period_line = ""
+        paced_define = "  define (rom_read_interval, cell, float);\n"
+        paced_attr = f"    rom_read_interval : {limits.read_interval:.2f};\n"
     edge = "rising" if spec.flow_through else "falling"
     ce_pin = ""
     if spec.chip_enable:
@@ -1465,7 +1571,8 @@ def rom_macro_liberty(
         '  time_unit : "1ps";\n  voltage_unit : "1V";\n  current_unit : "1mA";\n'
         '  pulling_resistance_unit : "1kohm";\n  leakage_power_unit : "1nW";\n'
         "  capacitive_load_unit (1, ff);\n"
-        f"  nom_process : 1;\n  nom_temperature : {temp_c:g};\n  nom_voltage : {vdd_v:g};\n"
+        + paced_define
+        + f"  nom_process : 1;\n  nom_temperature : {temp_c:g};\n  nom_voltage : {vdd_v:g};\n"
         "  slew_upper_threshold_pct_fall : 80;\n"
         "  slew_lower_threshold_pct_fall : 20;\n"
         "  slew_upper_threshold_pct_rise : 80;\n"
@@ -1478,11 +1585,12 @@ def rom_macro_liberty(
         + f"  cell({name}) {{\n    area : {area_um2:.4f};\n    dont_touch : true;\n"
         "    dont_use : true;\n    interface_timing : true;\n"
         + cell_leakage_line
+        + paced_attr
         + "    pin(CLK) {\n      direction : input;\n      clock : true;\n"
         f"      capacitance : {t.clk_cap:.3f};\n"
         f"      min_pulse_width_low : {min_low:.2f};\n"
         f"      min_pulse_width_high : {min_high:.2f};\n"
-        f"      min_period : {min_period:.2f};\n"
+        + period_line
         + clk_power_block
         + "    }\n"
         "    pin(RESETN) {\n      direction : input;\n"

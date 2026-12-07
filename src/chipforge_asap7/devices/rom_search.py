@@ -18,6 +18,7 @@ from typing import Any
 from ..brom.views import normalize_corner
 from ..layout.grid import FIN_PITCH
 from ..optimization import bounded_search, pareto_front
+from .rom_control import auto_done_delay
 from .rom_decoder import (
     _HALF_M4,
     _HALF_M6,
@@ -535,13 +536,17 @@ class RomTargetPlan:
     rejected: tuple[RomRejectedShape, ...]
     fastest: RomCandidate | None
     notes: tuple[str, ...] = ()
+    #: Clock edges between reads (S): more than one only for a paced macro.
+    read_interval_cycles: int = 1
 
     @property
     def met(self) -> bool:
         return self.best is not None
 
     def meets(self, timing: LibertyTiming) -> bool:
-        return _meets(timing, self.target_period_ps, self.max_clk_q_ps)
+        return _meets(
+            timing, self.target_period_ps, self.max_clk_q_ps, self.read_interval_cycles
+        )
 
     def report(self) -> dict[str, Any]:
         best = self.best
@@ -550,12 +555,22 @@ class RomTargetPlan:
             "objective": "smallest macro envelope whose shipped Liberty meets the "
             "target period at the target corner; then the least peripheral VT "
             "upgrade",
-            "rule": "required_period = max(min_period, 2*min_pulse_width_low, "
-            "2*min_pulse_width_high) <= target_period_ps"
+            "rule": (
+                "max(2*min_pulse_width_low, 2*min_pulse_width_high, "
+                "read_interval / read_interval_cycles) <= target_period_ps"
+                if self.read_interval_cycles > 1
+                else "required_period = max(min_period, 2*min_pulse_width_low, "
+                "2*min_pulse_width_high) <= target_period_ps"
+            )
             + ("; clk_q <= max_clk_q_ps" if self.max_clk_q_ps is not None else ""),
             "target_period_ps": self.target_period_ps,
             "corner": self.corner,
             "max_clk_q_ps": self.max_clk_q_ps,
+            **(
+                {"read_interval_cycles": self.read_interval_cycles}
+                if self.read_interval_cycles > 1
+                else {}
+            ),
             "met": self.met,
             "selected": best.spec.cell_name if best else None,
             "geometry": target_geometry(best.spec) if best else None,
@@ -586,8 +601,10 @@ def _label(spec: RomDecoderSpec) -> str:
     )
 
 
-def _meets(t: LibertyTiming, period: float, max_clk_q: float | None) -> bool:
-    return t.required_period <= period and (max_clk_q is None or t.clk_q <= max_clk_q)
+def _meets(
+    t: LibertyTiming, period: float, max_clk_q: float | None, every: int = 1
+) -> bool:
+    return t.period_for(every) <= period and (max_clk_q is None or t.clk_q <= max_clk_q)
 
 
 def _trial(
@@ -602,9 +619,12 @@ def _trial(
     """`spec` at one shape and periphery, built (and checked) once: a spec's
     checks plan its lane, which is most of an evaluation at 4096 words."""
     auto_df = spec.driver_fingers == spec._default_driver_fingers()
+    # A paced macro's done_delay is its shape's floor unless set above it.
+    auto_dd = spec.ce_paced and spec.done_delay == max(15, auto_done_delay(spec))
     bitcell = replace(spec.array.bitcell, fins=fins)
     return replace(
         spec,
+        done_delay=15 if auto_dd else spec.done_delay,
         array=replace(spec.array, bitcell=bitcell),
         mux=mux,
         banks=banks,
@@ -656,6 +676,7 @@ def plan_rom_target(
     packing_evaluations: int = 0,
     seed: int = 0,
     jobs: int = 1,
+    read_interval_cycles: int = 1,
 ) -> RomTargetPlan:
     """The smallest macro like `spec` whose Liberty meets `target_period_ps`.
 
@@ -672,7 +693,10 @@ def plan_rom_target(
 
     A macro meets the target when its shipped `LibertyTiming` at `corner`
     has ``required_period <= target_period_ps`` (and ``clk_q <=
-    max_clk_q_ps`` if given).  Each shape is screened by its fastest
+    max_clk_q_ps`` if given).  A ``ce_paced`` macro read every
+    `read_interval_cycles` (S) edges needs only its pulse widths to fit the
+    period and its read interval to fit S periods
+    (`LibertyTiming.period_for`).  Each shape is screened by its fastest
     periphery, `jobs` at a time; then shapes go smallest envelope first, each
     trying upgrades in order until one meets the target.  Ties go to fewer
     fins, then lower mux, then fewer banks.  ``packing_evaluations > 0`` packs
@@ -689,6 +713,14 @@ def plan_rom_target(
         raise ValueError("a clock target needs flow_through or register")
     if isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 1:
         raise ValueError("jobs must be a positive integer")
+    every = read_interval_cycles
+    if isinstance(every, bool) or not isinstance(every, int) or every < 1:
+        raise ValueError("read_interval_cycles must be a positive integer")
+    if every > 1 and not spec.ce_paced:
+        raise ValueError(
+            "read_interval_cycles > 1 needs a paced macro (ce_paced): a plain "
+            "one reads on every enabled edge"
+        )
     corner = normalize_corner(corner)
     spec = replace(spec, edge_pins=True)
     choices = {
@@ -751,12 +783,12 @@ def plan_rom_target(
                 continue
             candidates.append(result)
             assert result.timing is not None
-            if _meets(result.timing, target_period_ps, max_clk_q_ps):
+            if _meets(result.timing, target_period_ps, max_clk_q_ps, every):
                 screened.append(result)
             else:
                 reject(
                     f, b, m,
-                    f"fastest periphery needs {result.timing.required_period:.0f} ps"
+                    f"fastest periphery needs {result.timing.period_for(every):.0f} ps"
                     f" (clk_q {result.timing.clk_q:.0f} ps) at {corner}",
                 )  # fmt: skip
         screened.sort(
@@ -775,7 +807,7 @@ def plan_rom_target(
                     continue
                 candidates.append(result)
                 assert result.timing is not None
-                if _meets(result.timing, target_period_ps, max_clk_q_ps):
+                if _meets(result.timing, target_period_ps, max_clk_q_ps, every):
                     return result
             return fastest
         return None
@@ -794,7 +826,7 @@ def plan_rom_target(
             best.spec, evaluations=packing_evaluations, seed=seed
         ).selected
         timing = rom_timing(packed.spec, corner)
-        if _meets(timing, target_period_ps, max_clk_q_ps):
+        if _meets(timing, target_period_ps, max_clk_q_ps, every):
             best = replace(packed, timing=timing)
         else:
             notes.append(
@@ -802,7 +834,7 @@ def plan_rom_target(
             )
     fastest = min(
         candidates,
-        key=lambda c: (c.timing.required_period, c.metrics.area_um2),  # type: ignore[union-attr]
+        key=lambda c: (c.timing.period_for(every), c.metrics.area_um2),  # type: ignore[union-attr]
         default=None,
     )
     plan = RomTargetPlan(
@@ -814,6 +846,7 @@ def plan_rom_target(
         tuple(rejected),
         fastest,
         tuple(notes),
+        every,
     )
     if best is None:
         if fastest is None:
@@ -825,7 +858,7 @@ def plan_rom_target(
         raise RomTargetError(
             f"no {spec.array.words}x{spec.array.bits} shape meets "
             f"{target_period_ps:g} ps at {corner}: the fastest, "
-            f"{_label(fastest.spec)}, needs {fastest.timing.required_period:.0f} ps"
+            f"{_label(fastest.spec)}, needs {fastest.timing.period_for(every):.0f} ps"
             + (
                 f" with clk_q {fastest.timing.clk_q:.0f} ps"
                 if max_clk_q_ps is not None
