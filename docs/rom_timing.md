@@ -168,7 +168,7 @@ The scales at typical / slow:
 | Family | Anchors | `clk_q` | Period |
 |---|---|---:|---:|
 | Flow-through, mux > 1 | 4096x72 m4 (also with selective precharge), 4096x148 m4 lvt+skew, 4096x148 m8 b2, 8192x72 m8 b2, 16384x72 m8 b2 | 1.60 / 2.07 | 1.27 / 1.65 |
-| Flow-through, mux 1 | 256x148 | 1.78 / 2.52 | 1.76 / 2.41 |
+| Flow-through, mux 1 | 256x148, 1024x592 b2 (`--done-delay 25`) | 1.78 / 2.52 | 1.76 / 2.41 |
 | Two-phase, mux > 1 | 1024x148 m2 | 1.55 / 1.89 | 1.44 / 2.00 |
 | Margin alone, before | | 1.50 / 2.16 | 1.50 / 2.16 |
 
@@ -177,6 +177,8 @@ The scales at typical / slow:
   times 1.25.
 - **Mux-1 flow-through macros** ship 11–19% slower than before. The old margin
   had them above the bare measurement but under the measurement times 1.25.
+  256x148 sets the scales. At 1024x592 the Liberty is 1.12–1.29 times the
+  measurement times 1.25.
 - **Selective precharge** has its own scale, 0.41.
 - **A corner no anchor measured** takes typical's scale times 0.80 (fast) or
   1.44 (slow).

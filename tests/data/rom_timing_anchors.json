@@ -2,6 +2,41 @@
   "format": "chipforge_asap7.rom_timing_anchors.v1",
   "anchors": [
     {
+      "name": "ft_1024x592_m1_b2_dd25",
+      "argv": [
+        "--array.words",
+        "1024",
+        "--array.bits",
+        "592",
+        "--flow-through",
+        "--banks",
+        "2",
+        "--done-delay",
+        "25",
+        "--array.bitcell.fins",
+        "1",
+        "--array.strap-every",
+        "64"
+      ],
+      "macro": "rom_f1_1024x592_s64_b2_k8_a5_e_l_s_q_c4_ft25_pins_9953d8958937",
+      "circuit_sha256": "d8dbdec42a3df99d8da986ae599e50c77a227ca16bcdf2e02f6bf965477b497f",
+      "compiler": "32893ff",
+      "corners": {
+        "slow": {
+          "clk_q_ps": 1283.98,
+          "min_period_ps": 1766.15,
+          "min_low_ps": 657.38,
+          "min_high_ps": 657.38
+        },
+        "typical": {
+          "clk_q_ps": 912.68,
+          "min_period_ps": 1276.41,
+          "min_low_ps": 506.18,
+          "min_high_ps": 506.18
+        }
+      }
+    },
+    {
       "name": "ft_16384x72_m8_b2",
       "argv": [
         "--array.words",

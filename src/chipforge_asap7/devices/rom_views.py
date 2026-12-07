@@ -210,7 +210,7 @@ class TimingCalibration:
 #: writes it, between the markers, from `rom_calibration.fit_calibration`.
 # BEGIN fitted ROM_TIMING_CALIBRATION
 ROM_TIMING_CALIBRATION: TimingCalibration | None = TimingCalibration(
-    id="spice-ca8f7494",
+    id="spice-30139ede",
     delay_scale={
         ("edge_flow_through/mux1", "fast", "clk_q"): 1.424,
         ("edge_flow_through/mux1", "fast", "period"): 1.406,
@@ -233,7 +233,7 @@ ROM_TIMING_CALIBRATION: TimingCalibration | None = TimingCalibration(
     },
     sel_prech_scale=0.411,
     anchored={
-        "edge_flow_through/mux1": (256, 256, 148, 148),
+        "edge_flow_through/mux1": (256, 1024, 148, 592),
         "edge_flow_through/muxed": (4096, 16384, 72, 148),
         "two_phase/muxed": (1024, 1024, 148, 148),
     },
