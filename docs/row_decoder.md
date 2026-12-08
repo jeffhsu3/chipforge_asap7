@@ -1,19 +1,16 @@
-# Row Decoder and Standard-Cell Row Logic: `chipforge_asap7.devices`
+# Row decoder and standard-cell row logic
 
-The row decoder and wordline driver hierarchy translates decoded address lines
-into driven wordlines on the bitcell array's pitch. These cells share the
-standard-cell row style (`RowStack`): shared diffusion, continuous poly,
-alternating row orientations, and abutting power rails.
+The cells between a decoded address and a wordline driven on the bitcell
+pitch. They share the standard-cell row style of `RowStack`: shared
+diffusion, continuous poly, rows of alternating orientation and abutting
+power rails. DRC here is gdscheck; LVS matches unit-fin references.
 
 ## Stacked-band inverter
 
-`build_finfet` draws one transistor as a self-contained island: its own body
-tap, a dummy gate on each side, ACTIVE inset for a full 46 nm select
-enclosure, and a routing band above the channel for gate access. That is the
-right shape for a device you place and check on its own. It is the wrong shape
-for a dense peripheral cell, and the released ASAP7 SRAM says so —
-`dec_inv_62f_halved_AND` in `asap7_sram_0p0/gds/srambank_32b.gds` is built the
-other way round, and `InverterSpec` reproduces it:
+`InverterSpec` reproduces the released decoder inverter
+`dec_inv_62f_halved_AND` (`asap7_sram_0p0/gds/srambank_32b.gds`). Where
+`build_finfet` draws a self-contained island, this is a dense peripheral
+cell:
 
 ```python
 from chipforge_asap7.devices import InverterSpec, build_inverter, build_inverter_row
@@ -29,46 +26,33 @@ row = build_inverter_row(spec, 4)   # the four wordline drivers, as ASU place th
 spec.row_placements(4)    # ((0, False), (216, True), (216, False), (432, True))
 ```
 
-Four transistor bands stacked on one continuous poly and one output strap:
-an 18-fin nFET, an 18-fin pFET, then a flipped row with a 13-fin pFET and a
-13-fin nFET. Rows alternate orientation the way standard-cell rows do, so
-every rail lies between two bands of one polarity and carries one supply. The
-output crosses a rail on M1→M2→M3→M2→M1, because M1 owns that track; folding
-past two fingers gives a row two drain columns, which are tied on M2.
-
-Each band is a `FinFETSpec`, and `build_device_band` — factored out of
-`build_finfet` — draws the diffusion stack the two have in common: one
-fin-quantized ACTIVE rectangle and a 24 nm SDT + LISD bar per column. Taps,
-vias, straps, rails, implant and cuts stay with each caller, because that is
-exactly where an isolated tile and an abutting array cell disagree.
+Four bands share one continuous poly and one output strap: 18-fin nFET and
+pFET, then a flipped row of 13-fin pFET and nFET. Rows alternate orientation,
+so each rail lies between two bands of one polarity. The output crosses a
+rail on M1→M2→M3→M2→M1; past two fingers a row's two drain columns tie on M2.
+Each band is a `FinFETSpec` drawn by `build_device_band`, shared with
+`build_finfet`.
 
 `abut=True` (the default) is the released array style: ACTIVE and implant
-overhang the tile so neighbours merge into one diffusion strip, and each tile
-draws one more gate than it owns. `row_placements` mirrors alternate
-instances so that extra gate lands on its neighbour's outermost finger and its
-outer source column on the neighbour's — `count` tiles become one continuous
-54 nm array with `count` independent inputs and outputs. A tile holding half of
-every finger pair is what "halved" means in the released cell's name.
-`abut=False` draws a self-contained island instead: its own dummy gates, no
-overhang, and a full select enclosure.
+overhang the tile so neighbours merge, and each tile draws one more gate than
+it owns. `row_placements` mirrors alternate instances so that gate lands on
+the neighbour's outermost finger, and `count` tiles become one 54 nm array
+with `count` independent inputs and outputs. `abut=False` draws an island
+with its own dummy gates and a full select enclosure.
 
-Neither style carries a body tap — the released cell has none either, because
-logic cells rely on periodic tap rows. So the cell cannot satisfy `ACTIVE.LUP.1`
-alone, and an abutting one is 37 nm short of `NSELECT/PSELECT/WELL.ACTIVE.EN.1`
-at the two *outer* edges of a row. `tests/test_inverter_drc.py` asserts the
-exact residual category set for each style rather than waiving them, and pins
-the interior down a different way: a four-wide row reports the same violation
-*count* as a single tile, which it could not if abutment left any gap.
-`tests/test_inverter_lvs.py` extracts rows of one, two and four instances and
-matches them against a reference of that many independent inverters — the check
-that every shared edge gate really became its neighbour's finger, and that no
-two drivers share an output. `tests/test_reference_validation.py` compares the
-drawn ACTIVE, SDT, LISD, NWELL and BOUNDARY against the released cell shape for
-shape, and asserts the three places the two deliberately differ.
+Neither style has a body tap; the released cell has none either. Alone, a
+cell reports `ACTIVE.LUP.1`. An abutting row is also 37 nm short of the
+row-end enclosure (`ACTIVE.WELL.EN.1`, `NSELECT.ACTIVE.EN.1`,
+`PSELECT.ACTIVE.EN.1`) at its two outer edges. `tests/test_inverter_drc.py`
+asserts that exact residual set, with the same count for a four-wide row as
+for one tile. `tests/test_inverter_lvs.py` matches rows of one, two and four
+against that many independent inverters. `tests/test_reference_validation.py`
+compares the base layers with the released cell shape for shape.
 
-The released cell draws a tall M1 input strap and a gate contact in every row,
-which suits a parent that wants to choose where it lands. A parent that lands
-once does not need them, and two knobs say so:
+### Input metal
+
+The released cell draws a tall M1 input strap and a gate contact in every
+row. A parent that lands once needs less:
 
 ```python
 InverterSpec(rows=((4, 6), (3, 3)), input_rows=(0,))                         # one landing, in row 0
@@ -81,17 +65,14 @@ InverterSpec(rows=((4, 6), (3, 3)), input_rows=(0,), input_reach=(14, 14))   # .
 | `input_rows=(0,)` | 1.168 (-3.8 %) | 0.186 | 126 |
 | ... and `input_reach=(14, 14)` | 1.093 (-10.0 %) | 0.168 (-14 %) | 126 |
 
-`input_reach` is `(below, above)` the seam in nm: `None` is the full strap, and
-a parent asks for what its landings need. Both knobs move metal only, so the
-netlist and the LVS reference are the same for every setting. Neither can
-remove a row's LIG strap: it ties the fingers' gates together at that seam, and
-without it the worst gate resistance goes from 126 to 199 ohm. A landing
-under 36 nm long answers to M1.S.2 (25 nm to a neighbour, not 18), so it must
-stop 2 nm further from the via rows than the strap does; a one-fin band has no
-room for that, and the spec says so rather than leaving it to DRC. These
-knobs, their limits and the numbers all came from [layout
-reduction](verification.md#layout-reduction); `DriverSliceSpec` applies them to its drivers by
-default.
+`input_reach` is `(below, above)` the seam in nm; `None` is the full strap.
+Both knobs move metal only; the netlist and LVS reference do not change.
+Neither removes a row's LIG strap, which ties the fingers' gates at that seam
+(without it the worst gate resistance goes from 126 to 199 ohm). A landing
+under 36 nm long answers to M1.S.2 (25 nm to a neighbour, not 18), so it
+stops 2 nm further from the via rows; the spec rejects that on a one-fin
+band, which has no room. `DriverSliceSpec` applies these knobs by default;
+they came from [layout reduction](verification.md#layout-reduction).
 
 ```bash
 uv run asap7-inverter --rows 18 18 13 13 --fingers 2 --out build/inv.gds
@@ -100,13 +81,10 @@ uv run asap7-inverter --rows 4 6 3 3 --input-rows 0 --input-reach 14 14 --no-abu
 
 ## Row support — tap, filler, decap
 
-An abutting logic row is as clean as a logic cell can be on its own and still
-reports eight DRC violations, because two of the rules it has to satisfy are
-not properties of a cell at all. Latch-up needs a body tie within 30 µm, and a
-logic cell carries no tap — the released `dec_inv_62f_halved_AND` carries none
-either. Implant enclosure needs 46 nm past the outermost ACTIVE, and an
-abutting cell deliberately stops at 9 nm because the rest comes from its
-neighbour. Measured with the public runset on a four-wide inverter row:
+Two rules are not properties of a logic cell. Latch-up needs a body tie
+within 30 µm, and logic cells carry no tap. Implant enclosure needs 46 nm past
+the outermost ACTIVE, and an abutting cell stops at 9 nm because the rest
+comes from its neighbour. On a four-wide inverter row:
 
 | arrangement | violations |
 |---|---|
@@ -123,46 +101,32 @@ build_row_support(tap)
 tap.width, tap.height   # (108, 1890)
 ```
 
-`RowStack` is what keeps the two in step: it owns where the bands are, how tall
-each is, which polarity it carries and which rail it faces, and both
-`InverterSpec.stack` and `RowSupportSpec.stack` are the same object. A tap
-built from a different stack cannot silently half-fit. By default each band is
-as tall as its fins make it (a 2-fin row is 216 nm); `RowStack(rows=((2, 2),),
-band_height=135)` pins every band to 135 nm so that a row of any legal fin
-count, and its tap and filler, sit on the released 270 nm 7.5-track rails. The
-pinned height is carried in the stack's `code` (`2n2p_h135`), so the cells it
-names cannot collide with their fin-default counterparts.
+`RowStack` owns each band's position, height, polarity and facing rail.
+`InverterSpec.stack` and `RowSupportSpec.stack` are the same object, so a tap
+cannot half-fit its row. A band defaults to its fins' height (a 2-fin row is
+216 nm). `RowStack(rows=((2, 2),), band_height=135)` pins every band to
+135 nm, so a row of any legal fin count, and its tap and filler, sit on the
+released 270 nm 7.5-track rails. The pinned height is in the stack's `code`
+(`2n2p_h135`) and so in its cell names.
 
-**The ordering is not interchangeable.** A filler carries the *same* implant as
-the row, which is what extends the enclosure past its last ACTIVE; a tap
-carries the opposite. Put a tap straight against a logic cell and the
-enclosure violation stays exactly where it was — while latch-up is fixed, which
-is what makes the mistake easy to miss.
-`test_row_support_drc.py::test_a_tap_next_to_logic_does_not_replace_a_filler`
-pins that down.
+**The order matters.** A filler carries the row's implant and extends its
+enclosure; a tap carries the opposite. A tap straight against a logic cell
+fixes latch-up and leaves the enclosure violation
+(`test_row_support_drc.py::test_a_tap_next_to_logic_does_not_replace_a_filler`).
 
-On a 3-fin/3-fin stack — two 135 nm bands, which is the released 270 nm
-standard-cell row — the generated tap and filler are **identical to
-`TAPCELL_ASAP7_75t_R` and `FILLER_ASAP7_75t_R` on every layer**, asserted as an
-equality in `tests/test_reference_validation.py`. That includes the 16 nm LI
-rail under each power rail, which is not decoration: `V0.AUX.1-2` oversizes LIG
-by 1 nm before asking whether a contact landed on local interconnect, so 16 nm
-is exactly enough for an 18 nm via, and without it every contact sitting on a
-rail hangs over the end of its LISD bar.
+On a 3-fin/3-fin stack, two 135 nm bands, the generated tap and filler are
+identical to `TAPCELL_ASAP7_75t_R` and `FILLER_ASAP7_75t_R` on every layer,
+including the 16 nm LI rail under each power rail
+(`tests/test_reference_validation.py`).
 
-`decap` is the third of the trio and the only one with devices in it. The two
-bands of a row share one gate conductor, which floats, so their capacitors sit
-back to back between VDD and VSS and neither oxide sees the full supply — half
-the capacitance of a grounded-gate pair, and what fits in a cell whose bands
-span the same columns. Stacked rows each get their own plate net, because the
-poly is cut at every rail.
+`decap` is the only support cell with devices. The two bands of a row share
+one floating gate, so their capacitors sit back to back between VDD and VSS:
+half the capacitance of a grounded-gate pair. Stacked rows get their own
+plate nets, because the poly is cut at every rail.
 
-The tap is verified electrically, not just geometrically:
-`test_row_support_lvs.py` runs LVS with the deck's global body tie switched
-*off*, so every body terminal has to reach its rail through drawn geometry. A
-terminated row matches; the same row with its tap removed does not. With the
-tie declared, both pass — which is the point: the usual LVS setup cannot tell a
-working tap from a missing one.
+`test_row_support_lvs.py` runs LVS with the deck's global body tie off, so
+every body terminal must reach its rail through drawn geometry: a terminated
+row matches and the same row without its tap does not.
 
 ```bash
 uv run asap7-row-support --kind tap --stack.rows 18 18 13 13 --out build/tap.gds
@@ -170,11 +134,11 @@ uv run asap7-row-support --kind tap --stack.rows 18 18 13 13 --out build/tap.gds
 
 ## Parametric NAND2
 
-`NandSpec` is the post-decode gate of the released row decoder,
-`dec_nand_12f_12f_for_and_size_reduced_post_decode_P1N1`, drawn in the same
-tapless, abutting, shared-diffusion style as the decoder inverter. In the
-bank it is the last NAND of the wordline AND tree, `WL<i> =
-INV62(NAND(PA·WLENA, PB·PC<i>))`, and feeds `dec_inv_62f_halved_AND`:
+`NandSpec` is the released post-decode gate
+`dec_nand_12f_12f_for_and_size_reduced_post_decode_P1N1`, in the same
+tapless, abutting, shared-diffusion style as the decoder inverter. In the bank
+it is the last NAND of the wordline AND tree, `WL<i> = INV62(NAND(PA·WLENA,
+PB·PC<i>))`, and feeds `dec_inv_62f_halved_AND`:
 
 ```python
 from chipforge_asap7.devices import NandSpec, build_nand, build_nand_row
@@ -187,26 +151,20 @@ spec.column_roles("p")         # ('S', 'Y', 'S', 'Y', 'S')
 spec.netlist()                 # one series pair and two pull-ups per finger
 ```
 
-Gates run `B A A B` so that every A gate is on the output side of its series
-stack and every B gate on the rail side; in the decoder A carries the late,
-wordline-enable-gated select. The A gates share one LIG pad. The B gates
-cannot, and the released cell leaves them for its parent to join on M2;
-`build_nand` joins them itself with an M2 bar (one V1 per gate bar, stopping
-flush with the outer vias so butted tiles keep 36 nm between ties), so the
-cell is one NAND2 that LVS can match on its own. `fingers` is per input;
-more than two puts A on M2 as well. `abut=False` draws an island with edge
-dummies, and `NandSpec(rows=((3, 3),), fingers=1, abut=False)` is the
-NAND2xp33 footprint on the 270 nm row. One row only for now.
+Gates run `B A A B`, so every A gate is on the output side of its series stack
+and every B gate on the rail side; in the decoder, A carries the late,
+wordline-enable-gated select. The A gates share one LIG pad. `build_nand`
+joins the B gates with an M2 bar (flush with the outer vias, so butted tiles
+keep 36 nm between ties), which the released cell leaves to its parent.
+`fingers` is per input; more than two puts A on M2 as well. `abut=False`
+draws an island with edge dummies; `NandSpec(rows=((3, 3),), fingers=1,
+abut=False)` is the NAND2xp33 footprint on the 270 nm row. One row only.
 
-`tests/test_nand_drc.py` asserts the same contract as the inverter: an
-isolated island reports only the missing body tap, an abutting row alone adds
-the row-end implant enclosure, and `filler row filler tap filler` is clean,
-for two and four fingers (one and two M2 ties) and for a `band_height=135`
-row. `tests/test_nand_lvs.py` matches single tiles and butted rows of one,
-two and four against unit-fin references, in which the uncontacted series
-node is one net per fin because that is what the extractor sees.
-`tests/test_reference_validation.py` compares the diffusion, wells, implant,
-gates and contact columns against the released tile.
+`tests/test_nand_drc.py` holds it to the inverter's DRC contract, for two and
+four fingers and a `band_height=135` row. `tests/test_nand_lvs.py` matches
+tiles and butted rows of one, two and four against unit-fin references, with
+the uncontacted series node one net per fin. `tests/test_reference_validation.py`
+compares it with the released tile.
 
 ```bash
 uv run asap7-nand --rows 14 7 --fingers 2 --out build/nand.gds
@@ -214,10 +172,10 @@ uv run asap7-nand --rows 14 7 --fingers 2 --out build/nand.gds
 
 ## Decoder sizing and the four-wordline driver slice
 
-`size_decoder` sizes every gate between an address bit and the wordline by
+`size_decoder` sizes every gate from an address bit to the wordline by
 logical effort, in fins. It is arithmetic only and needs nothing installed.
-The wordline load sizes the driver; the depth only decides how the address is
-split into predecode groups and how many gates hang on each predecode line:
+The wordline load sizes the driver; the depth decides how the address splits
+into predecode groups and how many gates hang on each predecode line:
 
 ```python
 from chipforge_asap7.devices import DriverSliceSpec, build_driver_slice, size_decoder
@@ -233,40 +191,35 @@ spec.width, spec.height            # (432, 3240) nm
 spec.wordline_xs                   # [54, 162, 270, 378]: M3 on the 108 nm bitcell pitch
 ```
 
-The technology numbers in `LogicalEffortModel` were measured with Xyce on the
-ASAP7 TT BSIM-CMG card (0.7 V, RVT): tau 1.76 ps, inverter parasitic 0.59,
-FO4 8.1 ps, 41.7 aF of gate per fin, and a NAND2 logical effort of 1.44
-against the 1.5 that equal n/p strength predicts. With them a 22.8 fF
-wordline at the released stage effort reproduces the released driver and NAND
-exactly. Holding the stage effort holds the delay, so a deeper decoder costs
-address-input capacitance rather than time. The wire capacitance default is
-an assumption, and the wordline's own RC is left to the caller.
+`LogicalEffortModel` holds numbers measured with Xyce on the ASAP7 TT
+BSIM-CMG card (0.7 V, RVT): tau 1.76 ps, inverter parasitic 0.59, FO4 8.1 ps,
+41.7 aF of gate per fin, and a NAND2 logical effort of 1.44. With them a
+22.8 fF wordline at the released stage effort reproduces the released driver
+and NAND exactly. A deeper decoder at the same stage effort costs
+address-input capacitance, not delay. The wire capacitance default is an
+assumption, and the wordline's own RC is left to the caller.
 
-`DriverSliceSpec` is the upper 3.24 um of the released
+`DriverSliceSpec` is the upper 3.24 µm of the released
 `post_Decode_and_size_reduced_x1` slice: two rows of two `NandSpec` tiles, the
 upper row mirrored, under four `InverterSpec` drivers interleaved as
-`build_inverter_row` places them. `WL<i> = SEL . B<i>`. The slice adds the
-routing its leaves cannot have: SEL on an M2 bar along each NAND row's seam
-joined by one M3 on the tile boundary; each NAND output up to its driver on
-M3, because M1 cannot cross the VSS rail between them, with the lower NAND's
-output jogging one gate pitch on M2 and the two landings staggered by a
-track; and each wordline from the driver's top drain contact, which the
-interleave puts on the bitcell pitch, up M3 to the slice edge.
+`build_inverter_row` places them. `WL<i> = SEL . B<i>`. SEL runs on an M2
+bar along each NAND row's seam, joined by one M3; each NAND output climbs to
+its driver on M3, since M1 cannot cross the VSS rail; each wordline leaves the
+driver's top drain contact, on the bitcell pitch, up M3 to the slice edge.
+The gates that make SEL and B<i> from the predecode lines are standard cells
+in the released slice and are not drawn here.
 
-The drivers are drawn with the input metal that routing lands on and no more
-(`spec.driver`: `input_rows=(0,)` and a reach from the two landings up to the
-gate contact), which on the released size takes each driver's input M1 from
-1.62 um in two straps to 0.49 um in one. `trim_driver_input=False` keeps the
-full straps for a custom `router=` that wants the choice; `input_strap_y`
-reports what is drawn either way.
+The drivers carry only the input metal the routing lands on (`spec.driver`),
+which on the released size cuts each driver's input M1 from 1.62 µm in two
+straps to 0.49 µm in one. `trim_driver_input=False` keeps the full straps for
+a custom `router=`; `input_strap_y` reports what is drawn.
 `build_driver_slice_support` stacks the filler, tap or decap of both row
-stacks into one full-height column. `tests/test_driver_slice_physical.py`
-checks the slice alone (tap and row-end enclosure only), one and two butted
-slices between their support columns (clean), the released size (only the
-deck's height enumeration), and LVS against four ANDs sharing SEL, with a
-private-select reference failing. The small gates that make SEL and B<i>
-from the predecode lines are standard cells in the released slice and are
-not drawn here.
+stacks into one full-height column.
+
+`tests/test_driver_slice_physical.py` checks the slice alone (tap and row-end
+enclosure only), one and two butted slices between support columns (clean),
+the released size terminated (clean), and LVS against four ANDs sharing SEL,
+with a private-select reference failing.
 
 ```bash
 uv run asap7-wl-slice --wl-load-ff 22.8 --depth 32 --stage-effort 4.43 --out build/slice.gds

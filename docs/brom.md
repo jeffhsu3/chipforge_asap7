@@ -3,7 +3,8 @@
 `chipforge_asap7.brom` implements the four-word BROM architecture used in
 `chipforge_gt2n`, separately from the poly-wordline NOR-ROM compiler. It
 generates transistor CDL, unit-fin LVS references and routed GDS for the
-macro, CGEN, address decoder and precharge/output leaf.
+macro, CGEN, address decoder and precharge/output leaf, plus LEF, Verilog
+and Liberty views of the macro.
 
 ```python
 from chipforge_asap7.brom import BromSpec, macro_circuit, build_macro
@@ -14,208 +15,77 @@ cdl = circuit.netlist()
 cell = build_macro(circuit)  # nanometre coordinates
 ```
 
+Nothing here is timing-qualified: manifests, bench reports and the
+`asap7-brom-liberty` files record `timing_qualified: false`.
+
+## Building a macro
+
 Compile a JSON array of unsigned integer words:
 
 ```bash
-python -m chipforge_asap7.brom words.json --bits 8 --ways 1 \
-  --out build/my_brom --drc --lvs
+asap7 rom brom --words-json words.json --word-bits 8 \
+  --output-dir build/my_brom --drc --lvs
 ```
 
-The installed command is `asap7-brom`. Each output directory contains
-`macro`, `cgen`, `decoder` and `output` GDS/CDL/LVS files, plus
-`manifest.json`; the macro also gets a LEF abstract and a Verilog model
-(see [Integration views](#integration-views)). `--drc` runs the full ASAP7 gdscheck suite; `--lvs` runs
-the packaged KLayout unit-fin extractor, including real body connections.
-Either failed check makes the command fail. Checks omitted from the command
-are recorded as `not_run`, and an old successful manifest is invalidated
-before a new build starts.
+`asap7-brom` and `python -m chipforge_asap7.brom` run the same code; the old
+names (a positional words file, `--bits`, `--ways`, `--out`) still work.
+Install `chipforge-asap7[gds,optimize]`.
 
-Dense shared-diffusion CMOS is the default. Install `chipforge-asap7[gds,optimize]`
-for the layout compiler. `--compact-periphery` is a deprecated no-op. Dense
-layouts require their own timing characterization; earlier channel-layout
-results are historical.
+The output directory holds `macro.gds`, `macro.cdl`, `macro.lvs.spice`,
+`macro.lef`, `macro.v`, `abstract.gds`, `abstract.lef` and `manifest.json`.
+Registered and edge-flow-through macros add `macro_{tt,ff,ss}.lib`.
+Non-pruned builds also write standalone `cgen`, `decoder` and `output`
+cells, plus `controller` and `output_register` when the macro has them.
 
-## Integration views
+`--drc` runs the full ASAP7 gdscheck suite on every top. `--lvs` runs the
+packaged KLayout unit-fin extractor flat, with body connections and exact
+pin names and inventory; shared diffusion needs `merge_fin_diffusion=True`.
+A failed check fails the command, and skipped checks are recorded as
+`not_run`. The manifest records the read contract, placement and routing
+certificates, device inventories, the physical plan and geometry
+fingerprints. A timing attachment must match both the circuit and physical
+fingerprints.
 
-`asap7-brom` writes `macro.lef` and `macro.v` beside the macro's GDS; the
-same text comes from `macro_lef(circuit, top)` and
-`macro_verilog(circuit, spec, words)` in `chipforge_asap7.brom.views`.
-
-- **LEF** (5.8, `CLASS BLOCK`) is read off the built GDS. Its origin is the
-  boundary's lower-left corner, and `FOREIGN` records where the GDS origin
-  then sits, since the macro's routing reaches below it. Every pin is an M5
-  column that runs from its cell's row down to the bottom edge, where a
-  router can reach it; `build_macro` draws that column for exactly this.
-  VDD and VSS are one such column each, so a PDN must strap onto them.
-  M1-M3 are blocked over the whole footprint and M4-M6 only where drawn,
-  which leaves M6 and up free over the macro.
-- **Verilog** is a zero-delay behavioral model with the ROM contents inline.
-  It follows the transistors rather than an idealized read: address latches
-  open while PRECHN is low, bitlines are dynamic and keeperless (they stay
-  discharged until the next precharge), unused address codes read zero, and
-  Q latches are transparent while SAMPLE is high, with the rising-edge
-  output register after them when the macro has one. A bitline keeper only
-  holds a level the model already holds, so it adds nothing to the model
-  (and is the one option the switch-level comparison below cannot cover,
-  since it cannot settle the keeper's deliberate fight with a selector). The clocked macro carries
-  the controller's equations with the four acknowledgments as ports; the
-  self-timed one ties them to their meanings with zero delay. Under
-  `SYNTHESIS` the module body drops out, leaving a black box.
-
-The macro's bus pins are named `A[3]` and `Q[3]` everywhere (GDS labels,
-CDL, LEF, Verilog), as a gate netlist and DEF name them, so chip-level LVS
-needs no pin map; nets inside the macro keep `<>`. Neither LEF nor Verilog
-carries timing; an experimental, research-grade [Liberty view](brom_liberty.md)
-now exists for two configurations (4x2 and 64x16, registered self-timed,
-TT/SS) as characterized estimates from ideal-wire transients — not extracted,
-not qualified, `timing_qualified: false`. Tests check the LEF pins against
-the GDS labels and read it with KLayout, and run the Verilog under Icarus against
-the transistor switch-level model on random reads, comparing Q and, where the
-macro generates them, PRECHN, EVAL and SAMPLE at every step.
-
-Every cell a macro carries is named by its contents, so macros merged into one
-chip GDS cannot clash: the macro and selector array by a hash of their
-programming, and each peripheral transistor cell (`brom_<device>_<hash>`) by
-a hash of its drawn shapes, so a device drawn differently by another compiler
-version gets a different name rather than silently replacing this one.
-
-### Shared abstract
-
-Programming only moves V2 and V3 cuts, so a flow can place and route one
-abstract and swap each unit's programmed macro in afterwards. Each build also
-writes `abstract.lef` and `abstract.gds`, the same macro under its name without
-the programming digest (`brom_selftimed_64x32_m1_f2_rvt_dense_posedge_g4_e1`).
-The manifest's `abstract` record holds that name, the LEF's hash, a hash of all
-other geometry and labels (`frozen_geometry_sha256`), and the GDS layers that
-may differ (`programming_layers`). A swap must refuse an image whose record
-doesn't match. The sizing options add a suffix to the name (`_dist4`, `_wirerc`),
-but the name alone proves nothing about the geometry, so compare the hashes too.
-The tests XOR the written GDS files of two images to check this independently of
-the hashes. Timing still varies with contents, so a shared timing model has to
-cover the worst image.
-
-### Data-pruned custom-mask macro (`--pruned`)
-
-When word contents are fixed before tapeout and a shared V2/V3-reprogrammable
-abstract is not required, `pruned_macro_circuit(spec, words, *, periphery_vt=None,
-crit_vt=None)` (or `asap7 rom brom --pruned [--pruned-periphery-vt ...]
-[--pruned-crit-vt ...]`) trades frozen base layers for lower area, access delay,
-and read/standby energy:
-
-- **Co-occurring dual-`NOR2` `324 nm` / singleton `216 nm` CGEN:** pairs active
-  `k = 1..14` candidates by block co-occurrence into shared-`SELB` `324 nm`
-  dual-`NOR2` slots (`216 nm` for unpaired singletons and `k = 15` `INV`),
-  instantiating zero dummy transistors in blocks where zero or one member of a
-  pair is used, and packing per-block tracks onto left-entering `M4` (`8..15`)
-  and direct `M2` (`{0/1, 6}`) before using right-dropped `M6` lifts.
-- **Decoupled `k = 0` bitcells & 2D-trimmed array wires:** ties unprogrammed
-  selector gates and middle diffusions locally to `VSS` `M1/M2` without bridging
-  `V1/M2/V2` onto `BL<col>`, trims horizontal `M2/M4` candidate tracks to the
-  active column span in each block, and trims vertical `M3` bitlines right above
-  each column's highest programmed block.
-- **Active-block 2-stack `EVAL -> SELB<b>` path, merged `ways = 4` readout &
-  multi-Vt co-design:** folds `PRECHN` into the low block predecoder (`BPRE<b> =
-  NOR2(BLK_HB, ~(PRECHN & BLK_L))`), emits `SELB<b>` drivers and left-channel
-  risers only for non-zero blocks (leaving `NAND2(EVAL, BPRE<b>)` + `NOR2(GB<k>,
-  SELB<b>)` on the `EVAL` edge), merges 1-fin precharge, hi-skewed sense, and
-  4:1 column selection into a 5T gated-tristate way receiver beside an
-  isolated-keeper Q latch, and supports heterogeneous threshold mixes such as a
-  1-fin `sram` selector array + off-critical logic paired with `rvt` or `lvt` on
-  the critical `EVAL -> Q` read path.
-
-`build_macro(circuit)`, `macro_lef(circuit, top)`, and
-`macro_verilog(circuit, spec, words)` accept `pruned_macro_circuit` directly;
-`manifest.json` records `"layout": "pruned_dense_cmos"` and `"abstract": null`.
-
-### Wide words
-
-Words with at least 64 output bits use local bit tiles before trying flat
-placement. Each tile holds one bit's sampling receiver, latch and output
-register per row. Mux1 includes
-the readout in that run; mux4 aligns its readouts with the physical bitlines in
-four interleaved rows above the tiles. The completion and control logic follows
-the actual x and y positions of the receiving cells. This trades additional
-cell rows for shorter local data connections.
-
-Single registered, self-timed 148-bit macros now route and pass DRC and LVS
-with random words (two fins, RVT, no keeper):
-
-| Shape | Width × height | Area |
+| Option | Default | Effect |
 |---|---|---|
-| 16x148 m1 | 33.264 × 19.187 µm | 638.236 µm² |
-| 64x148 m4 | 85.968 × 9.683 µm | 832.428 µm² |
-| 1024x148 m4 | 83.376 × 40.787 µm | 3400.657 µm² |
-| 1088x148 m4 | 83.376 × 46.835 µm | 3904.915 µm² |
+| `--word-bits` | required | Word width |
+| `--column-mux` | 1 | Words per physical row: 1, 2, 4 or 8 |
+| `--banks` | 1 | Selector arrays sharing the periphery: 1 or 2 |
+| `--fins`, `--vt` | 2, `rvt` | 1–3 fins; `rvt`, `lvt`, `slvt` or `sram` |
+| `--periph-vt` | `--vt` | Flavor for periphery, centre spine and CGEN lanes |
+| `--pattern`, `--depth` | | Test pattern (`none`, `all`, `checker`) instead of words |
+| `--clocked`, `--self-timed`, `--pruned` | off | Interface; at most one |
+| `--registered-output` | off | Rising-edge Q register |
+| `--read-mode` | `two_phase` | Or `edge_flow_through` |
+| `--chip-enable`, `--selective-precharge` | off | `CE` pin; precharge only the addressed way |
+| `--replica-guard-pairs`, `--replica-extra-blocks`, `--replica-share` | 4, 1, 1 | Replica tuning |
+| `--keeper-fins`, `--keeper-stack` | 0, 2 | Bitline keeper |
+| `--sized-controls`, `--wire-rc-controls`, `--auto-size` | off | Control sizing |
+| `--m5-mesh`, `--m5-mesh-pitch-um` | off, 10.0 | M5 supply straps over the array |
+| `--corners`, `--timing`, `--characterize` | all three corners | Liberty corners and data source |
+| `--timing-report` | | Attach a timing estimate |
+| `--search` | off | Rank shapes analytically |
+| `--compact-periphery` | | Deprecated no-op |
 
-At equal bank widths and row counts, mean terminal half-perimeter wire length
-over `DOUT`, `SAMPLED` and `REG_DATA` nets falls from 10.431 to 0.630 µm for
-16x148 m1, and from 7.990 to 3.460 µm for 64x148 m4. These are placement
-estimates, not routed lengths or timing measurements. Build manifests and the
-comparison are under `build/brom_placement`, including a plot in
-`placement_comparison.png`. The tradeoff is a taller peripheral bank,
-particularly for mux1; timing has not been characterized for these layouts.
+`--sized-controls` and `--wire-rc-controls` exclude each other. `--registered-output`,
+`--read-mode edge_flow_through`, `--chip-enable` and `--selective-precharge`
+need a controller (`--clocked` or `--self-timed`). Replica options and
+`--characterize` need `--self-timed`.
 
-For the deeper decoder, the compiler also tries vertically spread decoder
-stages and joint placement/routing repair. It selects the most congested
-region, then uses CP-SAT to change cell x positions, M5 columns and M6 bus
-tracks together. Each bit's local datapath stays together. The model keeps
-cell order and rows, body-tap gaps, M5 vertical extents and net grouping;
-fixed geometry outside the region remains an obstacle. It minimizes the
-sum of required M4 channel capacities, with eight tracks per row as the
-target. Full-bank track assignment, including corner spacing, must pass
-before the compiler accepts the candidate.
+`--search` (also `asap7 rom brom-search`) enumerates ways, banks, fins,
+replica share, read mode, peripheral VT, selective precharge, auto-sizing and
+the M5 mesh at a fixed depth and width, and ranks them by analytical area,
+delay, energy or energy-delay product (`--search-objective`) without building
+GDS. Given words and an output directory, it then builds the best shape.
 
-More precisely, let `I[n,r](x,c)` be a net group's horizontal interval in
-row `r`, spanning its cell pins and M5 column after grid rounding and end
-clearance. Within the selected window the model solves
-`minimize Σr C[r]`, subject to `Σn 1[t in I[n,r](x,c)] <= C[r]` at every
-horizontal grid position `t`, and `C[r] >= 8`. Legal cell spacing, tap gaps,
-M5 separation and M6 bus spacing constrain the same variables. Reaching
-`8 × number_of_modeled_rows` proves the overlap-capacity objective has
-reached its lower bound; the separate track assignment checks the remaining
-M4 corner rules.
-
-The 1024x148 m4 build repaired seven regions. All seven solves reached their
-local capacity lower bounds, and the resulting macro passed full DRC and
-transistor LVS (205,838 matched devices). Its artifacts are under
-`build/brom_joint/1024x148_m4`. The 1088x148 m4 build uses 34 cell rows and
-five repairs, also reaching every local capacity lower bound and passing
-DRC and LVS (217,858 matched devices). Its artifacts are under
-`build/brom_joint/1088x148_m4`. Both builds pass DRC and LVS for all six
-exported circuits; `build/brom_joint/qualification_summary.json` collects
-their results and physical hashes.
-
-Starting from the tiled 24-row placement, joint repair reduces peak M4
-overlap from 11 to 8 and removes all overlap overflow, without adding rows
-or width. The sum of local horizontal M4 spans rises from 2.451 to 2.524 mm
-(about 3%); that is the wire length tradeoff for resolving congestion in
-this candidate. The comparison is plotted in
-`build/brom_joint/1024_congestion.png`, with its data alongside it.
-
-The physical manifest's `joint_optimization` records report each window,
-movement limit, solver status, capacity objective and lower bound. An
-`OPTIMAL` result proves that restricted capacity objective only; it does not
-prove minimum macro area, height or wire length. `UNKNOWN` leaves the original
-candidate intact, and a failed bounded search does not prove the macro
-unroutable. These reports are excluded from physical identity hashes.
-
-- [ ] **TODO: Parameterized placement and routing templates.** Generalize bit
-  tiles, decoder placement, row sizing, tap gaps and reserved routing tracks
-  across depth, word width, mux ratio and cell geometry. Define the supported
-  family, derive its routing-capacity bounds, and validate a broad size sweep
-  with complete routing, DRC and LVS. Keep the joint solver in the compiler as
-  a fallback while these guarantees are incomplete or a template does not apply.
-
-Larger depths also have a separate array constraint: selector and replica
-devices must remain within 30 µm of the single body-tap row. At mux4, the
-current array permits at most 69 blocks, or 1104 words; the default self-timed
-replica adds one block, limiting that configuration to 1088 words. A 2048-word
-macro requires additional array tap rows or an internally banked array before
-placement optimization can apply. Timing remains unqualified.
-
-The earlier failures used flat placement and do not establish a fundamental
-148-bit limit or unavoidable quadratic wiring demand. Words can also be split
-across several macros sharing A, CLK and RESETN when that suits integration.
+| Python entry point | Purpose |
+|---|---|
+| `macro_circuit`, `clocked_macro_circuit`, `self_timed_macro_circuit(..., replica=ReplicaSpec())`, `pruned_macro_circuit` | Build a circuit from `(spec, words)` |
+| `size_control_distribution`, `size_wire_rc_distribution` | Size its controls in place |
+| `build_macro(circuit)`; `brom.dense_macro.dense_macro_layout(circuit)` | Routed cell; cell and physical plan |
+| `build_periphery(circuit)`; `brom.periphery.periphery_plan(circuit)` | Standalone peripheral cell; its bank, ports, routes and checkpoints |
+| `write_brom_package(spec, words, out, ...)` | Everything the CLI writes |
+| `brom.views.macro_lef`, `macro_verilog`, `brom_macro_liberty`, `estimate_timing` | Views and analytical timing |
 
 ## Circuit and programming
 
@@ -226,282 +96,513 @@ generates `C[block,k] = SEL[block] & G[k]`. One NMOS per block and physical
 column discharges the bitline when its programmed candidate is high.
 
 The sixteen G functions follow GT2N's literal/NOR/NAND/AND/OR/XOR mapping.
-The CGEN contains sixteen six-transistor AND2s, with SEL at the ground side
-of each NAND stack. Block decoding uses a shared binary prefix tree.
-`SEL` is gated by both EVAL and PRECHN; precharge suppresses selection even
-if EVAL is asserted. This Boolean interlock does not replace timing margins.
+The CGEN has sixteen six-transistor AND2s, with SEL at the ground side of
+each NAND stack. Block decoding uses a shared binary prefix tree. `SEL` is
+gated by both EVAL and PRECHN, so precharge suppresses selection even if EVAL
+is asserted; this does not replace timing margins.
 
-The output leaf contains a PMOS precharger and a CMOS inverter. At 4:1,
-four physical columns feed each output through a static one-hot mux.
-An eight-transistor static transmission-gate latch holds each output while
+Each readout cell has a PMOS precharger, a CMOS inverter and the optional
+keeper. At 4:1, four columns feed each output through a static one-hot mux of
+two AOI22 gates and a NAND2 (20T), tested over its full 256-entry truth
+table. An eight-transistor transmission-gate latch holds each output while
 the next read precharges. Address latches are transparent during precharge
-and hold the sampled address throughout evaluation. The default is keeperless; an optional [feedback keeper](brom_keeper.md)
-can be enabled with `--keeper-fins 1`.
+and hold the address throughout evaluation.
 
-Depth is a positive multiple of `4 * ways`; ways is 1 or 4. Non-power-of-two
-depths are allowed. Unused address codes select no block. With mux4, the
-lowest two address bits select the column, the next two select the word
-offset, and the remaining bits select the block. Physical column
-`bit * ways + way` belongs to output `bit`.
+Depth is a positive multiple of `4 * ways`; non-power-of-two depths are
+allowed, and unused address codes select no block. The lowest `log2(ways)`
+address bits select the way, the next two the word offset, and the rest the
+block. Physical column `bit * ways + way` belongs to output `bit`.
 
 ## Read interface
 
-The macro exposes `A[i]`, `PRECHN`, `EVAL`, `SAMPLE`, `Q[i]`, VDD and VSS.
-PRECHN is active low; EVAL and SAMPLE are active high.
+Without a controller the macro exposes `A[i]`, `PRECHN`, `EVAL`, `SAMPLE`,
+`Q[i]`, VDD and VSS. PRECHN is active low; EVAL and SAMPLE are active high.
 
 1. Keep SAMPLE low. Deassert EVAL and let all candidates fall before
    asserting precharge (`PRECHN=0`). Apply the next address.
-2. Let the bitlines restore and the address decoder settle. Deassert
-   precharge (`PRECHN=1`) to close the address latches before asserting EVAL.
+2. Let the bitlines restore and the decoder settle. Deassert precharge
+   (`PRECHN=1`) to close the address latches before asserting EVAL.
    Respect address setup/hold around that transition.
 3. Let the selected bitline discharge and the readout/mux settle.
    Assert SAMPLE to open the output latches.
 4. Deassert SAMPLE to hold the result, then deassert EVAL before the next
    precharge. Q is unspecified until the first completed sample.
 
-SAMPLE is a level-sensitive latch enable, not an edge-triggered clock.
-An optional [clocked controller](brom_controller.md) now generates these phases
-from CLK, RESETN and four external completion acknowledgments (`--clocked`).
-The experimental [selector replica](brom_replica.md) supplies internal feedback
-with `--self-timed`. Either controller mode supports an optional
-[rising-edge output register](brom_registered_output.md) with `--registered-output`.
-Extracted interconnect timing is not yet qualified. GT2N's
-clock delays, replica sizing and read-cycle numbers are not applicable to these
-ASAP7 devices and wires.
+SAMPLE is a level-sensitive latch enable, not a clock. GT2N's clock delays,
+replica sizing and cycle numbers do not apply to these devices and wires.
 
-Optional [sized control distribution](brom_distribution.md) adds tapered
-drivers based on connected gate loads with `--sized-controls`. Wire-RC timing
-and receiver-specific feedback remain unqualified. The alternative
-[wire-RC-aware search](brom_wire_rc.md), `--wire-rc-controls`, includes routed
-length estimates and moves buffer groups toward their drivers and loads.
+## Clocked controller
 
-## Physical implementation and migration
+`--clocked` (`clocked_macro_circuit`) adds a static CMOS controller
+(`controller_circuit()`) that generates PRECHN, EVAL and SAMPLE internally
+from CLK, RESETN and four completion acknowledgments. CLK high requests
+precharge, CLK low a read; RESETN is active low. The manifest records
+`controller: external_completion_handshake` and `replica_integrated: false`.
 
-The macro now exclusively uses the compact periodic selector array from the
-[OR-Tools CP-SAT proof](brom_minimum.md): **108 × 432 nm per four-bit selector**.
-Each selector has one live NMOS and one grounded isolation NMOS. Candidate
-conductors occupy eight M2 and eight M4 tracks; bitlines use M3. Programming
-changes only V2/V3 cuts. All other geometry is independent of ROM contents.
+| Feedback input | Required meaning |
+|---|---|
+| PRECHN_FAR | High only when precharge is off at the receiving precharge gates; follows the physical far end of PRECHN. |
+| READ_READY | High after the selected read data, including the mux, is valid. Low during precharge; retain it through sampling. |
+| SAMPLE_CLOSED | High only when all output latch input transmission gates have closed. It must acknowledge the receiving gates, not merely invert the controller's SAMPLE output. |
+| CANDIDATE_BUSY | High while any candidate can still activate a selector; a qualified replica may conservatively approximate this. |
 
-The packaged `selector_plans.json` supplies the qualified selector track plans
-for one, two and three fins. The dense peripheral generator requires the
-`optimize` extra (OR-Tools) as well as `gds`. Unsupported fin counts and arrays
-exceeding the current source-tap reach are rejected. The current limit is 69
-four-word blocks (`depth / (4 * ways)`), including extra replica blocks.
+Do not tie these to constants to simulate completion.
 
-Periphery now uses paired NMOS/PMOS rows on a 54 nm gate grid. CP-SAT places
-transistors with matching diffusion endpoints, compatible fin counts, legal
-92 nm diffusion breaks and shared gate columns. A second constrained solve
-routes actual M1/M2 access boxes and M3 trunks. Uncontacted series diffusion
-nodes stay inside the cell. Rows share supply rails and taps; there are no
-individually tapped transistor tiles. Placement certificates distinguish a
-proved gate-slot bound from routing width and overall macro area: this is
-**not a global minimum-area proof**.
+```
+request = RESETN & ~CLK
+sampling = SAMPLE | ~SAMPLE_CLOSED
+EVAL = PRECHN_FAR & (request | sampling)
+SAMPLE = request & EVAL & READ_READY
+PRECHN = request | EVAL | sampling | CANDIDATE_BUSY
+```
 
-M4 row and header channels first try greedy assignment and seeded sweeps
-against the interval-clique lower bound, then fall back to CP-SAT. If CP-SAT
-stops before finding an incumbent (`UNKNOWN`), the compiler keeps its validated
-greedy route. Each artifact's `routing_certificates` records the fixed intervals,
-net order, tracks, clique witness, track count, lower bound, assignment method
-(`greedy`, `sweep`, or `cp_sat`), and raw `solver_status` (null for the fast paths).
-`optimal` is true only when the track count meets the lower bound, which combines
-the clique and any stronger solver bound. A feasible route above that bound
-remains explicitly unproved. These certificates also appear in the macro's
-`physical_plan` and the area report; fixed CGEN lane routing has no channel
-certificates. Proof metadata is excluded from the physical geometry identity.
+On CLK falling, PRECHN rises and closes the address latches; EVAL waits for
+PRECHN_FAR, and SAMPLE for READ_READY. On CLK rising or RESETN falling,
+SAMPLE falls first; EVAL falls after SAMPLE_CLOSED; precharge resumes after
+CANDIDATE_BUSY falls. A stalled acknowledgment holds the current phase.
 
-The two selector halves flank a central CGEN spine. Each 432 nm block has
-sixteen dense AND2 cells per half. Complete mux groups stay on one side,
-including odd output widths. Independent left/right candidate drivers are
-present in both the schematic and layout. Their output inverters can be folded
-into parallel fingers during sizing. The decoder, address latches, controller,
-readout and register cells occupy the bottom strip. Local SAMPLE receivers,
-latches and closure observers follow the circuit's physical ordering.
+CLK high must allow shutdown and full precharge, and CLK low must cover read
+completion and the sampling aperture. Release RESETN with CLK high and
+complete a precharge before lowering CLK. Keeperless bitlines have bounded
+retention, so do not stop CLK low indefinitely. RESETN cancels a read
+through the same shutdown; it does not clear Q or bypass stuck feedback. A
+read canceled before READ_READY keeps the previous word on Q; one canceled
+after sampling may leave the new word. Q follows the latches during CLK low
+unless the register is enabled.
 
-Peripheral rows now abut on a 432 nm pitch, with alternate rows reflected
-vertically to share VDD/VDD and VSS/VSS rails. A cell edge whose outer
-diffusion in every band ends on that band's supply is *ready*. Its supply
-contacts sit on the cell boundary, so two ready edges abut on one shared
-contact and their islands merge. The device placement first proves the
-minimum gate-slot count, then makes as many edges ready as that count allows.
-Every other edge keeps its outer contacts at least 54 nm inside. Neighbouring
-edges then need a 0, 54 or 108 nm spacer: either a merged contact or a 92 nm
-diffusion break. Cell widths are 54 nm multiples. Near an edge, M2 keeps to
-the lower half of the cell on the left and the upper half on the right, so
-any two cells abut without a metal conflict. Spacers, fillers and taps close
-every gap, so each row is one continuous frame. Most periphery cells end on a
-signal net (an output or a series node) on at least one side. In the measured
-banks only a few percent of neighbouring pairs actually merge diffusion. Most
-of the width saved comes from dropping the 108 nm cell rounding and from M3
-trunks usable at the cell edges.
+## Self-timed replica
 
-In a macro, the bottom bank is placed against the array above it. A quadratic
-(clique-model) placement pulls each cell toward the cells it shares nets with
-and toward the bitline, CGEN `G` and `SEL` drop points. Abacus-style
-legalization then packs the rows within the body-tap reach, keeping each
-pair of edges' spacer. Each SAMPLE receiver, latch and closure observer stays
-one contiguous run. Cells with bank ports prefer upper rows, since their header
-columns rise through every row above them; cells with macro pins prefer lower
-rows, since their pin columns descend to the bottom edge. The bank routes several row counts
-and keeps the one that puts the arrays lowest: fins and M4 tracks lie on
-absolute 27 and 48 nm grids, so the arrays start on a multiple of 432 nm, one
-track pitch above the highest header track and the join stubs below the
-array. A row count that does not route is retried with its cells spread
-toward uniform density. Words with at least 64 output bits try local bit tiles
-first; smaller banks try tiles after the flat placements fail. The tiles use
-the actual readout, mux, receiver and register cell widths, reserve body-tap
-gaps, and place the remaining control cells around fixed data pins in both
-dimensions. Failed tiles also try vertically spread decoder stages and a
-bounded joint cell/column/bus search, with full-bank routing checked after
-each local repair. If these placements do not route inside the array footprint, the bank
-falls back to electrical-order rows: at each width it
-tries rows filled to 100%, 75% and 50%, with the cells spread across the
-width, before widening by 10%. Standalone banks always use electrical order.
+`--self-timed` (`self_timed_macro_circuit`) closes the four acknowledgments
+with a physical selector replica. The public pins are address, CLK, RESETN,
+Q, VDD and VSS. The manifest records `controller: replica_feedback`,
+`replica_integrated: true` and `replica.feedback_timing_qualified: false`.
 
-Local M4 escapes stay over the cells. Same-net pins within 864 nm share one M5
-column, which spans only the rows it serves; columns in disjoint row ranges
-share an x position. One M6 bus per net joins its groups, in the row needing
-the least column extension that has room. Rows above the cells take only
-overflow buses. Most bank ports are *anchored*: the port's column is asked to
-sit where the parent can join it directly, so the port needs no header
-track, and the cell's M4 row escape absorbs the offset between the cell and
-the column. Each bitline's column sits on the lattice slot nearest its
-array drop and rises to the join stub below the array; each select's column
-is its own M3 riser slot in the centre strip; fourteen of the sixteen `G<k>`
-columns rise into the block-0 lane row, where the net runs inward on a lane
-M4 or M6 track (below). An anchor that finds no free slot, or whose escape
-would overfill a row, falls back to a header track. Macro pins are the M5
-columns of their cells, run down to the bottom edge; they take no header
-track either. What remains in the header are the supplies, the two
-outermost `G<k>`, and any fallbacks, each spanning only its columns and
-drops; disjoint spans share tracks. Buses that overflow above the rows are
-packed from the lowest free M6 track upward and balanced against M4 header
-tracks so the two layers end level; a
-port whose own bus moves onto M4 has every column rise to its one track.
-M5 and M6 line ends lie on a 48 nm lattice, which satisfies ASAP7's tip
-stagger, parallel-run and same-track rules by construction. The packers check
-the remaining corner rule directly. When a row needs more than its eight M4
-escape tracks, an anchored port crossing the crowded x moves its run to the
-row with the most room: a short escape to a column near its cell, which
-rises to that row, an M4 jog there to the anchored column, and the anchored
-column on up. Failing a row with room, the widest other group crossing is
-split in two, each half with its own column; failing that, the widest
-anchored port is released to a header track. The bank is then routed
-again. Columns of one net never take adjacent tracks where their spans
-overlap, which would put two of their vias 24 nm apart; nor do anchored
-columns rising to M4 and to M6 lane tracks, whose ends can differ by less
-than a tip stagger. Array connections use the clear M3 space above the cell
-rows. Wide banks gain periodic body taps.
+The replica is a one-column selector strip with the data array's geometry,
+fins, flavor, isolation devices and keeper. Its bitline `RBL` spans the data
+blocks plus `--replica-extra-blocks` more. Every block keeps a selector and
+isolation gate on `RBL`; only the last block's selector is live, on
+`RC<last,15>`. The replica candidate also drives `half_columns - 1` dummy
+selector gates, eight to a `replica_candidate_load_*` bank cell, matching the
+most gates a real candidate carries. `RBL` feeds a matching mux path, a real
+latch load and four buffer pairs before READ_READY; there is no behavioral
+delay. CANDIDATE_BUSY covers pending control stages and a guarded return
+path, so a cancellation cannot miss an in-flight transition.
 
-This removes the initial dense implementation's 1,944 nm and 1,512 nm gaps
-between its three 4×4 peripheral rows. That intermediate macro occupied
-145.660 µm²; the first abutting-row version occupied 84.734 µm², anchored
-placement with the row-ranged router 75.367 µm², edge-ended pin tracks
-with the tighter array margin 68.130 µm², anchored ports with bottom
-pins and lane-track `G<k>` trunks 53.503 µm², and tightened array join stubs
-with replica-wide anchoring 45.489 µm². Routing still contributes to
-the macro area; this is not a proof of minimum macro area. The regression
-checks actual shared-rail connectivity, continuous row frames, zero row gaps and
-the drawn area.
+Each data latch and the replica latch has a local SAMPLE receiver:
 
-The original selector lattice and its eight M2/eight M4 candidate tracks are
-unchanged. Over the CGEN, six candidates use M6 and descend to M2 outside the
-array; two use direct M2 and eight use M4. This avoids shorts between global
-candidates and the dense cells' local wiring. Every candidate trunk runs
-outward from its cell, so each lane M4 and M6 track is free from the
-centre up to the cell it serves; the `G<k>` inputs run inward there, from
-one lane's G rail to the mirrored lane's, meeting the bank's riser between
-them. Placing the two M2-direct cells first frees the inner stretch of the
-first M4 and M6 tracks as well: outer cells take the tightest M4 track that
-reaches them, inner ones an M6 track reached by a jog on the first M4 track
-and an M5 stub. The two outermost cells no track reaches (one M6 and one M4)
-keep their header tracks. Supply connections cross the array on free M4
-boundary tracks. The independent replica strip occupies the far edge with its
-own candidate, dummy candidate loads, observed bitline, readout and guards.
+```
+mid        = ~SAMPLE
+enable     = ~mid
+complement = ~enable
+off        = ~enable
+quiet      = mid & off
+closed     = quiet & complement
+```
 
-The four-way output mux is now two AOI22 gates and a NAND2 (20T versus 42T).
-Its complete 256-entry truth table is tested, including non-one-hot selects.
-Readout cells combine precharge, inverter and optional series keeper devices.
-The 8T sampling latches and 16T master/slave output registers retain their
-original electrical topology. Controller feedback, all-latch SAMPLE closure
-and the register's both-rail clock interlock are preserved.
+An AND tree of every `closed` returns through two buffer pairs as
+SAMPLE_CLOSED, recorded in the manifest's `sample_distribution`. This
+replaced a global observer that acknowledged closure before the loaded rails
+settled. Unused strip devices are removed, not grounded: fully grounded
+devices left undriven BSIM-CMG internal nodes and a singular matrix.
 
-The former discrete-device peripheral layout has been removed. Dense CMOS is
-the default for `build_macro` and `build_periphery`; `--compact-periphery` and
-`compact_periphery()` remain deprecated no-ops. `build_periphery` rejects a
-macro circuit. `dense_macro_layout` returns the cell and the actual dense
-physical-plan dictionary;
-`periphery_plan` returns the dense bank and its ports, units, routes and metal
-checkpoints. Callers should no longer use old device-row pitches or bus offsets.
+`--replica-guard-pairs` (4, or `auto_guard_pairs` with `--auto-size`) and
+`--replica-extra-blocks` (1) set the delay guard and padding. Changing
+either needs new timing checks.
 
-GDS, LEF, wire estimates and timing provenance use the same physical plan.
-LEF covers M1–M3 and emits exact M4–M6 obstructions. The manifest includes
-placement certificates, device inventories, the physical plan and geometry
-fingerprints. Timing attachments must match both the circuit and physical
-fingerprints; regenerate old reports. Actual hierarchical metal is checked for
-opens and shorts, including programmed gate stems and supplies. CLI LVS also
-requires exact public pin names and inventory. Shared diffusion requires
-`merge_fin_diffusion=True` in the unit-fin LVS extractor.
+### Shared SAMPLE receivers
 
-Measured two-fin RVT examples, compared with the archived channel-compacted
-layout in `build/brom_compact/area.json`:
+`--replica-share N` (`ReplicaSpec(share=N)`) has one receiver drive N
+adjacent output latches, with its output and complement inverters at N/2
+times the base fins, rounded up. The replica latch keeps its own receiver.
+Shared macros carry `_sN` in their name and `latches_per_sample_receiver` in
+the manifest. Sharing passed the TT replica bench with smaller margins than
+one receiver per latch, so it stays off by default until slow and fast
+corners and extracted RC are checked. At a 2 ps step the registered 4x4
+bench stalls ("Timestep too small"); use `--step-ps 1`.
 
-| Layout | Previous area | Dense area | Reduction factor |
+## Registered output
+
+`--registered-output` (`BromSpec(..., registered_output=True)`) needs a
+controller. It keeps the SAMPLE latches on internal `SAMPLED<i>` nets and
+adds a master/slave register driving each `Q[i]`; the master opens during
+CLK low, the slave during CLK high.
+
+An address applied after rising edge t0 is held through the low phase,
+sampled when the replica is ready, and published on Q after rising edge t1.
+Q holds until the next rising edge. Sampling must finish before the
+register's setup/hold aperture; there is no ready or stall output. This
+matches LUnit's `clocked=True, registered_output=True` contract, so an
+adapter should not add another register. Q is unspecified before the first
+capture. RESETN does not reset or gate the register: a read canceled after
+sampling can still publish at the next rising edge.
+
+Each latch opens only after both controls of the other latch's transmission
+gate confirm closure:
+
+```
+REG_M_CLOSED = ~REG_M & REG_MB
+REG_S_CLOSED = ~REG_S & REG_SB
+REG_M = ~CLK & REG_S_CLOSED
+REG_MB = ~REG_M
+REG_S = CLK & REG_M_CLOSED
+REG_SB = ~REG_S
+```
+
+Sensing only the complement let master and slave overlap under routed clock
+RC. The register adds 16 transistors per bit and 34 shared. Its interlock,
+drivers and latches use twice the base fin count
+(`add_register_bank(..., strength=2)`): at the base count, Q floated
+mid-rail under extracted RC; strength 3 measured no better.
+
+## Read mode, chip enable and selective precharge
+
+These are described from `brom/controller.py`; no measurements are recorded.
+
+- `--read-mode edge_flow_through` uses a rising-edge pulse FSM
+  (`ARMED/SET/REQ/DONE`) that starts a self-ending read on CLK rising. Q
+  holds in the sample latches, so there is no register.
+- `--chip-enable` adds an active-high `CE`, sampled by a static NOR latch on
+  CLK falling (`two_phase`) or rising (`edge_flow_through`). Idle `CE=0`
+  cycles gate the register clock in registered `two_phase` mode.
+- `--selective-precharge` precharges only the addressed way, after the
+  address latches close. It needs `--column-mux` above 1.
+
+## Bitline keeper
+
+`--keeper-fins 1` (`BromSpec(..., keeper_fins=1, keeper_stack=2)`) puts a
+PMOS path from VDD to every data and replica bitline, gated by the bitline
+inverter output, so it holds a high bitline until a selector pulls it down.
+The default enabled keeper is two series one-fin PMOS. Names gain
+`_k<fins>s<stack>`. Fins 1–3 and stacks 1–4 are legal layouts, but a
+three-fin single-device keeper stops a one-fin selector from completing a TT
+read.
+
+`brom.keeper_timing` simulates one bitline (two NMOS drains per block,
+precharger, inverter, keeper, 1 fF load, ideal wires, model leakage only)
+for 100 ns. Retention is the first BL crossing below 90% of VDD; ≥99.995 ns
+means none:
+
+| Corner / selector / blocks | Keeperless 90% retention | Keeper retention | DOUT valid delay, off → on |
 |---|---:|---:|---:|
-| Standalone 96T CGEN | 107.845 µm² | 3.149 µm² | 34.2× |
-| Registered self-timed 4×4 | 2,594.74 µm² | 45.489 µm² | 57.0× |
+| TT 0.70 V / 25 °C, two fins, 16 blocks | 59.0 ns | ≥99.995 ns | 27.5 → 30.6 ps |
+| SS 0.63 V / 125 °C, one fin, 16 blocks | 2.30 ns | ≥99.995 ns | 64.1 → 76.2 ps |
+| SS 0.63 V / 125 °C, one fin, 68 blocks | 1.52 ns | ≥99.995 ns | 91.3 → 110.9 ps |
+| SS 0.63 V / 125 °C, two fins, 68 blocks | 1.52 ns | ≥99.995 ns | 66.8 → 74.2 ps |
 
-The external-phase 16×3 mux4 example is 16.416 × 1.907 µm (31.305 µm²).
+RVT, two series one-fin keeper PMOS. The 68-block one-fin SS keeper draws
+about 7.38 µA peak during discharge and about 71 nA per bitline late in
+retention.
 
-Compared with the intermediate dense channel layout in
-`build/brom_dense/area.json`, external-phase mux4 macros shrink as follows:
+## Control sizing
 
-| Macro | Channel layout | Dense | Size |
-|---|---:|---:|---|
-| 16×4 | 125.107 µm² | 38.397 µm² | 16.416 × 2.339 µm |
-| 64×16 | 496.303 µm² | 97.178 µm² | 21.600 × 4.499 µm |
-| 1024×16 | 2,512.173 µm² | 1,420.464 µm² | 38.496 × 36.899 µm |
+`--sized-controls` (`size_control_distribution(circuit, DistributionSpec())`,
+name suffix `_dist4`) appends noninverting tapered buffer chains, once all
+peripheral logic exists. A driver may see at most four times its input,
+counting gate fins only: no wire, diffusion or Miller load. It sizes nets
+with one inverter driver and only gate loads (phase controls, complements,
+selects, decoder signals, candidates) and buffers heavily loaded external
+PRECHN/EVAL/SAMPLE inputs. The manifest's `control_distribution` lists every
+stage and added device.
 
-Shared-diffusion cells make the 16×4 bank's cells 30% narrower in total
-(24.3 → 17.0 µm) but did not shrink the 16×4 or 64×16 macro by themselves:
-the 16×4 height is set by its header, and rows of narrower cells crowd their
-M4 escapes and M5 columns, so the 64×16 placement spreads the cells back out
-to route. Ending each external pin's track at the nearer edge and tightening
-the array margin then cut the header band: 16×4 59.847 → 52.888 µm² and
-64×16 144.154 → 125.728 µm². Anchoring the bitline, select and `G<k>`
-ports, taking the pins out through the bottom edge, tightening the array join
-stubs and balancing the
-overflow buses between M6 and M4 cut it again: 16×4 52.888 → 38.397 µm²
-and 64×16
-125.728 → 97.178 µm², and 1024×16 1,655.349 → 1,420.464 µm², where the
-bottom pins and the buses moved onto M4 shorten the fallback's band. The
-1024×16 fallback trades whitespace rows for width: it was 2,035.234 µm²
-(48.864 × 41.651 µm) with padded cells.
+`--wire-rc-controls` (`size_wire_rc_distribution(circuit, WireRCSpec())`,
+suffix `_wirerc`) starts from that result and searches buffer placement and
+size using routed lengths from the physical plan, resistance from
+`verification.stack.STACK_CONDUCTORS`, and assumed 0.2 fF/µm wire and
+0.0417 fF/fin gate capacitance. Total net resistance bounds each path. The
+cost is a heuristic, not a delay, and the model is not extraction.
+`stage_effort_target_met: false` means the effort target of four was missed.
 
-The 64×16 bank now fits the array width. The 1024×16 bank does not route with
-anchored placement inside the 24.6 µm array footprint: its M6 buses saturate
-the rows and their columns then fill the upper rows. It uses the
-electrical-order fallback, 38.496 µm wide, with its ports released to
-header tracks. In small
-macros the band above the rows still sets the bank height: at 16×4 it holds
-four port tracks (the supplies and the two `G<k>` no lane track reaches)
-plus the overflow buses, 0.86 µm of the 2.34 µm macro height. At
-64×16 a readout slice is wider than four column pitches, so readouts drift
-up to 2.3 µm from their drops; the jogs spread those runs over all four
-rows' M4 channels and anchor 63 of the 64 bitlines, the last one taking a
-header track. The band there is set by the overflow buses, 16 of them from
-the DOUT nets, rather than by port tracks. Area remains an optimization
-limitation even when DRC/LVS pass.
+`--auto-size` (name tag `_sz`) sizes devices from FasterCap-calibrated
+Elmore estimates in `brom.sizing`: hi-skewed CGEN and sense gates, a tiled
+register clock, 8-fin Q drivers and tuned guard pairs. No measurements are
+recorded for it here.
 
-These are drawn bounding boxes, including routing and taps. The macro comparison
-includes duplicated half-array drivers. It is not a promise of 100× reduction
-or a comparison normalized across process technologies. Regenerate measurements
-with `scripts/brom_periphery_area.py --matrix --reference
-build/brom_compact/area.json --out build/brom_dense/area.json`.
+## Data-pruned macro
 
-The physical shape matrix covers 4×1, 4×4, 4×16 and 16×9 mux1, plus 16×4,
-64×16 and 1024×16 mux4. A separate option matrix covers all fin counts,
-keepers, registered outputs, external/clocked/self-timed interfaces and both
-sizing passes. Negative tests remove programming and distribution vias and
-bridge independent nets. These checks do not establish setup/hold, leakage,
-PVT limits or extracted-RC timing. `timing_qualified` remains `false`.
+When contents are fixed and no shared abstract is needed, `--pruned`
+(`pruned_macro_circuit(spec, words, *, periphery_vt=None, crit_vt=None)`)
+trades frozen base layers for area, delay and energy:
+
+- **CGEN.** Active `k = 1..14` candidates pair by block co-occurrence into
+  shared-`SELB` 324 nm dual-`NOR2` slots; singletons and `k = 15` take
+  216 nm. Unused pair members get no dummy transistors.
+- **Array.** Unprogrammed selectors tie locally to VSS. Candidate tracks are
+  trimmed to each block's active columns, and bitlines end above each
+  column's highest programmed block.
+- **Read path.** `PRECHN` folds into the low block predecoder, and only
+  non-zero blocks get `SELB` drivers. At 4 ways, precharge, sense and 4:1
+  selection merge into a 5T gated-tristate receiver. `--pruned-periphery-vt`
+  and `--pruned-crit-vt` set separate flavors for off-critical logic and the
+  `EVAL -> Q` path.
+
+The manifest records `"layout": "pruned_dense_cmos"` and `"abstract": null`.
+It supports only `--column-mux` 1 or 4 and one bank, sizes its own controls,
+and has no keeper at 4 ways. It excludes the other read modes, `--chip-enable`,
+`--selective-precharge`, `--m5-mesh`, `--periph-vt`, `--auto-size` and
+`--characterize`.
+
+## Integration views
+
+- **LEF** (5.8, `CLASS BLOCK`, `macro_lef`) is read off the built GDS. Its
+  origin is the boundary's lower-left corner; `FOREIGN` gives that origin in
+  GDS coordinates. Each pin is the metal under its label: an M5 column
+  reaching the bottom edge, or an M4 bar reaching a side. VDD and VSS are one
+  M5 column each, at the bank's row ends; `--m5-mesh` instead adds
+  full-height M5 strap pairs at about `--m5-mesh-pitch-um`, each a pin port.
+  M1–M3 are blocked over the whole footprint, M4–M6 only where drawn.
+- **Verilog** (`macro_verilog`) is a zero-delay model with the contents
+  inline. It follows the transistors: dynamic bitlines, unused codes reading
+  zero, transparent Q latches while SAMPLE is high, and the register when
+  present. Under `SYNTHESIS` it is a black box. Tests compare it under Icarus
+  with the switch-level model on random reads.
+- **Liberty** (`brom_macro_liberty`) is written for registered and
+  edge-flow-through macros, per `--corners`. Values come from
+  `estimate_timing`, an analytical logical-effort model, unless `--timing`
+  supplies a measured report or `--characterize` runs the reduced-netlist
+  SPICE flow first.
+
+Bus pins are `A[3]` and `Q[3]` in every view, so chip-level LVS needs no pin
+map. Every cell is named by its contents: the macro and selector array by a
+hash of their programming, each dense peripheral cell (`brom_dense_<hash>`)
+by a hash of its devices and layout plan. Merged macros cannot clash.
+
+### Shared abstract
+
+Programming only moves V2 and V3 cuts, so a flow can place and route one
+abstract and swap each unit's programmed macro in afterwards. `abstract.lef`
+and `abstract.gds` are the macro under its name without the programming
+digest (`brom_selftimed_64x32_m1_f2_rvt_dense_posedge_g4_e1`). The
+manifest's `abstract` record holds that name, the LEF hash, a hash of all
+other geometry (`frozen_geometry_sha256`) and the `programming_layers`. A
+swap must refuse an image whose record does not match; the name alone proves
+nothing. Timing varies with contents, so a shared timing model must cover
+the worst image.
+
+## Physical implementation
+
+### Selector array
+
+Each four-bit selector is **108 × 432 nm**, 0.011664 µm² per logical bit, at
+one, two and three fins. It has one live NMOS and one grounded isolation
+NMOS on continuous diffusion. Candidates use eight M2 and eight M4 tracks;
+bitlines use M3. Programming adds one V2 or V3 per selector. The packaged
+`selector_plans.json` holds the track plans.
+
+`chipforge_asap7.verification.brom_minimum` proves with CP-SAT that no
+smaller period exists for this topology, and builds a two-block witness per
+fin count that must pass DRC, LVS with exact pin inventory, a connectivity
+audit, switch-level reads and negative controls. The pin inventory matters:
+KLayout can match a floating gate after its programming via is removed. The
+proof covers the array core only.
+
+```bash
+uv run --with ortools==9.15.6755 --with gdstk python \
+  -m chipforge_asap7.verification.brom_minimum \
+  --gdscheck-root ../gdscheck --fins 1 2 3 --out build/brom_minimum/qualified
+```
+
+Selectors must stay within ASAP7's 30 µm latch-up reach of a tap. Up to 69
+blocks use one top tap row; larger arrays get a 432 nm p+ mid-tap row every
+64 blocks (`selector.mid_tap_blocks`). The pruned array has no mid-taps. The
+largest macro measured here is 1088x148 m4. `--banks 2` splits the blocks
+between two arrays sharing the periphery.
+
+### Peripheral bank
+
+The two selector halves flank a central CGEN spine, and the decoder, address
+latches, controller, readout and register sit in a bottom bank. The replica
+strip occupies the far edge.
+
+The bank is dense shared-diffusion CMOS: paired NMOS/PMOS rows on a 54 nm
+gate grid, abutting on a 432 nm pitch with mirrored rows sharing rails.
+CP-SAT places transistors with shared diffusion and gate columns, then routes
+M1/M2 access and M3 trunks. Spacers, fillers and taps close every gap.
+
+Placement tries three forms. **Function bands** stack readouts, mux, SAMPLE
+receivers with latches, and register latches under the bitlines, with the
+control logic in the free space. **Bit tiles** give each bit's chain one row
+of a tile. **Flat rows** use quadratic placement and Abacus legalization. A
+word of 64 or more bits keeps the cheaper of bands and tiles; a smaller bank
+keeps the cheaper of bands and flat rows. Failed tiles try a joint CP-SAT
+repair of cell positions, M5 columns and M6 buses in the most congested
+region, recorded in `joint_optimization`. If nothing routes inside the array
+footprint, the bank falls back to wider electrical-order rows.
+
+Most bank ports are anchored under their array drops, and macro pins are M5
+columns run to the bottom edge. M4 channels try greedy assignment, then up to
+200 seeded sweeps against the interval-clique bound, then CP-SAT. Each
+artifact's `routing_certificates` record intervals, tracks, method, solver
+status and bound; `optimal` means the bound was met. These prove channel
+width, not minimum area. `pytest --runslow tests/test_brom_compact.py` checks
+the tracks against CP-SAT on a real build.
+
+### Measured areas
+
+Drawn bounding boxes, two-fin RVT:
+
+| Macro | Size | Area |
+|---|---|---:|
+| Standalone 96T CGEN | | 3.149 µm² |
+| Registered self-timed 4×4 | | 45.489 µm² |
+| External-phase 16×3 mux4 | 16.416 × 1.907 µm | 31.305 µm² |
+| External-phase 16×4 mux4 | 16.416 × 2.339 µm | 38.397 µm² |
+| External-phase 64×16 mux4 | 21.600 × 4.499 µm | 97.178 µm² |
+| External-phase 1024×16 mux4 | 38.496 × 36.899 µm | 1,420.464 µm² |
+
+Registered self-timed macros, two-fin RVT, random words, no keeper:
+
+| Macro | Size | Area | Notes |
+|---|---|---:|---|
+| 256x30 m4, share 1 | 29.81 × 11.41 µm | 340 µm² | function bands; DRC and LVS pass |
+| 256x30 m4, share 4 | 29.81 × 10.98 µm | 327 µm² | function bands |
+| 16x148 m1 | 33.264 × 19.187 µm | 638.236 µm² | DRC and LVS pass |
+| 64x148 m4 | 85.968 × 9.683 µm | 832.428 µm² | DRC and LVS pass |
+| 1024x148 m4 | 83.376 × 40.787 µm | 3400.657 µm² | bit tiles, seven repairs; DRC and LVS pass (205,838 devices) |
+| 1024x148 m4, share 4 | 83.38 × 42.52 µm | 3545 µm² | bit tiles |
+| 1088x148 m4 | 83.376 × 46.835 µm | 3904.915 µm² | 34 rows, five repairs; DRC and LVS pass (217,858 devices) |
+
+A 256x30 1-way macro is 861 µm², because its CGEN lanes set its size. The
+dense shape matrix (`tests/test_brom_dense.py`) runs DRC and LVS from 4×1
+mux1 up to 64×8 mux8, with 1024×16, 64×30 and 256×30 as slow tests.
+
+## Timing and characterization
+
+The benches need ngspice with OSDI and a BSIM-CMG 107 library with L, NFIN
+and NF as instance parameters. Install the `timing` extra and build the
+library from the sibling Xyce source:
+
+```python
+from pathlib import Path
+from chipforge_asap7.devices.spice import (
+    compile_bsimcmg107, find_default_bsimcmg107_source,
+)
+compile_bsimcmg107(
+    find_default_bsimcmg107_source(),
+    Path("build/brom_timing/model/BSIMCMG107.osdi"),
+)
+```
+
+| Module | What it simulates |
+|---|---|
+| `brom.timing` (`asap7-brom-timing`) | Full external-phase macro, ideal wires |
+| `brom.controller_timing` | Clocked macro with scheduled acknowledgments |
+| `brom.replica_timing` | Closed-loop self-timed macro driven only by A, CLK and RESETN |
+| `brom.keeper_timing` | One bitline with its keeper |
+| `brom.register_characterization` | Standalone register setup, hold and pulse width |
+| `brom.timing_estimate` | Complete self-timed schedules at several clock scales |
+| `brom.liberty_characterization` (`asap7-brom-liberty`) | Liberty data, full or reduced netlist |
+| `brom.reduced_timing` (`asap7 rom brom-reduced-timing`) | One watched bit with calibrated wire RC, TT/FF/SS |
+| `brom.signoff` (`asap7 rom brom-signoff`) | Vt mismatch, leakage droop, PDN IR drop |
+| `brom.extraction` (`asap7 rom brom-pex`) | Post-layout extraction |
+
+TT is 0.70 V/25 °C, SS 0.63 V/125 °C and FF 0.77 V/−40 °C. Each run keeps
+its deck, waveform and JSON report with model, OSDI and deck hashes. An
+incomplete transient fails, and a numerical error is never a timing bound.
+
+`replica_timing` checks restored bitlines, data valid before SAMPLE, retained
+Q, latch closure before EVAL ends, candidates off before precharge, canceled
+reads and, with a register, master/slave non-overlap. `--wire-rc-controls`
+adds a pi section of estimated R and wire C to each sized control, SAMPLE
+and clock net; all receivers of a net share one node. `--startup-ramp-ps`
+ramps the supply from zero.
+
+`timing_estimate` scales clock and address timing together, so it cannot
+isolate a minimum period or limiting constraint. Attach its report with
+`--timing-report`; the compiler checks the spec, words and netlist hash, and
+a register report must match `register_cell_sha256`.
+
+### Liberty characterization results
+
+Full-netlist `asap7-brom-liberty` results for two registered self-timed
+macros, the 4x2 m1 pilot (735 devices) and 64x16 m4 (3,251 devices): RVT,
+two fins, ideal wires, TT and SS.
+
+```bash
+asap7-brom-liberty --osdi build/brom_timing/model/BSIMCMG107.osdi \
+  --model-card-tt /path/to/7nm_TT_160803.pm \
+  --model-card-ss /path/to/7nm_SS_160803.pm \
+  --out build/brom_liberty/4x2 --corners tt,ss
+```
+
+The 64x16 runs add `--depth 64 --bits 16 --ways 4 --reads 8 --klu
+--startup-ramp-ps 25 --startup-precharge-ps 1100 --timeout-s 3600`, and now
+need `--mode full`, since `auto` picks the reduced netlist above depth 16.
+That macro does not converge from static DC seeds, so it ramps the supply,
+precharges for 1100 ps, and reads addresses 0–7 plus a canceled read. These
+files measure delay at the 10%/90% rails. RESETN has no arcs.
+
+Clock-to-Q, maximum over both polarities, 5 ps slew, rise / fall in ps:
+
+| Macro | Corner | 0 fF | 1 fF | 4 fF |
+|---|---|---:|---:|---:|
+| 4x2 | TT | 53.0 / 48.7 | 60.3 / 54.5 | 81.3 / 70.9 |
+| 4x2 | SS | 75.0 / 68.6 | 87.1 / 77.4 | 121.9 / 102.0 |
+| 64x16 | TT | 113.0 / 97.5 | 120.3 / 103.4 | 140.8 / 119.7 |
+| 64x16 | SS | 159.8 / 138.6 | 171.7 / 147.4 | 205.9 / 171.9 |
+
+Across 2, 5 and 10 ps slews these stay within about 5% at 4x2 and within
+2 ps at 64x16. No capture failed.
+
+| Macro | Corner | A setup | A hold | CLK high min | CLK low min | Leakage | CLK cap | A[i] cap |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 4x2 | TT | 0 | 80 | 320 | 320 | 9.90 nW | 1.157 fF | 0.438 fF |
+| 4x2 | SS | 0 | 80 | 320 | 320 | 320.9 nW | 1.019 fF | 0.386 fF |
+| 64x16 | TT | 0 | 80 | 320 | 320 | 67.89 nW | 1.161 fF | 0.4347–0.4349 fF |
+| 64x16 | SS | 0 | 80 | 640 | 640 | 1561.19 nW | 0.955 fF | 0.3479–0.3483 fF |
+
+Constraints are in ps, sampled from −80 to +80 ps around the falling edge at
+5 ps slew. Setup 0 means every setup-side offset passed; hold is the largest
+failing offset. Pin capacitance is charge per full-swing transition, an upper
+bound. Leakage is the idle DC point at 4x2 and a 4–5 ns transient average at
+64x16, where the DC point does not converge.
+
+At TT, 5 ps and 1 fF, clock-to-Q (rise / fall) is 60.3 / 54.0 ps for 16x2
+and 64x2 mux1 and 120.4 / 99.6 ps for 16x16 mux1: flat in depth, doubled by
+an 8x wider word. Across eight programmed images it varied by less than
+0.2 ps at 4x2. OpenSTA reads these files; Yosys rejects the bracketed pins.
+
+### Extracted RC and coupling
+
+`chipforge_asap7.verification.pex` (`run_open_pex`) chains KLayout LVS, KPEX
+distributed resistance and FasterCap; `brom.extraction` builds the B-ROM flow
+on it. The stack is research grade, about 0.87x the released delays and
+0.41x the released coupling on a reference inverter, so treat values as
+±30–50%. On the 4x2 registered self-timed macro, LVS and resistance
+extraction complete, and with the 4-fin register the extracted transient
+captures every read. Whole-macro FasterCap did not finish within an hour.
+
+Coupling on calibration cells (aF/µm, L = 1.8 µm unless noted):
+
+| Cell | VSS | N1 (M2 candidate) | N2 (M3 bitline) | N3 (M4 candidate) | Signal total |
+|---|---:|---:|---:|---:|---:|
+| Line alone over an M1 plate | 61.3 | — | — | — | 78.8 |
+| Bitline with neighbours | 22.6 | 33.6 | 5.6 | 27.0 | 97.9 |
+| Bitline with neighbours, L = 3.6 µm | 26.4 | 28.5 | 4.2 | 19.1 | 79.6 |
+| End effect subtracted (3.6 − 1.8 µm) | 30.1 | 23.4 | 2.8 | 11.1 | 61.2 |
+
+A line with neighbours sees about 80–98 aF/µm, so `WireRCSpec`'s 0.2 fF/µm is
+2.0–2.6x pessimistic. `brom.reduced_timing` keeps calibrated per-layer values
+in `BROM_WIRE_C_FF_PER_UM`.
+
+## Known limits and open issues
+
+- No timing qualification. `timing_qualified`, `extracted` and
+  `setup_hold_qualified` stay false; nothing covers extracted RC timing,
+  receiver skew, coupling, IR drop or the clock tree.
+- The Liberty characterization is the only closed-loop timing recorded for
+  the current 4-fin register. The controller, replica, register, sizing and
+  schedule benches need fresh runs before their margins can be quoted.
+- FF has no full-netlist data: full-macro FF transients have not converged
+  from a static DC start.
+- Address setup/hold, duty cycle, PVT, loads, slews, shapes and worst-case
+  contents are not broadly characterized.
+- Liberty: no RESETN recovery or removal, no min tables, and 64x16 covers
+  addresses 0–7 under the ramped startup only.
+- Keeperless bitlines bound how long CLK can stay low.
+- At 1024x148 no band placement routes: M4 escapes crowd the 15 µm gap
+  between the selector arrays. The 1024×16 mux4 bank does not fit its
+  24.6 µm array width and uses the 38.496 µm fallback.
+- No result proves minimum macro area. Parameterized placement templates
+  across depth, width, mux and cell geometry remain to be built and swept.
+- Reusing the output latch as the register master would save about 56 µm of
+  row length at 1024x148.

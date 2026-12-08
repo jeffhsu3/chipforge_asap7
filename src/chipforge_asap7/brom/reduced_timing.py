@@ -10,8 +10,9 @@ pruned ``SAMPLE`` acknowledgment tree, and merged passive ``gate`` / ``leak`` /
 
 Interconnect parasitics use FasterCap-calibrated distributed 4-segment RC
 ladders parameterized by :data:`BROM_WIRE_C_FF_PER_UM` (anchored to the B-ROM
-FasterCap calibration coupons in ``docs/brom_extraction.md`` and ASAP7 stack
-coupons) so PEX integration can snap exact coupon values in one place.
+FasterCap calibration coupons in ``docs/brom.md#extracted-rc-and-coupling``
+and ASAP7 stack coupons) so PEX integration can snap exact coupon values in
+one place.
 
 Measures across ``TT`` / ``FF`` / ``SS``:
 - ``clk_q_rise``, ``clk_q_fall``, ``q_rise_slew``, ``q_fall_slew`` across
@@ -146,7 +147,7 @@ OPERATING_POINT_FAILED = re.compile(
 #: ``k_void=3.5``; ``m2_cgen`` 36 nm pitch, ``m3_bl`` 108 nm bitline pitch,
 #: ``m3_gb_riser`` 48 nm GB/spine pitch, ``m4_cgen`` 48 nm pitch, ``m5_spine``
 #: 48 nm pitch, ``m6_bank`` 64 nm pitch; consistent with
-#: ``docs/brom_extraction.md:128-145`` and ``brom.extraction``). P1 integration
+#: ``docs/brom.md#extracted-rc-and-coupling`` and ``brom.extraction``). P1 integration
 #: can also override per-call via ``wire_cap_ff_per_um=...``.
 BROM_WIRE_C_FF_PER_UM: dict[str, float] = {
     "M1": 0.1250,

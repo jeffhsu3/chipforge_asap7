@@ -2,7 +2,7 @@
 
 `asap7-rom --characterize REPORT` simulates a macro's read in ngspice with
 BSIM-CMG and writes what it measured. `--timing REPORT` then builds the macro's
-Liberty from those numbers:
+Liberty from it:
 
 ```sh
 asap7-rom --array.words 1024 --array.bits 148 --flow-through \
@@ -12,32 +12,29 @@ asap7-rom --array.words 1024 --array.bits 148 --flow-through \
     --words words.json --package out/macro --timing out/timing.json
 ```
 
-`--flow-through` turns on the read path it stands on (`--control`, and with
-it `--enable`, `--latch`, `--sample` and `--sense`), and `--characterize`,
-`--package` and `--views` turn on `--edge_pins`. Spelling them out still
-works.
+`--characterize` needs `--flow-through` or `--register`, and, like `--package`
+and `--views`, turns on `--edge_pins`. `--corners`, `--jobs` and
+`--resolution` set the corners, how many simulations run at once, and how
+closely each limit is bracketed, in ps. Working files go beside the report, in
+`out/timing.work`.
 
-The macro reads one of two ways, and core's bank script builds the first:
+The macro reads one of two ways, both with a latency of one cycle:
 
 - **`--flow-through`** (`edge_flow_through` in core's
-  `docs/rom_macro_contract.md`): `CLK` rising latches `A` and starts a
-  self-timed read. When the replica says the read is done, the sample latches
-  open for `done_delay` inverters, then close, and the bitlines precharge.
-  `Q` holds until the next read changes it. There is no register and no keeper.
+  `docs/rom_macro_contract.md`), which core's bank script builds: `CLK` rising
+  latches `A` and starts a self-timed read. When the replica says the read is
+  done, the sample latches open for `done_delay` inverters, then close, and the
+  bitlines precharge. `Q` holds until the next read changes it. It turns on
+  `--control`, and with it `--enable`, `--latch`, `--sample` and `--sense`.
 - **`--register`** (`two_phase`): `CLK` high precharges, `CLK` falling latches
   `A`, the read runs while `CLK` is low, and a register shows the word from the
   next rise. `--keeper` holds its bitlines while `CLK` stays low.
 
-Both have a latency of one cycle. Most of this page measures the two-phase
-read, which came first; [the flow-through read](#the-flow-through-read) has
-its own numbers.
-
-Version 2 reports include the corrected output ladder and mux-way droop measurement.
-Regenerate earlier timing reports before using them for Liberty.
-A report belongs to one shape and one circuit: `--timing` refuses a report whose
-macro name differs, or whose `circuit_sha256` no longer matches the macro's
-transistors. A shape's name stays the same when its circuit changes, so the name
-alone wouldn't catch a stale report. Working files go in `out/timing.work`.
+`--timing` refuses a report that is not `chipforge-asap7-rom-timing/2`, that
+measured another macro, or whose `circuit_sha256` no longer matches the
+macro's transistors. Format 2 corrected the output ladder and the mux-way
+droop measurement; the two-phase tables and the 148-bit flow-through periods
+below were measured before it.
 
 **This is simulation, not sign-off.** Wire resistance and capacitance are
 estimates from drawn length, local wiring has none, the supplies are ideal, and
@@ -45,18 +42,25 @@ nothing is extracted. `timing_qualified` stays `false`.
 
 ## What it simulates
 
-A 1024x148 macro has a quarter of a million transistors, nearly all idle in one
-read. `read_path` keeps what a read of one bit uses and replaces the rest with
-what the kept nets feel of them: gate load, and off devices that leak as the
-originals do. That leaves about 1,900 devices at 1024x148. At 16x6, the only
-size compared so far, the reduced netlist agrees with the flat one within about
-4%, on the slow side.
+`read_path` keeps what a read of one bit uses and replaces the rest with what
+the kept nets feel of it: gate load, and off devices that leak as the
+originals do. At 1024x148 that leaves about 1,900 of a quarter of a million
+transistors. At 16x6, the only size compared, the reduced netlist agrees with
+the flat one within about 4%, on the slow side. It reads bit 0 at the far end
+of its wordline and of the `PRECHN` and `SAMPLE` columns, with every other
+word of that bit programmed, as words 0, W-1, 0.
 
-It measures bit 0, the far end of its wordline and of the `PRECHN` and `SAMPLE`
-columns, reading the two words furthest from the lane, with every other word of
-that bit programmed. The registered droop run probes the physical bitline pair selected
-by the high address bits. It uses the first crossing of 2/3 VDD when observed
-and otherwise extrapolates each line separately. Each read takes `Q[0]` the other way: words 0, W-1, 0.
+| Corner | VDD | Temperature |
+|---|---|---|
+| `typical` | 0.70 V | 25 °C |
+| `fast` | 0.77 V | −40 °C |
+| `slow` | 0.63 V | 125 °C |
+
+`rshunt=1e10` lets the fast corner find an operating point (`1e9` leaks about
+0.8 nA from every node), and a time step above 1 ps aborts at the fast and
+typical corners. A deck with no operating point runs again with each `Q`
+guessed at VDD and then 0. Muxed flow-through runs use KLU when ngspice has
+it.
 
 ## What it measures
 
@@ -71,38 +75,15 @@ and otherwise extrapolates each line separately. Each read takes `Q[0]` the othe
 | `max_low` | How long `CLK` can stay low before that line reaches 2/3 of VDD, in ps |
 | `aborted` | Searched simulations that did not finish; they count as failures |
 
-A read is correct if `Q` holds its word when the next `CLK` rise arrives, so a
-word that gets through the register early counts as wrong.
-
-Each limit is searched with the others relaxed. A failure above a pass moves the
-search above that failure, so a limit that isn't monotonic comes out safe. A
-separate run put all of them together, both pulses at their minimums, setup at
-5 ps and hold at the limit plus 5 ps, and also at the Liberty's numbers. All three
-reads were correct at every corner at 16x6 and at 1024x148. That was one bit at
-1 fF, reading words 0, W-1, 0.
-
-| Corner | VDD | Temperature |
-|---|---|---|
-| `typical` | 0.70 V | 25 °C |
-| `fast` | 0.77 V | −40 °C |
-| `slow` | 0.63 V | 125 °C |
-
-Solver settings matter here: `rshunt=1e10` is what lets the fast corner find an
-operating point, and a time step above 1 ps aborts at the fast and typical
-corners. Where larger steps finished at 64x16, they moved results under 1 ps.
-With keepers, 1024x148 still found no operating point at the fast corner
-without help. When ngspice says so, `simulate` runs the deck again with a first
-guess for each `Q` pin, VDD and then 0. `Q` may start at either rail, and the
-first read overwrites it, so the guess doesn't change what is measured.
-Muxed flow-through runs try the low initial output first and evaluate devices
-at every Newton iteration during the far row’s sample transition. These
-runs select KLU when the ngspice build advertises it. `rshunt=1e9` also
-worked, but it leaks about 0.8 nA from every node.
+A read is correct if `Q` holds its word when the next `CLK` rise arrives. Each
+limit is searched with the others relaxed, and a failure above a pass moves
+the search above it, so a limit that isn't monotonic comes out safe. With
+every limit applied at once, and again at the Liberty's numbers, all three
+reads were correct at every corner at 16x6 and 1024x148.
 
 ## Measured results
 
-Bare measurements at a 5 ps input slew, before the Liberty's margin, all in ps.
-`clk_q` is at 1 fF. Both shapes finished with no aborted simulation.
+Two-phase, bare, at a 5 ps input slew and 1 fF, in ps. No simulation aborted.
 
 | | 16x6 tt | 16x6 ff | 16x6 ss | 1024x148 tt | 1024x148 ff | 1024x148 ss |
 |---|---:|---:|---:|---:|---:|---:|
@@ -114,103 +95,67 @@ Bare measurements at a 5 ps input slew, before the Liberty's margin, all in ps.
 | `min_high` | 61 | 45 | 78 | 303 | 231 | 411 |
 | `max_low` (ns) | 230 | 262 | 45 | 264 | 334 | 17 |
 
-`min_low` is what limits the clock. With a 50% duty cycle the period is twice
-`min_low`, not the Liberty's `min_period`, which is the sum of the two pulses.
-After the margin, 1024x148 at 50% duty needs 1863 ps at typical and 2488 ps at
-slow.
-
-The logical-effort estimate is not a safe stand-in for these. At typical, with
-its own 1.5 margin:
-
-| | 16x6 estimate | 16x6 measured | 1024x148 estimate | 1024x148 measured |
-|---|---:|---:|---:|---:|
-| `clk_q` | 152 | 80.8 | 305 | 119.5 |
-| `setup` | 10 | −20.4 | 18 | −22.4 |
-| `hold` | 59 | 28.6 | 263 | 49.7 |
-| `min_low` | **117** | 150 | 811 | 745 |
-| `min_high` | 75 | 61 | 399 | 303 |
-
-It is pessimistic everywhere except `min_low`, where it is below the measured
-number at 16x6 and only 9% above it at 1024x148, less than the 1.25 margin the
-measured Liberty applies.
+`min_low` limits the clock: at 50% duty the period is twice `min_low`, not the
+Liberty's `min_period`, which is the sum of the two pulses. After the margin,
+1024x148 at 50% duty needs 1863 ps at typical and 2488 ps at slow.
 
 ## Liberty
 
-A measured corner's arcs are the measurement times 1.25, because of what the
-simulation leaves out. Setup and hold have a 10 ps floor. `Q`'s arcs are tables
-over load. Pin capacitances are still estimates. A corner the report doesn't
-have keeps the estimate, and each file's header says which it is. The manifest
-records the report's hash and each corner's source and `max_low_ps`.
+A measured corner's arcs are the measurement times 1.25, for what the
+simulation leaves out, with a 10 ps floor on setup and hold. `Q`'s arcs are
+tables over load. Pin capacitances are still estimates. A corner the report
+doesn't have keeps the estimate, and each file's header says which it is. The
+manifest records the report's hash and each corner's source and `max_low_ps`.
 
 ## The calibrated estimate
 
-Without a `--timing` report, a Liberty's read delays come from the estimate
-scaled to SPICE rather than from its 1.5 margin. That covers `clk_q`, `Q`'s
-slew, `min_period` and the pulse widths. Setup, hold and the chip-enable
-constraints keep the 1.5 margin.
+Without a `--timing` report, the Liberty's `clk_q`, `Q` slew, `min_period` and
+pulse widths come from the estimate scaled to SPICE. Setup, hold and the
+chip-enable constraints keep a 1.5 margin.
 
-The scales are fitted to anchors: macros the compiler built and `rom_timing`
-characterized, kept in `tests/data/rom_timing_anchors.json`. Each scale is the
-smallest that puts every anchor's estimate at least 1.05 times the Liberty its
-measurement would ship, which is the measurement times 1.25.
-`scripts/fit_rom_timing_calibration.py collect` gathers anchors from
-`--characterize` reports, and `fit --write` refits and writes
-`ROM_TIMING_CALIBRATION` into `rom_views.py`.
-
-The scales are per family: the read, and whether the macro has a column mux.
-One scale for every shape doesn't fit. The estimate is optimistic for a shallow
-mux-1 macro, which is mostly periphery. It is pessimistic for a deep muxed
-one, which is mostly bitline and the sample handshake. A single safe scale
-made every deep macro slower than the old margin did.
-
-The scales at typical / slow:
+Each scale is the smallest that puts every anchor's estimate at least 1.05
+times its measurement times 1.25. The anchors are in
+`tests/data/rom_timing_anchors.json`. `scripts/fit_rom_timing_calibration.py
+collect` gathers them from `--characterize` reports, and `fit --write` refits
+`ROM_TIMING_CALIBRATION` in `rom_views.py`. The scales are per read and per
+mux family: the estimate is optimistic for a shallow mux-1 macro, which is
+mostly periphery, and pessimistic for a deep muxed one, which is mostly
+bitline and the sample handshake. At typical / slow:
 
 | Family | Anchors | `clk_q` | Period |
 |---|---|---:|---:|
 | Flow-through, mux > 1 | 4096x72 m4 (also with selective precharge), 4096x148 m4 lvt+skew, 4096x148 m8 b2, 8192x72 m8 b2, 16384x72 m8 b2 | 1.60 / 2.07 | 1.27 / 1.65 |
 | Flow-through, mux 1 | 256x148, 1024x592 b2 (`--done-delay 25`) | 1.78 / 2.52 | 1.76 / 2.41 |
 | Two-phase, mux > 1 | 1024x148 m2 | 1.55 / 1.89 | 1.44 / 2.00 |
-| Margin alone, before | | 1.50 / 2.16 | 1.50 / 2.16 |
+| No anchors: the 1.5 margin | | 1.50 / 2.16 | 1.50 / 2.16 |
 
-- **Deep muxed macros** now ship a period 15% shorter at typical and 24% shorter
-  at slow. Across their anchors the Liberty is 1.05–1.32 times the measurement
-  times 1.25.
-- **Mux-1 flow-through macros** ship 11–19% slower than before. The old margin
-  had them above the bare measurement but under the measurement times 1.25.
-  256x148 sets the scales. At 1024x592 the Liberty is 1.12–1.29 times the
-  measurement times 1.25.
-- **Selective precharge** has its own scale, 0.41.
-- **A corner no anchor measured** takes typical's scale times 0.80 (fast) or
-  1.44 (slow).
-- **Macros outside the anchors.** A macro outside its family's anchored words
-  and bits gets scales 10% larger, and its Liberty header and manifest say it
-  is extrapolated. A family with no anchors keeps the 1.5 margin; two-phase
-  mux 1 is the one family without anchors.
+- Across the deep muxed anchors the Liberty is 1.05–1.32 times the
+  measurement times 1.25. At 1024x592 mux 1 it is 1.12–1.29 times.
+- Selective precharge has its own scale, 0.41. A corner no anchor measured
+  takes typical's scale times 0.80 (fast) or 1.44 (slow).
+- A macro outside its family's anchored words and bits gets scales 10% larger,
+  and its Liberty header and manifest say it is extrapolated.
+- Two-phase mux 1 has no anchors and keeps the 1.5 margin, which can be
+  short: compared at 16x6 typical, its `min_low` was 117 ps against 150
+  measured.
 
 ## Limits to design around
 
 **Without `--keeper`, don't stop `CLK` low for long.** While `CLK` is low, a
 bitline reading 0 floats and every programmed bit on it leaks, so it droops
-until the leaf reads 1. `max_low` is a straight-line extrapolation, which is on
-the safe side because the rate falls with voltage. It is shortest at the slow
-corner, which is the hot one. A direct 20 ns run at 1024x148 there left the
-bitline at 0.39 V of 0.63 V and `D` at 7% of VDD.
+until the leaf reads 1. `max_low` is a straight-line extrapolation, on the
+safe side because the rate falls with voltage. It is shortest at the hot slow
+corner: 17 ns at 1024x148, where a direct 20 ns run left the bitline at 0.39 V
+of 0.63 V.
 
-`--keeper` adds two pFETs in series from VDD to each bitline, one gated by the
-leaf's output `D` and one by `SAMPLEB`. They are off while the line evaluates,
-so they don't fight a discharge, and they hold a line that read 0 from `SAMPLE`
-rising until `CLK` rises. A line that holds reports a `droop` under
-0.01 mV/ns and no `max_low`. A keeper sized only to be weak doesn't work here:
-in the 4-fin band, two in series held the line at 0.49 V against the 2-fin
-cell, and the read never finished.
-
-At 1024x148, with the timing measured without keepers, a read with keepers was
-correct at all three corners. It was also correct with a card made from the
-slow NMOS and fast PMOS models, at both temperatures, where a keeper fights
-hardest. The PDK has no such corner. `clk_q` rose
-about 10% later, from the extra load on `SAMPLEB`: 175.4 ps against 158.9 ps at
-slow, 105.9 against 95.8 at fast. Characterizing macros with keepers gives their
-own numbers:
+`--keeper` adds two pFETs in series from VDD to each bitline, gated by the
+leaf's output `D` and by `SAMPLEB`. They are off while the line evaluates, and
+hold a line that read 0 from `SAMPLE` rising until `CLK` rises. A keeper sized
+only to be weak doesn't work: in the 4-fin band, two in series held the line
+at 0.49 V against the 2-fin cell. At 1024x148 a read with keepers was correct
+at all three corners, and on a slow-NMOS, fast-PMOS card at both
+temperatures, which the PDK lacks. Two-phase with keepers, bare at 1 fF, in
+ps:
 
 | | 16x6 tt | 16x6 ff | 16x6 ss | 1024x148 tt | 1024x148 ff | 1024x148 ss |
 |---|---:|---:|---:|---:|---:|---:|
@@ -221,59 +166,34 @@ own numbers:
 | `min_low` | 163 | 131 | 226 | 766 | 614 | 1018 |
 | `min_high` | 68 | 52 | 84 | 307 | 226 | 409 |
 
-These are bare measurements at 1 fF, in ps. The bitline holds at every corner:
-`droop` is 0 and there is no `max_low`. Against the keeperless macro, `clk_q`
-is 17–23% later at 16x6 and 3–11% later at 1024x148, from the extra load on
-`SAMPLEB`. `min_low` and `min_high` grow 8–20% at 16x6, but at 1024x148,
-where they limit the clock, they change by under 3%. No simulation aborted.
-At 1024x148 typical, one simulation stalled past the default one-hour timeout
-(the 409 ps hold check). Rerun with a longer timeout, it finished in 22
-minutes. The report records that rerun.
+The bitline holds at every corner: `droop` is 0 and there is no `max_low`.
+`clk_q` is 17–23% later than without keepers at 16x6 and 3–11% later at
+1024x148, from the extra load on `SAMPLEB`. At 1024x148, where they limit the
+clock, `min_low` and `min_high` change by under 3%.
 
-**The first read's `Q` is unknown.** Reset doesn't initialize the register or
-the sample latches. `Q` is X in the Verilog model, and either rail in SPICE,
-until the first read with `RESETN` high: for the two-phase read, the first
-`CLK` rise that follows a `CLK` low; for the flow-through read, the first `CLK`
-rise.
+**The first read's `Q` is unknown.** Reset initializes neither the register
+nor the sample latches. `Q` is X in the Verilog model, and either rail in
+SPICE, until the first read with `RESETN` high: the first `CLK` rise after a
+`CLK` low (two-phase), or the first `CLK` rise (flow-through).
 
 ## The flow-through read
 
 `CLK` rising sets a request latch, `REQ`, which turns the precharge off
 (`PRECHN` rises) and then the wordlines on (`EVAL`). The address latches close
-as `PRECHN` rises, just after the rise, so `A` is held to the rise. The
-replica bitline's fall raises `SAMPLE`, which opens one latch per bit. A chain
-of `done_delay` inverters raises `DONE`, which resets `REQ`. In a muxed
-flow-through macro the chain starts from the inverted sample clock at the
-farthest populated row. Its return wire holds the read open until that row
-receives the pulse. Once the controller clears the request,
-`SAMPLE` falls, the latches close on the word, and the bitlines precharge.
-`CLK` must fall between reads to arm the next one, but only for a few gates.
+as `PRECHN` rises, so `A` is held to the rise. The replica bitline's fall
+raises `SAMPLE`, which opens one latch per bit, and `done_delay` inverters
+later `DONE` resets `REQ`. In a muxed macro that chain starts from the
+farthest populated row's sample clock. Then `SAMPLE` falls, the latches close
+on the word, and the bitlines precharge. `CLK` must fall between reads, but
+only for a few gates. With no register there is no keeper.
 
-**`done_delay` is 15.** It sets how long the latches stay open, and at 3,
-about 20 ps, the latches did not flip `Q` at 256x148. At 9 they did at
-typical, and 15, about 60 ps, read at every corner up to 1024x148.
-`RomControlSpec.done_delay` and `RomDecoderSpec.done_delay` default to 15.
-A wide mux-1 bank needs more at the fast corner, where the chain is quickest
-and the wire to the far latch is not: see "Wide mux-1 banks" below.
+**`done_delay` is 15** (`RomControlSpec.done_delay`,
+`RomDecoderSpec.done_delay`), about 60 ps, which read at every corner up to
+1024x148; 3, about 20 ps, did not flip `Q` at 256x148. A wide mux-1 bank needs
+more: see [Wide mux-1 banks](#wide-mux-1-banks).
 
-The 4:1 muxed 4096 × 148 macro with one-fin bitcells and a 64-row strap
-interval passed the reduced BSIM-CMG read at the following estimated Liberty
-periods. With a 1 fF output load, 5 ps clock slew and 50% duty cycle, each
-read drove the far bit through 1, 0, 1 for addresses 0, 4095, 0.
-
-| Corner | Tested period (ps) | Peak far-row SAMPLE (V) |
-|---|---:|---:|
-| Fast | 1729.61 | 0.609 |
-| Typical | 2306.14 | 0.594 |
-| Slow | 3320.85 | 0.563 |
-
-The same typical-corner sequence also passed at 1592 ps, the period at which
-the far latch previously missed the read. These runs used estimated wire RC.
-The new GDS passed full DRC at 94.992 × 39.771 µm, up from 94.992 × 39.627 µm
-before the feedback route.
-
-The shortest period at 50% duty against the two-phase read's, in ps, bare, at
-148 bits. A two-phase period is twice `min_low`:
+The shortest period at 50% duty, bare, at 148 bits, in ps. A two-phase period
+is twice `min_low`:
 
 | Words | two-phase tt | flow-through tt | flow-through ff | flow-through ss | flow-through `clk_q` tt |
 |---:|---:|---:|---:|---:|---:|
@@ -281,41 +201,30 @@ The shortest period at 50% duty against the two-phase read's, in ps, bare, at
 | 512 | 956.8 | 710.4 | 535.0 | 990.1 | 550.5 |
 | 1024 | 1496.0 | 1078.4 | 800.0 | 1449.9 | 832.4 |
 
-The flow-through read is 24–28% shorter at typical. These searched only
-`min_period`, with the address set up and held well clear of the rise, so
-setup and hold for this read are still the estimate's.
+The flow-through read is 24–28% shorter at typical. Only `min_period` was
+searched, so setup and hold for this read are still the estimate's. `Q`
+changes only once the read is done, so `clk_q` is most of the period: logic
+after `Q` gets 246 ps at 1024x148 typical, at the shortest period.
 
-**`clk_q` is most of the period.** `Q` changes only once the read is done, so
-whatever takes `Q` gets the period less `clk_q`: 246 ps at 1024x148 typical,
-at the shortest period, against nearly the whole cycle behind the two-phase
-read's register. A path from `Q` longer than that sets the period instead.
-
-**The estimate is safe for this read.** At typical, with its 1.5 margin, the
-Liberty's estimate is at or above the measurement at each size: `clk_q` 448
-against 446.6 at 256x148 and 942 against 832.4 at 1024x148, `min_period` 650
-against 569.6 and 1319 against 1078.4. Without the margin it is 25–35% short.
-Against the measurement times 1.25, which a measured Liberty ships, the margin
-fell short, so the calibration now gives mux-1 macros larger scales (see "The
-calibrated estimate").
-
-The flow-through read has no register, so it has no keeper either: the
-bitlines are precharged except while a read runs.
+A 4:1 muxed 4096 × 148 macro with one-fin bitcells and 64-row straps,
+94.992 × 39.771 µm and DRC clean, read the far bit through 1, 0, 1 at its
+estimated Liberty periods: 1729.61 ps at fast, 2306.14 at typical and 3320.85
+at slow. That was with estimated wire RC, a 1 fF load, 5 ps clock slew and
+50% duty.
 
 ## Wide mux-1 banks
 
 A mux-1 bank much wider than 148 bits, such as a slice near core's 280-bit
-limit or a paced macro holding several words per row, meets two limits that
-the estimate can't see. The fast corner sets both. Each run below read words
-0, 1023 and 0 on `Q[0]` in the reduced netlist, at 1024 words and 3 ns per
-read.
+limit or a paced macro, meets two limits the estimate can't see, both set by
+the fast corner. Each run below read words 0, 1023 and 0 on `Q[0]` in the
+reduced netlist, at 1024 words and 3 ns per read.
 
-**Precharge.** At mux 1 the controller's `PRECHN` drives every bitline's
-precharge pFET with no buffer. When its far end rises too late, the near
-replica ends the read while the far bitlines are still precharging, and no
-`done_delay` saves it. `estimate_timing` refuses a mux-1 macro whose `PRECHN`
-RC, from `wire_estimates`, is over 235 ps
-(`rom_timing.MUX1_PRECHN_RC_LIMIT_PS`), and the search then picks two banks
-or a mux.
+**Precharge.** At mux 1 the controller's `PRECHN` drives every precharge pFET
+with no buffer. When its far end rises too late, the near replica ends the
+read while the far bitlines are still precharging. `estimate_timing` refuses a
+mux-1 macro whose `PRECHN` RC, from `wire_estimates`, is over 235 ps
+(`rom_timing.MUX1_PRECHN_RC_LIMIT_PS`), and the target search then picks two
+banks or a mux.
 
 | Shape | `PRECHN` RC (ps) | Result |
 |---|---:|---|
@@ -327,9 +236,8 @@ or a mux.
 | 592 bits, 1 fin | 480 | never reads |
 
 **`done_delay`.** Without the far-row handshake the chain must outlast
-`SAMPLE` reaching the farthest latch. Fast's chain is shortest and the wire
-isn't faster, so a short chain there leaves the far latch partly or wholly
-shut:
+`SAMPLE` reaching the farthest latch. At fast the chain is shortest and the
+wire no faster, so a short chain leaves the far latch partly or wholly shut:
 
 | Shape | Bank (µm) | `done_delay` at fast |
 |---|---:|---|
@@ -340,11 +248,11 @@ shut:
 | 280 bits, 2 fins | 23.3 | 15 fails, far latch shut; 27, 31, 41 read |
 | 592 bits, 2 banks, 1 fin | 16.7 | 21 and 23 fail; 25 and 27 read |
 
-`auto_done_delay` (`--auto-done-delay`) is fitted to fast for mux 1: 27 at
-1024x592 b2 and 35 at 1024x280 with 2 fins. Otherwise a macro keeps the
-`done_delay` it is given, 15 by default, **so a mux-1 bank of more than about
-200 bits at 2 fins does not read at fast with the default.** Pass
-`--auto-done-delay`, or a `--done-delay`, for one.
+`--auto-done-delay` (`auto_done_delay`, which `--auto-size` also applies to a
+flow-through macro) is fitted to fast for mux 1: 27 at 1024x592 b2 and 35 at
+1024x280 with 2 fins. **With the default of 15, a mux-1 bank of more than
+about 200 bits at 2 fins does not read at fast.** Pass `--auto-done-delay`,
+or a `--done-delay`, for one.
 
 ## A clock target
 
@@ -362,33 +270,29 @@ asap7-rom --array.words 4096 --array.bits 148 --flow-through \
 
 **Meeting `T`** means the Liberty the macro ships with needs no more than `T`
 at 50% duty, at `--target-corner` (slow by default, where core signs off):
-`max(min_period, 2*min_pulse_width_low, 2*min_pulse_width_high) <= T`. For a
-two-phase read that is twice the longer pulse. The numbers are the shipped
-ones: the estimate at search time, and the measurement if `--timing` gives one.
+`max(min_period, 2*min_pulse_width_low, 2*min_pulse_width_high) <= T`. The
+numbers are the estimate at search time, or the measurement if `--timing`
+gives one.
 
-**What the compiler may change** is what leaves the macro's interface alone:
-column mux, banks, bitcell fins (only the spec's own by default), the
-periphery's threshold flavour and the sense skew, upward from the spec's own,
-and, only if nothing meets `T` with it, selective precharge. The read
-contract, pins, chip enable, M5 mesh, strap interval and interleave stay as
-given. Among the shapes that meet `T` it takes the smallest area, then the
-fewest fins, the lowest mux and the fewest banks, and the cheapest periphery
-(rvt, rvt+skew, lvt, lvt+skew, slvt, slvt+skew) that meets it. Shapes with
-more than 2048 wordlines are not tried; they are slow to plan and never
-faster.
+**What the compiler may change** leaves the macro's interface alone: column
+mux, banks, bitcell fins (only the spec's own by default), the periphery's
+threshold flavour and the sense skew, upward from the spec's own, and, only if
+nothing else meets `T`, selective precharge. The read contract, pins, chip
+enable, M5 mesh, strap interval and interleave stay as given. Among the shapes
+that meet `T` it takes the smallest area, then the fewest fins, the lowest mux,
+the fewest banks and the cheapest periphery (rvt, rvt+skew, lvt, lvt+skew,
+slvt, slvt+skew). It does not try shapes with more than 2048 wordlines, which
+are slow to plan and never faster. `--search`, `--pack` and the sizing flags
+are refused with a target.
 
-`--plan-only` prints the plan as JSON (the shape chosen, its numbers, every
-candidate and why the rest were rejected) and builds nothing. Otherwise the
-plan goes to `--search-report`, or `target.json` beside the package, and the
-manifest gets a `target` block: the period, corner, `required_period_ps`,
-`clk_q_ps`, slack, whether it was met and where the numbers came from. A
-macro that misses `T` (with `--timing`, say) is still written, but the run
-fails.
-
-When nothing meets `T` the compiler exits 1 with the fastest period any shape
-reaches and the deepest macro that would meet `T` ("banks of 2048 words would
-meet it"), so the caller can bank. `--search`, `--pack` and the sizing flags
-are refused with a target: it chooses the shape itself.
+`--plan-only` prints the plan as JSON, with every candidate and why the rest
+were rejected, and builds nothing. Otherwise the plan goes to
+`--search-report`, or `target.json` beside the package, and the manifest gets
+a `target` block: the period, corner, `required_period_ps`, `clk_q_ps`, slack,
+whether it was met and where the numbers came from. A macro that misses `T` is
+still written, but the run fails. When nothing meets `T` the compiler exits 1
+with the fastest period any shape reaches and the deepest macro that would
+meet `T`, so the caller can bank.
 
 In Python, `rom_search.plan_rom_target(spec, T, corner=..., max_clk_q_ps=...)`
 returns the plan (`max_clk_q_ps` reserves time after `Q` for logic), and
@@ -396,15 +300,13 @@ returns the plan (`max_clk_q_ps` reserves time after `Q` for logic), and
 `chipforge_backend.nor_rom.plan_nor_rom(words, bits, target_period_ps=T)`
 gives the chosen geometry in the bank script's flag names, and
 `nor_rom_max_words(bits, target_period_ps=T)` the bank depth. Core opts in
-with `LlamaChipSpec.rom_meet_clock` (or `NorRomOptions.target_period_ps`, or
-`--target-period-ps` on `scripts/asap7_nor_rom_bank.py`): it banks a lane
-into the deepest banks that meet the clock, builds each with the planner's
-shape, and checks the built macro's `required_period_ps` against the target.
+with `LlamaChipSpec.rom_meet_clock`, `NorRomOptions.target_period_ps` or
+`--target-period-ps` on `scripts/asap7_nor_rom_bank.py`, and checks each built
+macro's `required_period_ps` against the target.
 
-**The estimate is what the search sees.** It is the calibrated estimate (see
-"The calibrated estimate"). Across the deep muxed anchors it is 5–32% over the
-measurement times 1.25. A target the estimate misses may still be met by a
-measured Liberty, which `--timing` then ships.
+The search sees [the calibrated estimate](#the-calibrated-estimate). Across
+the deep muxed anchors it is 5–32% over the measurement times 1.25, so a
+target the estimate misses may still be met by a measured Liberty.
 
 ## Paced reads
 
@@ -454,9 +356,9 @@ shape for 4096x148 at `m = 4`, whose best plain macro ships about 1775 ps.
 edge, and its Liberty ships the longer of that and `min_period`.
 
 A paced macro is wide, `m` words per row at mux 1, since a column mux would
-widen the array again. See "Wide mux-1 banks": its `done_delay` is at least
-`auto_done_delay`'s, and the search gives it two banks where one bank's
-`PRECHN` would be too slow.
+widen the array again. See [Wide mux-1 banks](#wide-mux-1-banks): its
+`done_delay` is at least `auto_done_delay`'s, and the search gives it two banks
+where one bank's `PRECHN` would be too slow.
 
 ## Sequential reads: the coarse carry
 
@@ -468,18 +370,17 @@ a master latch on `P1`/`P1B` and a slave on `P2`/`P2B`. The coarse ring's
 local inverters sit in its lead block, and their M2 `CK`/`CKB` tracks cross
 the whole coarse row, loaded by every stage's transmission gates.
 
-**The problem.** The controller timed the shift pulse with a fixed timer,
-which does not see the coarse row's RC. On a long row the far latches barely
-opened before the pulse ended. At FF the carry failed at 256x32 and at
-1024x148, where the far end of `CPHI1` peaked at 0.11 V. It passed at 256x32
-TT and SS, and at 64x16 FF.
+**Why the carry waits.** A fixed shift timer does not see the coarse row's RC.
+On a long row the far latches barely open before the pulse ends. With a fixed
+timer the carry failed at FF at 256x32 and at 1024x148, where the far end of
+`CPHI1` peaked at 0.11 V. It passed at 256x32 TT and SS, and at 64x16 FF.
 
 **The return line.** Each `CKB` track continues past the last stage to a tap.
 From the tap an M3 column and an M4 track carry it back to the lead block as
 a pin: `P1B` returns as `CRB1` and `P2B` as `CRB2`. They are the last points
 of the coarse clocks to switch: the far end of each track, behind its local
-inverter. The coarse row gains `RETURN_COLUMNS` (3) columns, and the macro
-routes both nets to the controller with the coarse clocks
+inverter. The coarse row gains `rom_shift.RETURN_COLUMNS` (3) columns, and the
+macro routes both nets to the controller with the coarse clocks
 (`rom_decoder.COARSE_RETURNS`).
 
 **The controller** (`rom_control._seq_shift_gates`) waits on them only
@@ -493,14 +394,14 @@ during a carry:
 
 `K2N` says no carry is due. It settles during `PHI1`, so none of the gates
 can glitch. Without a carry, `CRB1` and `CRB2` stay high and the phases run
-as before. `tests/test_rom_control.py` checks both cases at the switch
+unchanged. `tests/test_rom_control.py` checks both cases at the switch
 level, with the returns held.
 
 **Characterization** walks a carry, `interleave * mux + 2` reads with the
 last two words flipped. It ships the longer of that period and the period of
-the first three reads, which never reached a carry.
+the first three reads, which never reach a carry.
 
-**What it costs.** A carry's shift now includes two round trips across the
+**What it costs.** A carry's shift includes two round trips across the
 coarse row, and the estimate (`rom_views._carry_tail`) charges them.
 Typical-corner `min_period`, 1-fin, strap 64, stacked timers, in ps:
 

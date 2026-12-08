@@ -4,9 +4,10 @@ A sequential NOR ROM's controller times two things with inverter chains:
 `DONE`, `done_delay` inverters after the sample opens (15 by default), and
 `P2DONE`, `shift_delay` inverters after the shift pulse starts (6 to 10).
 The shift timer starts at `S2`, which is `PHI2` held back during a carry
-until the far end of the coarse ring has opened ("Sequential reads: the
-coarse carry" in `rom_timing.md`). At two columns an inverter they took 30 and 12 to 20 of the
-controller's columns. A stacked delay chain does the same work in far fewer.
+until the far end of the coarse ring has opened ([Sequential reads: the
+coarse carry](rom_timing.md#sequential-reads-the-coarse-carry)). At two
+columns an inverter they take 30 and 12 to 20 of the controller's columns. A
+stacked delay chain does the same work in far fewer.
 
 ## The stage
 
@@ -30,7 +31,8 @@ A chain's delay also depends on what drives it and what it drives.
 inverter inputs. `drive` is the delay the chain's driver adds, in stage
 units, for each inverter of input load past one: a stage *h* high loads its
 driver *h* times as much as an inverter. `SITES` holds the controller's
-three sites, keyed by the timer's input net:
+three sites, keyed by the timer's input net, and `fo1`, one inverter driving
+one, which is the stage fit's own setting:
 
 | Site | Timer | Driver, then load | `drive` | `load` |
 | :--- | :--- | :--- | ---: | ---: |
@@ -47,10 +49,10 @@ stage, which can only make the chain slower than its target. Every chain
 aims 3% (`DELAY_MARGIN`) past its target, so despite the fit's error it is at
 least as slow as the plain chain at every corner.
 
-The fit changed `DONE`'s chain. With no driver term, 15 inverters became
-4-3-2, which measured 43% slower than the plain chain behind the 1-finger
-`SN`. With the fit they become 3-3-1, in 10 columns instead of 12. It
-measures 5.4%, 3.4% and 4.4% slower than the plain chain at TT, SS and FF.
+The driver term matters. Without it, 15 inverters became 4-3-2, which
+measured 43% slower than the plain chain behind the 1-finger `SN`. With it
+they become 3-3-1, in 10 columns instead of 12, which measures 5.4%, 3.4% and
+4.4% slower than the plain chain at TT, SS and FF.
 
 ## Two solves
 
@@ -109,17 +111,15 @@ stacks both, in 84 columns against 101.
 | 1024x72 mux 4 | 101 → 87 | 37.320 → 36.672 |
 | 1024x148 | 142 → 124 | 98.232 → 97.254 |
 
-All three are 1-fin, strap-64 macros with the coarse carry's return gates
-("Sequential reads: the coarse carry" in `rom_timing.md`), and heights do
-not change. The stacked builds are DRC clean and match their netlists, as
+All three are 1-fin, strap-64 macros with the coarse carry's return gates,
+and heights do not change. The stacked builds are DRC clean and match their netlists, as
 are 256x32 and 1024x148 with two banks.
 
 The controller's row packer splits its gate list into rows in order, and
 every net that crosses rows takes M2 tracks. So `_seq_shift_gates` lists
 gates that share nets next to each other: each phase's raw gate, buffers
-and clock gates, then that phase's carry gates. Against the list in the
-order the logic was written, this saves 22 columns at 64x32 and 11 at
-1024x72 mux 4.
+and clock gates, then that phase's carry gates. Against the logic's own
+order, this saves 22 columns at 64x32 and 11 at 1024x72 mux 4.
 
 `estimate_timing` charges a stacked timer as its delay at its site, in
 units of one controller inverter driving its twin. Against plain chains,
