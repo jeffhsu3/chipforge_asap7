@@ -309,9 +309,24 @@ at 3.2 ns (timestep too small at the enable latch's clock).
 | slow | 411.1 ps | 224.4 ps | 415.0 ps |
 | fast | 212.4 ps | 120.2 ps | 215.3 ps |
 
-These are `views.CORNERS_WL128`, the third anchor of `estimate_timing`. At
-256 word slots a side it extrapolates from the 512 x 2 and 1024 x 2 anchors
-(361.9, 263.0 and 523.9 ps) until a 2048 x 2 bench is in.
+These are `views.CORNERS_WL128`, the third anchor of `estimate_timing`.
+
+At 256 word slots a side (2048 words x 2 bits, 1.5 ns, the same cycles with
+words 1029, 2046 and 2047), every check passes with zero cell errors across
+all 4,096 bitcells. Typical ran at `--max-step-ps 2` and slow and fast at 5,
+all with `--klu`. One corner's ngspice run outlasts the default two-hour
+limit (typical 2 h 40 min, fast 2 h, slow 1 h 15 min), so pass
+`--timeout-s 21600`.
+
+| Corner | CLK to DOUT | Write margin | Extrapolated before the bench |
+|---|---|---|---|
+| typical | 324.1 ps | 142.5 ps | 361.9 ps |
+| slow | 469.3 ps | 201.6 ps | 523.9 ps |
+| fast | 235.9 ps | 110.2 ps | 263.0 ps |
+
+These are `views.CORNERS_WL256`, the fourth anchor. Extrapolating past the
+1024 x 2 anchor overestimated by about 11%. The write margin is 10–23 ps
+less than at 1024 words, but still more than 100 ps at every corner.
 
 The drawn replica is about 15 ps slower to `RBLR`'s half-VDD point than the
 lumped model was. Its bitline carries the spine's mux, sense amplifier and
@@ -644,7 +659,6 @@ is turned over (`macro.build_macro` passes each stack its phase).
 ## Next
 
 - The macro bench on the macro's extraction.
-- The 2048 x 2 macro bench, a fourth timing anchor.
 - Past 256 word slots a side (4096 words): a rank on more M2 levels or other
   layers, and a second strip tap.
 - A dashboard row.

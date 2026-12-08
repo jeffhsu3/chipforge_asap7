@@ -14,7 +14,7 @@ are the four full-height M5 abutment straps.
 OpenSTA-clean 2D NLDM timing + mode-conditional dynamic/leakage power Liberty
 via :mod:`chipforge_asap7.sram_liberty`, either from an analytical shape-scaled
 model anchored to the BSIM-CMG 107 drawn-replica macro benches in
-``docs/sram_6t.md`` (``64x2``, ``512x2`` and ``1024x2`` across TT/FF/SS) or from a measured
+``docs/sram_6t.md`` (``64x2``, ``512x2``, ``1024x2`` and ``2048x2`` across TT/FF/SS) or from a measured
 ``chipforge_asap7.sram_timing.v1`` SPICE report (``--timing``).
 
 Units are um unless named.
@@ -59,6 +59,7 @@ __all__ = [
     "CORNERS",
     "CORNERS_WL64",
     "CORNERS_WL128",
+    "CORNERS_WL256",
     "MARGIN",
     "CornerTiming",
     "estimate_timing",
@@ -312,6 +313,13 @@ CORNERS_WL128: dict[str, CornerTiming] = {
     "ff": CornerTiming("ff_0p77v_m40c", 212.4, 500.0, 10.0, 22.0),
     "ss": CornerTiming("ss_0p63v_125c", 411.1, 990.0, 25.0, 45.0),
 }
+#: From the drawn-replica ``macro_bench`` at 2048 words x 2 bits (WL=256); the
+#: periods are the 512x2 ones scaled by CLK to DOUT.
+CORNERS_WL256: dict[str, CornerTiming] = {
+    "tt": CornerTiming("tt_0p70v_25c", 324.1, 770.0, 15.0, 30.0),
+    "ff": CornerTiming("ff_0p77v_m40c", 235.9, 560.0, 10.0, 22.0),
+    "ss": CornerTiming("ss_0p63v_125c", 469.3, 1130.0, 25.0, 45.0),
+}
 #: Conservative safety multiplier on unextracted analytical timing estimates.
 MARGIN = 1.25
 INPUT_CAP, CLK_CAP = 0.8, 4.0
@@ -374,6 +382,7 @@ _DEPTH_ANCHORS: tuple[tuple[int, dict[str, CornerTiming]], ...] = (
     (8, CORNERS),
     (64, CORNERS_WL64),
     (128, CORNERS_WL128),
+    (256, CORNERS_WL256),
 )
 
 
@@ -392,8 +401,9 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
 
     Anchored to the BSIM-CMG 107 drawn-replica macro benches in
     ``docs/sram_6t.md`` (``64x2``: ``230/172/324 ps``; ``512x2``:
-    ``262.5/195.3/373.0 ps``; ``1024x2``: ``287.6/212.4/411.1 ps`` at 20 ps
-    slew, 2 fF load), with physical scaling
+    ``262.5/195.3/373.0 ps``; ``1024x2``: ``287.6/212.4/411.1 ps``;
+    ``2048x2``: ``324.1/235.9/469.3 ps`` at 20 ps slew, 2 fF load), with
+    physical scaling
     in ``wordlines`` (M2 bitline RC + predecode stages) and ``bits`` (M3
     wordline RC across ``ceil(bits/2)`` columns, M5 ``SAE``/``WRENA``/``DOUT``
     stack risers, output-latch drive across ``[0.5, 2.0, 8.0, 32.0] fF``, and
