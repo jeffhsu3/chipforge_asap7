@@ -41,13 +41,14 @@ from pathlib import Path
 import numpy as np
 
 from ..layout.grid import GATE_PITCH, GATE_WIDTH
-from .rom_decoder import RomDecoderSpec
+from .rom_decoder import COARSE_RETURNS, RomDecoderSpec
 from .rom_netlist import (
     Transistor,
     _controller,
     _decoder,
     _lane,
     _latches,
+    _shift_rings,
     rom_macro_devices,
 )
 from .rom_views import LIBERTY_LOADS_FF, estimate_timing
@@ -162,19 +163,21 @@ class ReadPath:
 
 
 def read_words(spec: RomDecoderSpec) -> tuple[int, int]:
-    """The two words furthest from the lane: the first and the last."""
+    """The two words furthest from the lane: the first and the last (or 0, 1 for sequential)."""
+    if spec.sequential:
+        return 0, 1
     return 0, spec.array.words - 1
 
 
 def read_sites(spec: RomDecoderSpec) -> list[tuple[int, int]]:
-    """The worst image for bit 0: set in every word but the last.
+    """The worst image for bit 0: set in every word but the zero word.
 
-    The first word reads a 1 down a fully loaded bitline; the last reads a 0
+    The first word reads a 1 down a fully loaded bitline; the zero word reads a 0
     while every other word's device leaks on it.  The other bits never matter.
     """
-    last = spec.array.words - 1
+    zero_word = 1 if spec.sequential else spec.array.words - 1
     return [(w, b) for w in range(spec.array.words) for b in range(spec.array.bits)
-            if not (b == 0 and w == last)]  # fmt: skip
+            if not (b == 0 and w == zero_word)]  # fmt: skip
 
 
 _ARRAY = re.compile(r"^MA(T?[LR])_W\d+_B(\d+)$")
@@ -182,6 +185,7 @@ _DECODER = re.compile(r"^MDW(\d+)_")
 _LEAF = re.compile(r"^MS(T?)_\w+_B(\d+)$")
 _ROW = re.compile(r"^MS(T?)_\w+_R(\d+)$")
 _WORD = re.compile(r"^WL<(\d+)>$")
+_COARSE_STAGE = re.compile(r"^MSC_M[NP]_[MS][A-Z0-9]+_(\d+)$")
 
 
 def _read_path_from_devices(
@@ -195,7 +199,15 @@ def _read_path_from_devices(
 ) -> ReadPath:
     """Reduce a pre-built macro device tuple to reads of `words`, watching `bits`."""
     lane = spec.sense_lane
-    kept_wls = {w & (spec.wl_words - 1) for w in words}
+    kept_wls = {spec.map_site(w, 0)[0] for w in words}
+    prune_coarse = False
+    kept_coarse: set[int] = set()
+    if spec.sequential and spec.coarse_stages > 32:
+        kept_groups = {wl // spec.interleave for wl in kept_wls}
+        max_g = max(kept_groups, default=0)
+        if max_g + 1 < spec.coarse_stages - 1:
+            prune_coarse = True
+            kept_coarse = set(range(max_g + 2)) | kept_groups
     bot_leaves = {b for b in bits if b < spec.bot_bits} | {lane.replica_leaf}
     bot_phys_bits = {
         lane.phys_bit_of(b, way)
@@ -242,6 +254,8 @@ def _read_path_from_devices(
         if match := _ROW.match(d.name):
             is_top = bool(match[1])
             return int(match[2]) in (top_rows if is_top else bot_rows)
+        if prune_coarse and (match := _COARSE_STAGE.match(d.name)):
+            return int(match[1]) in kept_coarse
         return True
 
     kept = tuple(d for d in every if keep(d))
@@ -320,7 +334,7 @@ def _stack_rc(
 
 def _bridge_rc(spec: RomDecoderSpec) -> dict[str, tuple[float, float, float, float]]:
     """For ``banks == 2``, return ``{net: (br_r, br_c, top_r, top_c)}`` for each
-    split net (``WL<*>`` and ``spec.bridge_nets``)."""
+    split net (``WL<*>`` and ``spec.lane_bridge_nets``)."""
     if spec.banks != 2:
         return {}
     out: dict[str, tuple[float, float, float, float]] = {}
@@ -339,7 +353,9 @@ def _bridge_rc(spec: RomDecoderSpec) -> dict[str, tuple[float, float, float, flo
     top_lane_um = top_lane.height / 1000
     bridge_tracks = getattr(spec, "bridge_m5_tracks", None) or {}
     bridge_xs = spec.bridge_m5_xs
-    for net in spec.bridge_nets:
+    # Only the sense-lane controls split into bottom and top branches; the coarse
+    # ring's CPHI1/CPHI2/PTR_RSTN bridges have one load and their own riser model.
+    for net in spec.lane_bridge_nets:
         if net == "PRECHN":
             lane_x = lane.prechn_x
         elif net == "PRECH_SELN":
@@ -553,15 +569,18 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
     rails: dict[str, Counter] = {}
     for key, (_, x0, x1) in spec.segments.items():
         _, line = key
-        if line == "EVAL" or line.startswith(("PA<", "PB<", "AL<", "ALN<", "D")):
+        if line == "EVAL" or line.startswith(
+            ("PA<", "PB<", "AL<", "ALN<", "D", "FE<", "COARSE<", "FINE<")
+        ):
             rails.setdefault(line, Counter())[spec.segment_layers[key]] += x1 - x0
     decoder: dict[str, tuple[float, float]] = {}
     for line, lengths in rails.items():
-        is_pa = line.startswith("PA<")
+        is_pa = line.startswith(("PA<", "FE<"))
         is_pb = line.startswith("PB<")
         is_papb = is_pa or is_pb
         is_eval = line == "EVAL"
-        is_al = line.startswith(("AL<", "ALN<"))
+        is_al = line.startswith(("AL<", "ALN<", "FINE<"))
+        is_coarse = line.startswith("COARSE<")
         total_len = lengths.total()
         total_um = total_len / 1000
         # Use exact drawn wire length for capacitance, and tree-effective span for R.
@@ -588,6 +607,14 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
             if has_m6:
                 ohms += 2 * (_R_V4 + _R_V5) + OHM_PER_UM["M5"] * 0.8 + OHM_PER_UM["M4"] * 0.6
                 ff += 0.90
+        elif is_coarse:
+            m3_drop_um = (spec.coarse_drop_y - spec.y0) / 1000
+            ohms += OHM_PER_UM["M3"] * m3_drop_um + 2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3) + 80.0
+            ff += STACK_CAP_FF_PER_UM["M3"] * m3_drop_um + 0.20
+            if spec.banks == 2:
+                m5_drop_um = (spec.top_coarse_jog_y - spec.coarse_drop_y) / 1000
+                ohms += OHM_PER_UM["M5"] * m5_drop_um + 2 * _R_V4
+                ff += STACK_CAP_FF_PER_UM["M5"] * m5_drop_um
         elif is_eval:
             ohms += OHM_PER_UM["M3"] * 1.2 + 2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3) + 180.0
             ff += 0.85
@@ -599,21 +626,50 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
             ff += 0.22
         decoder[re.escape(line)] = (ohms, ff)
 
+    if spec.sequential:
+        # Coarse shift register clock/reset rails climb from the center-lane
+        # controller up to coarse_row and span the coarse array width on M2.
+        c_span_um = spec.coarse_row.width / 1000
+        c_rise_um = (spec.coarse_y - spec.latch_y) / 1000
+        c_v_layer = "M5" if spec.banks == 2 else "M3"
+        c_extra_r = 2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3 + (_R_V4 if spec.banks == 2 else 0.0))
+        c_clk_rc = _stack_rc(
+            ((c_v_layer, c_rise_um), ("M2", 0.5 * c_span_um)),
+            extra_ohms=c_extra_r + 60.0,
+            extra_ff=0.5 * c_span_um * STACK_CAP_FF_PER_UM["M2"] + 0.25,
+        )
+        for cnet in ("CPHI1", "CPHI2", "PTR_RSTN"):
+            decoder[re.escape(cnet)] = c_clk_rc
+        # The ring's P1B / P2B come back from the far end of its right arm on
+        # Row 0's M4, down the riser, and along the channel to the controller.
+        cr = spec.coarse_row
+        tap = cr.return_tap_xs["P1B"]
+        arm_um = (tap - cr.return_xs["P1B"]) / 1000
+        chan_um = abs(spec.coarse_clk_x("CRB1") - spec.control_pin_x("CRB1")) / 1000
+        ret_rc = _stack_rc(
+            ((c_v_layer, c_rise_um), ("M4", arm_um + chan_um)),
+            extra_ohms=c_extra_r + 2 * _R_V3 + 40.0,
+            extra_ff=0.15,
+        )
+        for cnet in COARSE_RETURNS:
+            decoder[re.escape(cnet)] = ret_rc
+
     # Mux-select address latch outputs (AL<wl_bits..address_bits-1>) route from
     # the address latches across the channel to the controller's YSEL decoder.
     wl_bits = spec.address_bits - spec.mux_bits
-    for b in range(wl_bits, spec.address_bits):
-        key_al = re.escape(f"AL<{b}>")
-        if key_al not in decoder:
-            decoder[key_al] = _stack_rc(
-                (
-                    ("M4", 0.32 * lane_um),
-                    ("M3", 0.22 * lane_um),
-                    ("M2", 0.25 * lane_um),
-                ),
-                extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3),
-                extra_ff=0.18,
-            )
+    if not spec.sequential:
+        for b in range(wl_bits, spec.address_bits):
+            key_al = re.escape(f"AL<{b}>")
+            if key_al not in decoder:
+                decoder[key_al] = _stack_rc(
+                    (
+                        ("M4", 0.32 * lane_um),
+                        ("M3", 0.22 * lane_um),
+                        ("M2", 0.25 * lane_um),
+                    ),
+                    extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3),
+                    extra_ff=0.18,
+                )
 
     # Wordline bottom branch: array M3||poly + decoder-gap M3 drop + via stack.
     wl_r = array_um * _WL_OHM_PER_UM + 0.40 * gap_um * OHM_PER_UM["M3"] + 150.0
@@ -632,7 +688,7 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
             )
             / 1000
             if spec.control and spec.latch
-            else spec.latch_row.width / 1000
+            else (spec.latch_row.width / 1000 if spec.latch else 0.2)
         )
         ctrl_nets["PRECHN"] = _stack_rc(
             (("M2", max(0.2, dx_al)),),
@@ -728,7 +784,7 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
     )
     rdy_top_y = (
         spec.channel_track_y["READY"]
-        if (spec.control and spec.latch and "READY" in spec.channel_track_y)
+        if (spec.control and (spec.latch or spec.sequential) and "READY" in spec.channel_track_y)
         else spec.latch_y
     )
     m5_rdy = (
@@ -817,6 +873,34 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
                 extra_ohms=_R_V2 + _R_V1 + _R_V0,
             )
 
+    if spec.sequential:
+        cs = spec.control_row
+        rw_m3_um = cs.height / 1000
+        rw_m2_um = (
+            sum(
+                hi - lo
+                for spans in cs.row_spans
+                if "REWIND" in spans
+                for lo, hi in (spans["REWIND"],)
+            )
+            / 1000
+        )
+        if spec.edge_pins:
+            ce_nets[r"REWIND"] = _stack_rc(
+                (
+                    ("M5", (spec.latch_y + cs.height) / 1000),
+                    ("M4", 0.25),
+                    ("M3", rw_m3_um),
+                    ("M2", max(0.15, rw_m2_um)),
+                ),
+                extra_ohms=_R_V4 + _R_V3 + _R_V2 + _R_V1 + _R_V0,
+            )
+        else:
+            ce_nets[r"REWIND"] = _stack_rc(
+                (("M3", rw_m3_um), ("M2", max(0.15, rw_m2_um))),
+                extra_ohms=_R_V2 + _R_V1 + _R_V0,
+            )
+
     return {
         **bitlines,
         **decoder,
@@ -852,12 +936,23 @@ def _along(spec: RomDecoderSpec, d: Transistor, net: str) -> float:
         bit = int(match[2])
         n_bits = spec.top_cells.bits if is_top else spec.cells.bits
         return 1 - bit / n_bits
-    if net.startswith(("PA<", "PB<")):
+    if net.startswith(("PA<", "PB<", "FE<")):
         word = int(_DECODER.match(d.name)[1]) if _DECODER.match(d.name) else None
         if word is None:
             return 0.0
         side = word - half if word >= half else half - 1 - word
         return (side + 1) / half
+    if net.startswith("COARSE<"):
+        return 1.0 if _DECODER.match(d.name) else 0.0
+    if net in ("CPHI1", "CPHI2", "PTR_RSTN"):
+        if d.name.startswith("MC_"):
+            return 0.0
+        if d.name.startswith("MSC_"):
+            return 1.0
+        return 0.25
+    if net in COARSE_RETURNS:
+        # Driven and loaded at the ring's far end; read at the controller.
+        return 1.0 if d.name.startswith("MC_") else 0.0
     if net in (spec.lane_prech_net, "SAMPLE") or net.startswith("YSEL<"):
         return _lane_row(spec, d)
     if net == "PRECHN" and spec.selective_precharge:
@@ -886,7 +981,7 @@ def _along(spec: RomDecoderSpec, d: Transistor, net: str) -> float:
         )
     ):
         return 1.0 if _LEAF.match(d.name) else 0.0
-    if net in ("CLK", "CE") or net.startswith("A["):
+    if net in ("CLK", "CE", "REWIND") or net.startswith("A["):
         return 1.0
     if net == "READY":
         # Replica sense leaf drives READY at step 0; controller receives at step 4.
@@ -994,7 +1089,8 @@ def _ladders(
 
     loads = []
     for load in path.loads:
-        if load.net not in wired:
+        if load.net not in wired or load.net in COARSE_RETURNS:
+            # A pruned coarse stage loads its P1B / P2B at the ring end.
             loads.append(load)
             continue
         if load.net in split_nets:
@@ -1046,6 +1142,9 @@ class Stimulus:
     ce_reads: tuple[int, ...] | None = None
     ce_setup: float | None = None
     ce_hold: float | None = None
+    rewind_reads: tuple[int, ...] | None = None
+    rewind_setup: float | None = None
+    rewind_hold: float | None = None
 
     def __post_init__(self) -> None:
         if self.ce_reads is not None:
@@ -1055,6 +1154,13 @@ class Stimulus:
                 raise ValueError(
                     f"ce_reads length ({len(normalized)}) must match reads length ({len(self.reads)})"
                 )
+        if self.rewind_reads is not None:
+            normalized = tuple(int(bool(x)) for x in self.rewind_reads)
+            object.__setattr__(self, "rewind_reads", normalized)
+            if len(normalized) != len(self.reads):
+                raise ValueError(
+                    f"rewind_reads length ({len(normalized)}) must match reads length ({len(self.reads)})"
+                )
 
     @property
     def first_fall(self) -> float:
@@ -1062,6 +1168,7 @@ class Stimulus:
         eff_setup = max(
             self.setup,
             0.0 if self.ce_setup is None else self.ce_setup,
+            0.0 if self.rewind_setup is None else self.rewind_setup,
             0.0,
         )
         return 2 * self.high + 2 * eff_setup + 100.0
@@ -1123,6 +1230,23 @@ def _chip_enable(s: Stimulus, *, edge: bool | None = None) -> list[tuple[float, 
 _ce = _chip_enable
 
 
+def _rewind(s: Stimulus, *, edge: bool | None = None) -> list[tuple[float, int]]:
+    if s.rewind_reads is None and s.rewind_setup is None and s.rewind_hold is None:
+        return [(0.0, 0)]
+    use_edge = s.edge if edge is None else edge
+    r_setup = s.setup if s.rewind_setup is None else s.rewind_setup
+    def value(read: int) -> int:
+        return 0 if s.rewind_reads is None else s.rewind_reads[read]
+    init = (1 - value(0)) if (s.rewind_reads is None and s.rewind_setup is not None) else value(0)
+    points = [(0.0, init)]
+    for read in range(len(s.reads)):
+        centre = (s.rise(read) if use_edge else s.fall(read)) + s.slew / 2
+        points.append((centre - r_setup - s.slew / 2, value(read)))
+        if s.rewind_hold is not None:
+            points.append((centre + s.rewind_hold - s.slew / 2, 1 - value(read)))
+    return points
+
+
 def render_deck(
     spec: RomDecoderSpec,
     path: ReadPath,
@@ -1157,7 +1281,10 @@ def render_deck(
     names.update(VSS="0", VDD="vdd")
     vdd = corner.vdd
     options = f".options reltol=1e-3 abstol=1e-12 vntol=1e-6 method=gear rshunt={rshunt}"
-    if spec.sample_feedback or spec.selective_precharge:
+    if spec.sequential:
+        # Static TG shift rings need a tiny cshunt (0.1 fF) for -40C FF convergence.
+        options += " cshunt=1e-16 itl4=100"
+    elif spec.sample_feedback or spec.selective_precharge:
         # Resolve the remote clock's slow transitions at every Newton iteration.
         options += " itl4=100 bypass=0"
     if klu:
@@ -1193,11 +1320,25 @@ def render_deck(
         lines.append(
             f"VCE {names['CE']} 0 {_pwl(ce_points, vdd, stimulus.slew)}"
         )
-    for bit in range(spec.address_bits):
-        points = _address(stimulus, bit)
+    if spec.sequential and "REWIND" in names:
+        rw_points = _rewind(stimulus, edge=spec.flow_through)
         lines.append(
-            f"VA{bit} {names[f'A[{bit}]']} 0 {_pwl(points, vdd, stimulus.slew)}"
+            f"VREWIND {names['REWIND']} 0 {_pwl(rw_points, vdd, stimulus.slew)}"
         )
+    if spec.sequential:
+        wrap_stage = spec.coarse_stages - 1
+        wrap_net = f"COARSE<{wrap_stage}>"
+        if wrap_net in names and not any(
+            d.name.startswith("MSC_") and d.name.endswith(f"_{wrap_stage}")
+            for d in devices
+        ):
+            lines.append(f"VCOARSE_WRAP {names[wrap_net]} 0 0")
+    else:
+        for bit in range(spec.address_bits):
+            points = _address(stimulus, bit)
+            lines.append(
+                f"VA{bit} {names[f'A[{bit}]']} 0 {_pwl(points, vdd, stimulus.slew)}"
+            )
     for b in range(spec.array.bits):
         if f"Q[{b}]" in names and stimulus.load_ff > 0:
             lines.append(f"CQ{b} {pins[f'Q[{b}]']} 0 {stimulus.load_ff:g}f")
@@ -1314,17 +1455,18 @@ def simulate(
         for d in path.devices
         for net in (d.drain, d.gate, d.source)
     )
-    fast_solver = spec.sample_feedback or spec.selective_precharge
+    fast_solver = spec.sample_feedback or spec.selective_precharge or spec.sequential
     guesses = (
         (0.0, 1.0)
-        if spec.selective_precharge
+        if (spec.selective_precharge or spec.sequential)
         else (
             ((0.0, 1.0) if spec.sample_feedback else (None, *Q_NODESETS))
             if has_q
             else (None,)
         )
     )
-    klu_ok = fast_solver and _supports_klu(simulator)
+    # Sequential TG shift rings converge cleanly across FF -40C with Sparse 1.3.
+    klu_ok = (not spec.sequential) and fast_solver and _supports_klu(simulator)
     attempts = [
         *((q_nodeset, "1e10", klu_ok) for q_nodeset in guesses),
         (guesses[0], "1e9", klu_ok),
@@ -1458,6 +1600,9 @@ class CornerTiming:
     ce_cap: float | None = None
     ce_setup: float | None = None
     ce_hold: float | None = None
+    rewind_cap: float | None = None
+    rewind_setup: float | None = None
+    rewind_hold: float | None = None
     read_interval: float | None = None
 
 
@@ -1720,11 +1865,27 @@ def _edge(
 
 def _energy_sites(spec: RomDecoderSpec) -> list[tuple[int, int]]:
     """50%-ones background programming with ``wl_a`` all-0 and ``wl_b`` all-1."""
+    words, bits = spec.array.words, spec.array.bits
+    sites: list[tuple[int, int]] = []
+    if spec.sequential:
+        # Sequential reads walk words 0, 1, 2, 3, 4 (or 0..5 for selective
+        # precharge) so cycles k0..k0+3 cover 0->0, 0->1, 1->1, 1->0 on all bits.
+        if spec.selective_precharge:
+            all_zero, all_one = {1, 2, 5}, {0, 3, 4}
+        else:
+            all_zero, all_one = {0, 1, 4}, {2, 3}
+        for w in range(words):
+            if w in all_zero:
+                continue
+            if w in all_one:
+                sites.extend((w, bit) for bit in range(bits))
+            else:
+                start = w & 1
+                sites.extend((w, bit) for bit in range(start, bits, 2))
+        return sites
     a, b = read_words(spec)
     wl_mask = spec.wl_words - 1
     wl_a, wl_b = a & wl_mask, b & wl_mask
-    words, bits = spec.array.words, spec.array.bits
-    sites: list[tuple[int, int]] = []
     for w in range(words):
         wl = w & wl_mask
         if wl == wl_a:
@@ -1739,7 +1900,11 @@ def _energy_sites(spec: RomDecoderSpec) -> list[tuple[int, int]]:
 
 def _energy_paths(spec: RomDecoderSpec) -> _EnergyPaths:
     """Build the 2 or 3 reduced netlists needed to scale read energy cleanly."""
-    a, b = read_words(spec)
+    e_words: tuple[int, ...] = (
+        tuple(range(6 if spec.selective_precharge else 5))
+        if spec.sequential
+        else read_words(spec)
+    )
     every = rom_macro_devices(spec, _energy_sites(spec))
     lane = spec.sense_lane
     base_bot_rows = {lane.replica_row}
@@ -1750,7 +1915,7 @@ def _energy_paths(spec: RomDecoderSpec) -> _EnergyPaths:
         {p.row for p in spec.top_sense_lane.leaf_plan} if spec.banks == 2 else set()
     )
     total_rows = len(bot_rows_all) + len(top_rows_all)
-    p0 = _read_path_from_devices(spec, every, (a, b), ())
+    p0 = _read_path_from_devices(spec, every, e_words, ())
 
     # Prefer a data bit already sharing a row with p0 so p1 adds zero row buffers.
     bit_same = next(
@@ -1763,24 +1928,24 @@ def _energy_paths(spec: RomDecoderSpec) -> _EnergyPaths:
     )
     extra_rows = total_rows - len(base_bot_rows)
     if bit_same is not None:
-        p1 = _read_path_from_devices(spec, every, (a, b), (bit_same,))
+        p1 = _read_path_from_devices(spec, every, e_words, (bit_same,))
         p2 = None
         if extra_rows > 0:
             extra_bot = sorted(bot_rows_all - base_bot_rows)
             if extra_bot:
                 p2 = _read_path_from_devices(
-                    spec, every, (a, b), (), extra_bot_rows=(extra_bot[0],)
+                    spec, every, e_words, (), extra_bot_rows=(extra_bot[0],)
                 )
             else:
                 p2 = _read_path_from_devices(
-                    spec, every, (a, b), (), extra_top_rows=(min(top_rows_all),)
+                    spec, every, e_words, (), extra_top_rows=(min(top_rows_all),)
                 )
         return _EnergyPaths(p0, p1, p2, bit_same, None, "same_row", extra_rows)
 
     # Edge case: replica sits alone on its own row and there is no feedback row.
     bit_same = 0
     r0 = lane.leaf_plan[bit_same].row
-    p1 = _read_path_from_devices(spec, every, (a, b), (bit_same,))
+    p1 = _read_path_from_devices(spec, every, e_words, (bit_same,))
     bit_same2 = next(
         (
             leaf
@@ -1790,7 +1955,7 @@ def _energy_paths(spec: RomDecoderSpec) -> _EnergyPaths:
         None,
     )
     if bit_same2 is not None:
-        p2 = _read_path_from_devices(spec, every, (a, b), (bit_same, bit_same2))
+        p2 = _read_path_from_devices(spec, every, e_words, (bit_same, bit_same2))
         return _EnergyPaths(p0, p1, p2, bit_same, bit_same2, "split_row", extra_rows)
     return _EnergyPaths(p0, p1, None, bit_same, None, "single_leaf_rows", 0)
 
@@ -1853,37 +2018,60 @@ def measure_energy(
     a, b = read_words(spec)
     ep = energy_paths or _energy_paths(spec)
     if low is None or high is None:
-        guess = estimate_timing(
-            replace(spec, flow_through=False), calibration=None
-        ).at(corner.name)
-        if spec.selective_precharge:
-            if spec.flow_through:
-                ft_guess = estimate_timing(spec, calibration=None).at(corner.name)
-                half_p = max(
-                    600.0,
-                    round(
-                        max(ft_guess.min_period, guess.min_low + guess.min_high + 400.0)
-                        * 0.65
-                    ),
-                )
-                low = half_p if low is None else low
-                high = half_p if high is None else high
-            else:
-                low = (
-                    max(600.0, round((guess.min_low + guess.min_high) * 1.25 + 250.0))
-                    if low is None
-                    else low
-                )
-                high = max(400.0, round(guess.min_high)) if high is None else high
+        if spec.sequential:
+            ft_guess = estimate_timing(spec, calibration=None).at(corner.name)
+            half_p = max(500.0, round(ft_guess.min_period * 0.65))
+            low = half_p if low is None else low
+            high = half_p if high is None else high
         else:
-            low = max(400.0, round(guess.min_low)) if low is None else low
-            high = max(400.0, round(guess.min_high)) if high is None else high
+            guess = estimate_timing(
+                replace(spec, flow_through=False), calibration=None
+            ).at(corner.name)
+            if spec.selective_precharge:
+                if spec.flow_through:
+                    ft_guess = estimate_timing(spec, calibration=None).at(corner.name)
+                    half_p = max(
+                        600.0,
+                        round(
+                            max(ft_guess.min_period, guess.min_low + guess.min_high + 400.0)
+                            * 0.65
+                        ),
+                    )
+                    low = half_p if low is None else low
+                    high = half_p if high is None else high
+                else:
+                    low = (
+                        max(600.0, round((guess.min_low + guess.min_high) * 1.25 + 250.0))
+                        if low is None
+                        else low
+                    )
+                    high = max(400.0, round(guess.min_high)) if high is None else high
+            else:
+                low = max(400.0, round(guess.min_low)) if low is None else low
+                high = max(400.0, round(guess.min_high)) if high is None else high
     if not enabled and not spec.chip_enable:
         raise ValueError("enabled=False requires spec.chip_enable=True")
     if hold_address is None:
         hold_address = not enabled
     ce_reads: tuple[int, ...] | None = None
-    if spec.selective_precharge:
+    if spec.sequential:
+        if spec.selective_precharge:
+            reads = (0, 1, 2, 3, 4, 5)
+            if enabled:
+                expected_q = (1, 0, 0, 1, 1, 0)
+            else:
+                ce_reads = (1, 0, 0, 0, 0, 0)
+                expected_q = (1, 1, 1, 1, 1, 1)
+            k0 = 2
+        else:
+            reads = (0, 1, 2, 3, 4)
+            if enabled:
+                expected_q = (0, 0, 1, 1, 0)
+            else:
+                ce_reads = (1, 0, 0, 0, 0)
+                expected_q = (0, 0, 0, 0, 0)
+            k0 = 1
+    elif spec.selective_precharge:
         # Prepend a warm-up all-1 read so unselected ways discharge to
         # steady-state 0V before integrating cycles 2..5.
         reads: tuple[int, ...] = (
@@ -2234,11 +2422,15 @@ def measure_leakage(
 
     dec_all = remap(_decoder(spec))
     pa0, b0 = spec.lines(0)
-    n_wl_same = sum(1 for w in range(spec.wl_words) if spec.lines(w)[0] == pa0)
-    n_wl_diff = spec.wl_words - n_wl_same
+    if spec.sequential:
+        n_wl_same = spec.interleave
+        n_wl_diff = spec.wl_words - n_wl_same
+    else:
+        n_wl_same = sum(1 for w in range(spec.wl_words) if spec.lines(w)[0] == pa0)
+        n_wl_diff = spec.wl_words - n_wl_same
     w0_devs = [d for d in dec_all if d.name.startswith("MDW0_")]
     pre_devs = [d for d in dec_all if d.name.startswith("MDP")]
-    latch_devs = remap(_latches(spec))
+    latch_devs = [] if spec.sequential else remap(_latches(spec))
     ctrl_devs = remap(_controller(spec))
     lane_devs = remap(_lane(spec))
 
@@ -2247,7 +2439,24 @@ def measure_leakage(
         "CLK": clk_idle,
         "RESETN": 1.0,
         "READY": 0.0,
-        **{f"AL<{spec.wl_address_bits + i}>": 0.0 for i in range(spec.mux_bits)},
+        **(
+            {
+                "REWIND": 0.0,
+                "FINE<7>": 0.0,
+                "FINE_M<0>": 0.0,
+                **(
+                    {
+                        "YSEL_Q<0>": 1.0,
+                        **{f"YSEL_Q<{w}>": 0.0 for w in range(1, spec.mux)},
+                        "YSEL_M<0>": 0.0,
+                    }
+                    if spec.mux > 1
+                    else {}
+                ),
+            }
+            if spec.sequential
+            else {f"AL<{spec.wl_address_bits + i}>": 0.0 for i in range(spec.mux_bits)}
+        ),
     }
     if spec.chip_enable:
         fixed_ctrl["CE"] = 0.0
@@ -2278,6 +2487,27 @@ def measure_leakage(
                 "C_CR": 1.0,
                 "C_CEL": 0.0,
                 "C_CELB": 1.0,
+            }
+        )
+    if spec.sequential:
+        ctrl_ns.update(
+            {
+                "C_RWB": 1.0,
+                "C_RWS": 0.0,
+                "C_RWR": 1.0,
+                "C_RWL": 0.0,
+                "C_RWLB": 1.0,
+                "C_RW_ACT": 0.0,
+                "PTR_RSTN": 1.0,
+                "C_PTR_RST": 0.0,
+                "C_SARM": 0.0,
+                "C_SARMB": 1.0,
+                "PHI1": 0.0,
+                "PHI2": 0.0,
+                "CPHI1": 0.0,
+                "CPHI2": 0.0,
+                "FPHI1": 0.0,
+                "FPHI2": 0.0,
             }
         )
     if spec.selective_precharge:
@@ -2389,13 +2619,27 @@ def measure_leakage(
         tuple[str, float, Sequence[Transistor], dict[str, float], dict[str, float] | None]
     ] = [
         ("bc", n_prog, bc_dev, {}, None),
-        ("wl_same", float(n_wl_same), w0_devs, {pa0: 1.0, b0: 0.0}, None),
+        (
+            "wl_same",
+            float(n_wl_same),
+            w0_devs,
+            ({pa0: 0.0, b0: 1.0} if spec.sequential else {pa0: 1.0, b0: 0.0}),
+            None,
+        ),
         ("wl_diff", float(n_wl_diff), w0_devs, {pa0: 0.0, b0: 0.0}, None),
         (
             "pre",
             1.0,
             pre_devs,
-            {"EVAL": 0.0, **{f"AL<{i}>": 0.0 for i in range(spec.address_bits)}},
+            (
+                {
+                    "EVAL": 0.0,
+                    "FINE<0>": 1.0,
+                    **{f"FINE<{i}>": 0.0 for i in range(1, spec.interleave)},
+                }
+                if spec.sequential
+                else {"EVAL": 0.0, **{f"AL<{i}>": 0.0 for i in range(spec.address_bits)}}
+            ),
             None,
         ),
         (
@@ -2429,6 +2673,109 @@ def measure_leakage(
             _leaf_ns(rep, 0.0, is_rep=True),
         ),
     ]
+    if spec.sequential:
+        def _sr_fixed(prefix: str, q_prefix: str, stages: Iterable[int], set_stage: int) -> dict[str, float]:
+            # In idle (P1=0, P2=0, RSTN=1), every closed Master/Slave TG holds
+            # its stored bit; fixing the latch input nodes MX/SX at their held
+            # rails prevents symmetric latches from landing at VDD/2 during
+            # ngspice dynamic gmin stepping while drawing zero DC current.
+            fx: dict[str, float] = {}
+            for k in stages:
+                q_val = 1.0 if k == set_stage else 0.0
+                fx[f"{prefix}MX{k}"] = 0.0
+                fx[f"{prefix}SX{k}"] = q_val
+            return fx
+
+        def _sr_ns(prefix: str, q_prefix: str, stages: Iterable[int], set_stage: int) -> dict[str, float]:
+            ns: dict[str, float] = {}
+            for k in stages:
+                q_val = 1.0 if k == set_stage else 0.0
+                ns[f"{q_prefix}<{k}>"] = q_val
+                ns[f"{prefix}MY{k}"] = 1.0
+                ns[f"{prefix}M{k}"] = 0.0
+                ns[f"{prefix}SY{k}"] = 1.0 - q_val
+            return ns
+
+        sr_all = remap(_shift_rings(spec))
+        fine_devs = [d for d in sr_all if d.name.startswith("MSF_")]
+        fine_p1, fine_p2 = ("FPHI1", "FPHI2") if spec.mux > 1 else ("PHI1", "PHI2")
+        blocks.append(
+            (
+                "sr_fine",
+                1.0,
+                fine_devs,
+                {
+                    fine_p1: 0.0,
+                    fine_p2: 0.0,
+                    "PTR_RSTN": 1.0,
+                    **_sr_fixed("SF_", "FINE", range(spec.interleave), 0),
+                },
+                _sr_ns("SF_", "FINE", range(spec.interleave), 0),
+            )
+        )
+        if spec.mux > 1:
+            ysel_devs = [d for d in sr_all if d.name.startswith("MSY_")]
+            blocks.append(
+                (
+                    "sr_ysel",
+                    1.0,
+                    ysel_devs,
+                    {
+                        "PHI1": 0.0,
+                        "PHI2": 0.0,
+                        "PTR_RSTN": 1.0,
+                        **_sr_fixed("SY_", "YSEL_Q", range(spec.mux), 0),
+                    },
+                    _sr_ns("SY_", "YSEL_Q", range(spec.mux), 0),
+                )
+            )
+        coarse_devs = [d for d in sr_all if d.name.startswith("MSC_")]
+        c_clk_devs = [d for d in coarse_devs if not _COARSE_STAGE.match(d.name)]
+        c_s0_devs = [
+            d
+            for d in coarse_devs
+            if (m := _COARSE_STAGE.match(d.name)) and int(m[1]) == 0
+        ]
+        c_s1_devs = [
+            d
+            for d in coarse_devs
+            if (m := _COARSE_STAGE.match(d.name)) and int(m[1]) == 1
+        ]
+        blocks.extend(
+            [
+                ("sr_coarse_clk", 1.0, c_clk_devs, {"CPHI1": 0.0, "CPHI2": 0.0}, None),
+                (
+                    "sr_coarse_s0",
+                    1.0,
+                    c_s0_devs,
+                    {
+                        "CPHI1": 0.0,
+                        "CPHI2": 0.0,
+                        "CRB1": 1.0,
+                        "CRB2": 1.0,
+                        "PTR_RSTN": 1.0,
+                        f"COARSE<{spec.coarse_stages - 1}>": 0.0,
+                        **_sr_fixed("SC_", "COARSE", (0,), 0),
+                    },
+                    _sr_ns("SC_", "COARSE", (0,), 0),
+                ),
+                (
+                    "sr_coarse_s1",
+                    float(spec.coarse_stages - 1),
+                    c_s1_devs,
+                    {
+                        "CPHI1": 0.0,
+                        "CPHI2": 0.0,
+                        "CRB1": 1.0,
+                        "CRB2": 1.0,
+                        "PTR_RSTN": 1.0,
+                        "COARSE<0>": 0.0,
+                        **_sr_fixed("SC_", "COARSE", (1,), 0),
+                    },
+                    _sr_ns("SC_", "COARSE", (1,), 0),
+                ),
+            ]
+        )
     active_blocks = [blk for blk in blocks if blk[1] > 0 and blk[2]]
 
     def _run_block(
@@ -2466,15 +2813,17 @@ def characterize_corner(
 
     A read of the two furthest words back and forth takes ``Q[0]`` both ways.
     Every limit is searched with the others relaxed, so they don't add: a
-    period at both minimums together has not been run.  Also measures full-macro
+    period at both minimums together has not been run.  A sequential macro's
+    period also covers a walk through its first coarse carry.  Also measures full-macro
     scaled dynamic read energy and idle static leakage, a ``chip_enable``
     macro's clock energy with ``CE`` low (`measure_idle_energy`), and a paced
     (``ce_paced``) macro's read interval with ``CE`` high on every other edge.
     """
     a, b = read_words(spec)
-    reads = (a, b, a)
+    reads: tuple[int, ...] = (0, 1, 2) if spec.sequential else (a, b, a)
     expected = (1, 0, 1)
-    path = path or read_path(spec, read_sites(spec), (a, b), (0,))
+    path_words = (0, 1, 2) if spec.sequential else (a, b)
+    path = path or read_path(spec, read_sites(spec), path_words, (0,))
     aborted: list[Stimulus] = []
     numbers = itertools.count()
 
@@ -2547,6 +2896,8 @@ def characterize_corner(
             return [f.result() for f in futs]
 
         def find_setup() -> float:
+            if spec.sequential:
+                return 0.0
             setup_floor = -window / 2
             if many(lambda s: replace(base, setup=s))([setup_floor])[0]:
                 return setup_floor
@@ -2559,6 +2910,8 @@ def characterize_corner(
             )
 
         def find_hold() -> float:
+            if spec.sequential:
+                return 0.0
             ok_zero, ok_half = many(lambda h: replace(base, hold=h))(
                 [0.0, window / 2]
             )
@@ -2613,6 +2966,72 @@ def characterize_corner(
                 resolution=resolution,
             )
 
+        # A sequential macro's coarse carry runs longer than the reads above
+        # (`rom_control._seq_shift_gates`), and the pointer starts at word 0,
+        # so a walk through the first carry takes interleave * mux + 2 reads.
+        # Its last two words differ from the first two, so a carry that left
+        # the coarse ring where it was reads them wrong.
+        carry_words = spec.interleave * spec.mux + 2 if spec.sequential and edge else 0
+        carry_image = [w % 2 == 0 for w in range(carry_words)]
+        carry_image[-2:] = [False, True]
+        carry_expected = tuple(int(b) for b in carry_image)
+        carry_path = (
+            read_path(
+                spec,
+                [(w, 0) for w, b in enumerate(carry_image) if b],
+                tuple(range(carry_words)),
+                (0,),
+            )
+            if carry_words
+            else None
+        )
+
+        def carry_good(period: float) -> bool:
+            assert carry_path is not None
+            stimulus = Stimulus(
+                tuple(range(carry_words)),
+                low=period / 2,
+                high=period / 2,
+                edge=True,
+                tail=period / 2,
+            )
+            scale = carry_words / len(reads)
+            try:
+                w = simulate(
+                    spec, carry_path, stimulus, corner, osdi, ("Q[0]",),
+                    out / f"carry{next(numbers):03d}",
+                    timeout_s=None if timeout_s is None else timeout_s * scale,
+                )  # fmt: skip
+                return not read_errors(w, stimulus, carry_expected)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                aborted.append(stimulus)
+                return False
+
+        def find_carry_period(floor: float | None) -> float | None:
+            """The shortest period that walks through the first coarse carry,
+            no shorter than `floor`."""
+            if not carry_words or floor is None:
+                return None
+
+            def passes(values: Sequence[float]) -> list[bool]:
+                return [f.result() for f in [sim_pool.submit(carry_good, v) for v in values]]
+
+            if passes([floor])[0]:
+                return floor
+            hi = max(2 * floor, estimate_timing(spec, calibration=None).at(corner.name).min_period)
+            for _ in range(3):
+                if passes([hi])[0]:
+                    break
+                hi *= 2
+            else:
+                raise RuntimeError(
+                    f"no walk through a carry read at the {corner.name} corner, "
+                    f"up to a {hi:g} ps period"
+                )
+            return search_limit(
+                passes, floor, hi, points=search_points, resolution=resolution
+            )
+
         def find_droop() -> tuple[float, float | None]:
             # Flow-through reads are self-timed: holding CLK low leaves the
             # macro in precharge-idle (PRECHN=0) with zero bitline droop.
@@ -2663,7 +3082,7 @@ def characterize_corner(
 
         ce_base = (
             Stimulus(
-                (b, a, b, b),
+                (0, 1, 2, 3) if spec.sequential else (b, a, b, b),
                 low=low,
                 high=high,
                 edge=edge,
@@ -2672,7 +3091,7 @@ def characterize_corner(
             if spec.chip_enable
             else None
         )
-        ce_expected = (0, 1, 1, 0)
+        ce_expected = (1, 0, 0, 1) if spec.sequential else (0, 1, 1, 0)
 
         def good_ce(stimulus: Stimulus) -> bool:
             try:
@@ -2758,7 +3177,105 @@ def characterize_corner(
                 resolution=resolution,
             )
 
-        max_orch = 13 if spec.chip_enable else 9
+        rw_base = (
+            Stimulus(
+                (0, 1, 2),
+                low=low,
+                high=high,
+                edge=True,
+                ce_reads=(1, 1, 1),
+                rewind_reads=(0, 1, 0),
+            )
+            if spec.sequential
+            else None
+        )
+        rw_expected = (1, 1, 1)
+
+        def good_rw(stimulus: Stimulus) -> bool:
+            try:
+                return not read_errors(run(stimulus), stimulus, rw_expected)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                aborted.append(stimulus)
+                return False
+
+        def many_rw(make: Callable[[float], Stimulus]) -> Callable[..., list[bool]]:
+            def passes(values: Sequence[float]) -> list[bool]:
+                futs = [sim_pool.submit(good_rw, make(v)) for v in values]
+                return [f.result() for f in futs]
+
+            return passes
+
+        def find_rewind_cap() -> float | None:
+            if rw_base is None:
+                return None
+
+            def _measure_rw() -> float:
+                w = simulate(
+                    spec,
+                    path,
+                    rw_base,
+                    corner,
+                    osdi,
+                    ("Q[0]", "i(vrewind)"),
+                    out / f"run{next(numbers):03d}",
+                    timeout_s=timeout_s,
+                )
+                errs = read_errors(w, rw_base, rw_expected)
+                if errs:
+                    raise RuntimeError(f"REWIND read failed: {errs[0]}")
+                t_clk = rw_base.rise(1)
+                t0 = t_clk - rw_base.setup - 5.0
+                t1 = t_clk - 5.0
+                t = w.time
+                i_in = -w.traces["i(vrewind)"]
+                inside = (t > t0) & (t < t1)
+                ts = np.concatenate(([t0], t[inside], [t1]))
+                is_ = np.concatenate(
+                    (
+                        [float(np.interp(t0, t, i_in))],
+                        i_in[inside],
+                        [float(np.interp(t1, t, i_in))],
+                    )
+                )
+                q_pc = float(np.trapezoid(is_, ts))
+                return max(0.0, q_pc / corner.vdd * 1000.0)
+
+            return sim_pool.submit(_measure_rw).result()
+
+        def find_rewind_setup() -> float | None:
+            if rw_base is None:
+                return None
+            setup_floor = -window / 2
+            if many_rw(lambda s: replace(rw_base, rewind_setup=s))([setup_floor])[0]:
+                return setup_floor
+            return search_limit(
+                many_rw(lambda s: replace(rw_base, rewind_setup=s)),
+                setup_floor,
+                rw_base.setup,
+                points=search_points,
+                resolution=resolution,
+            )
+
+        def find_rewind_hold() -> float | None:
+            if rw_base is None:
+                return None
+            hold_floor = -min(100.0, rw_base.setup / 2)
+            ok_floor, ok_half = many_rw(lambda h: replace(rw_base, rewind_hold=h))(
+                [hold_floor, window / 2]
+            )
+            if ok_floor:
+                return hold_floor
+            if not ok_half:
+                raise RuntimeError(f"REWIND hold of {window / 2:g} ps does not read")
+            return search_limit(
+                many_rw(lambda h: replace(rw_base, rewind_hold=h)),
+                hold_floor,
+                window / 2,
+                points=search_points,
+                resolution=resolution,
+            )
+
+        max_orch = 16 if spec.sequential else (13 if spec.chip_enable else 9)
         with ThreadPoolExecutor(max_workers=max_orch) as orch:
             f_edges = orch.submit(find_edges)
             f_setup = orch.submit(find_setup)
@@ -2772,6 +3289,9 @@ def characterize_corner(
             f_ce_cap = orch.submit(find_ce_cap) if spec.chip_enable else None
             f_ce_setup = orch.submit(find_ce_setup) if spec.chip_enable else None
             f_ce_hold = orch.submit(find_ce_hold) if spec.chip_enable else None
+            f_rw_cap = orch.submit(find_rewind_cap) if spec.sequential else None
+            f_rw_setup = orch.submit(find_rewind_setup) if spec.sequential else None
+            f_rw_hold = orch.submit(find_rewind_hold) if spec.sequential else None
             f_idle = orch.submit(find_idle_energy) if spec.chip_enable else None
 
             edges = f_edges.result()
@@ -2780,12 +3300,18 @@ def characterize_corner(
             min_low = f_min_low.result()
             min_high = f_min_high.result()
             min_period = f_min_period.result()
+            carry_period = find_carry_period(min_period)
+            if carry_period is not None and min_period is not None:
+                min_period = max(min_period, carry_period)
             droop, max_low = f_droop.result()
             energy = f_energy.result()
             leakage_uw = f_leakage.result()
             ce_cap = f_ce_cap.result() if f_ce_cap is not None else None
             ce_setup = f_ce_setup.result() if f_ce_setup is not None else None
             ce_hold = f_ce_hold.result() if f_ce_hold is not None else None
+            rw_cap = f_rw_cap.result() if f_rw_cap is not None else None
+            rw_setup = f_rw_setup.result() if f_rw_setup is not None else None
+            rw_hold = f_rw_hold.result() if f_rw_hold is not None else None
             idle_energy = f_idle.result() if f_idle is not None else None
 
     read_interval = None
@@ -2824,6 +3350,9 @@ def characterize_corner(
         ce_cap=None if ce_cap is None else round(ce_cap, 3),
         ce_setup=None if ce_setup is None else round(ce_setup, 2),
         ce_hold=None if ce_hold is None else round(ce_hold, 2),
+        rewind_cap=None if rw_cap is None else round(rw_cap, 3),
+        rewind_setup=None if rw_setup is None else round(rw_setup, 2),
+        rewind_hold=None if rw_hold is None else round(rw_hold, 2),
         read_interval=None if read_interval is None else round(read_interval, 2),
     )
 
@@ -2888,7 +3417,8 @@ def characterize(
     instead of ending the rest.
     """
     a, b = read_words(spec)
-    path = read_path(spec, read_sites(spec), (a, b), (0,))
+    path_words = (0, 1, 2) if spec.sequential else (a, b)
+    path = read_path(spec, read_sites(spec), path_words, (0,))
     ep = _energy_paths(spec)
     measured, failed = {}, {}
     for name in corners:

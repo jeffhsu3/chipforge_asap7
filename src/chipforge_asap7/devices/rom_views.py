@@ -43,6 +43,7 @@ from .rom_netlist import (
     _decoder,
     _lane,
     _latches,
+    _shift_rings,
     rom_macro_ports,
 )
 from .rom_wire import OHM_PER_UM, wire_rc
@@ -527,6 +528,8 @@ def rom_macro_verilog(
     memory = [0] * words
     for word, bit in programmed:
         memory[word] |= 1 << bit
+    if spec.sequential:
+        return _sequential_verilog(spec, memory, name)
     if spec.flow_through:
         return _flow_through_verilog(spec, memory, name)
     ce_note = "chip-enabled, " if spec.chip_enable else ""
@@ -661,6 +664,60 @@ def _flow_through_verilog(spec: RomDecoderSpec, memory: list[int], name: str) ->
     return "\n".join(lines)
 
 
+def _sequential_verilog(spec: RomDecoderSpec, memory: list[int], name: str) -> str:
+    """Behavioral model of a sequential-wordline NOR ROM (no address bus).
+
+    ``RESETN == 0`` asynchronously resets the internal word pointer to 0.
+    On ``CLK`` rising:
+    - ``REWIND == 1`` synchronously resets the pointer to 0 without reading.
+    - ``CE == 1 && !REWIND`` reads ``mem[ptr]`` into ``Q`` and advances
+      ``ptr`` by 1 (wrapping modulo ``words``).
+    - ``CE == 0 && !REWIND`` leaves ``ptr`` and ``Q`` unchanged.
+    """
+    words, bits, ab = spec.array.words, spec.array.bits, spec.address_bits
+    ce_note = "sequential-wordline, chip-enabled, paced, " if spec.ce_paced else "sequential-wordline, chip-enabled, "
+    sp_note = (
+        f"selective-precharge (mux={spec.mux}, prech_delay={spec.prech_delay}), "
+        if spec.selective_precharge
+        else ""
+    )
+    lines = [
+        (
+            f"// Behavioral model of {name}: {words} x {bits} NOR ROM, self-timed, "
+            f"{ce_note}{sp_note}"
+            "flow-through output. Zero delay; no timing."
+        ),
+        f"module {name} (CLK, RESETN, CE, REWIND, Q);",
+        "  input CLK;",
+        "  input RESETN;",
+        "  input CE;",
+        "  input REWIND;",
+        f"  output [{bits - 1}:0] Q;",
+        "`ifndef SYNTHESIS",
+        f"  reg [{bits - 1}:0] mem [0:{words - 1}];",
+        "  initial begin",
+        *(f"    mem[{i}] = {bits}'h{w:x};" for i, w in enumerate(memory)),
+        "  end",
+        f"  reg [{ab - 1}:0] ptr;",
+        f"  reg [{bits - 1}:0] sampled;",
+        "  always @(posedge CLK or negedge RESETN) begin",
+        "    if (!RESETN) begin",
+        f"      ptr <= {ab}'d0;",
+        "    end else if (REWIND) begin",
+        f"      ptr <= {ab}'d0;",
+        "    end else if (CE) begin",
+        "      sampled <= mem[ptr];",
+        f"      ptr <= ptr + {ab}'d1;",
+        "    end",
+        "  end",
+        "  assign Q = sampled;",
+        "`endif",
+        "endmodule",
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def _paced_reads(bits: int, read_guard: str) -> tuple[str, ...]:
     """A paced model's reads, checked against ``ROM_READ_EDGES`` if defined."""
     return (
@@ -712,6 +769,9 @@ class RomTimingEstimate:
     ce_cap: float | None = None
     ce_setup: float | None = None
     ce_hold: float | None = None
+    rewind_cap: float | None = None
+    rewind_setup: float | None = None
+    rewind_hold: float | None = None
     #: With a calibration: its id, whether the macro is outside its anchors,
     #: and each corner's scale of each of `CALIBRATED_LIMITS` relative to
     #: typical: ``(corner, clk_q scale, period scale)``.
@@ -811,6 +871,8 @@ def estimate_timing(
         periphery += _lane(spec)
     if spec.latch:
         periphery += _latches(spec)
+    if spec.sequential:
+        periphery += _shift_rings(spec)
     if spec.control:
         periphery += _controller(spec)
     for d in periphery:
@@ -877,6 +939,30 @@ def estimate_timing(
         effort = load(net, wire_um, extra_fF) / (2 * eff_drive * c_fin)
         return tau * (effort + model.p_inv / vt_mult)
 
+    stacked = (
+        {g.out: g for g in spec.control_row.gates if g.kind == "dly"}
+        if spec.control
+        else {}
+    )
+
+    def timer(out: str, first: str, count: int) -> float:
+        """`count` inverters from `first` to `out`, or the stacked chain at `out`.
+
+        A stacked chain's delay is its fitted inverter count
+        (`chipforge_asap7.devices.delay_cell`) times one of the controller's
+        inverters driving its twin.
+        """
+        gate = stacked.get(out)
+        if gate is None:
+            return count * stage(first)
+        ctrl = spec.control_row
+        fins = ctrl.n_fins
+        scale = _VT_DRIVE_SCALE.get(gate.vt or ctrl.vt, 1.0)
+        cap = 2 * fins * (1 + DIFFUSION_RATIO) * c_fin
+        return gate.chain.units * tau * (
+            cap / (2 * fins * scale * c_fin) + model.p_inv / scale
+        )
+
     column = lane.height / 1000
     sample_branch_cap = (
         gates["SAMPLE"] * c_fin / spec.banks + column * model.wire_cap_fF_per_um
@@ -901,14 +987,20 @@ def estimate_timing(
     )
     slew = 2 * stage("Q[0]", q_um, OUTPUT_LOAD_FF)
     # CLK falls: REQ rises, PRECHN rises, the latches' clock closes.
-    prechn_um = spec.latch_row.width / 1000 if spec.selective_precharge else across_um
-    closing = (
-        request + stage("C_EN") + stage("PRECHN", prechn_um) + stage("LA_CK", row_um)
-    )
-    hold = closing
-    # The address has to get through its latch and the decoder's lines, which
-    # EVAL starts on after the latch closes.
-    line = stage("AL<0>", across_um) + stage("LA_Y0") + stage("LA_X0")
+    if spec.sequential:
+        prechn_um = sample_um if spec.selective_precharge else across_um
+        closing = request + stage("C_EN") + stage("PRECHN", prechn_um)
+        hold = closing
+        line = 0.0
+    else:
+        prechn_um = spec.latch_row.width / 1000 if spec.selective_precharge else across_um
+        closing = (
+            request + stage("C_EN") + stage("PRECHN", prechn_um) + stage("LA_CK", row_um)
+        )
+        hold = closing
+        # The address has to get through its latch and the decoder's lines, which
+        # EVAL starts on after the latch closes.
+        line = stage("AL<0>", across_um) + stage("LA_Y0") + stage("LA_X0")
     evaluate = request + stage("C_EV0") + stage("C_EVB") + stage("EVAL", across_um)
     setup = line - evaluate
 
@@ -944,7 +1036,11 @@ def estimate_timing(
     )
     wl_branch_cap = load("WL<0>", wl_cap_um) / spec.banks
     wl_rc = OHM_PER_UM["M3"] * wl_branch_um * wl_branch_cap / 2000
-    decode = 2 * stage("DW0_N") + stage("WL<0>", wl_cap_um) + wl_rc
+    if spec.sequential:
+        # Sequential path: EVAL -> FE<0> (single AND2) -> DW0_N -> WL<0> (no binary predecoder tree).
+        decode = stage("FE<0>", 2.0 * row_um) + stage("DW0_N") + stage("WL<0>", wl_cap_um) + wl_rc
+    else:
+        decode = 2 * stage("DW0_N") + stage("WL<0>", wl_cap_um) + wl_rc
     capture = (
         stage("READY", ready_um)
         + stage("C_SN")
@@ -1012,12 +1108,34 @@ def estimate_timing(
             + stage("S_LY0")
             + stage("Q[0]", q_um, OUTPUT_LOAD_FF)
         )
-        hold = (
-            edge + stage("C_EN") + stage("PRECHN", prechn_um) + stage("LA_CK", row_um)
-        )
-        setup = line - (edge + through)
-        done = spec.done_delay * stage("C_DL0") + request
-        min_period = ft_read + done + precharge
+        if spec.sequential:
+            hold = edge + stage("C_EN")
+            setup = 0.0
+        else:
+            hold = (
+                edge + stage("C_EN") + stage("PRECHN", prechn_um) + stage("LA_CK", row_um)
+            )
+            setup = line - (edge + through)
+        assert spec.done_delay is not None
+        done = timer("DONE", "C_DL0", spec.done_delay) + request
+        if spec.sequential:
+            shift_pulse = (
+                stage("C_P2_RAW")
+                + stage("C_PHI2B")
+                + stage("PHI2", lane_row_um)
+                + timer("P2DONE", "C_SD0", spec.shift_delay or 8)
+            )
+            shift_pulse = max(
+                shift_pulse, _carry_tail(spec, model, stage, load, timer, done)
+            )
+            drain_tail = (
+                precharge + shift_pulse
+                if spec.selective_precharge
+                else max(precharge, shift_pulse)
+            )
+            min_period = ft_read + done + drain_tail
+        else:
+            min_period = ft_read + done + precharge
         if spec.sample_feedback:
             # The far receiver must switch and the acknowledgement must traverse
             # the return wire in both directions of the handshake. `ft_read`
@@ -1079,20 +1197,55 @@ def estimate_timing(
             else 0.0
         )
     )
-    trunk_cap_fF = (
-        trunk_prech_cap_fF
-        + load("SAMPLE", across_um)
-        + load("EVAL", across_um)
-        + load("DW0_N")
-        + 0.5
-        * spec.address_bits
-        * (load("A[0]") + load("AL<0>", across_um) + load("LA_X0") + load("LA_Y0"))
-        + 2.0 * load("PA<0>", across_um)
-        + 2.0 * load("PB<0>", across_um)
-        + load("CLK")
-        + 2.0 * load("C_REQ")
-        + (load("C_CLKB") + load("C_CS") + load("C_CR") if spec.chip_enable else 0.0)
-    )
+    if spec.sequential:
+        # Sequential trunk energy: ZERO address-latch or PA/PB predecoder energy;
+        # FE<r> toggles once per read, YSEL every read (if mux>1), FINE 1/mux, COARSE 1/(8*mux).
+        coarse_wire_um = 2.0 * row_um
+        seq_ring_cap_fF = (
+            load("FE<0>", coarse_wire_um)
+            + load("PHI1", lane_row_um)
+            + load("PHI2", lane_row_um)
+            + (
+                (load("FPHI1", lane_row_um) + load("FPHI2", lane_row_um)) / spec.mux
+                if spec.mux > 1
+                else 0.0
+            )
+            + (
+                load("CPHI1", coarse_wire_um)
+                + load("CPHI2", coarse_wire_um)
+                + 2.0 * load("COARSE<0>", wl_cap_um if spec.banks == 2 else 1.0)
+            )
+            / (spec.interleave * spec.mux)
+            + load("C_CLKB")
+            + load("C_CS")
+            + load("C_CR")
+            + load("C_RWS")
+            + load("C_RWR")
+        )
+        trunk_cap_fF = (
+            trunk_prech_cap_fF
+            + load("SAMPLE", across_um)
+            + load("EVAL", across_um)
+            + load("DW0_N")
+            + seq_ring_cap_fF
+            + load("CLK")
+            + 2.0 * load("C_REQ")
+        )
+    else:
+        trunk_cap_fF = (
+            trunk_prech_cap_fF
+            + load("SAMPLE", across_um)
+            + load("EVAL", across_um)
+            + load("DW0_N")
+            + 0.5
+            * spec.address_bits
+            * (load("A[0]") + load("AL<0>", across_um) + load("LA_X0") + load("LA_Y0"))
+            + 2.0 * load("PA<0>", across_um)
+            + 2.0 * load("PB<0>", across_um)
+            + load("CLK")
+            + 2.0 * load("C_REQ")
+            + (load("C_CLKB") + load("C_CS") + load("C_CR") if spec.chip_enable else 0.0)
+        )
     shared_energy_fj = 1.2 * (
         wl_energy_fj + replica_energy_fj + (total_rows * row_cap_fF + trunk_cap_fF) * vdd2
     )
@@ -1103,11 +1256,12 @@ def estimate_timing(
         read_energy_pj
         - spec.array.bits * (0.25 * OUTPUT_LOAD_FF * vdd2 + 0.5 * q_toggle_energy_fj) / 1000.0,
     )
-    # An edge with CE low toggles only CLKB and CR (CS, the CE latch and SET hold
-    # still).  CLK's own capacitance is the Liberty pin's, which STA already
-    # charges to the clock net, so it stays out of the internal energy.
+    # An edge with CE low toggles only CLKB and CR (plus RWR for sequential).
+    idle_nodes_cap = (
+        load("C_CLKB") + load("C_CR") + (load("C_RWR") if spec.sequential else 0.0)
+    )
     idle_clk_energy_pj = (
-        min(clk_energy_pj, 1.2 * (load("C_CLKB") + load("C_CR")) * vdd2 / 1000.0)
+        min(clk_energy_pj, 1.2 * idle_nodes_cap * vdd2 / 1000.0)
         if spec.chip_enable
         else 0.0
     )
@@ -1124,6 +1278,9 @@ def estimate_timing(
     ce_cap: float | None = None
     ce_setup: float | None = None
     ce_hold: float | None = None
+    rewind_cap: float | None = None
+    rewind_setup: float | None = None
+    rewind_hold: float | None = None
     if spec.chip_enable:
         ce_cap = pin_cap("CE", "CE")
         ce_set = stage("C_CEB") + stage("C_CS") + stage("C_CELB") + stage("C_CEL")
@@ -1136,6 +1293,16 @@ def estimate_timing(
             ce_hold_raw = stage("C_CLKB")
         ce_setup = max(MARGIN * ce_setup_raw, MIN_CONSTRAINT_PS)
         ce_hold = max(MARGIN * ce_hold_raw, MIN_CONSTRAINT_PS)
+
+    rewind_cap: float | None = None
+    rewind_setup: float | None = None
+    rewind_hold: float | None = None
+    if spec.sequential:
+        rewind_cap = pin_cap("REWIND", "REWIND")
+        rw_set = stage("C_RWB") + stage("C_RWS") + stage("C_RWLB") + stage("C_RWL")
+        rw_clr = stage("C_RWR") + stage("C_RWL") + stage("C_RWLB")
+        rewind_setup = max(MARGIN * max(rw_set, rw_clr), MIN_CONSTRAINT_PS)
+        rewind_hold = MIN_CONSTRAINT_PS
 
     family = calibration.family(spec) if calibration is not None else None
     calibrated: dict[str, Any] = {}
@@ -1168,8 +1335,10 @@ def estimate_timing(
         min_period=period_margin * min_period,
         clk_cap=pin_cap("CLK", "CLK"),
         resetn_cap=pin_cap("RESETN", "RESETN"),
-        address_cap=max(
-            pin_cap(f"A[{i}]", f"A[{i}]") for i in range(spec.address_bits)
+        address_cap=(
+            0.0
+            if spec.sequential
+            else max(pin_cap(f"A[{i}]", f"A[{i}]") for i in range(spec.address_bits))
         ),
         read_energy_pj=read_energy_pj,
         clk_energy_pj=clk_energy_pj,
@@ -1180,6 +1349,9 @@ def estimate_timing(
         ce_cap=ce_cap,
         ce_setup=ce_setup,
         ce_hold=ce_hold,
+        rewind_cap=rewind_cap,
+        rewind_setup=rewind_setup,
+        rewind_hold=rewind_hold,
         **calibrated,
     )
 
@@ -1227,6 +1399,19 @@ def _clk_power_block(spec: RomDecoderSpec, clk_fj: float, idle_clk_fj: float) ->
             + "      }\n"
         )
     idle_fj = max(0.0, min(idle_clk_fj, clk_fj))
+    if spec.sequential:
+        return (
+            "      internal_power() {\n"
+            '        when : "CE & !REWIND";\n'
+            + _power_scalar("rise_power", clk_fj * rise_frac, indent="        ")
+            + _power_scalar("fall_power", clk_fj * (1.0 - rise_frac), indent="        ")
+            + "      }\n"
+            "      internal_power() {\n"
+            '        when : "!CE | REWIND";\n'
+            + _power_scalar("rise_power", idle_fj * 0.5, indent="        ")
+            + _power_scalar("fall_power", idle_fj * 0.5, indent="        ")
+            + "      }\n"
+        )
     return (
         "      internal_power() {\n"
         '        when : "CE";\n'
@@ -1396,6 +1581,63 @@ def _constraint(kind: str, value: float, indent: str = "        ") -> str:
         + f'{indent}  rise_constraint (scalar) {{ values ("{value:.2f}"); }}\n'
         + f'{indent}  fall_constraint (scalar) {{ values ("{value:.2f}"); }}\n'
         + f"{indent}}}\n"
+    )
+
+
+def _carry_tail(
+    spec: RomDecoderSpec,
+    model: LogicalEffortModel,
+    stage: Any,
+    load: Any,
+    timer: Any,
+    done: float,
+) -> float:
+    """How long a carry's shift runs past ``SAMPLE``, in ps.
+
+    The coarse clocks wait on the coarse ring's far end
+    (`rom_control._seq_shift_gates`): ``PHI1`` holds until ``CRB1`` falls,
+    ``CPHI2`` waits until ``CRB1`` rises again, and the shift timer until
+    ``CRB2`` falls.  Each wait is a trip: the controller's gate, the clock
+    out to the far end of the ring's right arm, the ring's local inverter,
+    and the return back along the row and the channel.
+    """
+    cr = spec.coarse_row
+    rise_um = (spec.coarse_y - spec.latch_y) / 1000
+    riser = "M5" if spec.banks == 2 else "M3"
+    arm_um = (cr.return_tap_xs["P1B"] - cr.p1_x) / 1000
+    chan_um = abs(spec.coarse_clk_x("CRB1") - spec.control_pin_x("CRB1")) / 1000
+
+    def rc(segments: tuple[tuple[str, float], ...], gates_fF: float) -> float:
+        ohms, ff = wire_rc(segments, model.wire_cap_fF_per_um)
+        return ohms * (ff + gates_fF) / 2000
+
+    def trip(nand: str, clk: str, ret: str, sense: str) -> float:
+        out_um, back_um = rise_um + arm_um, rise_um + arm_um + chan_um
+        return (
+            stage(nand)
+            + stage(clk, out_um)
+            + rc(((riser, rise_um), ("M2", arm_um)), load(clk))
+            + stage(ret, back_um)
+            + rc(((riser, rise_um), ("M4", arm_um + chan_um)), 0.0)
+            + stage(sense)
+        )
+
+    first = trip("C_CP1N", "CPHI1", "CRB1", "C_CR1")
+    second = trip("C_CP2N", "CPHI2", "CRB2", "C_CR2")
+    # PHI1 ends when CRB1 has fallen, if that is after EVAL falls.
+    phi1_end = (
+        stage("C_H1") + stage("C_EVN") + stage("C_P1_RAW") + stage("C_PHI1B")
+        + stage("PHI1")
+    )
+    hold = max(0.0, first + phi1_end - done)
+    return (
+        hold
+        + first
+        + stage("C_G2")
+        + second
+        + stage("C_H2")
+        + stage("C_S2")
+        + timer("P2DONE", "C_SD0", spec.shift_delay or 8)
     )
 
 
@@ -1575,14 +1817,39 @@ def rom_macro_liberty(
             + _constraint(f"hold_{edge}", ce_hold, indent="      ")
             + "    }\n"
         )
-    a_pins = "".join(
-        f"      pin(A[{i}]) {{\n        direction : input;\n"
-        f"        capacitance : {t.address_cap:.3f};\n"
-        + _constraint(f"setup_{edge}", setup)
-        + _constraint(f"hold_{edge}", hold)
-        + "      }\n"
-        for i in range(ab)
-    )
+    rewind_pin = ""
+    if spec.sequential:
+        rw_fallback = (
+            estimate_timing(spec).at(corner)
+            if t.rewind_cap is None or t.rewind_setup is None or t.rewind_hold is None
+            else t
+        )
+        rw_cap = t.rewind_cap if t.rewind_cap is not None else rw_fallback.rewind_cap
+        rw_setup = t.rewind_setup if t.rewind_setup is not None else rw_fallback.rewind_setup
+        rw_hold = t.rewind_hold if t.rewind_hold is not None else rw_fallback.rewind_hold
+        assert rw_cap is not None and rw_setup is not None and rw_hold is not None
+        rewind_pin = (
+            "    pin(REWIND) {\n      direction : input;\n"
+            f"      capacitance : {rw_cap:.3f};\n"
+            + _constraint(f"setup_{edge}", rw_setup, indent="      ")
+            + _constraint(f"hold_{edge}", rw_hold, indent="      ")
+            + "    }\n"
+        )
+    a_bus_type = "" if spec.sequential else _bus_type(f"ROM_A_{ab}", ab)
+    a_bus_block = ""
+    if not spec.sequential:
+        a_pins = "".join(
+            f"      pin(A[{i}]) {{\n        direction : input;\n"
+            f"        capacitance : {t.address_cap:.3f};\n"
+            + _constraint(f"setup_{edge}", setup)
+            + _constraint(f"hold_{edge}", hold)
+            + "      }\n"
+            for i in range(ab)
+        )
+        a_bus_block = (
+            f"    bus(A) {{\n      bus_type : ROM_A_{ab};\n"
+            f"      direction : input;\n{a_pins}    }}\n"
+        )
     q_pins = "".join(
         f"      pin(Q[{b}]) {{\n        direction : output;\n"
         '        timing() {\n          related_pin : "CLK";\n'
@@ -1609,7 +1876,7 @@ def rom_macro_liberty(
         "  input_threshold_pct_fall : 50;\n  input_threshold_pct_rise : 50;\n"
         "  output_threshold_pct_fall : 50;\n  output_threshold_pct_rise : 50;\n"
         + templates
-        + _bus_type(f"ROM_A_{ab}", ab)
+        + a_bus_type
         + _bus_type(f"ROM_Q_{bits}", bits)
         + f"  cell({name}) {{\n    area : {area_um2:.4f};\n    dont_touch : true;\n"
         "    dont_use : true;\n    interface_timing : true;\n"
@@ -1625,9 +1892,9 @@ def rom_macro_liberty(
         "    pin(RESETN) {\n      direction : input;\n"
         f"      capacitance : {t.resetn_cap:.3f};\n    }}\n"
         + ce_pin
-        + f"    bus(A) {{\n      bus_type : ROM_A_{ab};\n"
-        f"      direction : input;\n{a_pins}    }}\n"
-        f"    bus(Q) {{\n      bus_type : ROM_Q_{bits};\n"
+        + rewind_pin
+        + a_bus_block
+        + f"    bus(Q) {{\n      bus_type : ROM_Q_{bits};\n"
         f"      direction : output;\n{q_pins}    }}\n"
         "  }\n}\n"
     )

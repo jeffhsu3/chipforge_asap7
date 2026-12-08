@@ -77,6 +77,7 @@ NOR_ROM_DEFAULT_STRAP_EVERY = 16
 NOR_ROM_DEFAULT_BANKS = 1
 NOR_ROM_DEFAULT_CHIP_ENABLE = False
 NOR_ROM_DEFAULT_CE_PACED = False
+NOR_ROM_DEFAULT_SEQUENTIAL = False
 NOR_ROM_DEFAULT_SELECTIVE_PRECHARGE = False
 NOR_ROM_DEFAULT_M5_MESH = False
 NOR_ROM_DEFAULT_READ_MODE: Literal["edge_flow_through", "two_phase"] = (
@@ -141,9 +142,12 @@ def _validate_nor_rom_bools(
     skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
     output_reg: bool = NOR_ROM_DEFAULT_OUTPUT_REG,
     ce_paced: bool = NOR_ROM_DEFAULT_CE_PACED,
+    sequential: bool = NOR_ROM_DEFAULT_SEQUENTIAL,
 ) -> None:
     if not isinstance(ce_paced, bool):
         raise TypeError(f"NOR ROM ce_paced must be a bool, got {ce_paced!r}")
+    if not isinstance(sequential, bool):
+        raise TypeError(f"NOR ROM sequential must be a bool, got {sequential!r}")
     if not isinstance(chip_enable, bool):
         raise TypeError(f"NOR ROM chip_enable must be a bool, got {chip_enable!r}")
     if not isinstance(selective_precharge, bool):
@@ -171,6 +175,7 @@ def _validate_nor_rom_options(
     skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
     output_reg: bool = NOR_ROM_DEFAULT_OUTPUT_REG,
     ce_paced: bool = NOR_ROM_DEFAULT_CE_PACED,
+    sequential: bool = NOR_ROM_DEFAULT_SEQUENTIAL,
 ) -> None:
     _validate_nor_rom_bools(
         chip_enable=chip_enable,
@@ -179,6 +184,7 @@ def _validate_nor_rom_options(
         skew_sense=skew_sense,
         output_reg=output_reg,
         ce_paced=ce_paced,
+        sequential=sequential,
     )
     _validate_nor_rom_periph_vt(periph_vt)
     if isinstance(column_mux, bool) or column_mux not in NOR_ROM_WAYS:
@@ -239,6 +245,7 @@ def nor_rom_lunit_name(
     skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
     output_reg: bool = NOR_ROM_DEFAULT_OUTPUT_REG,
     ce_paced: bool = NOR_ROM_DEFAULT_CE_PACED,
+    sequential: bool = NOR_ROM_DEFAULT_SEQUENTIAL,
 ) -> str:
     """The name of the L-Unit macro hardened on a NOR ROM bank.
 
@@ -249,7 +256,8 @@ def nor_rom_lunit_name(
     m5_mesh=True, read_mode="two_phase", periph_vt="lvt"|"slvt",
     skew_sense=True, output_reg=True``) append deterministic suffixes before
     any ``_x{lanes}``.  ``ce_paced=True`` turns on chip enable and appends
-    ``_ce_cp``.
+    ``_ce_cp``.  ``sequential=True`` turns on chip enable and appends
+    ``_ce_seq``.
     """
     _validate_nor_rom_options(
         column_mux,
@@ -263,6 +271,7 @@ def nor_rom_lunit_name(
         skew_sense=skew_sense,
         output_reg=output_reg,
         ce_paced=ce_paced,
+        sequential=sequential,
     )
     resolved_mode = _resolve_read_mode(read_mode, flow_through)
     name = f"LUnitNORROM_asap7_Macro_d{depth}_in{input_size}"
@@ -278,10 +287,12 @@ def nor_rom_lunit_name(
         name += f"_b{banks}"
     if selective_precharge:
         name += "_sp"
-    if chip_enable or ce_paced:
+    if chip_enable or ce_paced or sequential:
         name += "_ce"
     if ce_paced:
         name += "_cp"
+    if sequential:
+        name += "_seq"
     if m5_mesh:
         name += "_mesh"
     if resolved_mode == "two_phase":
@@ -312,6 +323,7 @@ def nor_rom_spec(
     periph_vt: Literal["rvt", "lvt", "slvt"] | None = NOR_ROM_DEFAULT_PERIPH_VT,
     skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
     ce_paced: bool = NOR_ROM_DEFAULT_CE_PACED,
+    sequential: bool = NOR_ROM_DEFAULT_SEQUENTIAL,
 ) -> RomDecoderSpec:
     """Build the edge-pinned `RomDecoderSpec` for one bank slice.
 
@@ -319,7 +331,9 @@ def nor_rom_spec(
     With ``read_mode="two_phase"`` (or ``flow_through=False``), sets
     ``flow_through=False, register=True, keeper=True`` for hold immunity.
     ``ce_paced=True`` needs the flow-through read, turns on chip enable and
-    allows up to `NOR_ROM_MAX_PACED_BITS` bits.
+    allows up to `NOR_ROM_MAX_PACED_BITS` bits.  ``sequential=True`` builds a
+    sequential-wordline streaming NOR ROM (edge flow-through, chip-enabled,
+    no address bus, synchronous ``REWIND``).
     """
     _validate_nor_rom_options(
         column_mux,
@@ -332,12 +346,17 @@ def nor_rom_spec(
         periph_vt=periph_vt,
         skew_sense=skew_sense,
         ce_paced=ce_paced,
+        sequential=sequential,
     )
     resolved_mode = _resolve_read_mode(read_mode, flow_through)
     is_flow_through = resolved_mode == "edge_flow_through"
     if ce_paced and not is_flow_through:
         raise ValueError(
             "a paced NOR ROM (ce_paced) needs read_mode='edge_flow_through'"
+        )
+    if sequential and not is_flow_through:
+        raise ValueError(
+            "a sequential-wordline NOR ROM (sequential=True) needs read_mode='edge_flow_through'"
         )
     if words > NOR_ROM_MAX_WORDS:
         raise ValueError(
@@ -368,8 +387,9 @@ def nor_rom_spec(
         edge_pins=True,
         mux=column_mux,
         banks=banks,
-        chip_enable=chip_enable or ce_paced,
+        chip_enable=chip_enable or ce_paced or sequential,
         ce_paced=ce_paced,
+        sequential=sequential,
         selective_precharge=selective_precharge,
         m5_mesh=m5_mesh,
         periph_vt=periph_vt,
@@ -422,6 +442,8 @@ def _plan_geometry(spec: RomDecoderSpec) -> tuple[dict[str, Any], dict[str, Any]
         geometry["chip-enable"] = True
     if spec.ce_paced:
         geometry["ce-paced"] = True
+    if spec.sequential:
+        geometry["sequential"] = True
     if vt != "rvt":
         geometry["periph-vt"] = vt
     if spec.skew_sense:
@@ -442,6 +464,8 @@ def _plan_geometry(spec: RomDecoderSpec) -> tuple[dict[str, Any], dict[str, Any]
     }
     if spec.ce_paced:
         kwargs["ce_paced"] = True
+    if spec.sequential:
+        kwargs["sequential"] = True
     return geometry, kwargs
 
 
@@ -465,6 +489,7 @@ def plan_nor_rom(
     jobs: int = 1,
     ce_paced: bool = NOR_ROM_DEFAULT_CE_PACED,
     read_interval_cycles: int = 1,
+    sequential: bool = NOR_ROM_DEFAULT_SEQUENTIAL,
 ) -> NorRomPlan:
     """The smallest `words` x `bits` bank whose Liberty meets `target_period_ps`
     at `corner` (`chipforge_asap7.devices.rom_search.plan_rom_target`).
@@ -496,6 +521,7 @@ def plan_nor_rom(
         periph_vt=periph_vt,
         skew_sense=skew_sense,
         ce_paced=ce_paced,
+        sequential=sequential,
     )
     try:
         plan = plan_rom_target(
@@ -600,6 +626,7 @@ def asap7_nor_rom_interface(
     burst_words: int = 1,
     burst_capture: int | None = None,
     burst_issue_reg: bool = True,
+    sequential: bool = NOR_ROM_DEFAULT_SEQUENTIAL,
 ) -> ROMMacroInterface:
     """Interface for one NOR ROM bank of ``rows_per_bank`` words (one bank per lane
     of a ``lanes``-lane L-Unit, each with its own cells).
@@ -620,10 +647,17 @@ def asap7_nor_rom_interface(
         m5_mesh=m5_mesh,
         skew_sense=skew_sense,
         output_reg=output_reg,
+        sequential=sequential,
     )
     _validate_nor_rom_periph_vt(periph_vt)
     resolved_mode = _resolve_read_mode(read_mode, flow_through)
     addr_hold_edge = "rise" if resolved_mode == "edge_flow_through" else "fall"
+    if sequential:
+        if resolved_mode != "edge_flow_through":
+            raise ValueError(
+                "sequential NOR ROM requires read_mode='edge_flow_through'"
+            )
+        chip_enable = True
     if (
         isinstance(burst_words, bool)
         or not isinstance(burst_words, int)
@@ -680,6 +714,12 @@ def asap7_nor_rom_interface(
         raise ValueError(
             "installed chipforge ROMMacroInterface does not support burst_words > 1"
         )
+    if _interface_supports_param("sequential"):
+        kwargs["sequential"] = sequential
+    elif sequential:
+        raise ValueError(
+            "installed chipforge ROMMacroInterface does not support sequential=True"
+        )
     return ROMMacroInterface(**kwargs)
 
 
@@ -717,6 +757,7 @@ def register_asap7_nor_rom_backend(
     burst_words: int = 1,
     burst_capture: int | None = None,
     burst_issue_reg: bool = True,
+    sequential: bool = NOR_ROM_DEFAULT_SEQUENTIAL,
 ) -> ROMMacroInterface:
     """Register (or re-register) ``rom_macro_backend="asap7_nor_rom"``.
 
@@ -737,6 +778,7 @@ def register_asap7_nor_rom_backend(
         burst_words=burst_words,
         burst_capture=burst_capture,
         burst_issue_reg=burst_issue_reg,
+        sequential=sequential,
     )
     register_rom_macro_interface(ASAP7_NOR_ROM_BACKEND, interface)
     return interface

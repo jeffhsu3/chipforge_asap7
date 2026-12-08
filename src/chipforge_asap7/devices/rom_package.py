@@ -71,6 +71,23 @@ _SELECTIVE_FLOW_THROUGH_INTERFACE = (
     "Q holds each word until the next read's arrives; RESETN active low; "
     "internal replica feedback"
 )
+_SEQUENTIAL_INTERFACE = (
+    "Sequential-wordline streaming ROM (no address bus): CLK rising with CE=1 "
+    "and REWIND=0 reads the current word and advances the internal walking-1 "
+    "wordline/way shift ring; REWIND=1 on CLK rising resets the pointer to "
+    "word 0 without reading; bitlines precharge between reads; Q holds each "
+    "word until the next read's arrives; RESETN active low; internal replica "
+    "feedback"
+)
+_SELECTIVE_SEQUENTIAL_INTERFACE = (
+    "Sequential-wordline streaming ROM (no address bus): CLK rising with CE=1 "
+    "and REWIND=0 selectively precharges the active column way "
+    "(prech_delay={prech_delay}), reads the current word, and advances the "
+    "internal walking-1 wordline/way shift ring; REWIND=1 on CLK rising resets "
+    "the pointer to word 0 without reading; unselected bitlines remain "
+    "discharged in standby; Q holds each word until the next read's arrives; "
+    "RESETN active low; internal replica feedback"
+)
 
 
 def read_contract(spec: RomDecoderSpec) -> dict[str, Any] | None:
@@ -103,6 +120,9 @@ def read_contract(spec: RomDecoderSpec) -> dict[str, Any] | None:
     }
     if spec.chip_enable:
         out["chip_enable"] = {"pin": "CE", "active": "high"}
+    if spec.sequential:
+        out["sequential"] = True
+        out["rewind"] = {"pin": "REWIND", "active": "high"}
     if spec.ce_paced:
         out["ce_paced"] = True
     return out
@@ -606,7 +626,13 @@ def write_rom_package(
     output = (
         "Q updates on CLK rising" if spec.register else "Q follows the sample latches"
     )
-    if spec.selective_precharge:
+    if spec.sequential:
+        interface = (
+            _SELECTIVE_SEQUENTIAL_INTERFACE.format(prech_delay=spec.prech_delay)
+            if spec.selective_precharge
+            else _SEQUENTIAL_INTERFACE
+        )
+    elif spec.selective_precharge:
         interface = (
             _SELECTIVE_FLOW_THROUGH_INTERFACE.format(prech_delay=spec.prech_delay)
             if spec.flow_through
@@ -620,7 +646,7 @@ def write_rom_package(
             if spec.flow_through
             else _INTERFACE.format(output=output)
         )
-    if spec.chip_enable:
+    if spec.chip_enable and not spec.sequential:
         ce_edge = "rising" if spec.flow_through else "falling"
         ce_clause = (
             f"CE active high (sampled on CLK {ce_edge}; "
@@ -682,6 +708,16 @@ def write_rom_package(
                 entry["ce_setup_ps"] = ce_setup
             if ce_hold is not None:
                 entry["ce_hold_ps"] = ce_hold
+        if spec.sequential:
+            rw_cap = getattr(m, "rewind_cap", getattr(m, "rewind_cap_ff", None))
+            rw_setup = getattr(m, "rewind_setup", getattr(m, "rewind_setup_ps", None))
+            rw_hold = getattr(m, "rewind_hold", getattr(m, "rewind_hold_ps", None))
+            if rw_cap is not None:
+                entry["rewind_cap_ff"] = rw_cap
+            if rw_setup is not None:
+                entry["rewind_setup_ps"] = rw_setup
+            if rw_hold is not None:
+                entry["rewind_hold_ps"] = rw_hold
         return entry
 
     def _power_corner(corner: str) -> dict[str, Any]:

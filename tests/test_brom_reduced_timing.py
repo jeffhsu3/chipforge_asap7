@@ -159,7 +159,8 @@ def test_hero_macros_reduce_to_under_1000_devices():
 
 
 def test_wire_estimates_and_fastercap_cap_override():
-    # Published B-ROM M3 bitline coupon baseline: ~80-98 aF/um (docs/brom_extraction.md).
+    # Published B-ROM M3 bitline coupon baseline: ~80-98 aF/um
+    # (docs/brom.md#extracted-rc-and-coupling).
     assert 0.06 <= rt.BROM_WIRE_C_FF_PER_UM["M3_bl"] <= 0.11
 
     spec = BromSpec(128, 16, 8, 2, "rvt", registered_output=True, banks=2)

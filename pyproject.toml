@@ -36,6 +36,10 @@ pex = ["klayout-pex>=0.3.12,<0.4; python_version >= '3.12'"]
 # chipforge_gt2n's chipforge extra. chipforge is private; the source below pins
 # the branch chipforge_gt2n uses.
 chipforge = ["chipforge"]
+# Re-solving the stacked delay chains (`python -m
+# chipforge_asap7.devices.delay_cell`); the solved chains are checked in, so
+# building a ROM needs neither.
+cpcell = ["cpcell", "ortools>=9.10,<10"]
 
 [project.scripts]
 asap7 = "chipforge_asap7.cli:main"
@@ -93,3 +97,4 @@ markers = [
 
 [tool.uv.sources]
 chipforge = { git = "ssh://git@github.com/jeffhsu3/chipforge.git", branch = "feat/mamba-layer-banks" }
+cpcell = { git = "https://github.com/jeffhsu3/CPCellUCSD.git", branch = "cpcell/logic-batch1" }

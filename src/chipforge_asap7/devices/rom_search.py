@@ -18,7 +18,7 @@ from typing import Any
 from ..brom.views import normalize_corner
 from ..layout.grid import FIN_PITCH
 from ..optimization import bounded_search, pareto_front
-from .rom_control import auto_done_delay
+from .rom_control import auto_done_delay, auto_shift_delay
 from .rom_decoder import (
     _HALF_M4,
     _HALF_M6,
@@ -123,6 +123,15 @@ def rom_metrics(spec: RomDecoderSpec) -> RomMetrics:
         lx0, lx1 = spec.latch_ends
         x_lo = min(x_lo, lx0)
         x_hi = max(x_hi, lx1)
+    if spec.sequential:
+        x_lo = min(x_lo, spec.coarse_x0, spec.fine_x)
+        x_hi = max(
+            x_hi,
+            spec.coarse_x0 + spec.coarse_row.width,
+            spec.fine_x + spec.fine_row.width,
+            (spec.ysel_x + spec.ysel_row.width) if spec.ysel_row is not None else 0,
+        )
+        y_hi = max(y_hi, spec.coarse_y + spec.coarse_row.height + FIN_PITCH)
     if spec.control:
         x_hi = max(x_hi, spec.control_x + spec.control_row.width)
 
@@ -397,7 +406,7 @@ def search_rom_shapes(
             )
         ):
             raise ValueError(f"{name} must contain positive integers")
-    auto_df = spec.driver_fingers == spec._default_driver_fingers()
+    scaled = _shape_scaled(spec)
     candidates, rejected = [], []
     for fin in fin_choices:
         for bank in bank_choices:
@@ -417,7 +426,7 @@ def search_rom_shapes(
                                 array=array,
                                 mux=mux,
                                 banks=bank,
-                                driver_fingers=None if auto_df else spec.driver_fingers,
+                                **scaled,
                             )
                         except ValueError as exc:
                             rejected.append(
@@ -607,6 +616,24 @@ def _meets(
     return t.period_for(every) <= period and (max_clk_q is None or t.clk_q <= max_clk_q)
 
 
+def _shape_scaled(spec: RomDecoderSpec) -> dict[str, Any]:
+    """Replacements for the fields that scale with a shape: each one at this
+    spec's auto value goes back to ``None`` so a new shape re-derives it, and a
+    value set away from auto is kept as given."""
+    auto_sd = spec.sequential and spec.shift_delay == auto_shift_delay(spec)
+    return {
+        "driver_fingers": (
+            None if spec.driver_fingers == spec._default_driver_fingers() else spec.driver_fingers
+        ),
+        "predecoder_driver_fingers": (
+            None
+            if spec.predecoder_driver_fingers == spec._default_predecoder_driver_fingers()
+            else spec.predecoder_driver_fingers
+        ),
+        "shift_delay": None if auto_sd else spec.shift_delay,
+    }
+
+
 def _trial(
     spec: RomDecoderSpec,
     fins: int,
@@ -618,7 +645,6 @@ def _trial(
 ) -> RomDecoderSpec:
     """`spec` at one shape and periphery, built (and checked) once: a spec's
     checks plan its lane, which is most of an evaluation at 4096 words."""
-    auto_df = spec.driver_fingers == spec._default_driver_fingers()
     # A paced macro's done_delay is its shape's floor unless set above it.
     auto_dd = spec.ce_paced and spec.done_delay == max(15, auto_done_delay(spec))
     bitcell = replace(spec.array.bitcell, fins=fins)
@@ -632,9 +658,9 @@ def _trial(
         prech_delay=spec.prech_delay if sp and sp == spec.selective_precharge else None,
         split=None,
         predecoder_placement=None,
-        driver_fingers=None if auto_df else spec.driver_fingers,
         periph_vt=None if vt == spec.array.bitcell.vt else vt,
         skew_sense=skew,
+        **_shape_scaled(spec),
     )
 
 

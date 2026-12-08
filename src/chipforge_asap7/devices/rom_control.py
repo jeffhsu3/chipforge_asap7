@@ -70,11 +70,13 @@ from typing import Any, Literal
 from ..layout.grid import FIN_WIDTH, GATE_PITCH
 from ..layout.layers import box, require_gdspy
 from .cli import parse_spec, write_gds
+from .delay_cell import DelayChain, DelayFrame, chain as delay_chain
 from .finfet import SELECT_X_ENC, VT_LAYERS
 from .rom_latch import LANDING_CLEAR, M3_EDGE
 from .rom_sense import VALID_MUX, _reach
 from .row import RowBand, RowStack
 from .rowcell import (
+    CAP,
     ISLAND_OVERHANG,
     PAD,
     draw_frame,
@@ -100,6 +102,7 @@ __all__ = [
     "assign_levels",
     "auto_done_delay",
     "auto_prech_delay",
+    "auto_shift_delay",
     "build_rom_control_row",
 ]
 
@@ -113,6 +116,8 @@ TRACK_END_SPACE = 36
 
 # Each kind's columns, p band and n band: a supply ("S"), the output ("Y") or
 # an uncontacted series node (None).  Stripe i joins columns i and i + 1.
+# A stacked delay chain ("dly", `chipforge_asap7.devices.delay_cell`) also
+# has its internal outputs (their own names) and "-", no diffusion.
 # nor2 and nor3 start both bands on "S" so adjacent gates can share supply
 # columns on a merged diffusion island.
 _KINDS: dict[str, tuple[tuple[str | None, ...], tuple[str | None, ...]]] = {
@@ -123,20 +128,57 @@ _KINDS: dict[str, tuple[tuple[str | None, ...], tuple[str | None, ...]]] = {
 }
 
 
+#: The `chipforge_asap7.devices.delay_cell.SITES` entry for a delay chain,
+#: by its input net.
+_DELAY_SITES = {"SN": "sn", "SAMPLE_ACKB": "ack", "S2": "s2"}
+
+
 @dataclass(frozen=True)
 class GateSpec:
     """One static CMOS gate: ``out = kind(*ins)``; ``inv`` (any ``fingers``)
-    and ``nand3`` (``fingers=1`` or even) support multi-finger layouts."""
+    and ``nand3`` (``fingers=1`` or even) support multi-finger layouts.
+
+    ``dly`` is a stacked delay chain at least `delay` inverters slow from its
+    one input, inverting when `delay` is odd: its own stages, columns and
+    internal wiring come from `chipforge_asap7.devices.delay_cell`, and its
+    internal nets (`internal_nets`) stay off the controller's tracks.
+    """
 
     out: str
-    kind: Literal["inv", "nor2", "nand2", "nand3", "nor3"]
+    kind: Literal["inv", "nor2", "nand2", "nand3", "nor3", "dly"]
     ins: tuple[str, ...]
     fingers: int = 1
     vt: Literal["rvt", "lvt", "slvt", "sram"] | None = None
+    delay: int = 0
+
+    @property
+    def chain(self) -> DelayChain:
+        if self.kind != "dly":
+            raise ValueError(f"{self.out} is not a delay chain")
+        site = _DELAY_SITES.get(self.ins[0], "fo1")
+        return delay_chain(self.delay, self.delay % 2 == 1, site)
+
+    def _chain_net(self, net: str | None) -> str | None:
+        if net in (None, "S", "Y", "-"):
+            return net
+        if net == "A":
+            return self.ins[0]
+        return f"{self.out.replace('<', '').replace('>', '')}_{net}"
+
+    @property
+    def internal_nets(self) -> frozenset[str]:
+        """Nets a ``dly`` chain wires itself, which the controller does not route."""
+        if self.kind != "dly":
+            return frozenset()
+        bands = {self._chain_net(c) for c in self.chain.bands}
+        return frozenset(n for n in bands if n not in (None, "S", "Y", "-"))
 
     @property
     def stripes(self) -> tuple[str, ...]:
-        """The net on each poly stripe, left to right."""
+        """The net on each poly stripe, left to right (``None`` over a
+        ``dly`` chain's diffusion breaks)."""
+        if self.kind == "dly":
+            return tuple(self._chain_net(n) for n in self.chain.stripes)  # type: ignore[misc]
         if self.kind == "inv":
             return self.ins * self.fingers
         if self.kind == "nand3" and self.fingers > 1:
@@ -150,6 +192,9 @@ class GateSpec:
     @property
     def bands(self) -> dict[str, tuple[str | None, ...]]:
         """Column nets of the p and n bands."""
+        if self.kind == "dly":
+            cols = tuple(self._chain_net(c) for c in self.chain.bands)
+            return {"p": cols, "n": cols}
         if self.kind == "inv":
             cols = tuple("S" if i % 2 == 0 else "Y" for i in range(self.fingers + 1))
             return {"p": cols, "n": cols}
@@ -212,6 +257,37 @@ class PlacedGate:
     def end_column(self) -> int:
         """Last column index occupied by this gate (inclusive)."""
         return self.column + self.gate.columns - 1
+
+
+def _gate_runs(pg: PlacedGate) -> list[tuple[str, list[int]]]:
+    """``(net, stripe indices)`` of each run of same-net stripes the controller
+    routes, the stripe to carry its gate contact first.
+
+    A ``dly`` chain's internal nets and its diffusion breaks are left out, and
+    its input's contact goes on `DelayChain.input_stripe`, clear of the first
+    stage's output column.
+    """
+    internal = pg.gate.internal_nets
+    runs: list[tuple[str, list[int]]] = []
+    prev: str | None = None
+    for i, net in enumerate(pg.stripes):
+        if net is None or net in internal:
+            prev = None
+            continue
+        if runs and net == prev:
+            runs[-1][1].append(i)
+        else:
+            runs.append((net, [i]))
+        prev = net
+    if pg.gate.kind == "dly":
+        k = pg.gate.chain.input_stripe
+        if pg.flip_x:
+            k = len(pg.stripes) - 1 - k
+        for _, idx in runs:
+            if k in idx:
+                idx.remove(k)
+                idx.insert(0, k)
+    return runs
 
 
 def _has_supply_edge(gate: GateSpec, side: Literal["left", "right"], flip: bool) -> bool:
@@ -307,6 +383,8 @@ def _plan_slices(
         if pg.row == 0:
             row0_xs.setdefault(pg.gate.out, []).append(pg.column + pg.out_column)
         for i, net in enumerate(pg.stripes):
+            if net is None or net in pg.gate.internal_nets:
+                continue
             net_rows.setdefault(net, set()).add(pg.row)
             net_xs.setdefault(net, []).append(pg.column + i)
             if pg.row == 0:
@@ -384,19 +462,19 @@ def _plan_fits_m2(
     placed: dict[str, PlacedGate],
     risers: dict[str, tuple[int, int, int]],
     rows: int,
+    *,
+    num_levels: int = LEVELS,
+    prechn_left_edge: bool = True,
 ) -> bool:
-    """Return True iff every row's M2 tracks fit inside `LEVELS`."""
+    """Return True iff every row's M2 tracks fit inside `num_levels`."""
     rows_nets: list[dict[str, dict[str, list[int]]]] = [{} for _ in range(rows)]
     for pg in placed.values():
         nets = rows_nets[pg.row]
         x_out = (pg.column + pg.out_column + 1) * GATE_PITCH
         nets.setdefault(pg.gate.out, {"v1": [], "v2": []})["v2"].append(x_out)
-        prev_net: str | None = None
-        for i, net in enumerate(pg.stripes):
-            if net != prev_net:
-                x = (pg.column + i + 1) * GATE_PITCH + GATE_PITCH // 2
-                nets.setdefault(net, {"v1": [], "v2": []})["v1"].append(x)
-                prev_net = net
+        for net, idx in _gate_runs(pg):
+            x = (pg.column + idx[0] + 1) * GATE_PITCH + GATE_PITCH // 2
+            nets.setdefault(net, {"v1": [], "v2": []})["v1"].append(x)
     for net, (col, r_lo, r_hi) in risers.items():
         xr = (col + 1) * GATE_PITCH
         for r in range(r_lo, r_hi + 1):
@@ -409,15 +487,17 @@ def _plan_fits_m2(
             xs = t["v1"] + t["v2"]
             if not xs:
                 continue
-            if net == "PRECHN" and r == 0:
+            if prechn_left_edge and net == "PRECHN" and r == 0:
                 spans[net] = (0, max(xs) + PAD)
             elif len(set(xs)) > 1:
                 spans[net] = (min(xs) - PAD, max(xs) + PAD)
         try:
             assign_levels(
                 spans,
-                LEVELS,
-                fixed={"PRECHN": LEVELS - 1} if r == 0 and "PRECHN" in spans else None,
+                num_levels,
+                fixed={"PRECHN": num_levels - 1}
+                if prechn_left_edge and r == 0 and "PRECHN" in spans
+                else None,
             )
         except ValueError:
             return False
@@ -708,6 +788,130 @@ def auto_prech_delay(
     return max(4, n)
 
 
+def auto_shift_delay(
+    spec: Any = None,
+    *,
+    words: int | None = None,
+    mux: int | None = None,
+) -> int:
+    """Calibrated even `shift_delay` RVT inverter count (``>= 6``) for sequential
+    ``PHI2`` slave-latch pulse width across TT/FF/SS."""
+    if spec is not None:
+        words = spec.array.words if words is None else words
+        mux = spec.mux if mux is None else mux
+    else:
+        words = 64 if words is None else words
+        mux = 1 if mux is None else mux
+    if mux not in VALID_MUX:
+        raise ValueError(f"mux must be one of {VALID_MUX}, got {mux}")
+    wl_words = max(1, words // mux)
+    if wl_words <= 64:
+        return 6
+    if wl_words <= 256:
+        return 8
+    if wl_words <= 1024:
+        return 10
+    return 12
+
+
+def _delay_gates(
+    src: str,
+    out: str,
+    stages: int,
+    prefix: str,
+    *,
+    stacked: bool,
+    vt: Literal["rvt", "lvt", "slvt", "sram"] | None = None,
+) -> tuple[GateSpec, ...]:
+    """`stages` inverters from `src` to `out` (inner nets ``<prefix><i>``), or
+    with `stacked` one ``dly`` chain at least as slow where that is narrower
+    than the inverters' two columns each."""
+    if stacked:
+        dly = GateSpec(out, "dly", (src,), vt=vt, delay=stages)
+        if dly.chain.columns < 2 * stages:
+            return (dly,)
+    chain = [f"{prefix}{i}" for i in range(stages - 1)] + [out]
+    return tuple(
+        GateSpec(o, "inv", (i,), vt=vt)
+        for i, o in zip([src, *chain], chain, strict=False)
+    )
+
+
+def _seq_shift_gates(
+    fingers: int, mux: int, shift_delay: int, *, stacked_delay: bool = False
+) -> tuple[GateSpec, ...]:
+    """Race-free non-overlapping ``PHI1`` / ``PHI2`` shift FSM, hierarchical
+    carry clock gates (``FPHI1/2`` when ``mux > 1``, ``CPHI1/2`` always), and
+    ``YSEL<0..mux-1>`` sense-lane output buffers.
+
+    The coarse clocks cross the whole array, so a carry waits on the coarse
+    ring's far end.  ``CRB1`` and ``CRB2`` are the ring's local ``P1B`` and
+    ``P2B``, continued from the far end of their tracks back to the
+    controller: the last points of the clocks to switch, so each is low only
+    once the far end of its latches is open, and high only once it is shut.
+    During a carry ``PHI1`` holds until ``CRB1`` has fallen; ``CPHI2`` waits
+    for it to rise again, so the two never overlap at the far end; and the
+    shift timer starts only once ``CRB2`` has fallen.  Without a carry both
+    stay high and the phases run as they always did."""
+    # Gates that share a net sit close: the row packer splits the list into
+    # rows in order, and every net crossing rows takes M2 tracks.
+    ylast = f"YSEL_Q<{mux - 1}>"
+    gates: list[GateSpec] = [
+        GateSpec("SARMB", "nor2", ("SAMPLE", "SARM")),
+        GateSpec("SARM", "nor3", ("PTR_RST", "P2DONE", "SARMB")),
+        GateSpec("P1_RAW", "nor3", ("SARMB", "EVN", "PHI2")),
+        GateSpec("PHI1B", "inv", ("P1_RAW",)),
+        GateSpec("PHI1", "inv", ("PHI1B",), fingers),
+    ]
+    if mux > 1:
+        gates += [
+            GateSpec("FP1N", "nand2", ("PHI1", ylast)),
+            GateSpec("FPHI1", "inv", ("FP1N",), fingers),
+            GateSpec("CP1N", "nand3", ("PHI1", ylast, "FINE<7>")),
+        ]
+    else:
+        gates.append(GateSpec("CP1N", "nand2", ("PHI1", "FINE<7>")))
+    gates += [
+        GateSpec("CPHI1", "inv", ("CP1N",), fingers),
+        # H1: CPHI1 is driven but the far end is not open yet.
+        GateSpec("H1", "nor2", ("CP1N", "CR1")),
+        GateSpec("CR1", "inv", ("CRB1",)),
+        GateSpec("EVN", "nor2", ("EVAL", "H1")),
+        GateSpec("P2_RAW", "nor3", ("SARMB", "EVAL", "PHI1")),
+        GateSpec("PHI2B", "inv", ("P2_RAW",)),
+        GateSpec("PHI2", "inv", ("PHI2B",), fingers),
+    ]
+    if mux > 1:
+        gates += [
+            GateSpec("FP2N", "nand2", ("PHI2", "YSEL_M<0>")),
+            GateSpec("FPHI2", "inv", ("FP2N",), fingers),
+        ]
+    gates += [
+        GateSpec("CP2N", "nand2", ("PHI2", "G2")),
+        GateSpec("CPHI2", "inv", ("CP2N",), fingers),
+        # G2: a carry is due and CPHI1's far end has shut.
+        GateSpec("G2", "nor2", ("K2N", "CR1")),
+        # K2N: no carry is due this shift.
+        GateSpec("K2N", "nand2", ("YSEL_M<0>", "FINE_M<0>"))
+        if mux > 1
+        else GateSpec("K2N", "inv", ("FINE_M<0>",)),
+        # H2: a carry is due but CPHI2's far end is not open yet.
+        GateSpec("H2", "nor2", ("K2N", "CR2")),
+        GateSpec("CR2", "inv", ("CRB2",)),
+        GateSpec("S2", "nor2", ("PHI2B", "H2")),
+        *_delay_gates(
+            "S2", "P2DONE", shift_delay, "SD", stacked=stacked_delay, vt="rvt"
+        ),
+    ]
+    if mux > 1:
+        for way in range(mux):
+            gates += [
+                GateSpec(f"YSELB{way}", "inv", (f"YSEL_Q<{way}>",)),
+                GateSpec(f"YSEL<{way}>", "inv", (f"YSELB{way}",), fingers),
+            ]
+    return tuple(gates)
+
+
 def controller_gates(
     fingers: int,
     edge: bool = False,
@@ -719,6 +923,10 @@ def controller_gates(
     prech_delay: int = 4,
     chip_enable: bool = False,
     sample_fingers: int | None = None,
+    sequential: bool = False,
+    shift_delay: int = 8,
+    stacked_done: bool = False,
+    stacked_shift: bool = False,
 ) -> tuple[GateSpec, ...]:
     """The controller's gates in row order; the output drivers have `fingers` stripes
     (and ``SAMPLE`` uses `sample_fingers` when given).
@@ -733,8 +941,48 @@ def controller_gates(
     NOR latch (on ``CLK`` rising when `edge` is True, or ``CLK`` falling when
     `edge` is False) so mid-phase ``CE`` transitions can neither false-trigger
     an inhibited cycle nor abort an active read.
-    With `mux > 1`, appends the 1-of-`mux` ``YSEL<0..mux-1>`` decoder from ``AMUX<0..mux_bits-1>``."""
+    With `mux > 1`, appends the 1-of-`mux` ``YSEL<0..mux-1>`` decoder from ``AMUX<0..mux_bits-1>``.
+    With `stacked_done` and `stacked_shift` (sequential only), the ``DONE``
+    and ``P2DONE`` timers are stacked delay chains
+    (`chipforge_asap7.devices.delay_cell`) at least as slow as `done_delay`
+    and `shift_delay` inverters."""
     s_fingers = fingers if sample_fingers is None else sample_fingers
+    if (stacked_done or stacked_shift) and not sequential:
+        raise ValueError("stacked delay chains need a sequential controller")
+    if sequential:
+        start = "SAMPLE_ACKB" if sample_feedback else "SN"
+        drain = (
+            _selective_drain_gates(fingers, prech_delay, sample_fingers=s_fingers)
+            if selective_precharge
+            else _drain_gates(fingers, sample_fingers=s_fingers, block_eval_by_phi2=True)
+        )
+        return (
+            GateSpec("RN", "inv", ("RESETN",)),
+            GateSpec("CLKB", "inv", ("CLK",)),
+            GateSpec("CEB", "inv", ("CE",)),
+            GateSpec("CS", "nor3", ("CEB", "CLK", "RN")),
+            GateSpec("CR", "nor2", ("CE", "CLK")),
+            GateSpec("CEL", "nor3", ("CR", "CELB", "RN")),
+            GateSpec("CELB", "nor2", ("CS", "CEL")),
+            GateSpec("RWB", "inv", ("REWIND",)),
+            GateSpec("RWS", "nor3", ("RWB", "CLK", "RN")),
+            GateSpec("RWR", "nor2", ("REWIND", "CLK")),
+            GateSpec("RWL", "nor3", ("RWR", "RWLB", "RN")),
+            GateSpec("RWLB", "nor2", ("RWS", "RWL")),
+            GateSpec("RW_ACT", "nor2", ("CLKB", "RWLB")),
+            GateSpec("PTR_RSTN0", "nor2", ("RN", "RW_ACT")),
+            GateSpec("PTR_RST", "inv", ("PTR_RSTN0",)),
+            GateSpec("PTR_RSTN", "inv", ("PTR_RST",), fingers),
+            GateSpec("GO_N", "nand2", ("CEL", "RWLB")),
+            GateSpec("ARMED", "nor2", ("REQ", "ARMB")),
+            GateSpec("ARMB", "nor2", ("CLKB", "ARMED")),
+            GateSpec("SET", "nor3", ("CLKB", "ARMB", "GO_N")),
+            GateSpec("REQB", "nor2", ("SET", "REQ")),
+            GateSpec("REQ", "nor3", ("PTR_RST", "DONE", "REQB")),
+            *drain,
+            *_delay_gates(start, "DONE", done_delay, "DL", stacked=stacked_done),
+            *_seq_shift_gates(fingers, mux, shift_delay, stacked_delay=stacked_shift),
+        )
     mux_tail = _mux_gates(fingers, mux)
     drain = (
         _selective_drain_gates(fingers, prech_delay, sample_fingers=s_fingers)
@@ -802,17 +1050,25 @@ def controller_gates(
 
 
 def _drain_gates(
-    fingers: int, *, sample_fingers: int | None = None
+    fingers: int,
+    *,
+    sample_fingers: int | None = None,
+    block_eval_by_phi2: bool = False,
 ) -> tuple[GateSpec, ...]:
     """``PRECHN``, ``EVAL`` and ``SAMPLE`` from ``REQ`` and ``READY``."""
     s_fingers = fingers if sample_fingers is None else sample_fingers
     sn_fingers = 2 if s_fingers >= 8 else 1
+    ev0 = (
+        GateSpec("EV0", "nor3", ("ERN", "PN", "PHI2"))
+        if block_eval_by_phi2
+        else GateSpec("EV0", "nor2", ("ERN", "PN"))
+    )
     return (
         GateSpec("EN", "nor2", ("REQ", "EVAL")),
         GateSpec("PRECHN", "inv", ("EN",), fingers),
         GateSpec("PN", "inv", ("PRECHN",)),
         GateSpec("ERN", "nor2", ("REQ", "SAMPLE")),
-        GateSpec("EV0", "nor2", ("ERN", "PN")),
+        ev0,
         GateSpec("EVB", "inv", ("EV0",)),
         GateSpec("EVAL", "inv", ("EVB",), fingers),
         GateSpec("SN", "nand3", ("REQ", "EVAL", "READY"), sn_fingers),
@@ -924,6 +1180,10 @@ class RomControlSpec:
             ``CE`` toggles cannot false-trigger or abort a read.
         sample_fingers: stripes of the ``SAMPLE`` output driver; ``None`` uses
             ``max(fingers, 8)`` when ``mux >= 4`` else ``fingers``.
+        stacked_done: draw the sequential controller's ``DONE`` timer as a
+            stacked delay chain at least as slow as `done_delay` inverters
+            (`chipforge_asap7.devices.delay_cell`).
+        stacked_shift: the same for the ``P2DONE`` timer and `shift_delay`.
     """
 
     fingers: int = 4
@@ -940,9 +1200,34 @@ class RomControlSpec:
     prech_delay: int = 4
     chip_enable: bool = False
     sample_fingers: int | None = None
+    sequential: bool = False
+    shift_delay: int = 8
+    stacked_done: bool = False
+    stacked_shift: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "band_height", tuple(self.band_height))
+        for name in ("stacked_done", "stacked_shift"):
+            if not isinstance(getattr(self, name), bool):
+                raise TypeError(f"{name} must be a bool, got {getattr(self, name)!r}")
+        if self.stacked and not self.sequential:
+            raise ValueError("stacked delay chains need a sequential controller")
+        if not isinstance(self.sequential, bool):
+            raise TypeError(f"sequential must be a bool, got {self.sequential!r}")
+        if self.sequential:
+            if not self.edge or not self.chip_enable:
+                raise ValueError(
+                    "sequential controller requires edge=True and chip_enable=True"
+                )
+            if (
+                isinstance(self.shift_delay, bool)
+                or not isinstance(self.shift_delay, int)
+                or self.shift_delay < 2
+                or self.shift_delay % 2 != 0
+            ):
+                raise ValueError(
+                    f"shift_delay must be an even integer >= 2, got {self.shift_delay!r}"
+                )
         if not isinstance(self.chip_enable, bool):
             raise TypeError(f"chip_enable must be a bool, got {self.chip_enable!r}")
         if isinstance(self.mux, bool) or not isinstance(self.mux, int):
@@ -985,13 +1270,46 @@ class RomControlSpec:
             raise TypeError(f"rows must be an integer, got {self.rows!r}")
         if self.rows < 1:
             raise ValueError(f"rows must be >= 1, got {self.rows}")
+        if self.stacked:
+            for r in range(self.rows):
+                if self.delay_frame(r) != DelayFrame():
+                    raise ValueError(
+                        f"stacked delay chains are solved for {DelayFrame()}, "
+                        f"not row {r}'s {self.delay_frame(r)}"
+                    )
         lv = self.levels
-        if lv[LEVELS - 1] > lv["p"] - LANDING_CLEAR:
+        if lv[self.num_levels - 1] > lv["p"] - LANDING_CLEAR:
             raise ValueError(
                 f"bands of {self.band_height} nm leave {lv['p'] - lv['n']} nm between "
-                f"the via rows; the seven M2 levels need {2 * LANDING_CLEAR + 6 * 36}"
+                f"the via rows; {self.num_levels} M2 levels need "
+                f"{2 * LANDING_CLEAR + (self.num_levels - 1) * 36}"
             )
         self.row_net_levels  # noqa: B018 - fail early if any row's nets do not fit
+
+    def delay_frame(self, row: int) -> DelayFrame:
+        """Row `row`'s via rows, seam and gate-bar reach above its lower rail."""
+        y0, y1 = self.stack.row_ys[row], self.stack.row_ys[row + 1]
+        bands = self.row_bands(row)
+        lower, upper = sorted(bands.values(), key=lambda b: b.y0)
+        lv = self.row_levels(row)
+        tracks = [lv[i] for i in range(self.num_levels)]
+        return DelayFrame(
+            lo_via=via_y(lower) - y0,
+            seam=int(self.stack.seam_y(row)) - y0,
+            hi_via=via_y(upper) - y0,
+            height=y1 - y0,
+            bar_lo=min(tracks) - CAP - y0,
+            bar_hi=max(tracks) + CAP - y0,
+        )
+
+    @property
+    def num_levels(self) -> int:
+        """Number of M2 routing tracks per row (8 on >=270 nm bands, else 7)."""
+        rb = self.row_bands(0)
+        span = abs(via_y(rb["p"]) - via_y(rb["n"]))
+        if self.sequential and span >= 2 * LANDING_CLEAR + 7 * 36:
+            return 8
+        return LEVELS
 
     @property
     def effective_sample_fingers(self) -> int:
@@ -1006,6 +1324,26 @@ class RomControlSpec:
 
     @property
     def input_pins(self) -> tuple[str, ...]:
+        if self.sequential:
+            mux_ins = (
+                (
+                    *(f"YSEL_Q<{w}>" for w in range(self.mux)),
+                    "YSEL_M<0>",
+                )
+                if self.mux > 1
+                else ()
+            )
+            return (
+                *CONTROL_INPUTS,
+                "CE",
+                "REWIND",
+                *(("SAMPLE_ACKB",) if self.sample_feedback else ()),
+                "FINE<7>",
+                "FINE_M<0>",
+                "CRB1",
+                "CRB2",
+                *mux_ins,
+            )
         return (
             *CONTROL_INPUTS,
             *(("CE",) if self.chip_enable else ()),
@@ -1017,11 +1355,28 @@ class RomControlSpec:
     def top_output_pins(self) -> tuple[str, ...]:
         ysel = tuple(f"YSEL<{w}>" for w in range(self.mux)) if self.mux > 1 else ()
         prech_sel = ("PRECH_SELN",) if self.selective_precharge else ()
+        if self.sequential:
+            fphi = ("FPHI1", "FPHI2") if self.mux > 1 else ()
+            return (
+                "PRECHN",
+                *prech_sel,
+                "EVAL",
+                "SAMPLE",
+                "PTR_RSTN",
+                "PHI1",
+                "PHI2",
+                *fphi,
+                "CPHI1",
+                "CPHI2",
+                *ysel,
+            )
         return (*prech_sel, "EVAL", "SAMPLE", *ysel)
 
     @property
     def _top_m3_outputs(self) -> tuple[str, ...]:
         """Output nets that rise on M3 to the top edge (includes PRECHN strap)."""
+        if self.sequential:
+            return self.top_output_pins
         return ("PRECHN", *self.top_output_pins)
 
     @property
@@ -1056,12 +1411,12 @@ class RomControlSpec:
         return self.stack.rails
 
     def row_levels(self, row: int) -> dict[Any, int]:
-        """Y of the via rows (``"n"``, ``"p"``) and of M2 levels 0..LEVELS-1 in `row`."""
+        """Y of the via rows (``"n"``, ``"p"``) and of M2 levels 0..num_levels-1 in `row`."""
         rb = self.row_bands(row)
         y_n, y_p = via_y(rb["n"]), via_y(rb["p"])
         lo = min(y_n, y_p)
         first = lo + LANDING_CLEAR
-        return {"n": y_n, "p": y_p, **{i: first + 36 * i for i in range(LEVELS)}}
+        return {"n": y_n, "p": y_p, **{i: first + 36 * i for i in range(self.num_levels)}}
 
     @property
     def levels(self) -> dict[Any, int]:
@@ -1075,11 +1430,14 @@ class RomControlSpec:
         mux_tag = "" if self.mux == 1 else f"_m{self.mux}"
         sp_tag = f"_sp{self.prech_delay}" if self.selective_precharge else ""
         ce_tag = "_ce" if self.chip_enable else ""
+        seq_tag = f"_seq{self.shift_delay}" if self.sequential else ""
+        if self.stacked:
+            seq_tag += f"_sd{'d' if self.stacked_done else ''}{'s' if self.stacked_shift else ''}"
         sf = self.effective_sample_fingers
         sf_tag = "" if sf == self.fingers else f"_sf{sf}"
         return (
             f"rom_control{f'_edge{self.done_delay}' if self.edge else ''}{mux_tag}"
-            f"{'_ack' if self.sample_feedback else ''}{sp_tag}{ce_tag}_f{self.fingers}{sf_tag}"
+            f"{'_ack' if self.sample_feedback else ''}{sp_tag}{ce_tag}{seq_tag}_f{self.fingers}{sf_tag}"
             f"_{self.n_fins}n{self.p_fins}p"
             f"_h{self.band_height[0]}x{self.band_height[1]}{vt_tag}{row_tag}"
         )
@@ -1097,7 +1455,16 @@ class RomControlSpec:
             prech_delay=self.prech_delay,
             chip_enable=self.chip_enable,
             sample_fingers=self.effective_sample_fingers,
+            sequential=self.sequential,
+            shift_delay=self.shift_delay,
+            stacked_done=self.stacked_done,
+            stacked_shift=self.stacked_shift,
         )
+
+    @property
+    def stacked(self) -> bool:
+        """Whether either timer is a stacked delay chain."""
+        return self.stacked_done or self.stacked_shift
 
     @property
     def has_mixed_vt(self) -> bool:
@@ -1141,11 +1508,20 @@ class RomControlSpec:
             tuple[dict[str, PlacedGate], dict[str, tuple[int, int, int]], int]
         ] = []
 
+        num_levels = self.num_levels
+        prechn_left = not self.sequential
+
         def feasible(cand_slices: list[tuple[GateSpec, ...]]) -> bool:
             plan = _plan_slices(
                 cand_slices, input_pins, top_m3_outputs, rows, default_vt=default_vt
             )
-            if _plan_fits_m2(plan[0], plan[1], rows):
+            if _plan_fits_m2(
+                plan[0],
+                plan[1],
+                rows,
+                num_levels=num_levels,
+                prechn_left_edge=prechn_left,
+            ):
                 winning.clear()
                 winning.append(plan)
                 return True
@@ -1215,14 +1591,9 @@ class RomControlSpec:
         """``(net, stripe xs)`` of each run of same-net stripes: one gate
         contact, on the first, serves the run."""
         pg = self.placed_gates[gate.out]
-        runs: list[tuple[str, list[int]]] = []
-        for i, net in enumerate(pg.stripes):
-            x = self.stripe_x(gate, i)
-            if runs and runs[-1][0] == net:
-                runs[-1][1].append(x)
-            else:
-                runs.append((net, [x]))
-        return runs
+        return [
+            (net, [self.stripe_x(gate, i) for i in idx]) for net, idx in _gate_runs(pg)
+        ]
 
     # ── Nets ──────────────────────────────────────────────────────────────────
     @cached_property
@@ -1260,7 +1631,7 @@ class RomControlSpec:
                 xs = t["v1"] + t["v2"]
                 if not xs:
                     continue
-                if net == "PRECHN" and r == 0:
+                if not self.sequential and net == "PRECHN" and r == 0:
                     spans[net] = (0, max(xs) + PAD)
                 elif len(set(xs)) > 1:
                     spans[net] = (min(xs) - PAD, max(xs) + PAD)
@@ -1274,12 +1645,16 @@ class RomControlSpec:
 
     @cached_property
     def row_net_levels(self) -> list[dict[str, int]]:
-        """M2 level of every routed net on each row; ``PRECHN`` keeps row 0's top."""
+        """M2 level of every routed net on each row; ``PRECHN`` keeps row 0's top
+        when abutting the address-latch row."""
+        nl = self.num_levels
         return [
             assign_levels(
                 spans,
-                LEVELS,
-                fixed={"PRECHN": LEVELS - 1} if r == 0 and "PRECHN" in spans else None,
+                nl,
+                fixed={"PRECHN": nl - 1}
+                if not self.sequential and r == 0 and "PRECHN" in spans
+                else None,
             )
             for r, spans in enumerate(self.row_spans)
         ]
@@ -1296,7 +1671,8 @@ class RomControlSpec:
         pins: dict[str, tuple[str, tuple[float, float]]] = {
             pin: ("M3", (self.pin_x(pin), top)) for pin in self.input_pins
         }
-        pins["PRECHN"] = ("M2", (PAD, lv0[self.row_net_levels[0]["PRECHN"]]))
+        if not self.sequential:
+            pins["PRECHN"] = ("M2", (PAD, lv0[self.row_net_levels[0]["PRECHN"]]))
         top_outs = set(self.top_output_pins)
         for gate in self.gates:
             if gate.out in top_outs:
@@ -1335,9 +1711,13 @@ class RomControlSpec:
                         return supply
                     if c == "Y":
                         return gate.out
+                    if c is not None:
+                        return c  # a delay chain's internal output
                     return f"{safe_out}_{band}{i}"
 
                 for i, g in enumerate(gate.stripes):
+                    if "-" in (cols[i], cols[i + 1]):
+                        continue  # a delay chain's diffusion break
                     out.append(
                         (
                             f"M{band.upper()}_{safe_out}_{i}",
@@ -1440,11 +1820,21 @@ def _draw_row_islands(
                         assert cols_map[col] == c == "S"
                     else:
                         cols_map[col] = c
-            all_xs = [spec.column_x(c) for c in sorted(cols_map)]
-            contacted_xs = [
-                spec.column_x(c) for c in sorted(cols_map) if cols_map[c] is not None
-            ]
-            island(cell, band, all_xs, contacted=contacted_xs)
+            # A delay chain's "-" columns break the group into islands.
+            runs: list[list[int]] = [[]]
+            for c in sorted(cols_map):
+                if cols_map[c] == "-":
+                    if runs[-1]:
+                        runs.append([])
+                else:
+                    runs[-1].append(c)
+            for run in filter(None, runs):
+                island(
+                    cell,
+                    band,
+                    [spec.column_x(c) for c in run],
+                    contacted=[spec.column_x(c) for c in run if cols_map[c] is not None],
+                )
             for c, role in sorted(cols_map.items()):
                 if role != "S":
                     continue
@@ -1510,6 +1900,20 @@ def _draw_gate_wiring(
 
     for net, run in spec.contacts(pg.gate):
         gate_contact(cell, seam, run, run[0], _reach(lv[net_lv[net]], seam))
+    if pg.gate.kind == "dly":
+        _draw_chain(cell, spec, pg)
+
+
+def _draw_chain(cell: Any, spec: RomControlSpec, pg: PlacedGate) -> None:
+    """A delay chain's own LIG, V0 and M1, mirrored with the gate."""
+    chain = pg.gate.chain
+    x0 = spec.column_x(pg.column)
+    y0 = spec.stack.row_ys[pg.row]
+    span = GATE_PITCH * (chain.columns - 1)
+    for _net, layer, a, b, c, d in chain.shapes:
+        if pg.flip_x:
+            a, c = span - c, span - a
+        box(cell, layer, x0 + a, y0 + b, x0 + c, y0 + d)
 
 
 def _draw_mixed_vt(cell: Any, spec: RomControlSpec) -> None:
@@ -1611,7 +2015,11 @@ def build_rom_control_row(
             g_hi = max(lv_g["n"], lv_g["p"]) + PAD
             y_lo = g_lo if y_lo is None else min(y_lo, g_lo)
             y_hi = g_hi if y_hi is None else max(y_hi, g_hi)
-        if spec.chip_enable and net in ("CLK", "RESETN", "CE") and net not in spec.placed_gates:
+        if (
+            spec.chip_enable
+            and net in ("CLK", "RESETN", "CE", "REWIND")
+            and net not in spec.placed_gates
+        ):
             lv_lo = spec.row_levels(r_lo)
             r_min_y = min(lv_lo["n"], lv_lo["p"]) - PAD
             y_lo = r_min_y if y_lo is None else min(y_lo, r_min_y)

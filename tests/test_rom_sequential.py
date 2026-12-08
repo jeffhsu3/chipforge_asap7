@@ -1,0 +1,668 @@
+"""End-to-end verification of the ASAP7 sequential-wordline streaming NOR ROM.
+
+Covers:
+- Spec validation, way-fastest word mapping, and chipforge_backend integration.
+- Full-macro ``gdscheck`` DRC across mux 1/2/4, banks 1/2, selective precharge,
+  M5 power mesh, scaled FE drivers, and wide arrays with center-lane well taps.
+- KLayout flat LVS against ``macro.cdl`` plus negative control.
+- Extracted-GDS switch-level simulation vs. ``iverilog`` behavioral ``macro.v``
+  over full walk, stalls (``CE=0``), hierarchical carries (``YSEL -> FINE ->
+  COARSE``), half crossing, wrap-around, and synchronous ``REWIND``.
+- Package deliverables: V1-only ``frozen_geometry_sha256`` and ``abstract.lef``
+  invariance across two ROM images, OpenROAD LEF check, and OpenSTA Liberty
+  timing and CE/REWIND-gated power checks.
+- BSIM-CMG 107 ngspice transient walk (including ``FINE -> COARSE`` carry,
+  ``CE=0`` stall, and ``REWIND``) plus scaled energy and leakage.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from dataclasses import replace
+from itertools import pairwise
+from pathlib import Path
+
+import gdspy
+import pytest
+
+from chipforge_asap7.chipforge_backend.nor_rom import (
+    nor_rom_lunit_name,
+    nor_rom_spec,
+    plan_nor_rom,
+)
+from chipforge_asap7.devices import rom_search, rom_timing
+from chipforge_asap7.devices.rom_bitcell import RomArraySpec, RomBitcellSpec
+from chipforge_asap7.devices.rom_decoder import (
+    END_CPP,
+    GATE_PITCH,
+    SEGMENT_GRID,
+    WELL_TAP_REACH,
+    RomDecoderSpec,
+    _clear_tip_touches,
+    build_rom,
+)
+from chipforge_asap7.devices.rom_netlist import rom_macro_cdl, rom_macro_ports
+from chipforge_asap7.devices.rom_package import sites_from_words, write_rom_package
+from chipforge_asap7.devices.rom_shift import SHIFT_STAGE_CPP
+from chipforge_asap7.devices.rom_views import rom_macro_verilog
+from chipforge_asap7.verification import lvs as lvs_mod
+
+
+def _has_tool(name: str) -> bool:
+    return shutil.which(name) is not None
+
+
+def _extract_macro(tmp_path: Path, spec: RomDecoderSpec, sites: list[tuple[int, int]]):
+    gdstk = pytest.importorskip("gdstk")
+    from chipforge_asap7.verification import connectivity as cv
+
+    lib = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
+    gdspy.current_library = lib
+    build_rom(spec, sites, name="seq_test", lib=lib)
+    gds = tmp_path / "seq_test.gds"
+    lib.write_gds(str(gds))
+    flat = (
+        next(
+            c for c in gdstk.read_gds(str(gds), unit=1e-6).cells if c.name == "seq_test"
+        )
+        .copy("flat")
+        .flatten()
+    )
+    cell = gdstk.Cell("merged")
+    for layer, datatype in {(p.layer, p.datatype) for p in flat.polygons}:
+        same = [p for p in flat.polygons if (p.layer, p.datatype) == (layer, datatype)]
+        cell.add(*gdstk.boolean(same, [], "or", layer=layer, datatype=datatype))
+    cell.add(*flat.labels)
+    gates = gdstk.boolean(
+        cv.layer_polygons(cell, cv.GATE),
+        cv.layer_polygons(cell, cv.GCUT),
+        "not",
+        precision=1e-6,
+    )
+    channels = gdstk.boolean(
+        cv.layer_polygons(cell, cv.ACTIVE), gates, "and", precision=1e-6
+    )
+    devices, labels = cv.extract_connectivity(cell, expected_channels=len(channels))
+    net = {name: next(iter(ids)) for name, ids in labels.items() if ids}
+    return devices, labels, net
+
+
+def _settle_macro(devices, labels, inputs, held):
+    """Switch-level settle for extracted sequential ROM macro."""
+    source = {
+        **{nid: 1 for nid in labels["VDD"]},
+        **{nid: 0 for nid in labels["VSS"]},
+        **inputs,
+    }
+    nets = {t for d in devices for t in (*d["terminals"], d["gate"])} | set(held)
+    value = {**held, **source}
+    known = {k: val for k, val in value.items() if val is not None}
+    for _ in range(512):
+        parent: dict = {}
+
+        def find(n, parent=parent):
+            parent.setdefault(n, n)
+            while parent[n] != n:
+                parent[n] = parent[parent[n]]
+                n = parent[n]
+            return n
+
+        on = []
+        for d in devices:
+            g = value.get(d["gate"])
+            if g is not None and g == (0 if d["pmos"] else 1):
+                on.append(d["terminals"])
+        for a, b in on:
+            if a not in source and b not in source:
+                parent[find(a)] = find(b)
+        reach: dict = {}
+        for a, b in on:
+            for n, other in ((a, b), (b, a)):
+                if other in source and n not in source:
+                    reach.setdefault(find(n), set()).add(source[other])
+        charge: dict = {}
+        for n in nets - source.keys():
+            charge.setdefault(find(n), set()).add(known.get(n))
+        new = dict(source)
+        fights = set()
+        for n in nets - source.keys():
+            root = find(n)
+            levels = reach.get(root)
+            if levels is None:
+                levels = charge[root] - {None}
+            elif len(levels) > 1:
+                fights.add(root)
+            val = next(iter(levels)) if len(levels) == 1 else None
+            new[n] = val
+            if val is not None:
+                known[n] = val
+        if new == value:
+            assert not fights, "VDD shorted to VSS"
+            return value
+        value = new
+    raise AssertionError("extracted sequential ROM netlist did not settle")
+
+
+# ── Spec, mapping, and backend tests ──────────────────────────────────────────
+
+
+def test_sequential_spec_validation_and_ports():
+    spec = RomDecoderSpec(
+        RomArraySpec(words=64, bits=16), mux=2, banks=1, sequential=True, edge_pins=True
+    )
+    assert spec.sequential is True
+    assert spec.flow_through is True
+    assert spec.chip_enable is True
+    assert spec.predecode is False
+    assert spec.latch is False
+    assert spec.coarse_stages == 4  # 32 wordlines / 8
+
+    ports = rom_macro_ports(spec)
+    assert "CLK" in ports
+    assert "RESETN" in ports
+    assert "CE" in ports
+    assert "REWIND" in ports
+    assert "Q[0]" in ports and "Q[15]" in ports
+    assert not any(p.startswith("A") for p in ports)
+
+    # Way-fastest word mapping: word = (wl << mux_bits) | way
+    for w in range(64):
+        wl, phys_bit = spec.map_site(w, 0)
+        assert wl == w >> 1
+        assert (phys_bit - spec.sense_lane.data_phys_offset) == (w & 1)
+
+    with pytest.raises(ValueError):
+        RomDecoderSpec(RomArraySpec(64, 16), sequential=True, register=True)
+    with pytest.raises(ValueError):
+        RomDecoderSpec(RomArraySpec(64, 16), sequential=True, lane=False)
+    with pytest.raises(ValueError):
+        RomDecoderSpec(RomArraySpec(64, 16), sequential=True, interleave=16)
+    with pytest.raises(ValueError):
+        RomDecoderSpec(RomArraySpec(8, 16), sequential=True)
+
+
+def test_nor_rom_backend_sequential_helpers():
+    s = nor_rom_spec(256, 32, column_mux=2, banks=2, sequential=True)
+    assert s.sequential and s.chip_enable and s.flow_through
+    assert s.predecoder_driver_fingers >= 4
+
+    name = nor_rom_lunit_name(1024, 32, column_mux=2, banks=2, sequential=True)
+    assert "_ce_seq" in name
+
+    # The carry's two trips across the coarse row put the best 1024-word
+    # shape just past 2 ns at slow.
+    plan = plan_nor_rom(
+        1024, 132, target_period_ps=2400.0, corner="slow", sequential=True
+    )
+    assert plan.met
+    assert plan.geometry.get("sequential") is True
+    assert plan.spec_kwargs.get("sequential") is True
+
+    with pytest.raises(ValueError):
+        nor_rom_spec(64, 16, read_mode="two_phase", sequential=True)
+
+    # The planned macro is the one evaluated: its keyword arguments rebuild the
+    # same FE drivers and shift pulse, hence the same cell.
+    assert nor_rom_spec(1024, 132, **plan.spec_kwargs).cell_name == plan.spec.cell_name
+
+
+def test_shape_trials_rederive_sequential_scaling():
+    """A shape trial re-derives the FE driver fingers and the shift pulse for its
+    own shape, and keeps values set away from auto."""
+    base = nor_rom_spec(1024, 148, column_mux=1, sequential=True)
+    fins, vt = base.array.bitcell.fins, base.array.bitcell.vt
+    assert base.predecoder_driver_fingers == 16
+    for mux in (2, 4, 8):
+        trial = rom_search._trial(base, fins, 1, mux, False, vt, False)
+        fresh = nor_rom_spec(1024, 148, column_mux=mux, sequential=True)
+        assert trial.predecoder_driver_fingers == fresh.predecoder_driver_fingers
+        assert trial.shift_delay == fresh.shift_delay
+    pinned = replace(base, shift_delay=12, predecoder_driver_fingers=6)
+    trial = rom_search._trial(pinned, fins, 1, 8, False, vt, False)
+    assert (trial.shift_delay, trial.predecoder_driver_fingers) == (12, 6)
+    # An explicit 2 is kept; the FE NAND stays at 2 fingers (4 do not fit its band).
+    explicit = RomDecoderSpec(RomArraySpec(1024, 32), sequential=True, predecoder_driver_fingers=2)
+    assert explicit.predecoder_driver_fingers == 2
+    assert base.predecoder_nand_fingers == 2
+    assert RomDecoderSpec(RomArraySpec(256, 32)).predecoder_driver_fingers == 2
+
+
+def test_sequential_timers_are_stacked_where_that_narrows_the_controller():
+    spec = nor_rom_spec(64, 32, column_mux=1, sequential=True)
+    assert spec.stacked_delay is None and spec.stacked_timers
+    assert "_sd" in spec.cell_name
+    stacked = spec.control_row
+    plain = replace(spec, stacked_delay=False)
+    assert "_sd" not in plain.cell_name
+    assert stacked.stacked_done and stacked.stacked_shift
+    assert stacked.columns < plain.control_row.columns
+    # The default follows `sequential` through a replace, too.
+    assert replace(nor_rom_spec(64, 32, column_mux=1), sequential=True).stacked_timers
+    with pytest.raises(ValueError, match="stacked_delay needs a sequential"):
+        replace(nor_rom_spec(64, 32, column_mux=1), stacked_delay=True)
+
+
+@pytest.mark.parametrize(("words", "mux", "banks"), [(64, 1, 1), (1024, 1, 1), (4096, 2, 2)])
+def test_coarse_clocks_come_back_from_the_far_end(words, mux, banks):
+    """The coarse ring's local P1B / P2B run on past its last stage, at the end
+    of its longer arm, and back to the controller's ``CRB1`` / ``CRB2``."""
+    spec = nor_rom_spec(words, 32, column_mux=mux, banks=banks, sequential=True)
+    ring = spec.coarse_row
+    assert ring.return_clk_pins and {"P1B", "P2B"} <= set(ring.pins)
+    lead = ring.column_x(ring.inv_start_col + 1)
+    tap = ring.return_tap_xs["P1B"]
+    assert tap - lead >= lead - ring.column_x(ring.stage_start_col(0))
+    assert tap > ring.column_x(ring.last_stage_end)
+    assert {"CRB1", "CRB2"} <= set(spec.channel_track_y)
+    cdl = rom_macro_cdl(spec, name="m").splitlines()
+    for local, ret, clk, sense in (("P1B", "CRB1", "CPHI1", "CR1"), ("P2B", "CRB2", "CPHI2", "CR2")):
+        # The ring's local inverter drives the return; the controller senses it.
+        assert any(line.startswith(f"MSC_MN_{local}_0 {ret} {clk} ") for line in cdl)
+        assert any(line.startswith(f"MC_MN_{sense}_0 ") and f" {ret} " in line for line in cdl)
+
+
+def test_coarse_clock_bridge_tips_never_meet_corner_to_corner():
+    """Two banks land each coarse clock on its own M4 track under the coarse
+    row.  At 1024x148 with stacked timers, PTR_RSTN's track ended where CRB1's,
+    one track up, began (M4.S.3); the upper tip now moves out one grid step,
+    and the change ripples up."""
+    g = SEGMENT_GRID
+    spans = [(16 * g, 19 * g), (14 * g, 16 * g), (11 * g, 14 * g), (12 * g, 15 * g)]
+    assert _clear_tip_touches(spans) == [
+        (16 * g, 19 * g), (14 * g, 17 * g), (11 * g, 15 * g), (12 * g, 15 * g)
+    ]  # fmt: skip
+    out = _clear_tip_touches([(0, 2 * g), (2 * g, 4 * g), (4 * g, 6 * g)])
+    assert out == [(0, 2 * g), (g, 4 * g), (3 * g, 6 * g)]
+    for (a0, a1), (b0, b1) in pairwise(out):
+        assert b0 != a1 and b1 != a0
+
+
+@pytest.mark.parametrize(("words", "mux", "banks"), [(1024, 1, 1), (2048, 1, 1), (4096, 2, 1), (4096, 2, 2)])
+def test_coarse_ring_taps_reach_every_pmos(words, mux, banks):
+    """The coarse ring's 12-CPP stages abut, so at 2048 or more wordlines packed
+    stage runs clear room for the extra N-well taps ACTIVE.LUP.1 needs."""
+    spec = nor_rom_spec(words, 32, column_mux=mux, banks=banks, sequential=True)
+    ring = spec.coarse_row
+    assert all(b - a >= SHIFT_STAGE_CPP for a, b in pairwise(ring.stage_columns))
+    taps = sorted((
+        spec.rows_span[0] + END_CPP * GATE_PITCH,
+        spec.slots_span[1],
+        *(spec.coarse_x0 + c * GATE_PITCH for c in ring.well_tap_columns),
+    ))  # fmt: skip
+    assert max(b - a for a, b in pairwise(taps)) <= 2 * WELL_TAP_REACH
+    packed = sum(b - a == SHIFT_STAGE_CPP for a, b in pairwise(ring.stage_columns))
+    assert packed == (0 if spec.wl_words <= 1024 else 6)
+    # Rows drawn differently never share a GDS cell name.
+    assert replace(ring, well_tap_columns=()).cell_name != ring.cell_name
+
+
+@pytest.mark.parametrize("mux", [1, 2])
+def test_dual_bank_sequential_spice_deck_renders(mux):
+    """The coarse ring's clock bridges are not bank-split sense-lane nets."""
+    spec = RomDecoderSpec(RomArraySpec(64, 32), banks=2, sequential=True, mux=mux)
+    assert set(spec.coarse_clk_bridge_nets) == {"CPHI1", "CPHI2", "PTR_RSTN", "CRB1", "CRB2"}
+    assert not set(spec.coarse_clk_bridge_nets) & set(rom_timing._bridge_rc(spec))
+    words = rom_timing.read_words(spec)
+    path = rom_timing.read_path(spec, rom_timing.read_sites(spec), words, (0,))
+    deck, _ = rom_timing.render_deck(
+        spec, path, rom_timing.Stimulus(words), rom_timing.CORNERS["typical"],
+        Path("x.osdi"), ["CLK"],
+    )  # fmt: skip
+    assert any(line.startswith("RWT") for line in deck.splitlines())
+
+
+# ── DRC & LVS across representative shapes ────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "banks", "sp", "m5_mesh", "do_lvs"),
+    [
+        (16, 16, 1, 1, False, False, True),
+        (64, 32, 1, 2, False, False, True),
+        (64, 16, 2, 1, False, False, True),
+        (128, 32, 4, 2, True, False, True),
+        (256, 16, 1, 1, False, False, True),
+        (64, 16, 1, 1, False, True, False),
+        (1024, 132, 1, 2, False, False, False),
+        # 2048 wordlines: the coarse ring needs packed-run well taps.
+        (2048, 16, 1, 1, False, False, False),
+    ],
+)
+def test_sequential_macro_drc_and_lvs(
+    tmp_path, words, bits, mux, banks, sp, m5_mesh, do_lvs
+):
+    if not _has_tool("gdscheck"):
+        pytest.skip("gdscheck not installed")
+    if do_lvs and not _has_tool("klayout"):
+        pytest.skip("klayout not installed")
+
+    spec = RomDecoderSpec(
+        RomArraySpec(words, bits, RomBitcellSpec(fins=2), strap_every=16),
+        mux=mux,
+        banks=banks,
+        selective_precharge=sp,
+        m5_mesh=m5_mesh,
+        sequential=True,
+        edge_pins=True,
+    )
+    data = [((w * 131 + 17) & ((1 << bits) - 1)) for w in range(words)]
+    sites = sites_from_words(data, spec)
+    failed = write_rom_package(spec, sites, tmp_path / "pkg", drc=True, lvs=do_lvs)
+    manifest = json.loads((tmp_path / "pkg" / "manifest.json").read_text())
+    assert not failed
+    assert manifest["artifacts"]["macro"]["drc"] == {}
+    if do_lvs:
+        assert manifest["artifacts"]["macro"]["lvs"] == "passed"
+        assert manifest["artifacts"]["macro"]["missing_pins"] == []
+        assert manifest["artifacts"]["macro"]["extra_pins"] == []
+
+
+def test_sequential_macro_lvs_negative_control(tmp_path):
+    """Corrupting a single programmed bit in the reference CDL must fail LVS."""
+    if not _has_tool("klayout"):
+        pytest.skip("klayout not installed")
+    from chipforge_asap7.devices.rom_netlist import rom_macro_cdl
+    from chipforge_asap7.verification.rom_macro_lvs import label_floating_drains
+
+    spec = RomDecoderSpec(RomArraySpec(16, 8), mux=1, banks=1, sequential=True)
+    sites = [(w, b) for w in range(16) for b in range(8) if (w + b) % 2]
+    bad_sites = [s for s in sites if s != (0, 1)]
+
+    lib = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
+    gdspy.current_library = lib
+    top = build_rom(spec, sites, name="neg_ctrl", lib=lib)
+    label_floating_drains(spec, sites, top)
+    gds = tmp_path / "neg.gds"
+    lib.write_gds(str(gds))
+    cdl = tmp_path / "bad.cdl"
+    cdl.write_text(rom_macro_cdl(spec, bad_sites, name="neg_ctrl"))
+
+    res = lvs_mod.run_lvs(
+        gds,
+        cdl,
+        tmp_path / "lvs",
+        cell_name="neg_ctrl",
+        asap7_standard_cell=True,
+        tie_bodies=False,
+        merge_fin_diffusion=True,
+        flat=True,
+    )
+    assert not res.matched
+
+
+# ── Extracted GDS switch-level vs iverilog macro.v ────────────────────────────
+
+
+@pytest.mark.parametrize(("words", "bits", "mux"), [(16, 4, 1), (32, 4, 2)])
+def test_extracted_switch_level_matches_verilog_full_walk(tmp_path, words, bits, mux):
+    """Extract transistors from GDS and match iverilog bit-for-bit across:
+    full walk + carries + half-crossing + wrap-around + CE=0 stall + REWIND."""
+    if not _has_tool("iverilog") or not _has_tool("vvp"):
+        pytest.skip("iverilog/vvp not installed")
+
+    spec = RomDecoderSpec(
+        RomArraySpec(words, bits, RomBitcellSpec(fins=2), strap_every=8),
+        mux=mux,
+        banks=1,
+        sequential=True,
+        edge_pins=False,
+    )
+    mask = (1 << bits) - 1
+    data = [(((w * 37 + 11) ^ (w << 2)) & mask) for w in range(words)]
+    sites = sites_from_words(data, spec)
+    devices, labels, net = _extract_macro(tmp_path, spec, sites)
+
+    # Sequence of (ce, rewind) cycles covering:
+    # - 1 idle cycle after reset
+    # - words + 2 reads (exercises all YSEL/FINE/COARSE carries, half-crossing, and wrap)
+    # - 2 CE=0 stalls
+    # - 1 read post-stall
+    # - 1 synchronous REWIND=1 (with CE=1, proving REWIND overrides CE and inhibits read)
+    # - 2 reads post-rewind (word 0 and word 1)
+    ops: list[tuple[int, int]] = [(0, 0)]
+    ops += [(1, 0)] * (words + 2)
+    ops += [(0, 0), (0, 0), (1, 0), (1, 1), (1, 0), (1, 0)]
+
+    # 1) Simulate extracted GDS transistor netlist!
+    clk, rstn, ce, rw = net["CLK"], net["RESETN"], net["CE"], net["REWIND"]
+    q_nets = [net[f"Q<{b}>"] for b in range(bits)]
+
+    # Async reset (CLK=0, RESETN=0) -> release (CLK=0, RESETN=1)
+    state = _settle_macro(devices, labels, {clk: 0, rstn: 0, ce: 0, rw: 0}, {})
+    state = _settle_macro(devices, labels, {clk: 0, rstn: 1, ce: 0, rw: 0}, state)
+    assert state[net["COARSE<0>"]] == 1
+    assert state[net["FINE<0>"]] == 1
+
+    ext_qs: list[int | None] = []
+    for ce_v, rw_v in ops:
+        # Setup while CLK=0
+        state = _settle_macro(
+            devices, labels, {clk: 0, rstn: 1, ce: ce_v, rw: rw_v}, state
+        )
+        # Rising edge: CLK=1 (read or rewind happens, pointer advances during tail)
+        state = _settle_macro(
+            devices, labels, {clk: 1, rstn: 1, ce: ce_v, rw: rw_v}, state
+        )
+        # Falling edge: CLK=0 (arm for next cycle)
+        state = _settle_macro(
+            devices, labels, {clk: 0, rstn: 1, ce: ce_v, rw: rw_v}, state
+        )
+        q_bits = [state[qn] for qn in q_nets]
+        if any(b is None for b in q_bits):
+            ext_qs.append(None)
+        else:
+            ext_qs.append(sum(int(b) << idx for idx, b in enumerate(q_bits)))
+
+    # 2) Simulate macro.v in iverilog with the exact same (ce, rewind) vector!
+    v_path = tmp_path / "macro.v"
+    v_path.write_text(
+        rom_macro_verilog(replace(spec, edge_pins=True), sites, name="seq_dut")
+    )
+    stim_lines = []
+    for idx, (ce_v, rw_v) in enumerate(ops):
+        stim_lines.append(
+            f"    @(negedge CLK); CE = 1'b{ce_v}; REWIND = 1'b{rw_v};\n"
+            f'    @(posedge CLK); #2; $display("CYC %0d %h", {idx}, Q);'
+        )
+    tb = (
+        "`timescale 1ns/1ps\n"
+        "module tb;\n"
+        "  reg CLK = 0, RESETN = 0, CE = 0, REWIND = 0;\n"
+        f"  wire [{bits - 1}:0] Q;\n"
+        "  seq_dut dut(.CLK(CLK), .RESETN(RESETN), .CE(CE), .REWIND(REWIND), .Q(Q));\n"
+        "  always #5 CLK = ~CLK;\n"
+        "  initial begin\n"
+        "    #3 RESETN = 1;\n"
+        + "\n".join(stim_lines)
+        + "\n    $finish;\n  end\nendmodule\n"
+    )
+    tb_path = tmp_path / "tb.v"
+    tb_path.write_text(tb)
+    subprocess.run(
+        ["iverilog", "-o", str(tmp_path / "sim"), str(v_path), str(tb_path)],
+        check=True,
+    )
+    out = subprocess.run(
+        ["vvp", str(tmp_path / "sim")], check=True, capture_output=True, text=True
+    ).stdout
+    v_qs: list[int | None] = []
+    for line in out.splitlines():
+        if line.startswith("CYC "):
+            tok = line.split()[2]
+            v_qs.append(None if "x" in tok.lower() else int(tok, 16))
+
+    assert len(v_qs) == len(ops)
+    # Cycle 0 is idle before first read (Q is uninitialized/X in both).
+    # Every subsequent cycle must match exact golden expectation AND iverilog!
+    ptr = 0
+    last_q: int | None = None
+    for idx, (ce_v, rw_v) in enumerate(ops):
+        if rw_v:
+            ptr = 0
+        elif ce_v:
+            last_q = data[ptr]
+            ptr = (ptr + 1) % words
+        if last_q is not None:
+            assert v_qs[idx] == last_q, f"verilog mismatch at cyc {idx}"
+            assert ext_qs[idx] == last_q, (
+                f"extracted GDS mismatch at cyc {idx}: {ext_qs[idx]} != {last_q}"
+            )
+
+
+# ── Package invariance, OpenROAD LEF, and OpenSTA Liberty ─────────────────────
+
+
+def test_package_invariance_openroad_and_opensta(tmp_path):
+    spec = RomDecoderSpec(
+        RomArraySpec(64, 16), mux=2, banks=1, sequential=True, edge_pins=True
+    )
+    data1 = [((w * 131 + 17) & 0xFFFF) for w in range(64)]
+    data2 = [((w * 53 + 255) & 0xFFFF) for w in range(64)]
+    pkg1, pkg2 = tmp_path / "pkg1", tmp_path / "pkg2"
+    assert not write_rom_package(spec, sites_from_words(data1, spec), pkg1)
+    assert not write_rom_package(spec, sites_from_words(data2, spec), pkg2)
+
+    m1 = json.loads((pkg1 / "manifest.json").read_text())
+    m2 = json.loads((pkg2 / "manifest.json").read_text())
+    assert m1["read"]["sequential"] is True
+    assert m1["read"]["rewind"] == {"pin": "REWIND", "active": "high"}
+    assert (
+        m1["abstract"]["frozen_geometry_sha256"]
+        == m2["abstract"]["frozen_geometry_sha256"]
+    )
+    assert m1["abstract"]["lef_sha256"] == m2["abstract"]["lef_sha256"]
+    assert m1["programming"]["digest"] != m2["programming"]["digest"]
+
+    if _has_tool("sta"):
+        cell = m1["top_cell"]
+        top_v = tmp_path / "top.v"
+        top_v.write_text(
+            f"module top(input CLK, input RESETN, input CE, input REWIND, output [15:0] Q);\n"
+            f"  {cell} u0(.CLK(CLK), .RESETN(RESETN), .CE(CE), .REWIND(REWIND), .Q(Q));\n"
+            f"endmodule\n"
+        )
+        tcl = tmp_path / "sta.tcl"
+        tcl.write_text(
+            f"read_liberty {pkg1}/macro_tt.lib\n"
+            f"read_verilog {top_v}\n"
+            f"link_design top\n"
+            f"create_clock -name clk -period 1500 [get_ports CLK]\n"
+            f"set_input_delay 50 -clock clk [get_ports {{RESETN CE REWIND}}]\n"
+            f"set_output_delay 50 -clock clk [get_ports Q*]\n"
+            f"report_checks -path_delay max\n"
+            f"set_power_activity -input_port CE -activity 0.0 -duty 1.0\n"
+            f"set_power_activity -input_port REWIND -activity 0.0 -duty 0.0\n"
+            f"puts ACTIVE_START\nreport_power\n"
+            f"set_power_activity -input_port CE -activity 0.0 -duty 0.0\n"
+            f"puts IDLE_START\nreport_power\n"
+            f"exit\n"
+        )
+        res = subprocess.run(
+            ["sta", "-exit", str(tcl)], check=True, capture_output=True, text=True
+        )
+        assert "slack (MET)" in res.stdout
+        active_part = res.stdout.split("ACTIVE_START")[1].split("IDLE_START")[0]
+        idle_part = res.stdout.split("IDLE_START")[1]
+        active_w = float(
+            [ln for ln in active_part.splitlines() if ln.startswith("Macro")][
+                0
+            ].split()[4]
+        )
+        idle_w = float(
+            [ln for ln in idle_part.splitlines() if ln.startswith("Macro")][0].split()[
+                4
+            ]
+        )
+        assert active_w > 10.0 * idle_w
+
+    if _has_tool("openroad"):
+        tech_lef = next(
+            (
+                p
+                for p in (
+                    Path(
+                        "/home/jeff/iv4/repos/asap7/asap7_pdk_r1p7/techlef_misc/asap7_tech_1x_201209.lef"
+                    ),
+                    Path(
+                        "/home/jeff/chipforge/asap7/asap7_pdk_r1p7/techlef_misc/asap7_tech_1x_201209.lef"
+                    ),
+                )
+                if p.is_file()
+            ),
+            None,
+        )
+        if tech_lef is not None:
+            or_tcl = tmp_path / "or.tcl"
+            or_tcl.write_text(
+                f"read_lef {tech_lef}\nread_lef {pkg1}/abstract.lef\nexit\n"
+            )
+            res = subprocess.run(
+                ["openroad", "-exit", str(or_tcl)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            assert "[ERROR" not in (res.stdout + res.stderr)
+
+
+# ── BSIM-CMG 107 SPICE verification ──────────────────────────────────────────
+
+
+@pytest.mark.slow
+def test_sequential_spice_walk_and_energy(tmp_path):
+    if not _has_tool("ngspice"):
+        pytest.skip("ngspice not installed")
+    from chipforge_asap7.devices.rom_timing import (
+        CORNERS,
+        Stimulus,
+        default_osdi,
+        measure_energy,
+        measure_idle_energy,
+        measure_leakage,
+        read_errors,
+        read_path,
+        simulate,
+    )
+
+    osdi = default_osdi(Path("/tmp/chipforge_osdi_cache"))
+    spec = nor_rom_spec(64, 16, column_mux=1, banks=1, sequential=True)
+    # Words 8 and 9 differ from words 0 and 1, so a carry that leaves the
+    # coarse ring where it was reads the wrong word.
+    pat = [1, 0, 1, 0, 0, 1, 1, 0, 0, 1]
+    sites = [(w, 0) for w, v in enumerate(pat) if v]
+    rp = read_path(spec, sites, list(range(10)), (0,))
+    ce_seq = (1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1)
+    rw_seq = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0)
+    exp_q = (1, 0, 1, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1)
+    stim = Stimulus(
+        reads=tuple(range(13)),
+        low=450.0,
+        high=450.0,
+        max_step=2.0,
+        edge=True,
+        ce_reads=ce_seq,
+        rewind_reads=rw_seq,
+    )
+    w = simulate(
+        spec,
+        rp,
+        stim,
+        CORNERS["typical"],
+        osdi,
+        ("Q[0]", "COARSE<0>", "COARSE<1>"),
+        tmp_path / "walk",
+    )
+    assert read_errors(w, stim, exp_q, net="Q[0]") == []
+    assert w.at("COARSE<1>", stim.rise(8)) > 0.6
+    assert w.at("COARSE<0>", stim.rise(12)) > 0.6
+
+    e = measure_energy(spec, CORNERS["typical"], osdi, tmp_path / "e", jobs=4)
+    e_idle = measure_idle_energy(
+        spec, CORNERS["typical"], osdi, tmp_path / "idle", jobs=4
+    )
+    lk = measure_leakage(spec, CORNERS["typical"], osdi, tmp_path / "lk", jobs=4)
+    assert e.read_energy_pj > 0.0
+    assert 0.0 <= e_idle < 0.1 * e.read_energy_pj
+    assert lk > 0.0
