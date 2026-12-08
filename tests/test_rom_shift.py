@@ -32,6 +32,19 @@ SPECS = [
         export_m0=False,
         prefix="COARSE",
     ),
+    # The same, with P1B / P2B returned from the right end to the lead block.
+    RomShiftRowSpec(
+        stages=4,
+        stage_cpp=12,
+        stage_columns=(0, 12, 44, 56),
+        lead_column=26,
+        clk_fingers=4,
+        bottom_q_pins=True,
+        bottom_clk_pins=True,
+        return_clk_pins=True,
+        export_m0=False,
+        prefix="COARSE",
+    ),
 ]
 
 
@@ -354,7 +367,7 @@ def test_closed_loop_seq_controller_and_rings_spice(corner_name: str, tmp_path: 
     ysel_ring = RomShiftRowSpec(stages=2, prefix="YSEL_Q", export_m0=True)
     fine_ring = RomShiftRowSpec(stages=8, prefix="FINE", export_m0=True)
     coarse_ring = RomShiftRowSpec(
-        stages=4, stage_cpp=12, prefix="COARSE", export_m0=False
+        stages=4, stage_cpp=12, prefix="COARSE", export_m0=False, return_clk_pins=True
     )
 
     osdi = default_osdi(tmp_path)
@@ -454,6 +467,8 @@ def test_closed_loop_seq_controller_and_rings_spice(corner_name: str, tmp_path: 
         "FPHI2",
         "CPHI1",
         "CPHI2",
+        "CRB1",
+        "CRB2",
         "YSEL_M<0>",
         "FINE_M<0>",
         *(f"YSEL_Q<{w}>" for w in range(2)),
@@ -483,7 +498,13 @@ def test_closed_loop_seq_controller_and_rings_spice(corner_name: str, tmp_path: 
         *flat_osdi_lines(
             coarse_ring.devices,
             "G",
-            {"P1": "CPHI1", "P2": "CPHI2", "RSTN": "PTR_RSTN"},
+            {
+                "P1": "CPHI1",
+                "P2": "CPHI2",
+                "RSTN": "PTR_RSTN",
+                "P1B": "CRB1",
+                "P2B": "CRB2",
+            },
             top_nets,
         ),
     ]

@@ -41,7 +41,7 @@ from pathlib import Path
 import numpy as np
 
 from ..layout.grid import GATE_PITCH, GATE_WIDTH
-from .rom_decoder import RomDecoderSpec
+from .rom_decoder import COARSE_RETURNS, RomDecoderSpec
 from .rom_netlist import (
     Transistor,
     _controller,
@@ -334,7 +334,7 @@ def _stack_rc(
 
 def _bridge_rc(spec: RomDecoderSpec) -> dict[str, tuple[float, float, float, float]]:
     """For ``banks == 2``, return ``{net: (br_r, br_c, top_r, top_c)}`` for each
-    split net (``WL<*>`` and ``spec.bridge_nets``)."""
+    split net (``WL<*>`` and ``spec.lane_bridge_nets``)."""
     if spec.banks != 2:
         return {}
     out: dict[str, tuple[float, float, float, float]] = {}
@@ -353,7 +353,9 @@ def _bridge_rc(spec: RomDecoderSpec) -> dict[str, tuple[float, float, float, flo
     top_lane_um = top_lane.height / 1000
     bridge_tracks = getattr(spec, "bridge_m5_tracks", None) or {}
     bridge_xs = spec.bridge_m5_xs
-    for net in spec.bridge_nets:
+    # Only the sense-lane controls split into bottom and top branches; the coarse
+    # ring's CPHI1/CPHI2/PTR_RSTN bridges have one load and their own riser model.
+    for net in spec.lane_bridge_nets:
         if net == "PRECHN":
             lane_x = lane.prechn_x
         elif net == "PRECH_SELN":
@@ -638,6 +640,19 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
         )
         for cnet in ("CPHI1", "CPHI2", "PTR_RSTN"):
             decoder[re.escape(cnet)] = c_clk_rc
+        # The ring's P1B / P2B come back from the far end of its right arm on
+        # Row 0's M4, down the riser, and along the channel to the controller.
+        cr = spec.coarse_row
+        tap = cr.return_tap_xs["P1B"]
+        arm_um = (tap - cr.return_xs["P1B"]) / 1000
+        chan_um = abs(spec.coarse_clk_x("CRB1") - spec.control_pin_x("CRB1")) / 1000
+        ret_rc = _stack_rc(
+            ((c_v_layer, c_rise_um), ("M4", arm_um + chan_um)),
+            extra_ohms=c_extra_r + 2 * _R_V3 + 40.0,
+            extra_ff=0.15,
+        )
+        for cnet in COARSE_RETURNS:
+            decoder[re.escape(cnet)] = ret_rc
 
     # Mux-select address latch outputs (AL<wl_bits..address_bits-1>) route from
     # the address latches across the channel to the controller's YSEL decoder.
@@ -935,6 +950,9 @@ def _along(spec: RomDecoderSpec, d: Transistor, net: str) -> float:
         if d.name.startswith("MSC_"):
             return 1.0
         return 0.25
+    if net in COARSE_RETURNS:
+        # Driven and loaded at the ring's far end; read at the controller.
+        return 1.0 if d.name.startswith("MC_") else 0.0
     if net in (spec.lane_prech_net, "SAMPLE") or net.startswith("YSEL<"):
         return _lane_row(spec, d)
     if net == "PRECHN" and spec.selective_precharge:
@@ -1071,7 +1089,8 @@ def _ladders(
 
     loads = []
     for load in path.loads:
-        if load.net not in wired:
+        if load.net not in wired or load.net in COARSE_RETURNS:
+            # A pruned coarse stage loads its P1B / P2B at the ring end.
             loads.append(load)
             continue
         if load.net in split_nets:
@@ -2732,8 +2751,8 @@ def measure_leakage(
                     {
                         "CPHI1": 0.0,
                         "CPHI2": 0.0,
-                        "SC_P1B": 1.0,
-                        "SC_P2B": 1.0,
+                        "CRB1": 1.0,
+                        "CRB2": 1.0,
                         "PTR_RSTN": 1.0,
                         f"COARSE<{spec.coarse_stages - 1}>": 0.0,
                         **_sr_fixed("SC_", "COARSE", (0,), 0),
@@ -2747,8 +2766,8 @@ def measure_leakage(
                     {
                         "CPHI1": 0.0,
                         "CPHI2": 0.0,
-                        "SC_P1B": 1.0,
-                        "SC_P2B": 1.0,
+                        "CRB1": 1.0,
+                        "CRB2": 1.0,
                         "PTR_RSTN": 1.0,
                         "COARSE<0>": 0.0,
                         **_sr_fixed("SC_", "COARSE", (1,), 0),
@@ -2794,7 +2813,8 @@ def characterize_corner(
 
     A read of the two furthest words back and forth takes ``Q[0]`` both ways.
     Every limit is searched with the others relaxed, so they don't add: a
-    period at both minimums together has not been run.  Also measures full-macro
+    period at both minimums together has not been run.  A sequential macro's
+    period also covers a walk through its first coarse carry.  Also measures full-macro
     scaled dynamic read energy and idle static leakage, a ``chip_enable``
     macro's clock energy with ``CE`` low (`measure_idle_energy`), and a paced
     (``ce_paced``) macro's read interval with ``CE`` high on every other edge.
@@ -2944,6 +2964,72 @@ def characterize_corner(
                 low + high,
                 points=search_points,
                 resolution=resolution,
+            )
+
+        # A sequential macro's coarse carry runs longer than the reads above
+        # (`rom_control._seq_shift_gates`), and the pointer starts at word 0,
+        # so a walk through the first carry takes interleave * mux + 2 reads.
+        # Its last two words differ from the first two, so a carry that left
+        # the coarse ring where it was reads them wrong.
+        carry_words = spec.interleave * spec.mux + 2 if spec.sequential and edge else 0
+        carry_image = [w % 2 == 0 for w in range(carry_words)]
+        carry_image[-2:] = [False, True]
+        carry_expected = tuple(int(b) for b in carry_image)
+        carry_path = (
+            read_path(
+                spec,
+                [(w, 0) for w, b in enumerate(carry_image) if b],
+                tuple(range(carry_words)),
+                (0,),
+            )
+            if carry_words
+            else None
+        )
+
+        def carry_good(period: float) -> bool:
+            assert carry_path is not None
+            stimulus = Stimulus(
+                tuple(range(carry_words)),
+                low=period / 2,
+                high=period / 2,
+                edge=True,
+                tail=period / 2,
+            )
+            scale = carry_words / len(reads)
+            try:
+                w = simulate(
+                    spec, carry_path, stimulus, corner, osdi, ("Q[0]",),
+                    out / f"carry{next(numbers):03d}",
+                    timeout_s=None if timeout_s is None else timeout_s * scale,
+                )  # fmt: skip
+                return not read_errors(w, stimulus, carry_expected)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                aborted.append(stimulus)
+                return False
+
+        def find_carry_period(floor: float | None) -> float | None:
+            """The shortest period that walks through the first coarse carry,
+            no shorter than `floor`."""
+            if not carry_words or floor is None:
+                return None
+
+            def passes(values: Sequence[float]) -> list[bool]:
+                return [f.result() for f in [sim_pool.submit(carry_good, v) for v in values]]
+
+            if passes([floor])[0]:
+                return floor
+            hi = max(2 * floor, estimate_timing(spec, calibration=None).at(corner.name).min_period)
+            for _ in range(3):
+                if passes([hi])[0]:
+                    break
+                hi *= 2
+            else:
+                raise RuntimeError(
+                    f"no walk through a carry read at the {corner.name} corner, "
+                    f"up to a {hi:g} ps period"
+                )
+            return search_limit(
+                passes, floor, hi, points=search_points, resolution=resolution
             )
 
         def find_droop() -> tuple[float, float | None]:
@@ -3214,6 +3300,9 @@ def characterize_corner(
             min_low = f_min_low.result()
             min_high = f_min_high.result()
             min_period = f_min_period.result()
+            carry_period = find_carry_period(min_period)
+            if carry_period is not None and min_period is not None:
+                min_period = max(min_period, carry_period)
             droop, max_low = f_droop.result()
             energy = f_energy.result()
             leakage_uw = f_leakage.result()

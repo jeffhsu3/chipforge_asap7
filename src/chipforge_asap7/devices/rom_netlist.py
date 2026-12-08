@@ -36,7 +36,7 @@ from ..layout.grid import FIN_WIDTH, GATE_WIDTH
 from .inverter import InverterSpec
 from .nand import NandSpec
 from .rom_bitcell import ROM_TILE_WORDS, RomArraySpec
-from .rom_decoder import RomDecoderSpec
+from .rom_decoder import COARSE_RETURNS, RomDecoderSpec
 
 __all__ = [
     "Transistor",
@@ -365,7 +365,12 @@ def _shift_rings(spec: RomDecoderSpec) -> list[Transistor]:
     add_ring(
         spec.coarse_row,
         "SC_",
-        {"P1": "CPHI1", "P2": "CPHI2", "RSTN": "PTR_RSTN"},
+        {
+            "P1": "CPHI1",
+            "P2": "CPHI2",
+            "RSTN": "PTR_RSTN",
+            **{pin: net for net, pin in COARSE_RETURNS.items()},
+        },
         {f"COARSE<{g}>" for g in range(spec.coarse_stages)},
     )
     return out
@@ -388,6 +393,7 @@ def _controller(spec: RomDecoderSpec) -> list[Transistor]:
             "PHI2",
             "CPHI1",
             "CPHI2",
+            *COARSE_RETURNS,
             "FINE<7>",
             "FINE_M<0>",
         }

@@ -55,6 +55,7 @@ All coordinates are in nanometres.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Any, Literal
 
 from ..layout.grid import FIN_WIDTH, GATE_PITCH
@@ -104,6 +105,11 @@ _LEVEL_NAMES = ("CKB", "RSTN", "D", "CK", "Q", "X", "DP", "Y")
 #: M4 alignment grid and half-width matching rom_decoder.py.
 _HALF_M4 = M4_WIDTH // 2
 _M4_TRACK_OFFSET = _HALF_M4
+#: Columns past the last stage that hold the ``P1B`` / ``P2B`` return taps: an
+#: empty one, then one tap column each.
+RETURN_COLUMNS = 3
+#: Lowest local Y of Row 0's ``P1B`` return track; ``P2B``'s runs 96 nm above.
+_RETURN_Y_LO = 228
 _SEGMENT_GRID = 2 * M4_X_GRID  # 48 nm
 _SEGMENT_END = HALF + V3_M4_ENCLOSURE  # 20 nm
 
@@ -144,6 +150,12 @@ class RomShiftRowSpec:
             ``Q<stages-1>`` during ``P1``) as a top-edge M3 pin.
         bottom_q_pins: extend each stage's Slave ``Q<k>`` down through Row 0's
             empty ``c[0]`` to ``y = 0`` (used by the coarse ring).
+        return_clk_pins: carry the local ``P1B`` and ``P2B`` from the right
+            end of their tracks, past the last stage, back along Row 0 on M4
+            to bottom-edge M3 pins ``P1B`` and ``P2B`` in the lead block, so a
+            controller can see when the far end has switched (the coarse
+            ring).  The right arm must be the longer one.  Adds
+            `RETURN_COLUMNS` columns.
         m4_y_origin: absolute Y coordinate where this cell will be placed, used
             to snap internal M4 ring tracks onto the absolute ``12 + 48k`` grid.
         prefix: output pin prefix (e.g. ``"Q"``, ``"FINE"``, ``"YSEL"``, ``"COARSE"``).
@@ -164,6 +176,7 @@ class RomShiftRowSpec:
     export_m0: bool = True
     bottom_q_pins: bool = False
     bottom_clk_pins: bool = False
+    return_clk_pins: bool = False
     well_tap_columns: tuple[int, ...] = ()
     m4_y_origin: int = 0
     prefix: str = "Q"
@@ -207,6 +220,17 @@ class RomShiftRowSpec:
                 f"bands of {self.band_height} nm leave {lv['p'] - lv['n']} nm between "
                 f"the via rows; eight M2 levels need {2 * LANDING_CLEAR + 7 * 36}"
             )
+        if self.return_clk_pins:
+            if self.clk_fingers < 2:
+                raise ValueError("return_clk_pins needs clk_fingers >= 2")
+            inv_x = self.column_x(self.inv_start_col + 1)
+            left = inv_x - self.column_x(self.stage_start_col(0))
+            right = self.column_x(self.last_stage_end) - inv_x
+            if left > right:
+                raise ValueError(
+                    f"return_clk_pins taps the right end, but the left arm "
+                    f"({left} nm) is longer than the right ({right} nm)"
+                )
         # Validate no overlap between lead block and any stage.
         lead_lo = self.lead_column
         lead_hi = self.lead_column + self.lead_width_cols - 1
@@ -283,10 +307,17 @@ class RomShiftRowSpec:
         return self.lead_column + self.lead_width_cols + 1 + stage * self.stage_cpp
 
     @property
-    def columns(self) -> int:
-        last_stage_end = max(
+    def last_stage_end(self) -> int:
+        """The first column past every stage."""
+        return max(
             self.stage_start_col(k) + MASTER_COL_SHIFT + SHIFT_LATCH_COLUMNS
             for k in range(self.stages)
+        )
+
+    @property
+    def columns(self) -> int:
+        last_stage_end = self.last_stage_end + (
+            RETURN_COLUMNS if self.return_clk_pins else 0
         )
         lead_end = self.lead_column + self.lead_width_cols + 1
         needed = max(last_stage_end, lead_end)
@@ -341,6 +372,31 @@ class RomShiftRowSpec:
         return self.column_x(self.p2_col)
 
     @property
+    def return_xs(self) -> dict[str, int]:
+        """X of each return pin: the clock inverter's supply columns either side
+        of its output column, which carry no M3 (``return_clk_pins``)."""
+        return {
+            "P1B": self.column_x(self.inv_start_col),
+            "P2B": self.column_x(self.inv_start_col + 2),
+        }
+
+    @property
+    def return_tap_xs(self) -> dict[str, int]:
+        """X of each far-end tap, one column apart past an empty column."""
+        return {
+            "P1B": self.column_x(self.last_stage_end + 1),
+            "P2B": self.column_x(self.last_stage_end + 2),
+        }
+
+    @property
+    def return_m4_ys(self) -> dict[str, int]:
+        """Local Y of each return track in Row 0, on the absolute M4 grid and two
+        tracks apart."""
+        y_abs_lo = self.m4_y_origin + _RETURN_Y_LO
+        first = y_abs_lo + (_M4_TRACK_OFFSET - y_abs_lo) % M4_PITCH - self.m4_y_origin
+        return {"P1B": first, "P2B": first + 2 * M4_PITCH}
+
+    @property
     def ring_m4_ys(self) -> tuple[int, int, int]:
         """Local Y coordinates of the three M4 ring tracks ``(even, odd, wrap)``
         inside Row 1's upper ``Q`` M3 window, snapped to absolute ``12 + 48k``
@@ -359,10 +415,30 @@ class RomShiftRowSpec:
         ring_tag = "_ring" if self.ring else "_chain"
         m0_tag = "_m0" if self.export_m0 else ""
         bot_tag = "_bq" if self.bottom_q_pins else ""
+        # Placement-dependent geometry (stage and tap columns, lead block, M4
+        # grid origin, ...) goes in a short hash, so rows drawn differently in
+        # two macros never share a GDS cell name.
+        layout = (
+            self.stage_columns,
+            self.total_columns,
+            self.lead_column,
+            self.well_tap_columns,
+            self.bottom_clk_pins,
+            self.set_stage,
+            self.m4_y_origin,
+            self.return_clk_pins,
+        )
+        default = (None, None, 0, (), False, 0, 0, False)
+        geo_tag = (
+            ""
+            if layout == default
+            else "_" + sha256(repr(layout).encode()).hexdigest()[:8]
+        )
         return (
             f"rom_shift_{self.prefix.lower()}_x{self.stages}_p{self.stage_cpp}"
             f"_cf{self.clk_fingers}_{self.n_fins}n{self.p_fins}p"
             f"_h{self.band_height[0]}x{self.band_height[1]}{ring_tag}{m0_tag}{bot_tag}{vt_tag}"
+            f"{geo_tag}"
         )
 
     @property
@@ -379,6 +455,9 @@ class RomShiftRowSpec:
             pins[f"{self.prefix}_M<0>"] = ("M3", (self.m_x(0), top))
         for k in range(self.stages):
             pins[f"{self.prefix}<{k}>"] = ("M3", (self.q_top_x(k), top))
+        if self.return_clk_pins:
+            for net, x in self.return_xs.items():
+                pins[net] = ("M3", (x, HALF))
         rails = {net: y for y, net in reversed(self.rails)}
         pins["VDD"] = ("M1", (self.width / 2, rails["VDD"]))
         pins["VSS"] = ("M1", (self.width / 2, rails["VSS"]))
@@ -964,11 +1043,14 @@ def build_rom_shift_row(
         max([p1_x, *ck_gates[0]]) + PAD,
         vias=ck_gates[0],
     )
+    # With return pins, each CKB track runs on past the last stage to its tap.
+    taps = spec.return_tap_xs if spec.return_clk_pins else {}
+    far = {row: [taps[net]] if taps else [] for row, net in ((0, "P1B"), (1, "P2B"))}
     m2_track(
         cell,
         lv0["CKB"],
         min([inv_m3_x, *ckb_gates[0]]) - PAD,
-        max([inv_m3_x, *ckb_gates[0]]) + PAD,
+        max([inv_m3_x, *ckb_gates[0], *far[0]]) + PAD,
         vias=ckb_gates[0],
     )
     m2_track(
@@ -991,7 +1073,7 @@ def build_rom_shift_row(
         cell,
         lv1["CKB"],
         min([inv_m3_x, *ckb_gates[1]]) - PAD,
-        max([inv_m3_x, *ckb_gates[1]]) + PAD,
+        max([inv_m3_x, *ckb_gates[1], *far[1]]) + PAD,
         vias=ckb_gates[1],
     )
     m2_track(
@@ -1012,6 +1094,27 @@ def build_rom_shift_row(
     m3_column(cell, rstn_x, clk_bot_rstn, clk_top_rstn, vias=[lv0["RSTN"], lv1["RSTN"]])
     m3_column(cell, p1_x, clk_bot_p1, clk_top_p1, vias=[lv0["CK"]])
     m3_column(cell, p2_x, clk_bot_p2, clk_top_p2, vias=[lv1["CK"]])
+
+    # Return pins: from each far tap, up or down on M3 to its Row 0 M4 track,
+    # back along the row, and down to the bottom edge in the lead block.
+    if spec.return_clk_pins:
+        levels = {"P1B": lv0["CKB"], "P2B": lv1["CKB"]}
+        for net, y_t in spec.return_m4_ys.items():
+            x_tap, x_pin, y_ckb = taps[net], spec.return_xs[net], levels[net]
+            m3_column(
+                cell,
+                x_tap,
+                min(y_ckb - CAP, y_t - V3_M3_CAP),
+                max(y_ckb + CAP, y_t + V3_M3_CAP),
+                vias=[y_ckb],
+            )
+            m3_column(cell, x_pin, 0, y_t + V3_M3_CAP)
+            for x in (x_tap, x_pin):
+                box(cell, "V3", x - HALF, y_t - _HALF_M4, x + HALF, y_t + _HALF_M4)
+            # The far end stops on the 24 nm grid so it stays inside the cell.
+            x0 = (x_pin - _SEGMENT_END) // _SEGMENT_GRID * _SEGMENT_GRID
+            x1 = -(-(x_tap + _SEGMENT_END) // M4_X_GRID) * M4_X_GRID
+            box(cell, "M4", x0, y_t - _HALF_M4, x1, y_t + _HALF_M4)
 
     if draw_pin_labels:
         for pin, (metal, origin) in spec.pin_positions.items():

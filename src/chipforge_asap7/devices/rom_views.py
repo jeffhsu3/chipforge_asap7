@@ -939,6 +939,30 @@ def estimate_timing(
         effort = load(net, wire_um, extra_fF) / (2 * eff_drive * c_fin)
         return tau * (effort + model.p_inv / vt_mult)
 
+    stacked = (
+        {g.out: g for g in spec.control_row.gates if g.kind == "dly"}
+        if spec.control
+        else {}
+    )
+
+    def timer(out: str, first: str, count: int) -> float:
+        """`count` inverters from `first` to `out`, or the stacked chain at `out`.
+
+        A stacked chain's delay is its fitted inverter count
+        (`chipforge_asap7.devices.delay_cell`) times one of the controller's
+        inverters driving its twin.
+        """
+        gate = stacked.get(out)
+        if gate is None:
+            return count * stage(first)
+        ctrl = spec.control_row
+        fins = ctrl.n_fins
+        scale = _VT_DRIVE_SCALE.get(gate.vt or ctrl.vt, 1.0)
+        cap = 2 * fins * (1 + DIFFUSION_RATIO) * c_fin
+        return gate.chain.units * tau * (
+            cap / (2 * fins * scale * c_fin) + model.p_inv / scale
+        )
+
     column = lane.height / 1000
     sample_branch_cap = (
         gates["SAMPLE"] * c_fin / spec.banks + column * model.wire_cap_fF_per_um
@@ -1092,13 +1116,17 @@ def estimate_timing(
                 edge + stage("C_EN") + stage("PRECHN", prechn_um) + stage("LA_CK", row_um)
             )
             setup = line - (edge + through)
-        done = spec.done_delay * stage("C_DL0") + request
+        assert spec.done_delay is not None
+        done = timer("DONE", "C_DL0", spec.done_delay) + request
         if spec.sequential:
             shift_pulse = (
                 stage("C_P2_RAW")
                 + stage("C_PHI2B")
                 + stage("PHI2", lane_row_um)
-                + (spec.shift_delay or 8) * stage("C_SD0")
+                + timer("P2DONE", "C_SD0", spec.shift_delay or 8)
+            )
+            shift_pulse = max(
+                shift_pulse, _carry_tail(spec, model, stage, load, timer, done)
             )
             drain_tail = (
                 precharge + shift_pulse
@@ -1553,6 +1581,63 @@ def _constraint(kind: str, value: float, indent: str = "        ") -> str:
         + f'{indent}  rise_constraint (scalar) {{ values ("{value:.2f}"); }}\n'
         + f'{indent}  fall_constraint (scalar) {{ values ("{value:.2f}"); }}\n'
         + f"{indent}}}\n"
+    )
+
+
+def _carry_tail(
+    spec: RomDecoderSpec,
+    model: LogicalEffortModel,
+    stage: Any,
+    load: Any,
+    timer: Any,
+    done: float,
+) -> float:
+    """How long a carry's shift runs past ``SAMPLE``, in ps.
+
+    The coarse clocks wait on the coarse ring's far end
+    (`rom_control._seq_shift_gates`): ``PHI1`` holds until ``CRB1`` falls,
+    ``CPHI2`` waits until ``CRB1`` rises again, and the shift timer until
+    ``CRB2`` falls.  Each wait is a trip: the controller's gate, the clock
+    out to the far end of the ring's right arm, the ring's local inverter,
+    and the return back along the row and the channel.
+    """
+    cr = spec.coarse_row
+    rise_um = (spec.coarse_y - spec.latch_y) / 1000
+    riser = "M5" if spec.banks == 2 else "M3"
+    arm_um = (cr.return_tap_xs["P1B"] - cr.p1_x) / 1000
+    chan_um = abs(spec.coarse_clk_x("CRB1") - spec.control_pin_x("CRB1")) / 1000
+
+    def rc(segments: tuple[tuple[str, float], ...], gates_fF: float) -> float:
+        ohms, ff = wire_rc(segments, model.wire_cap_fF_per_um)
+        return ohms * (ff + gates_fF) / 2000
+
+    def trip(nand: str, clk: str, ret: str, sense: str) -> float:
+        out_um, back_um = rise_um + arm_um, rise_um + arm_um + chan_um
+        return (
+            stage(nand)
+            + stage(clk, out_um)
+            + rc(((riser, rise_um), ("M2", arm_um)), load(clk))
+            + stage(ret, back_um)
+            + rc(((riser, rise_um), ("M4", arm_um + chan_um)), 0.0)
+            + stage(sense)
+        )
+
+    first = trip("C_CP1N", "CPHI1", "CRB1", "C_CR1")
+    second = trip("C_CP2N", "CPHI2", "CRB2", "C_CR2")
+    # PHI1 ends when CRB1 has fallen, if that is after EVAL falls.
+    phi1_end = (
+        stage("C_H1") + stage("C_EVN") + stage("C_P1_RAW") + stage("C_PHI1B")
+        + stage("PHI1")
+    )
+    hold = max(0.0, first + phi1_end - done)
+    return (
+        hold
+        + first
+        + stage("C_G2")
+        + second
+        + stage("C_H2")
+        + stage("C_S2")
+        + timer("P2DONE", "C_SD0", spec.shift_delay or 8)
     )
 
 

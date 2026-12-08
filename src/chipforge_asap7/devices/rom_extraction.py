@@ -1149,7 +1149,8 @@ def extract_macro_parasitics(
             total_ff += length_um * cap_table.get(c_key, 0.14)
         return total_ff
 
-    bridge_set = set(spec.bridge_nets) if spec.banks == 2 else set()
+    # Bank-split nets only: the coarse ring's clock bridges have a single load.
+    bridge_set = set(spec.lane_bridge_nets) if spec.banks == 2 else set()
 
     for nn, sch_n in sorted(kept_layout_nets.items(), key=lambda kv: kv[1]):
         if nn not in net_regions:
@@ -1283,7 +1284,7 @@ def _pex_ladders(
         if p is None and ana is None:
             continue
         is_split = spec.banks == 2 and (
-            net.startswith("WL<") or net in spec.bridge_nets
+            net.startswith("WL<") or net in spec.lane_bridge_nets
         )
         if p is not None:
             if is_split:

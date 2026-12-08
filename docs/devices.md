@@ -60,6 +60,7 @@ Vertical data-path periphery for SRAM arrays:
 | [`WriteDriverSpec`](column_io.md#write-driver-and-output-latch) | `asap7-write-driver` | Write driver on the IO row with cross-coupled latch | [Write Driver](column_io.md#write-driver-and-output-latch) |
 | [`OutputLatchSpec`](column_io.md#write-driver-and-output-latch) | `asap7-output-latch` | SR latch and tri-state data output driver | [Output Latch](column_io.md#write-driver-and-output-latch) |
 | [`SenseAmpRowSpec`](column_io.md#sense-amplifier-on-the-io-row) | `asap7-sense-amp-row` | Current-latched differential sense amplifier on IO row | [Sense Amplifier](column_io.md#sense-amplifier-on-the-io-row) |
+| [`DelayChain`](delay_cells.md) | `python -m chipforge_asap7.devices.delay_cell` | Stacked-inverter delay chains for the sequential ROM controller, placed with OR-tools and routed with CPCell | [Stacked Delay Chains](delay_cells.md) |
 | [`IoColumnSpec`](column_io.md#the-column-io-block) | `asap7-io-column` | Complete column IO block (mux group, SA, latch, write driver) | [Column IO Block](column_io.md#the-column-io-block) |
 
 ---

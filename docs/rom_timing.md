@@ -457,3 +457,63 @@ A paced macro is wide, `m` words per row at mux 1, since a column mux would
 widen the array again. See "Wide mux-1 banks": its `done_delay` is at least
 `auto_done_delay`'s, and the search gives it two banks where one bank's
 `PRECHN` would be too slow.
+
+## Sequential reads: the coarse carry
+
+A sequential macro (`--sequential`) reads words in order from two shift
+rings. The fine ring picks one of the eight interleaved rows and shifts on
+every read. The coarse ring picks the group of eight and shifts only when
+the fine ring wraps: a carry, once every `8 * mux` reads. Each ring stage is
+a master latch on `P1`/`P1B` and a slave on `P2`/`P2B`. The coarse ring's
+local inverters sit in its lead block, and their M2 `CK`/`CKB` tracks cross
+the whole coarse row, loaded by every stage's transmission gates.
+
+**The problem.** The controller timed the shift pulse with a fixed timer,
+which does not see the coarse row's RC. On a long row the far latches barely
+opened before the pulse ended. At FF the carry failed at 256x32 and at
+1024x148, where the far end of `CPHI1` peaked at 0.11 V. It passed at 256x32
+TT and SS, and at 64x16 FF.
+
+**The return line.** Each `CKB` track continues past the last stage to a tap.
+From the tap an M3 column and an M4 track carry it back to the lead block as
+a pin: `P1B` returns as `CRB1` and `P2B` as `CRB2`. They are the last points
+of the coarse clocks to switch: the far end of each track, behind its local
+inverter. The coarse row gains `RETURN_COLUMNS` (3) columns, and the macro
+routes both nets to the controller with the coarse clocks
+(`rom_decoder.COARSE_RETURNS`).
+
+**The controller** (`rom_control._seq_shift_gates`) waits on them only
+during a carry:
+
+- `PHI1` holds until `CRB1` falls (`H1`), so every master is open before
+  `PHI1` ends.
+- `CPHI2` waits until `CRB1` rises again (`G2`), so the two coarse clocks
+  never overlap at the far end.
+- The shift timer starts at `S2`, which waits for `CRB2` to fall (`H2`).
+
+`K2N` says no carry is due. It settles during `PHI1`, so none of the gates
+can glitch. Without a carry, `CRB1` and `CRB2` stay high and the phases run
+as before. `tests/test_rom_control.py` checks both cases at the switch
+level, with the returns held.
+
+**Characterization** walks a carry, `interleave * mux + 2` reads with the
+last two words flipped. It ships the longer of that period and the period of
+the first three reads, which never reached a carry.
+
+**What it costs.** A carry's shift now includes two round trips across the
+coarse row, and the estimate (`rom_views._carry_tail`) charges them.
+Typical-corner `min_period`, 1-fin, strap 64, stacked timers, in ps:
+
+| Macro | Without the carry | With the carry |
+| :--- | ---: | ---: |
+| 64x16 | 610 | 848 |
+| 256x32 | 807 | 1295 |
+| 1024x72 mux 4 | 1011 | 1436 |
+| 1024x148 | 1568 | 3750 |
+| 1024x148, 2 banks | 1552 | 3816 |
+
+Most of each trip is the `CK`/`CKB` tracks' own RC: about 9 kΩ of M2
+loading every stage's gates at 1024x148. A shorter or wider track, or
+straps on M4, would cut it. Driving the masters one read early would take
+`CPHI1`'s trip off the carry, because a master can load during any read
+before the slave transfers.

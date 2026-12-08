@@ -517,7 +517,8 @@ def _size_routed_rc(
         predecoder_nand_fins=(3, 3),
         driver_fingers=2,
         nand_fingers=2,
-        predecoder_driver_fingers=2,
+        # A sequential macro's FE gates keep their shape-scaled auto fingers.
+        predecoder_driver_fingers=None if spec.sequential else 2,
         predecoder_nand_fingers=2,
     )
     # Pin the selected split during trial sizing so pa_bits is not re-searched.
@@ -546,7 +547,7 @@ def _size_routed_rc(
     # 3. Predecoder finger budget: keep pre_nand at 2f (protects fixed-drive
     # address latches & EVAL), allow pre_driver 4f/6f whenever it fits inside
     # the existing lane width without widening the macro.
-    pre_drv_f_choices = [2]
+    pre_drv_f_choices = [base_pinned.predecoder_driver_fingers]
     if base_pinned.predecode:
         for pf in (4, 6):
             try:
@@ -837,7 +838,7 @@ def _size_capacitance_only(
         predecoder_nand_fins=(4, 2),
         driver_fingers=2,
         nand_fingers=2,
-        predecoder_driver_fingers=2,
+        predecoder_driver_fingers=None if spec.sequential else 2,
         predecoder_nand_fingers=2,
     )
     roles = (

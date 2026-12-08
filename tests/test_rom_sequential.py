@@ -21,6 +21,7 @@ import json
 import shutil
 import subprocess
 from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
 
 import gdspy
@@ -31,10 +32,20 @@ from chipforge_asap7.chipforge_backend.nor_rom import (
     nor_rom_spec,
     plan_nor_rom,
 )
+from chipforge_asap7.devices import rom_search, rom_timing
 from chipforge_asap7.devices.rom_bitcell import RomArraySpec, RomBitcellSpec
-from chipforge_asap7.devices.rom_decoder import RomDecoderSpec, build_rom
-from chipforge_asap7.devices.rom_netlist import rom_macro_ports
+from chipforge_asap7.devices.rom_decoder import (
+    END_CPP,
+    GATE_PITCH,
+    SEGMENT_GRID,
+    WELL_TAP_REACH,
+    RomDecoderSpec,
+    _clear_tip_touches,
+    build_rom,
+)
+from chipforge_asap7.devices.rom_netlist import rom_macro_cdl, rom_macro_ports
 from chipforge_asap7.devices.rom_package import sites_from_words, write_rom_package
+from chipforge_asap7.devices.rom_shift import SHIFT_STAGE_CPP
 from chipforge_asap7.devices.rom_views import rom_macro_verilog
 from chipforge_asap7.verification import lvs as lvs_mod
 
@@ -180,8 +191,10 @@ def test_nor_rom_backend_sequential_helpers():
     name = nor_rom_lunit_name(1024, 32, column_mux=2, banks=2, sequential=True)
     assert "_ce_seq" in name
 
+    # The carry's two trips across the coarse row put the best 1024-word
+    # shape just past 2 ns at slow.
     plan = plan_nor_rom(
-        1024, 132, target_period_ps=2000.0, corner="slow", sequential=True
+        1024, 132, target_period_ps=2400.0, corner="slow", sequential=True
     )
     assert plan.met
     assert plan.geometry.get("sequential") is True
@@ -189,6 +202,115 @@ def test_nor_rom_backend_sequential_helpers():
 
     with pytest.raises(ValueError):
         nor_rom_spec(64, 16, read_mode="two_phase", sequential=True)
+
+    # The planned macro is the one evaluated: its keyword arguments rebuild the
+    # same FE drivers and shift pulse, hence the same cell.
+    assert nor_rom_spec(1024, 132, **plan.spec_kwargs).cell_name == plan.spec.cell_name
+
+
+def test_shape_trials_rederive_sequential_scaling():
+    """A shape trial re-derives the FE driver fingers and the shift pulse for its
+    own shape, and keeps values set away from auto."""
+    base = nor_rom_spec(1024, 148, column_mux=1, sequential=True)
+    fins, vt = base.array.bitcell.fins, base.array.bitcell.vt
+    assert base.predecoder_driver_fingers == 16
+    for mux in (2, 4, 8):
+        trial = rom_search._trial(base, fins, 1, mux, False, vt, False)
+        fresh = nor_rom_spec(1024, 148, column_mux=mux, sequential=True)
+        assert trial.predecoder_driver_fingers == fresh.predecoder_driver_fingers
+        assert trial.shift_delay == fresh.shift_delay
+    pinned = replace(base, shift_delay=12, predecoder_driver_fingers=6)
+    trial = rom_search._trial(pinned, fins, 1, 8, False, vt, False)
+    assert (trial.shift_delay, trial.predecoder_driver_fingers) == (12, 6)
+    # An explicit 2 is kept; the FE NAND stays at 2 fingers (4 do not fit its band).
+    explicit = RomDecoderSpec(RomArraySpec(1024, 32), sequential=True, predecoder_driver_fingers=2)
+    assert explicit.predecoder_driver_fingers == 2
+    assert base.predecoder_nand_fingers == 2
+    assert RomDecoderSpec(RomArraySpec(256, 32)).predecoder_driver_fingers == 2
+
+
+def test_sequential_timers_are_stacked_where_that_narrows_the_controller():
+    spec = nor_rom_spec(64, 32, column_mux=1, sequential=True)
+    assert spec.stacked_delay is None and spec.stacked_timers
+    assert "_sd" in spec.cell_name
+    stacked = spec.control_row
+    plain = replace(spec, stacked_delay=False)
+    assert "_sd" not in plain.cell_name
+    assert stacked.stacked_done and stacked.stacked_shift
+    assert stacked.columns < plain.control_row.columns
+    # The default follows `sequential` through a replace, too.
+    assert replace(nor_rom_spec(64, 32, column_mux=1), sequential=True).stacked_timers
+    with pytest.raises(ValueError, match="stacked_delay needs a sequential"):
+        replace(nor_rom_spec(64, 32, column_mux=1), stacked_delay=True)
+
+
+@pytest.mark.parametrize(("words", "mux", "banks"), [(64, 1, 1), (1024, 1, 1), (4096, 2, 2)])
+def test_coarse_clocks_come_back_from_the_far_end(words, mux, banks):
+    """The coarse ring's local P1B / P2B run on past its last stage, at the end
+    of its longer arm, and back to the controller's ``CRB1`` / ``CRB2``."""
+    spec = nor_rom_spec(words, 32, column_mux=mux, banks=banks, sequential=True)
+    ring = spec.coarse_row
+    assert ring.return_clk_pins and {"P1B", "P2B"} <= set(ring.pins)
+    lead = ring.column_x(ring.inv_start_col + 1)
+    tap = ring.return_tap_xs["P1B"]
+    assert tap - lead >= lead - ring.column_x(ring.stage_start_col(0))
+    assert tap > ring.column_x(ring.last_stage_end)
+    assert {"CRB1", "CRB2"} <= set(spec.channel_track_y)
+    cdl = rom_macro_cdl(spec, name="m").splitlines()
+    for local, ret, clk, sense in (("P1B", "CRB1", "CPHI1", "CR1"), ("P2B", "CRB2", "CPHI2", "CR2")):
+        # The ring's local inverter drives the return; the controller senses it.
+        assert any(line.startswith(f"MSC_MN_{local}_0 {ret} {clk} ") for line in cdl)
+        assert any(line.startswith(f"MC_MN_{sense}_0 ") and f" {ret} " in line for line in cdl)
+
+
+def test_coarse_clock_bridge_tips_never_meet_corner_to_corner():
+    """Two banks land each coarse clock on its own M4 track under the coarse
+    row.  At 1024x148 with stacked timers, PTR_RSTN's track ended where CRB1's,
+    one track up, began (M4.S.3); the upper tip now moves out one grid step,
+    and the change ripples up."""
+    g = SEGMENT_GRID
+    spans = [(16 * g, 19 * g), (14 * g, 16 * g), (11 * g, 14 * g), (12 * g, 15 * g)]
+    assert _clear_tip_touches(spans) == [
+        (16 * g, 19 * g), (14 * g, 17 * g), (11 * g, 15 * g), (12 * g, 15 * g)
+    ]  # fmt: skip
+    out = _clear_tip_touches([(0, 2 * g), (2 * g, 4 * g), (4 * g, 6 * g)])
+    assert out == [(0, 2 * g), (g, 4 * g), (3 * g, 6 * g)]
+    for (a0, a1), (b0, b1) in pairwise(out):
+        assert b0 != a1 and b1 != a0
+
+
+@pytest.mark.parametrize(("words", "mux", "banks"), [(1024, 1, 1), (2048, 1, 1), (4096, 2, 1), (4096, 2, 2)])
+def test_coarse_ring_taps_reach_every_pmos(words, mux, banks):
+    """The coarse ring's 12-CPP stages abut, so at 2048 or more wordlines packed
+    stage runs clear room for the extra N-well taps ACTIVE.LUP.1 needs."""
+    spec = nor_rom_spec(words, 32, column_mux=mux, banks=banks, sequential=True)
+    ring = spec.coarse_row
+    assert all(b - a >= SHIFT_STAGE_CPP for a, b in pairwise(ring.stage_columns))
+    taps = sorted((
+        spec.rows_span[0] + END_CPP * GATE_PITCH,
+        spec.slots_span[1],
+        *(spec.coarse_x0 + c * GATE_PITCH for c in ring.well_tap_columns),
+    ))  # fmt: skip
+    assert max(b - a for a, b in pairwise(taps)) <= 2 * WELL_TAP_REACH
+    packed = sum(b - a == SHIFT_STAGE_CPP for a, b in pairwise(ring.stage_columns))
+    assert packed == (0 if spec.wl_words <= 1024 else 6)
+    # Rows drawn differently never share a GDS cell name.
+    assert replace(ring, well_tap_columns=()).cell_name != ring.cell_name
+
+
+@pytest.mark.parametrize("mux", [1, 2])
+def test_dual_bank_sequential_spice_deck_renders(mux):
+    """The coarse ring's clock bridges are not bank-split sense-lane nets."""
+    spec = RomDecoderSpec(RomArraySpec(64, 32), banks=2, sequential=True, mux=mux)
+    assert set(spec.coarse_clk_bridge_nets) == {"CPHI1", "CPHI2", "PTR_RSTN", "CRB1", "CRB2"}
+    assert not set(spec.coarse_clk_bridge_nets) & set(rom_timing._bridge_rc(spec))
+    words = rom_timing.read_words(spec)
+    path = rom_timing.read_path(spec, rom_timing.read_sites(spec), words, (0,))
+    deck, _ = rom_timing.render_deck(
+        spec, path, rom_timing.Stimulus(words), rom_timing.CORNERS["typical"],
+        Path("x.osdi"), ["CLK"],
+    )  # fmt: skip
+    assert any(line.startswith("RWT") for line in deck.splitlines())
 
 
 # ── DRC & LVS across representative shapes ────────────────────────────────────
@@ -204,6 +326,8 @@ def test_nor_rom_backend_sequential_helpers():
         (256, 16, 1, 1, False, False, True),
         (64, 16, 1, 1, False, True, False),
         (1024, 132, 1, 2, False, False, False),
+        # 2048 wordlines: the coarse ring needs packed-run well taps.
+        (2048, 16, 1, 1, False, False, False),
     ],
 )
 def test_sequential_macro_drc_and_lvs(
@@ -504,12 +628,14 @@ def test_sequential_spice_walk_and_energy(tmp_path):
 
     osdi = default_osdi(Path("/tmp/chipforge_osdi_cache"))
     spec = nor_rom_spec(64, 16, column_mux=1, banks=1, sequential=True)
-    pat = [1, 0, 1, 0, 0, 1, 1, 0, 1, 0]
+    # Words 8 and 9 differ from words 0 and 1, so a carry that leaves the
+    # coarse ring where it was reads the wrong word.
+    pat = [1, 0, 1, 0, 0, 1, 1, 0, 0, 1]
     sites = [(w, 0) for w, v in enumerate(pat) if v]
     rp = read_path(spec, sites, list(range(10)), (0,))
     ce_seq = (1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1)
     rw_seq = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0)
-    exp_q = (1, 0, 1, 0, 0, 1, 1, 0, 1, 1, 0, 0, 1)
+    exp_q = (1, 0, 1, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1)
     stim = Stimulus(
         reads=tuple(range(13)),
         low=450.0,

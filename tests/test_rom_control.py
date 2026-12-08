@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -1404,3 +1405,115 @@ def test_chip_enable_bsimcmg_three_cycles_and_mid_phase_immunity(
         assert float(waves["set"][inh].max()) < 0.08 * vdd
     if selective_precharge:
         assert float(waves["prech_seln"][inh].min()) > 0.92 * vdd
+
+
+# ── Stacked delay chains (sequential controllers) ─────────────────────────────
+
+
+def _sequential(**stacked: bool) -> RomControlSpec:
+    return RomControlSpec(
+        edge=True,
+        n_fins=4,
+        p_fins=4,
+        band_height=(270, 270),
+        rows=2,
+        chip_enable=True,
+        sequential=True,
+        shift_delay=6,
+        **stacked,
+    )
+
+
+STACKED = _sequential(stacked_done=True, stacked_shift=True)
+
+
+def test_stacked_timers_narrow_the_sequential_controller():
+    plain = _sequential()
+    assert {g.out: g.delay for g in STACKED.gates if g.kind == "dly"} == {
+        "DONE": 15,
+        "P2DONE": 6,
+    }
+    assert "_sdds_" in STACKED.cell_name and "_sd" not in plain.cell_name
+    assert STACKED.columns < plain.columns
+    with pytest.raises(ValueError, match="sequential"):
+        RomControlSpec(edge=True, stacked_done=True)
+
+
+@pytest.mark.parametrize(("out", "src", "inverting"), [("DONE", "SN", True), ("P2DONE", "S2", False)])
+def test_stacked_chain_switches_like_its_inverters(out, src, inverting):
+    devices = [
+        {"terminals": (d, s), "gate": g, "pmos": flavor == "p"}
+        for name, d, g, s, flavor, _ in STACKED.devices
+        if name.startswith((f"MP_{out}_", f"MN_{out}_"))
+    ]
+    for a in (0, 1):
+        value = _settle(devices, _Controller.NET, {"VDD": 1, "VSS": 0, src: a}, {})
+        assert value[out] == (1 - a if inverting else a)
+
+
+def test_stacked_controller_matches_its_unit_fin_reference(tmp_path: Path, require_klayout):
+    library = _library()
+    build_rom_control_row(STACKED, lib=library)
+    gds = tmp_path / "row.gds"
+    library.write_gds(str(gds))
+    reference = tmp_path / "reference.spice"
+    reference.write_text(STACKED.lvs_reference())
+    result = run_lvs(
+        gds, reference, tmp_path / "lvs", cell_name=STACKED.cell_name, tie_bodies=True
+    )
+    assert result.matched
+
+
+# ── The coarse carry waits on the ring's far end ──────────────────────────────
+
+
+def _carry_inputs(mux: int, carry: bool) -> dict[str, int]:
+    """Inputs that make the next shift a coarse carry, or not."""
+    inputs = {"FINE<7>": int(carry), "FINE_M<0>": int(carry)}
+    if mux > 1:
+        inputs |= {f"YSEL_Q<{w}>": int(w == mux - 1) for w in range(mux)}
+        inputs["YSEL_M<0>"] = 1
+    return inputs
+
+
+@pytest.mark.parametrize("mux", [1, 4])
+def test_a_carry_waits_for_the_far_end_of_each_coarse_clock(mux):
+    """``CRB1`` / ``CRB2`` stand for the ring's far end: each phase of a carry
+    holds until the far end has switched (`rom_control._seq_shift_gates`)."""
+    spec = replace(_sequential(), mux=mux, rows=3 if mux > 1 else 2)
+    c = _Controller(spec)
+    fixed = _carry_inputs(mux, carry=True)
+    c.step(PTR_RST=1, SAMPLE=0, EVAL=0, CRB1=1, CRB2=1, **fixed)
+    v = c.step(PTR_RST=0, SAMPLE=0, EVAL=0, CRB1=1, CRB2=1, **fixed)
+    assert (v["PHI1"], v["PHI2"], v["SARM"]) == (0, 0, 0)
+    # The read samples: PHI1 and CPHI1 rise.
+    v = c.step(PTR_RST=0, SAMPLE=1, EVAL=1, CRB1=1, CRB2=1, **fixed)
+    assert (v["PHI1"], v["CPHI1"], v["PHI2"], v["CPHI2"]) == (1, 1, 0, 0)
+    # The read ends, but the far end has not opened: PHI1 holds.
+    v = c.step(PTR_RST=0, SAMPLE=0, EVAL=0, CRB1=1, CRB2=1, **fixed)
+    assert (v["PHI1"], v["CPHI1"], v["PHI2"]) == (1, 1, 0)
+    # It opens: PHI1 falls and PHI2 rises, but CPHI2 waits for CPHI1's far end
+    # to shut, and the shift timer waits for CPHI2.
+    v = c.step(PTR_RST=0, SAMPLE=0, EVAL=0, CRB1=0, CRB2=1, **fixed)
+    assert (v["PHI1"], v["CPHI1"], v["PHI2"], v["CPHI2"], v["P2DONE"]) == (0, 0, 1, 0, 0)
+    v = c.step(PTR_RST=0, SAMPLE=0, EVAL=0, CRB1=1, CRB2=1, **fixed)
+    assert (v["PHI2"], v["CPHI2"], v["P2DONE"]) == (1, 1, 0)
+    # CPHI2's far end opens: the timer runs out and the shift ends.
+    v = c.step(PTR_RST=0, SAMPLE=0, EVAL=0, CRB1=1, CRB2=0, **fixed)
+    assert (v["PHI1"], v["PHI2"], v["CPHI2"], v["SARM"]) == (0, 0, 0, 0)
+
+
+@pytest.mark.parametrize("mux", [1, 4])
+def test_a_shift_without_a_carry_ignores_the_returns(mux):
+    spec = replace(_sequential(), mux=mux, rows=3 if mux > 1 else 2)
+    c = _Controller(spec)
+    fixed = _carry_inputs(mux, carry=False)
+    c.step(PTR_RST=1, SAMPLE=0, EVAL=0, CRB1=1, CRB2=1, **fixed)
+    c.step(PTR_RST=0, SAMPLE=0, EVAL=0, CRB1=1, CRB2=1, **fixed)
+    v = c.step(PTR_RST=0, SAMPLE=1, EVAL=1, CRB1=1, CRB2=1, **fixed)
+    assert (v["PHI1"], v["CPHI1"]) == (1, 0)
+    # Held at P2DONE, PHI2 shows it ran with both returns still high.
+    v = c.step(PTR_RST=0, SAMPLE=0, EVAL=0, CRB1=1, CRB2=1, P2DONE=0, **fixed)
+    assert (v["PHI1"], v["PHI2"], v["CPHI2"], v["S2"]) == (0, 1, 0, 1)
+    v = c.step(PTR_RST=0, SAMPLE=0, EVAL=0, CRB1=1, CRB2=1, **fixed)
+    assert (v["PHI2"], v["SARM"]) == (0, 0)
