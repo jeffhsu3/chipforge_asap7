@@ -14,7 +14,8 @@ are the four full-height M5 abutment straps.
 OpenSTA-clean 2D NLDM timing + mode-conditional dynamic/leakage power Liberty
 via :mod:`chipforge_asap7.sram_liberty`, either from an analytical shape-scaled
 model anchored to the BSIM-CMG 107 drawn-replica macro benches in
-``docs/sram_6t.md`` (``64x2``, ``512x2``, ``1024x2`` and ``2048x2`` across TT/FF/SS) or from a measured
+``docs/sram_6t.md`` (``64x2``, ``512x2``, ``1024x2`` and ``2048x2`` across TT/FF/SS),
+widened by reduced-netlist SPICE width anchors to 64 bits, or from a measured
 ``chipforge_asap7.sram_timing.v1`` SPICE report (``--timing``).
 
 Units are um unless named.
@@ -22,7 +23,6 @@ Units are um unless named.
 
 from __future__ import annotations
 
-import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -396,18 +396,67 @@ def _anchored_clk_dout(wordlines: int, c_key: str, c_fin: float) -> float:
     return d0 + (d1 - d0) * (m - m0) / (m1 - m0)
 
 
+#: Columns a half, ``ceil(bits / 2)``, of the width anchors: 2, 8, 16, 32 and 64 bits.
+_WIDTH_COLUMNS = (1, 4, 8, 16, 32)
+#: CLK to DOUT, ps, that word width adds to a 2-bit macro, by corner and word
+#: slots a side, at `_WIDTH_COLUMNS`. Each is the far column of `characterize`'s
+#: reduced netlist with distributed wordline and M5 riser RC (``wire_model="rc"``),
+#: at 20 ps slew and 2 fF, less the same netlist at 2 bits (``docs/sram_6t.md``,
+#: "Word width"). At 8 slots a side, 32 and 64 bits are simulated only to
+#: interpolate between depths: no such macro routes.
+_WIDTH_ANCHORS: dict[str, tuple[tuple[int, tuple[float, ...]], ...]] = {
+    "tt": (
+        (8, (0.0, 35.0, 73.8, 115.7, 199.1)),
+        (64, (0.0, 34.1, 73.4, 119.6, 221.2)),
+        (256, (0.0, 33.9, 72.7, 117.1, 219.1)),
+    ),
+    "ff": (
+        (8, (0.0, 26.2, 55.4, 89.8, 156.3)),
+        (64, (0.0, 25.7, 55.1, 93.0, 172.1)),
+        (256, (0.0, 25.4, 54.5, 91.6, 171.7)),
+    ),
+    "ss": (
+        (8, (0.0, 52.0, 109.6, 164.5, 277.1)),
+        (64, (0.0, 51.3, 108.8, 169.3, 309.5)),
+        (256, (0.0, 50.1, 107.4, 163.8, 304.2)),
+    ),
+}
+
+
+def _width_delay(wordlines: int, columns: int, c_key: str, c_fin: float) -> float:
+    """CLK to DOUT that `columns` a half add over one: linear in columns between
+    `_WIDTH_COLUMNS` (the last two past them), and in `_depth_metric` between the
+    `_WIDTH_ANCHORS` depths (held at the end ones outside them)."""
+    xs = _WIDTH_COLUMNS
+    i = next((k for k in range(1, len(xs) - 1) if columns <= xs[k]), len(xs) - 1)
+
+    def along(row: tuple[float, ...]) -> float:
+        frac = (columns - xs[i - 1]) / (xs[i] - xs[i - 1])
+        return row[i - 1] + (row[i] - row[i - 1]) * frac
+
+    pts = [(_depth_metric(wl, c_fin), along(row)) for wl, row in _WIDTH_ANCHORS[c_key]]
+    m = _depth_metric(wordlines, c_fin)
+    if m <= pts[0][0]:
+        return pts[0][1]
+    j = next((k for k in range(1, len(pts)) if m <= pts[k][0]), None)
+    if j is None:
+        return pts[-1][1]
+    (m0, d0), (m1, d1) = pts[j - 1], pts[j]
+    return d0 + (d1 - d0) * (m - m0) / (m1 - m0)
+
+
 def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     """Analytical shape-scaled 2D NLDM timing + mode-conditional power for ``spec``.
 
     Anchored to the BSIM-CMG 107 drawn-replica macro benches in
     ``docs/sram_6t.md`` (``64x2``: ``230/172/324 ps``; ``512x2``:
     ``262.5/195.3/373.0 ps``; ``1024x2``: ``287.6/212.4/411.1 ps``;
-    ``2048x2``: ``324.1/235.9/469.3 ps`` at 20 ps slew, 2 fF load), with
-    physical scaling
-    in ``wordlines`` (M2 bitline RC + predecode stages) and ``bits`` (M3
-    wordline RC across ``ceil(bits/2)`` columns, M5 ``SAE``/``WRENA``/``DOUT``
-    stack risers, output-latch drive across ``[0.5, 2.0, 8.0, 32.0] fF``, and
-    clock input slew).  100% ``gdstk``-free.
+    ``2048x2``: ``324.1/235.9/469.3 ps`` at 20 ps slew, 2 fF load), piecewise
+    in ``wordlines`` (M2 bitline RC + predecode stages) between them.  Word
+    width adds the reduced-netlist SPICE delay of the far column, with the
+    wordline and M5 riser RC (`_WIDTH_ANCHORS`); output-latch drive across
+    ``[0.5, 2.0, 8.0, 32.0] fF`` and clock input slew set the table around
+    that point.  100% ``gdstk``-free.
     """
     c_key = normalize_corner(corner)
     c_spec = SRAM_CORNERS[c_key]
@@ -421,59 +470,19 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     # ── 1. Depth-scaled 2-bit baseline, piecewise between the bench anchors ──
     clk_q_b2_raw = _anchored_clk_dout(spec.wordlines, c_key, c_fin)
 
-    # ── 2. Word-width scaling (M3 WL RC, buffer stages, M5 SAE & DOUT risers) ──
+    # ── 2. Word width, from the reduced-netlist SPICE width anchors ───────────
     h = len(spec.halves["U"])  # ceil(bits / 2)
     dh = h - 1
-    b2_spec = MacroSpec(spec.wordlines, 2)
-
-    wl_um = h * COLUMN_UM
-    wl_um_ref = COLUMN_UM
-    wl_rc_ps = 0.5 * OHM_PER_UM["M3"] * wl_um * spec.wordline_load_ff / 1000.0
-    wl_rc_ref = 0.5 * OHM_PER_UM["M3"] * wl_um_ref * b2_spec.wordline_load_ff / 1000.0
-    delta_wl_rc_ps = max(0.0, wl_rc_ps - wl_rc_ref) * rc_scale
-
-    # Smooth logical-effort buffer depth for B[j] and SAE relative to 2-bit macro.
-    b_fanout_ratio = max(1.0, spec.b_fingers[-1] / b2_spec.b_fingers[-1])
-    sae_fanout_ratio = max(1.0, spec.sae_fingers[-1] / b2_spec.sae_fingers[-1])
-    delta_buf_ps = (
-        (math.log(b_fanout_ratio, 4.0) + math.log(sae_fanout_ratio, 4.0))
-        * 9.0
-        * d_scale
-    )
-
-    # M5 vertical stack risers: SAE across dh columns, DOUT across h columns.
-    stack_um = dh * COLUMN_UM
-    c_sae_stack_ff = stack_um * _CAP_M5_FF_PER_UM + dh * SAE_FINS_PER_BIT * c_fin
-    sae_rc_ps = 0.5 * OHM_PER_UM["M5"] * stack_um * c_sae_stack_ff / 1000.0 * rc_scale
-
-    dout_um = h * COLUMN_UM
-    dout_um_ref = COLUMN_UM
+    stack_um = dh * COLUMN_UM  # M5 SAE/WRENA risers across the stack
+    dout_um = h * COLUMN_UM  # the far column's DOUT riser
     r_dout_ohm = OHM_PER_UM["M5"] * dout_um
-    r_dout_ref_ohm = OHM_PER_UM["M5"] * dout_um_ref
     c_dout_wire_ff = dout_um * _CAP_M5_FF_PER_UM
-    c_dout_ref_ff = dout_um_ref * _CAP_M5_FF_PER_UM
-    dout_rc_ps = (
-        0.5 * (r_dout_ohm * c_dout_wire_ff - r_dout_ref_ohm * c_dout_ref_ff) / 1000.0
-        + (r_dout_ohm - r_dout_ref_ohm) * 2.0 / 1000.0
-    ) * rc_scale
 
     # Output latch 3-fin tristate effective drive resistance (ps/fF).
     r_out_rise = 5.4 * d_scale + 0.69 * r_dout_ohm / 1000.0 * rc_scale
     r_out_fall = 5.0 * d_scale + 0.69 * r_dout_ohm / 1000.0 * rc_scale
-    delta_dout_cap_ps = 5.4 * d_scale * (c_dout_wire_ff - c_dout_ref_ff)
 
-    # Smooth per-bit spine/control-end loading term so odd/even bits scale monotonically.
-    delta_bits_ps = 0.25 * (spec.bits - 2) * d_scale
-
-    clk_q_nom_raw = (
-        clk_q_b2_raw
-        + delta_wl_rc_ps
-        + delta_buf_ps
-        + sae_rc_ps
-        + dout_rc_ps
-        + delta_dout_cap_ps
-        + delta_bits_ps
-    )
+    clk_q_nom_raw = clk_q_b2_raw + _width_delay(spec.wordlines, h, c_key, c_fin)
 
     # ── 3. 2D (3 slews x 4 loads) NLDM delay & 20–80% transition tables ───────
     slew_sens = 0.18 * d_scale
