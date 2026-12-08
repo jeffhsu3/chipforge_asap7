@@ -125,10 +125,33 @@ def _layer_wire_lengths(spec: RomDecoderSpec) -> dict[str, dict[str, float]]:
     for word in range(spec.wl_words):
         row = spec.row_of(word)
         for pin, line in zip(("A", "B"), spec.lines(word)):
+            if spec.sequential and pin == "B" and row // 2 == 2:
+                continue
             x = spec.slot_x(word) + spec.stubs(word % 2)[pin]
             vertical[line, x].append(
                 _stub_span(spec.pin_y(row, pin), spec.pin_v3_y(row // 2, line, x))
             )
+    if spec.sequential:
+        for g in range(spec.coarse_stages):
+            line = f"COARSE<{g}>"
+            xc = spec.x_coarse(g)
+            y_lo = min(
+                spec.segments[0, line][0],
+                spec.pin_y(4, "B"),
+            )
+            vertical[line, xc].append((y_lo, spec.coarse_drop_y))
+            if spec.banks == 2:
+                per_layer[line]["M5"] += (
+                    spec.top_coarse_jog_y - spec.coarse_drop_y
+                ) / 1000.0
+                per_layer[line]["M4"] += (
+                    abs(spec.coarse_q_bot_x(g) - spec.coarse_m5_xs[g])
+                    + abs(xc - spec.coarse_m5_xs[g])
+                ) / 1000.0
+            else:
+                per_layer[line]["M4"] += (
+                    abs(spec.coarse_q_bot_x(g) - xc) / 1000.0
+                )
     for placed in spec.predecoder:
         row = 2 * placed.pair + placed.row
         for pin, line in spec.pre_pins(placed.gate):

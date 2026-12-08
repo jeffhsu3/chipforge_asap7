@@ -321,6 +321,56 @@ def _latches(spec: RomDecoderSpec) -> list[Transistor]:
     return _rows(rs.devices, rs.bands, "LA_", rename, local, set())
 
 
+def _shift_rings(spec: RomDecoderSpec) -> list[Transistor]:
+    """Transistors of the sequential walking-1 rings (FINE, optional YSEL, COARSE)."""
+    out: list[Transistor] = []
+
+    def add_ring(ring: Any, prefix: str, rename: dict[str, str], shared: set[str]) -> None:
+        nets = {n for d in ring.devices for n in d[1:4]}
+        local = nets - shared - set(rename) - {"VDD", "VSS"}
+        out.extend(
+            _rows(
+                ring.devices,
+                ring.bands,
+                prefix,
+                rename,
+                local,
+                set(ring.series_nodes),
+            )
+        )
+
+    fr = spec.fine_row
+    add_ring(
+        fr,
+        "SF_",
+        {
+            "P1": "FPHI1" if spec.mux > 1 else "PHI1",
+            "P2": "FPHI2" if spec.mux > 1 else "PHI2",
+            "RSTN": "PTR_RSTN",
+        },
+        {*(f"FINE<{r}>" for r in range(spec.interleave)), "FINE_M<0>"},
+    )
+    if spec.ysel_row is not None:
+        add_ring(
+            spec.ysel_row,
+            "SY_",
+            {
+                "P1": "PHI1",
+                "P2": "PHI2",
+                "RSTN": "PTR_RSTN",
+                "YSEL_Q_M<0>": "YSEL_M<0>",
+            },
+            {f"YSEL_Q<{w}>" for w in range(spec.mux)},
+        )
+    add_ring(
+        spec.coarse_row,
+        "SC_",
+        {"P1": "CPHI1", "P2": "CPHI2", "RSTN": "PTR_RSTN"},
+        {f"COARSE<{g}>" for g in range(spec.coarse_stages)},
+    )
+    return out
+
+
 def _controller(spec: RomDecoderSpec) -> list[Transistor]:
     cs = spec.control_row
     ports = {"CLK", "RESETN", "READY", "PRECHN", "EVAL", "SAMPLE", "VDD", "VSS"}
@@ -330,10 +380,30 @@ def _controller(spec: RomDecoderSpec) -> list[Transistor]:
         ports.add("PRECH_SELN")
     if spec.mux > 1:
         ports |= {f"YSEL<{w}>" for w in range(spec.mux)}
-    rename = {
-        f"AMUX<{i}>": f"AL<{spec.wl_address_bits + i}>"
-        for i in range(spec.mux_bits)
-    }
+    if spec.sequential:
+        ports |= {
+            "REWIND",
+            "PTR_RSTN",
+            "PHI1",
+            "PHI2",
+            "CPHI1",
+            "CPHI2",
+            "FINE<7>",
+            "FINE_M<0>",
+        }
+        if spec.mux > 1:
+            ports |= {
+                "FPHI1",
+                "FPHI2",
+                "YSEL_M<0>",
+                *(f"YSEL_Q<{w}>" for w in range(spec.mux)),
+            }
+        rename = {}
+    else:
+        rename = {
+            f"AMUX<{i}>": f"AL<{spec.wl_address_bits + i}>"
+            for i in range(spec.mux_bits)
+        }
     if spec.sample_feedback:
         rename["SAMPLE_ACKB"] = spec.sense_lane.feedback_net
     nets = {n for d in cs.devices for n in d[1:4]}
@@ -406,6 +476,8 @@ def rom_macro_devices(
         out += _lane(spec)
     if spec.latch:
         out += _latches(spec)
+    if spec.sequential:
+        out += _shift_rings(spec)
     if spec.control:
         out += _controller(spec)
     names = spec.port_names
@@ -439,9 +511,14 @@ def rom_macro_pins(spec: RomDecoderSpec) -> tuple[str, ...]:
         | {p.gate.out for p in spec.predecoder},
         key=_natural,
     )
-    pins += [ln for ln in lines if ln[:2] in ("PA", "PB")]
-    if not spec.latch:
-        pins += [f"A<{i}>" for i in range(spec.address_bits)]
+    if spec.sequential:
+        pins += [f"FE<{r}>" for r in range(spec.interleave)]
+        pins += [f"FINE<{r}>" for r in range(spec.interleave)]
+        pins += [f"COARSE<{g}>" for g in range(spec.coarse_stages)]
+    else:
+        pins += [ln for ln in lines if ln[:2] in ("PA", "PB")]
+        if not spec.latch:
+            pins += [f"A<{i}>" for i in range(spec.address_bits)]
     if spec.enable:
         pins.append("EVAL")
     if spec.sense:
@@ -458,6 +535,8 @@ def rom_macro_pins(spec: RomDecoderSpec) -> tuple[str, ...]:
         pins += ["CLK", "RESETN"]
         if spec.chip_enable:
             pins.append("CE")
+        if spec.sequential:
+            pins.append("REWIND")
     names = spec.port_names
     return (*dict.fromkeys(names.get(p, p) for p in pins), "VDD", "VSS")
 
@@ -465,17 +544,19 @@ def rom_macro_pins(spec: RomDecoderSpec) -> tuple[str, ...]:
 def rom_macro_ports(spec: RomDecoderSpec) -> tuple[str, ...]:
     """The macro's interface: what a design that places it connects.
 
-    The address, then the timing the macro does not make itself -- ``CLK``
-    and ``RESETN`` (plus ``CE`` when ``chip_enable`` is enabled) with
-    ``control``, otherwise ``PRECHN``, ``EVAL`` and ``SAMPLE`` as far as it
-    has them -- then the data: ``Q<b>`` with ``sample``, the leaves' ``D<b>``
-    with only ``sense``, else the bitlines.  The replica bit is not data.
+    The address (omitted when ``sequential=True``), then the timing the macro
+    does not make itself -- ``CLK``, ``RESETN`` (plus ``CE`` and ``REWIND``)
+    with ``control``, otherwise ``PRECHN``, ``EVAL`` and ``SAMPLE`` as far as
+    it has them -- then the data: ``Q<b>`` with ``sample``, the leaves'
+    ``D<b>`` with only ``sense``, else the bitlines.  The replica bit is not data.
     """
-    ports = [f"A<{i}>" for i in range(spec.address_bits)]
+    ports = [] if spec.sequential else [f"A<{i}>" for i in range(spec.address_bits)]
     if spec.control:
         ports += ["CLK", "RESETN"]
         if spec.chip_enable:
             ports.append("CE")
+        if spec.sequential:
+            ports.append("REWIND")
     else:
         ports += ["PRECHN"] if spec.sense else []
         ports += ["EVAL"] if spec.enable else []

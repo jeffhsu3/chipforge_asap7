@@ -1752,17 +1752,15 @@ def _pex_read_path(
     bot_bits = [b for b in bits if b < spec.bot_bits]
     if not bot_bits:
         return path
-    kept_wls = {w & (spec.wl_words - 1) for w in words}
+    kept_wls = {spec.map_site(w, 0)[0] for w in words}
     expected_bot_phys = {
         lane.phys_bit_of(b, way) for b in bot_bits for way in range(spec.mux)
     } | {spec.replica_bit}
     site_set = set(sites)
     need_phys = {
-        lane.phys_bit_of(b, way)
-        for b in bot_bits
-        for wl in kept_wls
-        for way in range(spec.mux)
-        if ((way << spec.wl_address_bits) | wl, b) in site_set
+        spec.map_site(w, b)[1]
+        for w, b in site_set
+        if b in bot_bits and spec.map_site(w, b)[0] in kept_wls
     }
     kept_bot_phys = {
         int(m[1]) for d in path.devices if (m := _BOT_ARRAY_RE.match(d.name))

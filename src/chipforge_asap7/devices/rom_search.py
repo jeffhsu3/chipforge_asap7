@@ -123,6 +123,15 @@ def rom_metrics(spec: RomDecoderSpec) -> RomMetrics:
         lx0, lx1 = spec.latch_ends
         x_lo = min(x_lo, lx0)
         x_hi = max(x_hi, lx1)
+    if spec.sequential:
+        x_lo = min(x_lo, spec.coarse_x0, spec.fine_x)
+        x_hi = max(
+            x_hi,
+            spec.coarse_x0 + spec.coarse_row.width,
+            spec.fine_x + spec.fine_row.width,
+            (spec.ysel_x + spec.ysel_row.width) if spec.ysel_row is not None else 0,
+        )
+        y_hi = max(y_hi, spec.coarse_y + spec.coarse_row.height + FIN_PITCH)
     if spec.control:
         x_hi = max(x_hi, spec.control_x + spec.control_row.width)
 
@@ -625,6 +634,7 @@ def _trial(
     return replace(
         spec,
         done_delay=15 if auto_dd else spec.done_delay,
+        shift_delay=None if spec.sequential else spec.shift_delay,
         array=replace(spec.array, bitcell=bitcell),
         mux=mux,
         banks=banks,
