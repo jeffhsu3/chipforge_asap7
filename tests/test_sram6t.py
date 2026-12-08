@@ -403,18 +403,30 @@ def test_the_rank_lines_meet_both_halves_strips(cells):
     assert {"WLU[0]", "WLU_R[7]", "WLL[0]", "WLL_R[7]", "B_U[0]", "B_L_R[3]"} <= labels
 
 
-def test_the_rank_takes_up_to_64_word_slots_a_side(cells):
-    from chipforge_asap7.sram6t.band import build_wordline_core
+def test_the_rank_takes_up_to_256_word_slots_a_side(cells):
+    """A rank row's band grows by fin pitches until its M2 levels hold its
+    literals: 9 levels in 324 nm bands at 64 slots a side, 13 in 459 at 128."""
+    from chipforge_asap7.sram6t.band import (
+        MAX_RANK_M2_LEVELS,
+        build_wordline_core,
+        rank_band_height,
+        rank_m2_levels,
+    )
     from chipforge_asap7.sram6t.periphery import MacroSpec
 
     core = build_wordline_core(MacroSpec(64, 2), cells)
     assert core.rows["L"].m2_levels == 9
     assert len(core.rows["L"].right) == 8
-    with pytest.raises(NotImplementedError, match="M2 levels"):
-        build_wordline_core(MacroSpec(128, 2), cells)
+    assert rank_band_height(MacroSpec(64, 2)) == (324, 324)
+    core = build_wordline_core(MacroSpec(128, 2), cells)
+    assert core.rows["L"].m2_levels == 13
+    assert len(core.rows["L"].right) == 12
+    assert rank_band_height(MacroSpec(128, 2)) == (459, 459)
+    assert rank_m2_levels(MacroSpec(256, 2)) == 13
+    assert rank_m2_levels(MacroSpec(512, 2)) == 17 > MAX_RANK_M2_LEVELS
 
 
-@pytest.mark.parametrize("wordlines", [4, 16, 64])
+@pytest.mark.parametrize("wordlines", [4, 16, 64, 128, 256])
 def test_the_wordline_core_matches_its_netlist(tmp_path: Path, require_klayout, wordlines):
     from chipforge_asap7.sram6t.band import build_wordline_core
     from chipforge_asap7.sram6t.periphery import MacroSpec
@@ -480,6 +492,47 @@ def test_the_control_end_packs_every_gate_into_rows_no_wider_than_the_macro():
         _ = None if it.latch else it.spec.net_levels  # every row's nets fit its M2 levels
 
 
+def test_each_control_end_row_stays_within_its_tap_s_reach():
+    """ACTIVE.LUP.1: a row's one tap, at its end, serves 30 um.  Past 128 word
+    slots a side the control end is wider than that, so its rows stop at
+    `ROW_TAP_REACH_NM`, and the replica's ``RB`` load is cut into gates that
+    fit them."""
+    from chipforge_asap7.sram6t.control_end import control_items
+    from chipforge_asap7.sram6t.periphery import (
+        MAX_LOAD_FINGERS,
+        ROW_TAP_REACH_NM,
+        MacroSpec,
+    )
+
+    spec = MacroSpec(256, 64)
+    assert spec.control_width_nm > ROW_TAP_REACH_NM == spec.control_row_nm
+    items = control_items(spec, spec.control_row_nm, {"SAE"})
+    assert all(it.width <= ROW_TAP_REACH_NM for it in items)
+    loads = [g for g in spec.replica.gates if g.out.startswith("RBX")]
+    assert len(loads) == 3 and max(g.fingers for g in loads) <= MAX_LOAD_FINGERS
+    assert max(g.fingers for g in loads) - min(g.fingers for g in loads) <= 1
+
+
+def test_a_cut_replica_load_matches_its_netlist(tmp_path: Path, require_klayout, monkeypatch):
+    """The replica's load cut into three gates (as at 128 word slots a side
+    and 64 bits), drawn and in the netlist alike."""
+    from chipforge_asap7.sram6t import periphery
+    from chipforge_asap7.sram6t.macro import build_macro
+    from chipforge_asap7.verification import run_hierarchical_lvs
+
+    monkeypatch.setattr(periphery, "MAX_LOAD_FINGERS", 4)
+    spec = periphery.MacroSpec(8, 3)
+    assert [(g.out, g.fingers) for g in spec.replica.gates[:3]] == [("RBX0", 4), ("RBX1", 3), ("RBX2", 3)]
+    cells = load_cells()
+    macro = build_macro(spec, cells)
+    gds, cdl = tmp_path / "macro.gds", tmp_path / "macro.cdl"
+    cells.library.write_gds(str(gds))
+    cdl.write_text(macro.netlist)
+    result = run_hierarchical_lvs(gds, cdl, tmp_path / "lvs", cell_name=macro.cell.name,
+                                  flatten_circuits=MACRO_FLATTEN)  # fmt: skip
+    assert result.matched, result.failing
+
+
 def test_the_centre_band_hands_each_column_line_to_its_edges(cells):
     """Each spine line reaches both of the band's edges: the through-lines on
     M3 at their spine pins, ``SAE``, ``wrena`` and ``wrenan`` on M5.  Each
@@ -511,7 +564,10 @@ def test_the_centre_band_hands_each_column_line_to_its_edges(cells):
         assert [(layer, round(x_right - x, 2)) for layer, x, _ in at[net]] == [(40, 0.04)], net
 
 
-@pytest.mark.parametrize(("wordlines", "bits"), [(8, 2), (16, 32), (64, 2)])
+@pytest.mark.parametrize(
+    ("wordlines", "bits"),
+    [(8, 2), (16, 32), (64, 2), (128, 2), pytest.param(256, 2, marks=pytest.mark.slow)],  # 256: 10 min
+)
 def test_the_centre_band_matches_its_netlist(tmp_path: Path, require_klayout, wordlines, bits):
     from chipforge_asap7.sram6t.centre import build_centre_band
     from chipforge_asap7.sram6t.periphery import MacroSpec
@@ -689,7 +745,10 @@ def test_jogs_keep_the_m4_rules_between_neighbouring_tracks():
         pack_jogs([("c", (297, 513), [0])], [line])
 
 
-@pytest.mark.parametrize(("wordlines", "bits"), [(8, 3), (64, 3)])
+@pytest.mark.parametrize(
+    ("wordlines", "bits"),
+    [(8, 3), (64, 3), (128, 3), pytest.param(256, 3, marks=pytest.mark.slow)],  # 128: 9 min; 256: hours
+)
 def test_the_macro_matches_its_netlist(tmp_path: Path, require_klayout, wordlines, bits):
     """The band and both stacks, the lower one bit shorter."""
     from chipforge_asap7.sram6t.macro import build_macro
@@ -782,7 +841,7 @@ def test_each_dout_leaves_its_half_at_the_far_edge():
     assert y1 - y0 == pytest.approx(macro.band.top - macro.band.bottom + 2 * (0.648 + 2 * 1.08))
 
 
-@pytest.mark.parametrize(("wordlines", "bits"), [(4, 2), (8, 3), (64, 2)])
+@pytest.mark.parametrize(("wordlines", "bits"), [(4, 2), (8, 3), (64, 2), (128, 2), (256, 2)])
 def test_the_metal_joins_each_supply_into_one_net_at_the_m5_straps(wordlines, bits):
     """Every VDD and VSS label in the macro sits on one piece of metal per net
     (M1 up, vias included), and the M5 straps are the supplies' pins."""
@@ -812,7 +871,7 @@ def test_the_metal_joins_each_supply_into_one_net_at_the_m5_straps(wordlines, bi
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize(("wordlines", "bits"), [(4, 2), (32, 2), (64, 2), (16, 32)])
+@pytest.mark.parametrize(("wordlines", "bits"), [(4, 2), (32, 2), (64, 2), (128, 2), (256, 2), (16, 32)])
 def test_the_macro_adds_no_drc_finding_to_its_columns(tmp_path: Path, external_tool, wordlines, bits):
     """The categories are the columns' own tile findings, less M4.AUX: every
     spine draws its M4 on the macro's tracks, in its column's phase, and every

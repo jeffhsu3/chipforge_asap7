@@ -14,7 +14,7 @@ are the four full-height M5 abutment straps.
 OpenSTA-clean 2D NLDM timing + mode-conditional dynamic/leakage power Liberty
 via :mod:`chipforge_asap7.sram_liberty`, either from an analytical shape-scaled
 model anchored to the BSIM-CMG 107 drawn-replica macro benches in
-``docs/sram_6t.md`` (``64x2`` and ``512x2`` across TT/FF/SS) or from a measured
+``docs/sram_6t.md`` (``64x2``, ``512x2`` and ``1024x2`` across TT/FF/SS) or from a measured
 ``chipforge_asap7.sram_timing.v1`` SPICE report (``--timing``).
 
 Units are um unless named.
@@ -58,6 +58,7 @@ from .periphery import (
 __all__ = [
     "CORNERS",
     "CORNERS_WL64",
+    "CORNERS_WL128",
     "MARGIN",
     "CornerTiming",
     "estimate_timing",
@@ -304,6 +305,13 @@ CORNERS_WL64: dict[str, CornerTiming] = {
     "ff": CornerTiming("ff_0p77v_m40c", 195.3, 460.0, 10.0, 22.0),
     "ss": CornerTiming("ss_0p63v_125c", 373.0, 900.0, 25.0, 45.0),
 }
+#: From the drawn-replica ``macro_bench`` at 1024 words x 2 bits (WL=128); the
+#: periods are the 512x2 ones scaled by CLK to DOUT.
+CORNERS_WL128: dict[str, CornerTiming] = {
+    "tt": CornerTiming("tt_0p70v_25c", 287.6, 680.0, 15.0, 30.0),
+    "ff": CornerTiming("ff_0p77v_m40c", 212.4, 500.0, 10.0, 22.0),
+    "ss": CornerTiming("ss_0p63v_125c", 411.1, 990.0, 25.0, 45.0),
+}
 #: Conservative safety multiplier on unextracted analytical timing estimates.
 MARGIN = 1.25
 INPUT_CAP, CLK_CAP = 0.8, 4.0
@@ -353,7 +361,7 @@ def _bitline_cap_ff(wordlines: int, c_fin: float) -> tuple[float, float]:
 
 def _depth_metric(wordlines: int, c_fin: float) -> float:
     """Monotonic physical bitline + predecode depth proxy used to interpolate
-    between the 64x2 (WL=8) and 512x2 (WL=64) BSIM-CMG bench anchors."""
+    between the BSIM-CMG bench anchors (`_DEPTH_ANCHORS`)."""
     bl_um, c_bl_ff = _bitline_cap_ff(wordlines, c_fin)
     bl_rc_ps = 0.5 * OHM_PER_UM["M2"] * bl_um * c_bl_ff / 1000.0
     b_stages = len(MacroSpec(wordlines, 2).b_fingers)
@@ -361,12 +369,31 @@ def _depth_metric(wordlines: int, c_fin: float) -> float:
     return c_bl_ff * 3.0 + bl_rc_ps + 4.5 * (b_stages - 1) + 2.0 * predec_levels
 
 
+#: The drawn-replica bench anchors by word slots a side, shallowest first.
+_DEPTH_ANCHORS: tuple[tuple[int, dict[str, CornerTiming]], ...] = (
+    (8, CORNERS),
+    (64, CORNERS_WL64),
+    (128, CORNERS_WL128),
+)
+
+
+def _anchored_clk_dout(wordlines: int, c_key: str, c_fin: float) -> float:
+    """A 2-bit macro's CLK to DOUT at `wordlines`, linear in `_depth_metric`
+    between the two anchors around it (the end two outside them)."""
+    m = _depth_metric(wordlines, c_fin)
+    pts = [(_depth_metric(wl, c_fin), table[c_key].clk_dout) for wl, table in _DEPTH_ANCHORS]
+    i = next((k for k in range(1, len(pts) - 1) if m <= pts[k][0]), len(pts) - 1)
+    (m0, d0), (m1, d1) = pts[i - 1], pts[i]
+    return d0 + (d1 - d0) * (m - m0) / (m1 - m0)
+
+
 def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     """Analytical shape-scaled 2D NLDM timing + mode-conditional power for ``spec``.
 
     Anchored to the BSIM-CMG 107 drawn-replica macro benches in
     ``docs/sram_6t.md`` (``64x2``: ``230/172/324 ps``; ``512x2``:
-    ``262.5/195.3/373.0 ps`` at 20 ps slew, 2 fF load), with physical scaling
+    ``262.5/195.3/373.0 ps``; ``1024x2``: ``287.6/212.4/411.1 ps`` at 20 ps
+    slew, 2 fF load), with physical scaling
     in ``wordlines`` (M2 bitline RC + predecode stages) and ``bits`` (M3
     wordline RC across ``ceil(bits/2)`` columns, M5 ``SAE``/``WRENA``/``DOUT``
     stack risers, output-latch drive across ``[0.5, 2.0, 8.0, 32.0] fF``, and
@@ -381,13 +408,8 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     vdd2 = vdd * vdd
     c_fin = spec.model.c_fin_fF
 
-    # ── 1. Depth-scaled 2-bit baseline anchored to 64x2 (WL=8) & 512x2 (WL=64) ──
-    m8 = _depth_metric(8, c_fin)
-    m64 = _depth_metric(64, c_fin)
-    frac = (_depth_metric(spec.wordlines, c_fin) - m8) / (m64 - m8)
-    anchor_64 = CORNERS[c_key].clk_dout
-    anchor_512 = CORNERS_WL64[c_key].clk_dout
-    clk_q_b2_raw = anchor_64 + (anchor_512 - anchor_64) * frac
+    # ── 1. Depth-scaled 2-bit baseline, piecewise between the bench anchors ──
+    clk_q_b2_raw = _anchored_clk_dout(spec.wordlines, c_key, c_fin)
 
     # ── 2. Word-width scaling (M3 WL RC, buffer stages, M5 SAE & DOUT risers) ──
     h = len(spec.halves["U"])  # ceil(bits / 2)
@@ -797,7 +819,7 @@ def main(argv: list[str] | None = None) -> int:
         "--wordlines",
         type=int,
         default=32,
-        help="4, 8, 16, 32, or 64 word slots per side (8*wordlines words total)",
+        help="4, 8, 16, 32, 64, 128, or 256 word slots per side (8*wordlines words total)",
     )
     parser.add_argument("--bits", type=int, default=64)
     parser.add_argument("--output-dir", type=Path, default=Path("."))

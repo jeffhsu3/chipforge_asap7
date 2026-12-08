@@ -28,7 +28,8 @@ from chipforge_asap7.chipforge_backend.sram6t import (
 from chipforge_asap7.sram6t.periphery import MacroSpec
 from chipforge_asap7.sram6t.views import macro_verilog
 
-SHAPES = [(32, 8), (64, 16), (128, 32), (256, 64), (512, 64), (1024, 128), (58104, 128)]
+SHAPES = [(32, 8), (64, 16), (128, 32), (256, 64), (512, 64), (1024, 64), (1024, 128),
+          (2048, 64), (4096, 64), (58104, 128)]  # fmt: skip
 
 
 def test_importing_package_registers_asap7_sram6t_provider():
@@ -39,10 +40,14 @@ def test_importing_package_registers_asap7_sram6t_provider():
     sram = provider.create_sram(256, 128)
     assert isinstance(sram, Asap7Sram6tBanked)
     assert sram.macro_names == ["sram6t_256x64"]
-    sram512 = provider.create_sram(1024, 128)
-    assert isinstance(sram512, Asap7Sram6tBanked)
-    assert sram512.macro_names == ["sram6t_512x64"]
-    assert sram512.plan.banks == 2
+    sram1024 = provider.create_sram(1024, 128)
+    assert isinstance(sram1024, Asap7Sram6tBanked)
+    assert sram1024.macro_names == ["sram6t_1024x64"]
+    assert (sram1024.plan.banks, sram1024.plan.slices) == (1, (64, 64))
+    sram2048 = provider.create_sram(2048, 64)
+    assert sram2048.macro_names == ["sram6t_2048x64"] and sram2048.plan.banks == 1
+    deep = provider.create_sram(4096, 64)
+    assert deep.macro_names == ["sram6t_2048x64"] and deep.plan.banks == 2
     mb = provider.create_multibank_sram(512, 128, num_banks=2)
     assert isinstance(mb, Asap7Sram6tMultiBank)
     assert mb.macro_names == ["sram6t_256x64"]
@@ -66,12 +71,12 @@ def test_plan_and_grid_invariants(depth, bits):
 
 def test_behavioral_banked_1rw_contract():
     """Verify 1-cycle synchronous read, bank selection, and DOUT hold across writes/idle."""
-    depth, bits = 600, 48
+    depth, bits = 2100, 48
     dut = Asap7Sram6tBanked(depth, bits, behavioral=True)
-    assert dut.plan.words == 512 and dut.plan.banks == 2
+    assert dut.plan.words == 2048 and dut.plan.banks == 2
     ref: dict[int, int] = {}
     rng = random.Random(7)
-    addrs = sorted(set(rng.sample(range(depth), 32) + [0, 511, 512, depth - 1]))
+    addrs = sorted(set(rng.sample(range(depth), 32) + [0, 2047, 2048, depth - 1]))
 
     def tb():
         # Write every address first.
@@ -105,9 +110,9 @@ def test_verilog_models_keep_1rw_contract(tmp_path: Path):
         pytest.skip("needs iverilog")
     from migen.fhdl.verilog import convert
 
-    depth, bits = 600, 48
+    depth, bits = 2100, 48
     mem = Asap7Sram6tBanked(depth, bits)
-    assert mem.plan.words == 512 and mem.plan.banks == 2
+    assert mem.plan.words == 2048 and mem.plan.banks == 2
     ios = {mem.cs, mem.we, mem.adr, mem.dat_w, mem.dat_r}
     (tmp_path / "dut.v").write_text(str(convert(mem, ios=ios, name="dut")))
     models = [
@@ -140,7 +145,7 @@ def test_verilog_models_keep_1rw_contract(tmp_path: Path):
         f"  for (i = 0; i < {mem.depth}; i = i + 1) known[i] = 0;",
         "  @(negedge clk) rst = 0;",
     ]
-    span = rng.sample(range(depth), 40) + [0, 511, 512, depth - 1]
+    span = rng.sample(range(depth), 40) + [0, 2047, 2048, depth - 1]
     for _ in range(300):
         addr = rng.choice(span)
         w = int(rng.random() < 0.5)
@@ -210,21 +215,24 @@ def test_real_write_views_sram6t_64x8(tmp_path: Path):
     assert manifest["timing"]["source"] == "estimate"
 
 
-def test_real_write_views_sram6t_512x64(tmp_path: Path):
-    """Draw real `sram6t_512x64` (WL=64) GDS/CDL/LEF/Verilog/Liberty/manifest."""
+@pytest.mark.parametrize(("words", "top_addr"), [(512, 8), (1024, 9), (2048, 10)])
+def test_real_write_views_sram6t_deep_x64(tmp_path: Path, words, top_addr):
+    """Draw real `sram6t_512x64` (WL=64), `sram6t_1024x64` (WL=128) and
+    `sram6t_2048x64` (WL=256) GDS/CDL/LEF/Verilog/Liberty/manifest."""
     import json
 
-    paths = macro_views("sram6t_512x64", root=tmp_path, build=True)
+    name = f"sram6t_{words}x64"
+    paths = macro_views(name, root=tmp_path, build=True)
     for key in ("gds", "cdl", "lef", "v", "tt", "ff", "ss", "manifest"):
         assert paths[key].is_file() and paths[key].stat().st_size > 0
     lef = paths["lef"].read_text()
-    assert "MACRO sram6t_512x64" in lef
+    assert f"MACRO {name}" in lef
     for pin in (
         "CLK",
         "CEB",
         "WEB",
         "ADDR[0]",
-        "ADDR[8]",
+        f"ADDR[{top_addr}]",
         "DIN[0]",
         "DIN[63]",
         "DOUT[0]",
@@ -235,7 +243,7 @@ def test_real_write_views_sram6t_512x64(tmp_path: Path):
         assert f"PIN {pin}" in lef
     tt = paths["tt"].read_text()
     ss = paths["ss"].read_text()
-    assert "cell(sram6t_512x64)" in tt
+    assert f"cell({name})" in tt
     assert "lu_table_template (sram_delay_3x4)" in tt
     assert "power_lut_template (sram_clk_power_1x3)" in tt
     assert "power_lut_template (sram_dout_power_1x4)" in tt
@@ -245,7 +253,7 @@ def test_real_write_views_sram6t_512x64(tmp_path: Path):
     assert "cell_leakage_power :" in tt
     assert "operating_conditions (PVT_ss)" in ss
     manifest = json.loads(paths["manifest"].read_text())
-    assert manifest["top_cell"] == "sram6t_512x64"
+    assert manifest["top_cell"] == name
     c_t = manifest["timing"]["corners"]
     assert c_t["ff"]["clk_q_nom_ps"] < c_t["tt"]["clk_q_nom_ps"] < c_t["ss"]["clk_q_nom_ps"]
     assert c_t["ff"]["min_period_ps"] < c_t["tt"]["min_period_ps"] < c_t["ss"]["min_period_ps"]

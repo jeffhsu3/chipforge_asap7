@@ -45,6 +45,9 @@ from chipforge_asap7.sram6t.views import (
     CORNERS_WL64 as SRAM6T_CORNERS_WL64,
 )
 from chipforge_asap7.sram6t.views import (
+    CORNERS_WL128 as SRAM6T_CORNERS_WL128,
+)
+from chipforge_asap7.sram6t.views import (
     estimate_timing as estimate_6t,
 )
 from chipforge_asap7.sram6t.views import (
@@ -141,7 +144,7 @@ def test_corners_match_asap7_pvt_and_legacy_periods_are_monotonic():
     assert (SRAM_CORNERS["ss"].voltage, SRAM_CORNERS["ss"].temperature_c) == (0.63, 125.0)
 
     # Bug fix verification: ff < tt < ss min_period in exported CORNERS tables.
-    for tbl in (SRAM6T_CORNERS, SRAM6T_CORNERS_WL64, SRAM1R1W_CORNERS):
+    for tbl in (SRAM6T_CORNERS, SRAM6T_CORNERS_WL64, SRAM6T_CORNERS_WL128, SRAM1R1W_CORNERS):
         assert tbl["ff"].period < tbl["tt"].period < tbl["ss"].period
         assert tbl["ff"].clk_dout < tbl["tt"].clk_dout < tbl["ss"].clk_dout
 

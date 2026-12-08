@@ -36,10 +36,10 @@ their own (the right row's prefixed ``R_``), as are each half's and side's
 The band's height and where it sits keep both halves' strips on the M4
 tracks, as the 1R1W core's do (`rank_bands`, `band_foot`).
 
-A row's M2 levels hold the literals of up to 64 word slots a side (up to
-32 in the standard 7-level 243 nm band, and 64 using 9 M2 levels in a 324 nm
-band with `(2, 3)` predecoding); more need the rank's literals on other
-layers, as the 1R1W core's do.
+A row's M2 levels hold the literals of up to 256 word slots a side: its bands
+grow by fin pitches until the levels fit (7 in 243 nm bands up to 32, 9 in
+324 nm at 64 with `(2, 3)` predecoding, 13 in 459 nm at 128 and 256).  More
+need the rank's literals on other layers, as the 1R1W core's do.
 
 Units are um.
 """
@@ -73,14 +73,30 @@ M3 = LAYERS["M3"]["layer"]
 BOUNDARY = LAYERS["BOUNDARY"]["layer"]
 PIN_TEXTTYPE = 251
 SIDES = ("L", "R")
-#: Largest M2 level count a single rank row supports (8 literals + 1 local PSN track).
-MAX_RANK_M2_LEVELS = 9
-#: Minimum band height (nm) per M2 level count (fin-pitch multiples).
-_BAND_FOR_LEVELS = {7: MIN_BAND, 8: 270, 9: 324}
+#: Largest M2 level count a single rank row supports: 12 literals and the local
+#: ``PSN`` track, which 128 and 256 word slots a side need.
+MAX_RANK_M2_LEVELS = 13
+#: Fin pitch (nm), the step a band grows by.
+_FIN_PITCH = 27
+
+
+def _band_for_levels(levels: int) -> int:
+    """The smallest band (nm, from `MIN_BAND` in fin pitches) whose rows hold
+    `levels` M2 levels between their via rows: 243, 270, 324 for 7, 8, 9."""
+    probe = (Gate("Y", "inv", ("A",)),)
+    for band in range(MIN_BAND, MIN_BAND + _FIN_PITCH * 32, _FIN_PITCH):
+        try:
+            GateRowSpec(probe, inputs=("A",), outputs=("Y",),
+                        band_height=(band, band), m2_levels=levels)  # fmt: skip
+        except ValueError:
+            continue
+        return band
+    raise ValueError(f"no band holds {levels} M2 levels")
 
 
 def rank_m2_levels(spec: MacroSpec) -> int:
-    """M2 tracks needed by one side's rank row (7 for WL<=32, 9 for WL=64)."""
+    """M2 tracks needed by one side's rank row (7 for WL<=32, 9 for WL=64, 13
+    for WL=128 and 256)."""
     gates = [g for pair in _side_gates(spec, "L") for g in pair]
     used = {n for g in gates for n in g.ins} - {g.out for g in gates}
     has_local = any(len(pair) > 1 for pair in _side_gates(spec, "L"))
@@ -93,7 +109,7 @@ def rank_band_height(spec: MacroSpec) -> tuple[int, int]:
     if lv > MAX_RANK_M2_LEVELS:
         # Let rank_layout_row raise the canonical NotImplementedError.
         return (MIN_BAND, MIN_BAND)
-    b = _BAND_FOR_LEVELS[lv]
+    b = _band_for_levels(lv)
     return (b, b)
 
 
@@ -182,7 +198,7 @@ def rank_layout_row(
     if m2_levels > MAX_RANK_M2_LEVELS:
         raise NotImplementedError(
             f"{len(used)} literals do not fit the rank row's M2 levels "
-            f"({spec.wordlines} word slots a side; up to 64 do)"
+            f"({spec.wordlines} word slots a side; up to 256 do)"
         )
     row = replace(
         base,
@@ -202,7 +218,7 @@ def rank_layout_row(
     except KeyError:
         raise NotImplementedError(
             f"{len(used)} literals do not fit the rank row's M2 levels "
-            f"({spec.wordlines} word slots a side; up to 64 do)"
+            f"({spec.wordlines} word slots a side; up to 256 do)"
         ) from None
     if row.columns != width - 1:
         raise RuntimeError(f"no room for the {side} rank row's tap")

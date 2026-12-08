@@ -125,6 +125,15 @@ SIDES = ("L", "R")
 HALF_END_NM, BITCELL_NM, STRIP_OVERHANG_NM, SUPPLY_MARGIN_NM = 216, 108, 108, 108
 #: The control end's gate pitch, and a latch row's tap past its end (nm).
 GATE_PITCH_NM, LATCH_TAP_NM = 54, 108
+#: The widest control-end row, its tap included (nm).  The row's one tap is
+#: at its end, and ACTIVE.LUP.1 allows 30 um from an active to its tap: less
+#: the strips' margin (`strips.ONE_TAP_STRIP_UM`).  A wider macro's control
+#: end (past 128 word slots a side) takes more rows.
+ROW_TAP_REACH_NM = 28_000
+#: The most fingers the replica's ``RB`` load takes in one gate (21.7 um):
+#: a heavier load is cut into equal gates, each its own net, that fit
+#: control-end rows (at 128 word slots a side and 64 bits it is 572).
+MAX_LOAD_FINGERS = 400
 
 
 def auto_control_fingers(wordlines: int, bits: int) -> int:
@@ -282,15 +291,21 @@ class MacroSpec:
         return 2 * half + io_spec().width + 2 * STRIP_OVERHANG_NM - SUPPLY_MARGIN_NM
 
     @property
+    def control_row_nm(self) -> int:
+        """The widest row the control end holds, nm: a gate pitch inside its
+        width, and within `ROW_TAP_REACH_NM` of its tap."""
+        return min(self.control_width_nm - GATE_PITCH_NM, ROW_TAP_REACH_NM)
+
+    @property
     def access_latches(self) -> tuple[tuple[tuple[str, str], ...], ...]:
         """The access latches' ``(D, Q)`` nets (the address, ``WEB``, each
         ``DIN``), cut into the rows the control end holds: as many to a row as
-        fit, with its tap, a gate pitch inside the control end's width.  Each
-        row has its own clock inverter."""
+        fit, with its tap, in `control_row_nm`.  Each row has its own clock
+        inverter."""
         a = self.address_bits
         access = [(f"ADDR<{k}>", f"AL<{k}>") for k in range(a)] + [("WEB", "RE")]
         access += [(f"DIN<{i}>", f"DL<{i}>") for i in range(self.bits)]
-        room = self.control_width_nm - GATE_PITCH_NM - LATCH_TAP_NM
+        room = self.control_row_nm - LATCH_TAP_NM
         fit = 1
         while fit < len(access) and RomAddressLatchRowSpec(latches=fit + 1).width <= room:
             fit += 1
@@ -478,13 +493,20 @@ def decode_devices(spec: MacroSpec) -> list[Transistor]:
 def replica_row(spec: MacroSpec) -> GateRowSpec:
     """The replica wordline's driver: ``RWLR`` from ``RB`` as a slice drives a
     wordline from its ``B`` line (a NAND, then an inverter), and on ``RB`` an
-    inverter whose input is about the rest of a ``B`` line's slice inputs."""
+    inverter whose input is about the rest of a ``B`` line's slice inputs
+    (``RBX``; cut into ``RBX0``, ``RBX1``, ... past `MAX_LOAD_FINGERS`)."""
     nand, inverter = spec.slice.nand, spec.slice.inverter
     load_fins = (4 * spec.slices - 1) * spec._slice_input_fins
     gate_fins = 4 + 4  # one finger of a row's inverter: 4 fins each way
     drive = inverter.fingers * inverter.rows[0][0]
+    fingers = max(1, round(load_fins / gate_fins))
+    parts = -(-fingers // MAX_LOAD_FINGERS)
+    loads = tuple(
+        Gate("RBX" if parts == 1 else f"RBX{k}", "inv", ("RB",), fingers // parts + (k < fingers % parts))
+        for k in range(parts)
+    )
     gates = (
-        Gate("RBX", "inv", ("RB",), max(1, round(load_fins / gate_fins))),
+        *loads,
         Gate("RPWN", "nand2", ("RB", "RB"), nand.fingers),
         Gate("RWLR", "inv", ("RPWN",), max(1, round(drive / 4))),
     )

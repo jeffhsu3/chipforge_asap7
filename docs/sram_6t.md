@@ -178,6 +178,14 @@ The strips match their netlist (KLayout, 2.4 s at 8 word slots a side, 2.8 s
 at 32). Under a column, DRC adds only M4 grid (AUX) findings, because no grid
 is given yet.
 
+Each strip has one well and substrate tap, at its outer end. ACTIVE.LUP.1
+wants every active within 30 um of its tap; `build_strips` holds the reach
+from the tap to the far end of the last slice within 28 um
+(`ONE_TAP_STRIP_UM`). The fillers past the last slice, under the half's dummy
+and tap, have no active. At 256 word slots a side the reach is 27.97 um, and
+DRC on 2048 x 2 and 2048 x 64 finds no ACTIVE.LUP.1. Past 256 a strip needs a
+second tap.
+
 ### Wordline core
 
 `sram6t/band.py`, `build_wordline_core(spec, cells)`, is the middle of the
@@ -227,13 +235,25 @@ With a column on the upper strips and one, mirrored, under the lower, DRC
 finds nothing in the core. Every finding is one of the two columns' own tile
 findings.
 
-A row's M2 levels hold the literals of up to 64 word slots a side: at 64,
-predecoding puts the side bit in the larger group (`(2, 3)` instead of
-`(3, 2)`), cutting each rank row to 8 literals (4 shared + 4 per side) plus 1
-local `PSN` track — 9 M2 levels in a 324 nm band (`GateRowSpec.m2_levels=9`,
-`rank_band_height`). At 128 word slots a side the build stops with
-`NotImplementedError`; a larger rank needs its literals on other layers, as
-the 1R1W core does.
+A row's M2 levels hold the literals of up to 256 word slots a side. Each
+rank row's bands grow by fin pitches until its M2 levels fit between their
+via rows (`rank_band_height`):
+
+| Word slots a side | Literals per row | M2 levels | Bands |
+|---|---|---|---|
+| up to 32 | up to 6 | 7 | 243 nm |
+| 64 | 8 | 9 | 324 nm |
+| 128 | 12 | 13 | 459 nm |
+| 256 | 12 | 13 | 459 nm |
+
+At 64, predecoding puts the side bit in the larger group (`(2, 3)` instead
+of `(3, 2)`): 4 shared literals and 4 of the row's side, plus 1 local `PSN`
+track. At 128 the groups are `(3, 3)` (8 shared, 4 a side); at 256 they are
+`(2, 2, 3)`, NAND3 ranks. At 512 a row needs 17 levels, past
+`MAX_RANK_M2_LEVELS` (13), and the build stops with `NotImplementedError`.
+
+At 256 word slots a side one tap still serves each strip (see "Wordline
+strips").
 
 ### Macro bench
 
@@ -278,6 +298,21 @@ zero cell errors across all 1,024 bitcells:
 | slow | 373.0 ps | 224.6 ps | 530 mV |
 | fast | 195.3 ps | 117.9 ps | 629 mV |
 
+At 128 word slots a side (1024 words x 2 bits, 1.5 ns, the same cycles with
+words 517, 1022 and 1023), every check passes with zero cell errors across
+all 2,048 bitcells. Typical needs `--max-step-ps 2`: at 5 ps ngspice stops
+at 3.2 ns (timestep too small at the enable latch's clock).
+
+| Corner | CLK to DOUT | Write margin | Estimate before the bench |
+|---|---|---|---|
+| typical | 287.6 ps | 158.2 ps | 290.4 ps |
+| slow | 411.1 ps | 224.4 ps | 415.0 ps |
+| fast | 212.4 ps | 120.2 ps | 215.3 ps |
+
+These are `views.CORNERS_WL128`, the third anchor of `estimate_timing`. At
+256 word slots a side it extrapolates from the 512 x 2 and 1024 x 2 anchors
+(361.9, 263.0 and 523.9 ps) until a 2048 x 2 bench is in.
+
 The drawn replica is about 15 ps slower to `RBLR`'s half-VDD point than the
 lumped model was. Its bitline carries the spine's mux, sense amplifier and
 write driver, which the model's did only in part. The earlier runs (2, 1 and
@@ -297,11 +332,19 @@ band holds: the latches, the controller, the mode gates, the literal
 inverters and the select row.
 
 - **Rows.** All those gates are packed, in order, into `GateRowSpec` rows no
-  wider than the macro. A gate starts a new row when the row would be too
-  wide, or when its nets would not fit the row's seven M2 levels. The access
-  latches are cut into `RomAddressLatchRowSpec` rows the same way. Each latch
-  row ends in the gate rows' 2 CPP well and substrate tap; the NOR ROM's
-  latches take theirs from the lane beside them.
+  wider than the macro, and no wider than 28 um (`ROW_TAP_REACH_NM`). A gate
+  starts a new row when the row would be too wide, or when its nets would not
+  fit the row's seven M2 levels. The access latches are cut into
+  `RomAddressLatchRowSpec` rows the same way. Each latch row ends in the gate
+  rows' 2 CPP well and substrate tap; the NOR ROM's latches take theirs from
+  the lane beside them.
+- **Tap reach.** A row's one tap is at its end, and ACTIVE.LUP.1 wants every
+  active within 30 um of it. Past 128 word slots a side the macro is wider
+  than that: at 256 x 2, rows as wide as the macro (59 um) gave 21 ACTIVE.LUP.1
+  findings. Rows of 28 um or less give none. The replica's `RB` load (`RBX`) grows
+  with the slices and the word: past 400 fingers (`MAX_LOAD_FINGERS`) it is
+  cut into equal gates, `RBX0`, `RBX1`, ..., which fit those rows (two at 128
+  x 64, three at 256 x 64).
 - **Channels.** The rows stand in pairs facing a channel: the lower row
   upright, the upper turned over, so both rows' M3 pins face it. Each net in
   a channel is an M4 trunk on a track, and each pin an M3 stub through a V3.
@@ -376,6 +419,8 @@ two rank rows, in the 1R1W core's frame:
 | 16 x 2 | 7.290 x 8.424 | 5.778 | match |
 | 32 x 2 | 10.746 x 8.856 | 5.967 | match |
 | 64 x 2 | 17.658 x 11.016 | 5.967 | match |
+| 128 x 2 | 31.590 x 12.312 | 6.291 | match |
+| 256 x 2 | 59.238 x 13.176 | 7.290 | match |
 | 16 x 32 | 7.290 x 13.176 | 9.018 | match (3.9 s) |
 
 With a column above the band and one, mirrored, below it, DRC finds nothing
@@ -386,7 +431,7 @@ The control end takes most of the band's height. It is not yet packed
 tightly: the one-latch enable row and the last gate row's few gates each
 take a whole row.
 
-Not yet in the band: a rank past 64 word slots a side.
+Not yet in the band: a rank past 256 word slots a side.
 
 ### Replica column
 
@@ -500,6 +545,10 @@ the inputs, each `DOUT` and the supplies.
 | 256 x 2 | 32 | 10.746 x 14.472 | 155.5 um^2 | 0.304 | match (18 s) |
 | 512 x 2 | 64 | 17.658 x 14.472 | 255.5 um^2 | 0.250 | match |
 | 512 x 64 | 64 | 17.658 x 91.800 | 1621.0 um^2 | 0.0495 | DRC + MetalGraph clean |
+| 1024 x 3 | 128 | 31.482 x 16.848 | 530.4 um^2 | 0.173 | match |
+| 1024 x 64 | 128 | 31.482 x 91.800 | 2890.0 um^2 | 0.0441 | DRC + MetalGraph clean |
+| 2048 x 3 | 256 | 59.130 x 17.712 | 1047.3 um^2 | 0.170 | band and core match |
+| 2048 x 64 | 256 | 59.130 x 96.984 | 5734.7 um^2 | 0.0438 | DRC + MetalGraph clean |
 | 128 x 32 | 16 | 7.290 x 51.192 | 373.2 um^2 | 0.091 | match (426 s) |
 
 The replica column adds 1.7 to 2.2 um of height to the band: its 1.728 um,
@@ -595,5 +644,8 @@ is turned over (`macro.build_macro` passes each stack its phase).
 ## Next
 
 - The macro bench on the macro's extraction.
-- A rank past 64 word slots a side.
+- The 2048 x 2 macro bench, a fourth timing anchor, and the whole 2048 x 3
+  macro's LVS (KLayout takes hours).
+- Past 256 word slots a side (4096 words): a rank on more M2 levels or other
+  layers, and a second strip tap.
 - A dashboard row.

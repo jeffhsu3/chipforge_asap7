@@ -58,7 +58,7 @@ from ..layout.layers import LAYERS
 from ..layout.transform import rect, require_gdstk
 from ..sram1r1w.band import _row_cdl
 from ..sram1r1w.strips import _via_cells
-from .periphery import GATE_PITCH_NM, LATCH_TAP_NM, MacroSpec
+from .periphery import GATE_PITCH_NM, LATCH_TAP_NM, ROW_TAP_REACH_NM, MacroSpec
 
 __all__ = ["ControlEnd", "Item", "Target", "build_control_end", "control_gates", "control_items", "route_control_end"]
 
@@ -328,7 +328,8 @@ def build_control_end(
     """
     width_nm = round((x1 - x0) * 1000)
     exported = {t.net for t in targets} | edge
-    items = control_items(spec, width_nm - GATE_PITCH, exported)
+    # Every row within its one tap's reach (ACTIVE.LUP.1), however wide the end.
+    items = control_items(spec, min(width_nm - GATE_PITCH, ROW_TAP_REACH_NM), exported)
     name = f"sram6t_ctl_{spec.words}x{spec.bits}"
     return route_control_end(items, name, library, x0, x1, targets, edge, blocked, y_track)
 
