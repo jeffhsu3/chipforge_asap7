@@ -547,7 +547,7 @@ the inputs, each `DOUT` and the supplies.
 | 512 x 64 | 64 | 17.658 x 91.800 | 1621.0 um^2 | 0.0495 | DRC + MetalGraph clean |
 | 1024 x 3 | 128 | 31.482 x 16.848 | 530.4 um^2 | 0.173 | match |
 | 1024 x 64 | 128 | 31.482 x 91.800 | 2890.0 um^2 | 0.0441 | DRC + MetalGraph clean |
-| 2048 x 3 | 256 | 59.130 x 17.712 | 1047.3 um^2 | 0.170 | band and core match |
+| 2048 x 3 | 256 | 59.130 x 17.712 | 1047.3 um^2 | 0.170 | match (45 min) |
 | 2048 x 64 | 256 | 59.130 x 96.984 | 5734.7 um^2 | 0.0438 | DRC + MetalGraph clean |
 | 128 x 32 | 16 | 7.290 x 51.192 | 373.2 um^2 | 0.091 | match (426 s) |
 
@@ -644,8 +644,7 @@ is turned over (`macro.build_macro` passes each stack its phase).
 ## Next
 
 - The macro bench on the macro's extraction.
-- The 2048 x 2 macro bench, a fourth timing anchor, and the whole 2048 x 3
-  macro's LVS (KLayout takes hours).
+- The 2048 x 2 macro bench, a fourth timing anchor.
 - Past 256 word slots a side (4096 words): a rank on more M2 levels or other
   layers, and a second strip tap.
 - A dashboard row.

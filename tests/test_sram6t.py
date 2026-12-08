@@ -747,7 +747,7 @@ def test_jogs_keep_the_m4_rules_between_neighbouring_tracks():
 
 @pytest.mark.parametrize(
     ("wordlines", "bits"),
-    [(8, 3), (64, 3), (128, 3), pytest.param(256, 3, marks=pytest.mark.slow)],  # 128: 9 min; 256: hours
+    [(8, 3), (64, 3), (128, 3), pytest.param(256, 3, marks=pytest.mark.slow)],  # 128: 9 min; 256: 45 min
 )
 def test_the_macro_matches_its_netlist(tmp_path: Path, require_klayout, wordlines, bits):
     """The band and both stacks, the lower one bit shorter."""
