@@ -338,6 +338,91 @@ a 0.5 ns cycle, and 0.5 ns has not been rerun with the drawn replica. The
 bench has not yet looked for the shortest period, which the input setup
 (half a period) also limits.
 
+### Word width
+
+The macro bench checks every bit of a 2-bit macro, and the full benches stay
+2 bits wide. A wide one cannot be checked the same way:
+- **No small wide macro exists.** 64-word macros stop at 16 bits: at 64 bits
+  the control end finds no M5 track for `DL<44>`.
+- **The bench cannot see the far column.** It puts each wordline's wire on
+  one node as a lumped capacitance. Every column sees the wordline at the same
+  time, however far from the band it is.
+
+`characterize.run_reduced_cycles` with `wire_model="rc"` can. It keeps the
+whole periphery and two real columns: bit 0 next to the band, and bit
+`ceil(bits/2) - 1` at the far end of the upper stack. The wordline is a
+distributed RC ladder, and so are the M5 risers for `SAE`, `WRENA`, `DL` and
+`DOUT`. The cycles are the macro bench's, with data words that flip both
+columns.
+
+With lumped wires (`wire_model="bench"`), the reduced netlist matches the full
+bench:
+
+| Typical | Reduced, CLK to DOUT | Full bench | Reduced, write margin | Full bench |
+|---|---|---|---|---|
+| 512 x 2 | 262.2 ps | 262.5 ps | 157.7 ps | 157.8 ps |
+| 2048 x 2 | 323.7 ps | 324.1 ps | 142.2 ps | 142.5 ps |
+
+At 64 bits, with the RC, every read and write passes at every corner. Two
+results stand out:
+- **The far column's wordline arrives 42–45 ps late.** That is the RC the
+  estimate predicted (43 ps).
+- **The far column still has hundreds of millivolts.** The table gives
+  `|BL - BLN|` when each column's `SAE` crosses half VDD. `SAE` also reaches
+  the far column 24–29 ps later, which gives back part of the loss.
+
+| Macro | Corner | CLK to DOUT, near / far | Wordline at half VDD, near / far | Bitline split at SAE, near / far | Write margin |
+|---|---|---|---|---|---|
+| 512 x 64 | typical | 423 / 494 ps | 234 / 276 ps | 685–690 / 495–512 mV | 157.6 ps |
+| 512 x 64 | fast | 314 / 375 ps | 178 / 222 ps | 757–763 / 449–472 mV | 64.5 ps |
+| 512 x 64 | slow | 606 / 698 ps | 328 / 370 ps | 606–610 / 510–520 mV | 280.6 ps |
+| 2048 x 64 | typical | 502 / 573 ps | 244 / 287 ps | 470–523 / 295–356 mV | 164.7 ps |
+| 2048 x 64 | fast | 374 / 434 ps | 186 / 230 ps | 550–626 / 280–373 mV | 79.0 ps |
+| 2048 x 64 | slow | 719 / 812 ps | 342 / 385 ps | 391–423 / 298–332 mV | 282.8 ps |
+
+The write margin is measured from the wordline's fall at the band, so for the
+far column it is approximate. At fast it is 64.5–79 ps, against 103–120 ps
+in the 2-bit benches.
+
+**The width anchors.** Wire RC is not most of the cost of width. With lumped
+wires, 512 x 64 at typical is already 155 ps slower than 512 x 2 (417.8 ps);
+the RC adds another 76 ps. `estimate_timing`'s old width terms, built from
+geometry, gave about 70% of the total. With the 1.25 margin, its Liberty was
+6–10% above these runs at 64 bits and at most 5% above at 16 and 32 bits; at
+64 x 16 slow it was 0.5% below.
+
+Width now comes from a sweep of these runs, `views._WIDTH_ANCHORS`. The sweep
+covers 2, 8, 16, 32 and 64 bits at 8, 64 and 256 word slots a side, at every
+corner; 64 x 32 and 64 x 64 are simulated only to interpolate. Each anchor is
+the far column's CLK to DOUT less the same netlist's at 2 bits:
+
+| Word slots a side | Corner | At 2 bits | +8 bits | +16 bits | +32 bits | +64 bits |
+|---|---|---|---|---|---|---|
+| 8 | typical / fast / slow | 240.9 / 180.0 / 341.5 ps | 35.0 / 26.2 / 52.0 | 73.8 / 55.4 / 109.6 | 115.7 / 89.8 / 164.5 | 199.1 / 156.3 / 277.1 |
+| 64 | typical / fast / slow | 273.0 / 202.4 / 388.8 ps | 34.1 / 25.7 / 51.3 | 73.4 / 55.1 / 108.8 | 119.6 / 93.0 / 169.3 | 221.2 / 172.1 / 309.5 |
+| 256 | typical / fast / slow | 353.7 / 261.8 / 507.4 ps | 33.9 / 25.4 / 50.1 | 72.7 / 54.5 / 107.4 | 117.1 / 91.6 / 163.8 | 219.1 / 171.7 / 304.2 |
+
+The estimate adds the anchor for its width, interpolated in columns and in
+depth, to the 2-bit depth anchor. Its Liberty is now 15–23% above the reduced
+runs at every width, depth and corner. Some sample values:
+
+| Macro | Typical, before / after | Reduced run | Min period at slow, before / after |
+|---|---|---|---|
+| 64 x 16 | 319.5 / 379.8 ps | 314.7 ps | 677 / 787 ps |
+| 512 x 16 | 360.1 / 419.9 ps | 346.4 ps | 862 / 971 ps |
+| 512 x 64 | 537.0 / 604.6 ps | 494.2 ps | 1187 / 1320 ps |
+| 2048 x 64 | 614.0 / 679.0 ps | 572.8 ps | 1718 / 1843 ps |
+
+Liberty values are at 20 ps slew and 2 fF.
+
+What it still leaves out:
+- **Bitline RC in the 2-bit anchors.** The full benches lump the bitlines'
+  wire too. With the RC, the reduced netlist at 2 bits is 11, 11 and 30 ps
+  slower than the full benches at 64, 512 and 2048 words (typical). That is
+  why the Liberty is less than 1.25 times the runs, and least so at 2048 words.
+- **Extracted wires.** The RC is the per-um estimate that `estimate_timing`
+  uses, not an extraction.
+
 ## The centre band
 
 ### Control end
@@ -659,6 +744,8 @@ is turned over (`macro.build_macro` passes each stack its phase).
 ## Next
 
 - The macro bench on the macro's extraction.
+- Bitline RC in the 2-bit depth anchors (11–30 ps at typical, from the reduced
+  netlist).
 - Past 256 word slots a side (4096 words): a rank on more M2 levels or other
   layers, and a second strip tap.
 - A dashboard row.
