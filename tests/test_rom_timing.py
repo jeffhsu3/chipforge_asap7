@@ -32,6 +32,7 @@ from chipforge_asap7.devices.rom_timing import (
     circuit_digest,
     load_report,
     measure_energy,
+    measure_idle_energy,
     measure_leakage,
     paced_read_errors,
     paced_stimulus,
@@ -1437,6 +1438,40 @@ def test_chip_enable_wire_rc_stimulus_deck_and_invariance(tmp_path: Path):
     assert load_report(rep_path, ce_reg)["typical"] == ce_measured
 
 
+def test_idle_clock_energy_leaves_the_leakage_out(tmp_path: Path, monkeypatch):
+    """A CE-low cycle's supply energy is its edges' plus leakage over the
+    period: the run at twice the period takes the leakage back out."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    import chipforge_asap7.devices.rom_timing as rt
+
+    spec = RomDecoderSpec(
+        RomArraySpec(64, 16, RomBitcellSpec(fins=1), strap_every=64),
+        flow_through=True,
+        edge_pins=True,
+        ce_paced=True,
+    )
+    edges_pj, leakage_uw = 0.0009, 2.5
+    runs = []
+
+    def fake(spec, corner, osdi, out, *, low, high, enabled, **kw):
+        runs.append((low, high, enabled, kw["loads_ff"]))
+        leak_pj = leakage_uw * (low + high) * 1e-6
+        return SimpleNamespace(read_energy_pj=edges_pj + leak_pj)
+
+    monkeypatch.setattr(rt, "measure_energy", fake)
+    monkeypatch.setattr(rt, "_energy_paths", lambda spec: None)
+    idle = measure_idle_energy(spec, CORNERS["typical"], Path("x.osdi"), tmp_path,
+                               low=500.0, high=400.0)  # fmt: skip
+    assert idle == pytest.approx(edges_pj)
+    assert runs == [(500.0, 400.0, False, (rt.NOMINAL_LOAD_FF,)),
+                    (1000.0, 800.0, False, (rt.NOMINAL_LOAD_FF,))]  # fmt: skip
+    with pytest.raises(ValueError, match="chip_enable"):
+        measure_idle_energy(replace(spec, ce_paced=False, chip_enable=False),
+                            CORNERS["typical"], Path("x.osdi"), tmp_path)  # fmt: skip
+
+
 @pytest.mark.parametrize(
     ("words", "bits", "mux", "flow_through"),
     [
@@ -1567,6 +1602,9 @@ def test_chip_enable_characterize_corner_and_disabled_read_energy(tmp_path: Path
             resolution=40.0,
         )
         assert ct.ce_cap is not None and math.isfinite(ct.ce_cap) and 0.2 < ct.ce_cap < 5.0
+        # An edge with CE low switches CLKB and CR alone, leakage left out.
+        assert ct.idle_clk_energy_pj is not None and ct.clk_energy_pj is not None
+        assert 0.0 < ct.idle_clk_energy_pj < 0.05 * ct.clk_energy_pj
         assert ct.ce_setup is not None and math.isfinite(ct.ce_setup)
         assert ct.ce_hold is not None and math.isfinite(ct.ce_hold)
         assert -100.0 < ct.ce_setup < 150.0
@@ -1661,6 +1699,26 @@ def test_chip_enable_characterize_corner_and_disabled_read_energy(tmp_path: Path
     assert ct_no_ce.ce_cap is None
     assert ct_no_ce.ce_setup is None
     assert ct_no_ce.ce_hold is None
+    assert ct_no_ce.idle_clk_energy_pj is None
+
+
+def test_idle_clock_energy_matches_its_estimate_in_spice(tmp_path: Path):
+    """A paced macro's CE-low clock cycle, leakage left out, is near the
+    estimate's CLKB and CR charge and a sliver of a read's clock energy."""
+    osdi = _spice()
+    spec = RomDecoderSpec(
+        RomArraySpec(64, 16, RomBitcellSpec(fins=1), strap_every=64),
+        flow_through=True,
+        edge_pins=True,
+        ce_paced=True,
+    )
+    est = estimate_timing(spec).at("typical")
+    idle = measure_idle_energy(
+        spec, CORNERS["typical"], osdi, tmp_path, low=400.0, high=400.0, jobs=6
+    )
+    # 64x16 TT: 0.60 fJ measured, 0.88 fJ estimated, 65 fJ a read's clock.
+    assert 0.5 * est.idle_clk_energy_pj < idle < 2.0 * est.idle_clk_energy_pj
+    assert idle < 0.02 * est.clk_energy_pj
 
 
 # ── Wave 2A: Row-0 replica, periph_vt, and skew_sense SPICE verification ─────
