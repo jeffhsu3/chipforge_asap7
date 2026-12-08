@@ -368,3 +368,77 @@ def test_a_paced_plan_widens_to_two_banks_and_their_done_delay():
     assert (best.mux, best.banks) == (1, 2)
     assert best.done_delay == _wide(592, 2, ce_paced=True).done_delay
     assert any("unbuffered PRECHN" in r.reason for r in plan.rejected)
+
+
+# ── CE-conditional clock power ────────────────────────────────────────────────
+def test_chip_enable_liberty_splits_clk_power_on_ce():
+    plain = _spec(256, 64, chip_enable=False)
+    paced = _spec(256, 64, ce_paced=True)
+    est_plain, est_paced = estimate_timing(plain), estimate_timing(paced)
+    assert est_plain.idle_clk_energy_pj == 0.0
+    assert 0.0 < est_paced.idle_clk_energy_pj < est_paced.clk_energy_pj * 0.25
+
+    lib_plain = rom_macro_liberty(plain, "m", "typical", 20.0, est_plain)
+    lib_paced = rom_macro_liberty(paced, "m", "typical", 20.0, est_paced)
+    assert 'when : "CE";' not in lib_plain and 'when : "!CE";' not in lib_plain
+    assert 'when : "CE";' in lib_paced and 'when : "!CE";' in lib_paced
+
+    # Measured corner honors explicit idle_clk_energy_pj and falls back when None.
+    m_with_idle = replace(
+        _measured(1100.0), clk_energy_pj=0.200, idle_clk_energy_pj=0.004
+    )
+    lib_meas = rom_macro_liberty(paced, "m", "typical", 20.0, est_paced, m_with_idle)
+    assert 'when : "CE";' in lib_meas and 'when : "!CE";' in lib_meas
+    assert 'values ("2.0000")' in lib_meas  # 0.004 pJ = 4 fJ split 50/50 rise/fall
+
+
+def test_opensta_scales_paced_rom_power_with_ce_duty_cycle(tmp_path, external_tool):
+    """OpenSTA charges full read energy only while CE=1, dropping macro power
+    proportionally for 1/4-rate burst reads and to idle clock power at CE=0."""
+    sta = shutil.which("sta")
+    external_tool(sta is not None, "OpenSTA is not installed")
+    spec = _spec(256, 64, ce_paced=True)
+    est = estimate_timing(spec).at("typical")
+    (tmp_path / "macro.lib").write_text(
+        rom_macro_liberty(spec, "m", "typical", 20.0, est)
+    )
+    ab, bits = spec.address_bits, spec.array.bits
+    (tmp_path / "top.v").write_text(
+        f"module top(input clk, input rn, input ce, input [{ab - 1}:0] a,"
+        f" output [{bits - 1}:0] q);\n"
+        "  m u (.A(a), .CLK(clk), .RESETN(rn), .CE(ce), .Q(q));\nendmodule\n"
+    )
+
+    def macro_internal_w(duty: float, act: float) -> float:
+        script = tmp_path / f"p_{int(duty * 100)}.tcl"
+        script.write_text(
+            f"read_liberty {tmp_path / 'macro.lib'}\n"
+            f"read_verilog {tmp_path / 'top.v'}\n"
+            "link_design top\n"
+            "create_clock -name c -period 1000 [get_ports clk]\n"
+            "set_input_delay 20 -clock c [get_ports {a ce}]\n"
+            "set_output_delay 20 -clock c [get_ports q]\n"
+            "set_power_activity -input -activity 0.0 -duty 0.5\n"
+            f"set_power_activity -input_ports ce -activity {act} -duty {duty}\n"
+            "report_power\n"
+        )
+        out = subprocess.run(
+            [sta, "-no_init", "-exit", str(script)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert "Warning" not in out and "Error" not in out, out
+        macro_line = next(line for line in out.splitlines() if line.startswith("Macro"))
+        return float(macro_line.split()[1])
+
+    p_active = macro_internal_w(1.0, 0.0)
+    p_quarter = macro_internal_w(0.25, 0.5)
+    p_idle = macro_internal_w(0.0, 0.0)
+
+    # At 1 GHz, 1 pJ/cycle = 1 mW = 1e-3 W.
+    assert p_active == pytest.approx(est.clk_energy_pj * 1e-3, rel=0.05)
+    assert p_idle == pytest.approx(est.idle_clk_energy_pj * 1e-3, rel=0.05)
+    expected_quarter = (0.25 * est.clk_energy_pj + 0.75 * est.idle_clk_energy_pj) * 1e-3
+    assert p_quarter == pytest.approx(expected_quarter, rel=0.05)
+    assert p_idle < p_quarter < p_active * 0.35

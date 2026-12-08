@@ -178,6 +178,14 @@ The strips match their netlist (KLayout, 2.4 s at 8 word slots a side, 2.8 s
 at 32). Under a column, DRC adds only M4 grid (AUX) findings, because no grid
 is given yet.
 
+Each strip has one well and substrate tap, at its outer end. ACTIVE.LUP.1
+wants every active within 30 um of its tap; `build_strips` holds the reach
+from the tap to the far end of the last slice within 28 um
+(`ONE_TAP_STRIP_UM`). The fillers past the last slice, under the half's dummy
+and tap, have no active. At 256 word slots a side the reach is 27.97 um, and
+DRC on 2048 x 2 and 2048 x 64 finds no ACTIVE.LUP.1. Past 256 a strip needs a
+second tap.
+
 ### Wordline core
 
 `sram6t/band.py`, `build_wordline_core(spec, cells)`, is the middle of the
@@ -227,13 +235,25 @@ With a column on the upper strips and one, mirrored, under the lower, DRC
 finds nothing in the core. Every finding is one of the two columns' own tile
 findings.
 
-A row's M2 levels hold the literals of up to 64 word slots a side: at 64,
-predecoding puts the side bit in the larger group (`(2, 3)` instead of
-`(3, 2)`), cutting each rank row to 8 literals (4 shared + 4 per side) plus 1
-local `PSN` track — 9 M2 levels in a 324 nm band (`GateRowSpec.m2_levels=9`,
-`rank_band_height`). At 128 word slots a side the build stops with
-`NotImplementedError`; a larger rank needs its literals on other layers, as
-the 1R1W core does.
+A row's M2 levels hold the literals of up to 256 word slots a side. Each
+rank row's bands grow by fin pitches until its M2 levels fit between their
+via rows (`rank_band_height`):
+
+| Word slots a side | Literals per row | M2 levels | Bands |
+|---|---|---|---|
+| up to 32 | up to 6 | 7 | 243 nm |
+| 64 | 8 | 9 | 324 nm |
+| 128 | 12 | 13 | 459 nm |
+| 256 | 12 | 13 | 459 nm |
+
+At 64, predecoding puts the side bit in the larger group (`(2, 3)` instead
+of `(3, 2)`): 4 shared literals and 4 of the row's side, plus 1 local `PSN`
+track. At 128 the groups are `(3, 3)` (8 shared, 4 a side); at 256 they are
+`(2, 2, 3)`, NAND3 ranks. At 512 a row needs 17 levels, past
+`MAX_RANK_M2_LEVELS` (13), and the build stops with `NotImplementedError`.
+
+At 256 word slots a side one tap still serves each strip (see "Wordline
+strips").
 
 ### Macro bench
 
@@ -278,6 +298,36 @@ zero cell errors across all 1,024 bitcells:
 | slow | 373.0 ps | 224.6 ps | 530 mV |
 | fast | 195.3 ps | 117.9 ps | 629 mV |
 
+At 128 word slots a side (1024 words x 2 bits, 1.5 ns, the same cycles with
+words 517, 1022 and 1023), every check passes with zero cell errors across
+all 2,048 bitcells. Typical needs `--max-step-ps 2`: at 5 ps ngspice stops
+at 3.2 ns (timestep too small at the enable latch's clock).
+
+| Corner | CLK to DOUT | Write margin | Estimate before the bench |
+|---|---|---|---|
+| typical | 287.6 ps | 158.2 ps | 290.4 ps |
+| slow | 411.1 ps | 224.4 ps | 415.0 ps |
+| fast | 212.4 ps | 120.2 ps | 215.3 ps |
+
+These are `views.CORNERS_WL128`, the third anchor of `estimate_timing`.
+
+At 256 word slots a side (2048 words x 2 bits, 1.5 ns, the same cycles with
+words 1029, 2046 and 2047), every check passes with zero cell errors across
+all 4,096 bitcells. Typical ran at `--max-step-ps 2` and slow and fast at 5,
+all with `--klu`. One corner's ngspice run outlasts the default two-hour
+limit (typical 2 h 40 min, fast 2 h, slow 1 h 15 min), so pass
+`--timeout-s 21600`.
+
+| Corner | CLK to DOUT | Write margin | Extrapolated before the bench |
+|---|---|---|---|
+| typical | 324.1 ps | 142.5 ps | 361.9 ps |
+| slow | 469.3 ps | 201.6 ps | 523.9 ps |
+| fast | 235.9 ps | 110.2 ps | 263.0 ps |
+
+These are `views.CORNERS_WL256`, the fourth anchor. Extrapolating past the
+1024 x 2 anchor overestimated by about 11%. The write margin is 10–23 ps
+less than at 1024 words, but still more than 100 ps at every corner.
+
 The drawn replica is about 15 ps slower to `RBLR`'s half-VDD point than the
 lumped model was. Its bitline carries the spine's mux, sense amplifier and
 write driver, which the model's did only in part. The earlier runs (2, 1 and
@@ -288,6 +338,91 @@ a 0.5 ns cycle, and 0.5 ns has not been rerun with the drawn replica. The
 bench has not yet looked for the shortest period, which the input setup
 (half a period) also limits.
 
+### Word width
+
+The macro bench checks every bit of a 2-bit macro, and the full benches stay
+2 bits wide. A wide one cannot be checked the same way:
+- **No small wide macro exists.** 64-word macros stop at 16 bits: at 64 bits
+  the control end finds no M5 track for `DL<44>`.
+- **The bench cannot see the far column.** It puts each wordline's wire on
+  one node as a lumped capacitance. Every column sees the wordline at the same
+  time, however far from the band it is.
+
+`characterize.run_reduced_cycles` with `wire_model="rc"` can. It keeps the
+whole periphery and two real columns: bit 0 next to the band, and bit
+`ceil(bits/2) - 1` at the far end of the upper stack. The wordline is a
+distributed RC ladder, and so are the M5 risers for `SAE`, `WRENA`, `DL` and
+`DOUT`. The cycles are the macro bench's, with data words that flip both
+columns.
+
+With lumped wires (`wire_model="bench"`), the reduced netlist matches the full
+bench:
+
+| Typical | Reduced, CLK to DOUT | Full bench | Reduced, write margin | Full bench |
+|---|---|---|---|---|
+| 512 x 2 | 262.2 ps | 262.5 ps | 157.7 ps | 157.8 ps |
+| 2048 x 2 | 323.7 ps | 324.1 ps | 142.2 ps | 142.5 ps |
+
+At 64 bits, with the RC, every read and write passes at every corner. Two
+results stand out:
+- **The far column's wordline arrives 42–45 ps late.** That is the RC the
+  estimate predicted (43 ps).
+- **The far column still has hundreds of millivolts.** The table gives
+  `|BL - BLN|` when each column's `SAE` crosses half VDD. `SAE` also reaches
+  the far column 24–29 ps later, which gives back part of the loss.
+
+| Macro | Corner | CLK to DOUT, near / far | Wordline at half VDD, near / far | Bitline split at SAE, near / far | Write margin |
+|---|---|---|---|---|---|
+| 512 x 64 | typical | 423 / 494 ps | 234 / 276 ps | 685–690 / 495–512 mV | 157.6 ps |
+| 512 x 64 | fast | 314 / 375 ps | 178 / 222 ps | 757–763 / 449–472 mV | 64.5 ps |
+| 512 x 64 | slow | 606 / 698 ps | 328 / 370 ps | 606–610 / 510–520 mV | 280.6 ps |
+| 2048 x 64 | typical | 502 / 573 ps | 244 / 287 ps | 470–523 / 295–356 mV | 164.7 ps |
+| 2048 x 64 | fast | 374 / 434 ps | 186 / 230 ps | 550–626 / 280–373 mV | 79.0 ps |
+| 2048 x 64 | slow | 719 / 812 ps | 342 / 385 ps | 391–423 / 298–332 mV | 282.8 ps |
+
+The write margin is measured from the wordline's fall at the band, so for the
+far column it is approximate. At fast it is 64.5–79 ps, against 103–120 ps
+in the 2-bit benches.
+
+**The width anchors.** Wire RC is not most of the cost of width. With lumped
+wires, 512 x 64 at typical is already 155 ps slower than 512 x 2 (417.8 ps);
+the RC adds another 76 ps. `estimate_timing`'s old width terms, built from
+geometry, gave about 70% of the total. With the 1.25 margin, its Liberty was
+6–10% above these runs at 64 bits and at most 5% above at 16 and 32 bits; at
+64 x 16 slow it was 0.5% below.
+
+Width now comes from a sweep of these runs, `views._WIDTH_ANCHORS`. The sweep
+covers 2, 8, 16, 32 and 64 bits at 8, 64 and 256 word slots a side, at every
+corner; 64 x 32 and 64 x 64 are simulated only to interpolate. Each anchor is
+the far column's CLK to DOUT less the same netlist's at 2 bits:
+
+| Word slots a side | Corner | At 2 bits | +8 bits | +16 bits | +32 bits | +64 bits |
+|---|---|---|---|---|---|---|
+| 8 | typical / fast / slow | 240.9 / 180.0 / 341.5 ps | 35.0 / 26.2 / 52.0 | 73.8 / 55.4 / 109.6 | 115.7 / 89.8 / 164.5 | 199.1 / 156.3 / 277.1 |
+| 64 | typical / fast / slow | 273.0 / 202.4 / 388.8 ps | 34.1 / 25.7 / 51.3 | 73.4 / 55.1 / 108.8 | 119.6 / 93.0 / 169.3 | 221.2 / 172.1 / 309.5 |
+| 256 | typical / fast / slow | 353.7 / 261.8 / 507.4 ps | 33.9 / 25.4 / 50.1 | 72.7 / 54.5 / 107.4 | 117.1 / 91.6 / 163.8 | 219.1 / 171.7 / 304.2 |
+
+The estimate adds the anchor for its width, interpolated in columns and in
+depth, to the 2-bit depth anchor. Its Liberty is now 15–23% above the reduced
+runs at every width, depth and corner. Some sample values:
+
+| Macro | Typical, before / after | Reduced run | Min period at slow, before / after |
+|---|---|---|---|
+| 64 x 16 | 319.5 / 379.8 ps | 314.7 ps | 677 / 787 ps |
+| 512 x 16 | 360.1 / 419.9 ps | 346.4 ps | 862 / 971 ps |
+| 512 x 64 | 537.0 / 604.6 ps | 494.2 ps | 1187 / 1320 ps |
+| 2048 x 64 | 614.0 / 679.0 ps | 572.8 ps | 1718 / 1843 ps |
+
+Liberty values are at 20 ps slew and 2 fF.
+
+What it still leaves out:
+- **Bitline RC in the 2-bit anchors.** The full benches lump the bitlines'
+  wire too. With the RC, the reduced netlist at 2 bits is 11, 11 and 30 ps
+  slower than the full benches at 64, 512 and 2048 words (typical). That is
+  why the Liberty is less than 1.25 times the runs, and least so at 2048 words.
+- **Extracted wires.** The RC is the per-um estimate that `estimate_timing`
+  uses, not an extraction.
+
 ## The centre band
 
 ### Control end
@@ -297,11 +432,19 @@ band holds: the latches, the controller, the mode gates, the literal
 inverters and the select row.
 
 - **Rows.** All those gates are packed, in order, into `GateRowSpec` rows no
-  wider than the macro. A gate starts a new row when the row would be too
-  wide, or when its nets would not fit the row's seven M2 levels. The access
-  latches are cut into `RomAddressLatchRowSpec` rows the same way. Each latch
-  row ends in the gate rows' 2 CPP well and substrate tap; the NOR ROM's
-  latches take theirs from the lane beside them.
+  wider than the macro, and no wider than 28 um (`ROW_TAP_REACH_NM`). A gate
+  starts a new row when the row would be too wide, or when its nets would not
+  fit the row's seven M2 levels. The access latches are cut into
+  `RomAddressLatchRowSpec` rows the same way. Each latch row ends in the gate
+  rows' 2 CPP well and substrate tap; the NOR ROM's latches take theirs from
+  the lane beside them.
+- **Tap reach.** A row's one tap is at its end, and ACTIVE.LUP.1 wants every
+  active within 30 um of it. Past 128 word slots a side the macro is wider
+  than that: at 256 x 2, rows as wide as the macro (59 um) gave 21 ACTIVE.LUP.1
+  findings. Rows of 28 um or less give none. The replica's `RB` load (`RBX`) grows
+  with the slices and the word: past 400 fingers (`MAX_LOAD_FINGERS`) it is
+  cut into equal gates, `RBX0`, `RBX1`, ..., which fit those rows (two at 128
+  x 64, three at 256 x 64).
 - **Channels.** The rows stand in pairs facing a channel: the lower row
   upright, the upper turned over, so both rows' M3 pins face it. Each net in
   a channel is an M4 trunk on a track, and each pin an M3 stub through a V3.
@@ -376,6 +519,8 @@ two rank rows, in the 1R1W core's frame:
 | 16 x 2 | 7.290 x 8.424 | 5.778 | match |
 | 32 x 2 | 10.746 x 8.856 | 5.967 | match |
 | 64 x 2 | 17.658 x 11.016 | 5.967 | match |
+| 128 x 2 | 31.590 x 12.312 | 6.291 | match |
+| 256 x 2 | 59.238 x 13.176 | 7.290 | match |
 | 16 x 32 | 7.290 x 13.176 | 9.018 | match (3.9 s) |
 
 With a column above the band and one, mirrored, below it, DRC finds nothing
@@ -386,7 +531,7 @@ The control end takes most of the band's height. It is not yet packed
 tightly: the one-latch enable row and the last gate row's few gates each
 take a whole row.
 
-Not yet in the band: a rank past 64 word slots a side.
+Not yet in the band: a rank past 256 word slots a side.
 
 ### Replica column
 
@@ -500,6 +645,10 @@ the inputs, each `DOUT` and the supplies.
 | 256 x 2 | 32 | 10.746 x 14.472 | 155.5 um^2 | 0.304 | match (18 s) |
 | 512 x 2 | 64 | 17.658 x 14.472 | 255.5 um^2 | 0.250 | match |
 | 512 x 64 | 64 | 17.658 x 91.800 | 1621.0 um^2 | 0.0495 | DRC + MetalGraph clean |
+| 1024 x 3 | 128 | 31.482 x 16.848 | 530.4 um^2 | 0.173 | match |
+| 1024 x 64 | 128 | 31.482 x 91.800 | 2890.0 um^2 | 0.0441 | DRC + MetalGraph clean |
+| 2048 x 3 | 256 | 59.130 x 17.712 | 1047.3 um^2 | 0.170 | match (45 min) |
+| 2048 x 64 | 256 | 59.130 x 96.984 | 5734.7 um^2 | 0.0438 | DRC + MetalGraph clean |
 | 128 x 32 | 16 | 7.290 x 51.192 | 373.2 um^2 | 0.091 | match (426 s) |
 
 The replica column adds 1.7 to 2.2 um of height to the band: its 1.728 um,
@@ -595,5 +744,8 @@ is turned over (`macro.build_macro` passes each stack its phase).
 ## Next
 
 - The macro bench on the macro's extraction.
-- A rank past 64 word slots a side.
+- Bitline RC in the 2-bit depth anchors (11–30 ps at typical, from the reduced
+  netlist).
+- Past 256 word slots a side (4096 words): a rank on more M2 levels or other
+  layers, and a second strip tap.
 - A dashboard row.

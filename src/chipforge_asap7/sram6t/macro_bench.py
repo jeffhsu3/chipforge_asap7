@@ -411,6 +411,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="simulate the post-layout netlist: resistance, or resistance and capacitance")  # fmt: skip
     parser.add_argument("--max-step-ps", type=float, default=2.0)
     parser.add_argument("--klu", action="store_true", help="use KLU linear solver")
+    parser.add_argument("--timeout-s", type=float, default=7200,
+                        help="seconds one corner's ngspice run may take (2048 x 2 at typical: 2 h 40 min)")  # fmt: skip
     args = parser.parse_args(argv)
     spec = MacroSpec(args.wordlines, args.bits)
     osdi = default_osdi(args.out)
@@ -428,7 +430,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     for name in args.corners:
         result = run_macro_bench(spec, CORNERS[name], osdi, args.out / f"{name}_{args.period:g}ns{tag}",
                                  period=args.period, extraction=pex, max_step_ps=args.max_step_ps,
-                                 klu=args.klu)  # fmt: skip
+                                 klu=args.klu, timeout_s=args.timeout_s)  # fmt: skip
         report[name] = asdict(result)
         failed |= not result.passed
         print(f"{name} {args.period:g} ns: {'pass' if result.passed else 'FAIL'}; CLK->DOUT {result.clk_to_dout_ps}; "

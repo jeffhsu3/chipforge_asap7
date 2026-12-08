@@ -77,6 +77,7 @@ __all__ = [
     "default_osdi",
     "load_report",
     "measure_energy",
+    "measure_idle_energy",
     "measure_leakage",
     "read_errors",
     "read_path",
@@ -1421,6 +1422,8 @@ class CornerTiming:
     `NOMINAL_LOAD_FF` (with ``read_energy_0_pj`` and ``read_energy_1_pj`` for
     all-0 and all-1 words, and ``fj_per_bit`` in fJ/bit), ``clk_energy_pj`` and
     ``q_{rise,fall}_energy_fj`` split internal energy for Liberty tables,
+    ``idle_clk_energy_pj`` is a ``chip_enable`` macro's energy per ``CLK``
+    cycle with ``CE`` low, leakage left out (`measure_idle_energy`),
     ``leakage_uw`` is total idle static leakage in uW, and ``active_power_mw``
     is total power at maximum frequency (``1 / min_period``) in mW.
 
@@ -1446,6 +1449,7 @@ class CornerTiming:
     read_energy_1_pj: float | None = None
     fj_per_bit: float | None = None
     clk_energy_pj: float | None = None
+    idle_clk_energy_pj: float | None = None
     q_rise_energy_fj: tuple[float, ...] | None = None
     q_fall_energy_fj: tuple[float, ...] | None = None
     leakage_uw: float | None = None
@@ -2013,6 +2017,49 @@ def measure_energy(
     )
 
 
+def measure_idle_energy(
+    spec: RomDecoderSpec,
+    corner: RomCorner,
+    osdi: Path,
+    out: Path,
+    *,
+    low: float | None = None,
+    high: float | None = None,
+    jobs: int = 6,
+    wires: bool = True,
+    timeout_s: float = 3600,
+    energy_paths: _EnergyPaths | None = None,
+    _pool: ThreadPoolExecutor | None = None,
+) -> float:
+    """The energy of a ``CLK`` cycle with ``CE`` low, in pJ, leakage left out.
+
+    Runs `measure_energy`'s ``CE``-low cycles, the address held, at `low` and
+    `high` and again at twice both.  A cycle's supply energy is its two edges'
+    plus the leakage over the period, so twice the first less the second is
+    the edges' alone: Liberty's ``when : "!CE"`` clock arc, with the leakage in
+    ``cell_leakage_power``.  ``CLK``'s own pin charge comes from its source,
+    not the supply, as STA charges it to the clock net.
+    """
+    if not spec.chip_enable:
+        raise ValueError("an idle clock needs spec.chip_enable=True")
+    ep = energy_paths or _energy_paths(spec)
+    if low is None or high is None:
+        guess = estimate_timing(spec, calibration=None).at(corner.name)
+        half = max(400.0, round(guess.min_period / 2))
+        low = half if low is None else low
+        high = half if high is None else high
+
+    def cycle(scale: int) -> float:
+        return measure_energy(
+            spec, corner, osdi, out / f"x{scale}",
+            low=scale * low, high=scale * high, loads_ff=(NOMINAL_LOAD_FF,),
+            jobs=jobs, wires=wires, timeout_s=timeout_s, enabled=False,
+            energy_paths=ep, _pool=_pool,
+        ).read_energy_pj  # fmt: skip
+
+    return max(0.0, 2.0 * cycle(1) - cycle(2))
+
+
 def _op_block_nw(
     devices: Sequence[Transistor],
     fixed_nets: dict[str, float],
@@ -2420,7 +2467,8 @@ def characterize_corner(
     A read of the two furthest words back and forth takes ``Q[0]`` both ways.
     Every limit is searched with the others relaxed, so they don't add: a
     period at both minimums together has not been run.  Also measures full-macro
-    scaled dynamic read energy and idle static leakage, and a paced
+    scaled dynamic read energy and idle static leakage, a ``chip_enable``
+    macro's clock energy with ``CE`` low (`measure_idle_energy`), and a paced
     (``ce_paced``) macro's read interval with ``CE`` high on every other edge.
     """
     a, b = read_words(spec)
@@ -2588,6 +2636,20 @@ def characterize_corner(
                 _pool=sim_pool,
             )
 
+        def find_idle_energy() -> float:
+            return measure_idle_energy(
+                spec,
+                corner,
+                osdi,
+                out / "idle_energy",
+                low=low,
+                high=high,
+                jobs=jobs,
+                timeout_s=timeout_s,
+                energy_paths=energy_paths,
+                _pool=sim_pool,
+            )
+
         def find_leakage() -> float:
             return measure_leakage(
                 spec,
@@ -2696,7 +2758,7 @@ def characterize_corner(
                 resolution=resolution,
             )
 
-        max_orch = 12 if spec.chip_enable else 9
+        max_orch = 13 if spec.chip_enable else 9
         with ThreadPoolExecutor(max_workers=max_orch) as orch:
             f_edges = orch.submit(find_edges)
             f_setup = orch.submit(find_setup)
@@ -2710,6 +2772,7 @@ def characterize_corner(
             f_ce_cap = orch.submit(find_ce_cap) if spec.chip_enable else None
             f_ce_setup = orch.submit(find_ce_setup) if spec.chip_enable else None
             f_ce_hold = orch.submit(find_ce_hold) if spec.chip_enable else None
+            f_idle = orch.submit(find_idle_energy) if spec.chip_enable else None
 
             edges = f_edges.result()
             setup = f_setup.result()
@@ -2723,6 +2786,7 @@ def characterize_corner(
             ce_cap = f_ce_cap.result() if f_ce_cap is not None else None
             ce_setup = f_ce_setup.result() if f_ce_setup is not None else None
             ce_hold = f_ce_hold.result() if f_ce_hold is not None else None
+            idle_energy = f_idle.result() if f_idle is not None else None
 
     read_interval = None
     if spec.ce_paced:
@@ -2751,6 +2815,7 @@ def characterize_corner(
         read_energy_1_pj=round(energy.read_energy_1_pj, 4),
         fj_per_bit=round(energy.fj_per_bit, 3),
         clk_energy_pj=round(energy.clk_energy_pj, 4),
+        idle_clk_energy_pj=None if idle_energy is None else round(idle_energy, 5),
         q_rise_energy_fj=energy.q_rise_energy_fj,
         q_fall_energy_fj=energy.q_fall_energy_fj,
         leakage_uw=round(leakage_uw, 6),

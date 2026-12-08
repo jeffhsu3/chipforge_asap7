@@ -705,6 +705,7 @@ class RomTimingEstimate:
     address_cap: float
     read_energy_pj: float = 0.0
     clk_energy_pj: float = 0.0
+    idle_clk_energy_pj: float = 0.0
     q_toggle_energy_fj: float = 0.0
     leakage_uw: float = 0.0
     power_source: str = "estimated"
@@ -1102,6 +1103,14 @@ def estimate_timing(
         read_energy_pj
         - spec.array.bits * (0.25 * OUTPUT_LOAD_FF * vdd2 + 0.5 * q_toggle_energy_fj) / 1000.0,
     )
+    # An edge with CE low toggles only CLKB and CR (CS, the CE latch and SET hold
+    # still).  CLK's own capacitance is the Liberty pin's, which STA already
+    # charges to the clock net, so it stays out of the internal energy.
+    idle_clk_energy_pj = (
+        min(clk_energy_pj, 1.2 * (load("C_CLKB") + load("C_CR")) * vdd2 / 1000.0)
+        if spec.chip_enable
+        else 0.0
+    )
     array_active_frac = 1.0 / spec.mux if spec.selective_precharge else 1.0
     prog_array_fins = (
         0.5 * array_active_frac * spec.array.words * spec.array.bits + spec.wl_words
@@ -1164,6 +1173,7 @@ def estimate_timing(
         ),
         read_energy_pj=read_energy_pj,
         clk_energy_pj=clk_energy_pj,
+        idle_clk_energy_pj=idle_clk_energy_pj,
         q_toggle_energy_fj=q_toggle_energy_fj,
         leakage_uw=leakage_uw,
         power_source="estimated",
@@ -1198,6 +1208,37 @@ def _table(kind: str, values: Iterable[float]) -> str:
 def _power_table(kind: str, values: Iterable[float]) -> str:
     row = ", ".join(f"{value:.4f}" for value in values)
     return f'          {kind} (rom_q_power) {{ values ("{row}"); }}\n'
+
+
+def _clk_power_block(spec: RomDecoderSpec, clk_fj: float, idle_clk_fj: float) -> str:
+    """Emit ``pin(CLK)`` ``internal_power()`` blocks, gated on ``CE`` when present.
+
+    Without ``CE`` every clock edge burns full active read energy.  With
+    ``chip_enable=True``, ``CE=0`` suppresses the read controller after
+    ``CLK``/``C_CLKB``/``C_CR``, so Liberty splits ``when : "CE"`` (full read)
+    and ``when : "!CE"`` (idle clock-receiver energy, 50/50 rise/fall).
+    """
+    rise_frac = 0.9 if spec.flow_through else (0.1 if spec.selective_precharge else 0.5)
+    if not spec.chip_enable:
+        return (
+            "      internal_power() {\n"
+            + _power_scalar("rise_power", clk_fj * rise_frac, indent="        ")
+            + _power_scalar("fall_power", clk_fj * (1.0 - rise_frac), indent="        ")
+            + "      }\n"
+        )
+    idle_fj = max(0.0, min(idle_clk_fj, clk_fj))
+    return (
+        "      internal_power() {\n"
+        '        when : "CE";\n'
+        + _power_scalar("rise_power", clk_fj * rise_frac, indent="        ")
+        + _power_scalar("fall_power", clk_fj * (1.0 - rise_frac), indent="        ")
+        + "      }\n"
+        "      internal_power() {\n"
+        '        when : "!CE";\n'
+        + _power_scalar("rise_power", idle_fj * 0.5, indent="        ")
+        + _power_scalar("fall_power", idle_fj * 0.5, indent="        ")
+        + "      }\n"
+    )
 
 
 def _guarded(value: float) -> float:
@@ -1409,17 +1450,8 @@ def rom_macro_liberty(
         if t.leakage_uw > 0:
             cell_leakage_line = f"    cell_leakage_power : {t.leakage_uw * 1000.0:.3f};\n"
         if t.clk_energy_pj > 0:
-            clk_fj = t.clk_energy_pj * 1000.0
-            rise_frac = (
-                0.9
-                if spec.flow_through
-                else (0.1 if spec.selective_precharge else 0.5)
-            )
-            clk_power_block = (
-                "      internal_power() {\n"
-                + _power_scalar("rise_power", clk_fj * rise_frac, indent="        ")
-                + _power_scalar("fall_power", clk_fj * (1.0 - rise_frac), indent="        ")
-                + "      }\n"
+            clk_power_block = _clk_power_block(
+                spec, t.clk_energy_pj * 1000.0, t.idle_clk_energy_pj * 1000.0
             )
         if t.q_toggle_energy_fj > 0:
             q_power_block = (
@@ -1478,17 +1510,14 @@ def rom_macro_liberty(
                 f"    cell_leakage_power : {measured.leakage_uw * 1000.0:.3f};\n"
             )
         if measured.clk_energy_pj is not None:
-            clk_fj = measured.clk_energy_pj * 1000.0
-            rise_frac = (
-                0.9
-                if spec.flow_through
-                else (0.1 if spec.selective_precharge else 0.5)
+            meas_idle = _measured_attr(measured, "idle_clk_energy_pj")
+            idle_fj = (
+                meas_idle * 1000.0
+                if meas_idle is not None
+                else t.idle_clk_energy_pj * 1000.0
             )
-            clk_power_block = (
-                "      internal_power() {\n"
-                + _power_scalar("rise_power", clk_fj * rise_frac, indent="        ")
-                + _power_scalar("fall_power", clk_fj * (1.0 - rise_frac), indent="        ")
-                + "      }\n"
+            clk_power_block = _clk_power_block(
+                spec, measured.clk_energy_pj * 1000.0, idle_fj
             )
         limit = (
             "no limit found"
