@@ -107,8 +107,12 @@ def test_a_derived_field_is_left_to_the_spec_unless_given(hide):
     derived = spec(SEQUENTIAL_1K)
     assert derived.predecoder_driver_fingers == 16
     assert derived == RomDecoderSpec(
-        array=derived.array, sequential=True, flow_through=True, driver_fingers=2
+        array=derived.array, sequential=True, flow_through=True
     )
+    # The wordline drivers widen on a wide array.
+    wide = ["--array.words", "256", "--array.bits", "148"]
+    assert spec(wide).driver_fingers == 4
+    assert spec([*wide, "--driver-fingers", "2"]).driver_fingers == 2
     given = spec([*SEQUENTIAL_1K, "--predecoder-driver-fingers", "2"])
     assert given.predecoder_driver_fingers == 2
     assert spec(SEQUENTIAL_1K[:4]).predecoder_driver_fingers == 2

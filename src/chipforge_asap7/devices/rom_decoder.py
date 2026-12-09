@@ -4925,10 +4925,9 @@ def _draw_bank_bridge(spec: RomDecoderSpec, cell: Any) -> None:
 
 
 # Spec fields a command line leaves for the spec to derive unless it gives
-# them: a sequential macro's predecoder drivers scale with its wordlines.
-# driver_fingers is derived as well, but the command line has always built
-# with 2, and so were the timing calibration's anchors.
-CLI_DERIVED = ("predecoder_driver_fingers",)
+# them: the wordline drivers widen on tall or wide arrays, and a sequential
+# macro's predecoder drivers scale with its wordlines.
+CLI_DERIVED = ("driver_fingers", "predecoder_driver_fingers")
 
 
 def main(argv: list[str] | None = None) -> None:
