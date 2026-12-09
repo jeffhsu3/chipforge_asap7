@@ -18,7 +18,7 @@ from typing import Any
 from ..brom.views import normalize_corner
 from ..layout.grid import FIN_PITCH
 from ..optimization import bounded_search, pareto_front
-from .rom_control import auto_done_delay, auto_shift_delay
+from .rom_control import auto_shift_delay
 from .rom_decoder import (
     _HALF_M4,
     _HALF_M6,
@@ -645,12 +645,9 @@ def _trial(
 ) -> RomDecoderSpec:
     """`spec` at one shape and periphery, built (and checked) once: a spec's
     checks plan its lane, which is most of an evaluation at 4096 words."""
-    # A paced macro's done_delay is its shape's floor unless set above it.
-    auto_dd = spec.ce_paced and spec.done_delay == max(15, auto_done_delay(spec))
     bitcell = replace(spec.array.bitcell, fins=fins)
     return replace(
         spec,
-        done_delay=15 if auto_dd else spec.done_delay,
         array=replace(spec.array, bitcell=bitcell),
         mux=mux,
         banks=banks,

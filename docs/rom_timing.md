@@ -187,10 +187,10 @@ farthest populated row's sample clock. Then `SAMPLE` falls, the latches close
 on the word, and the bitlines precharge. `CLK` must fall between reads, but
 only for a few gates. With no register there is no keeper.
 
-**`done_delay` is 15** (`RomControlSpec.done_delay`,
-`RomDecoderSpec.done_delay`), about 60 ps, which read at every corner up to
-1024x148; 3, about 20 ps, did not flip `Q` at 256x148. A wide mux-1 bank needs
-more: see [Wide mux-1 banks](#wide-mux-1-banks).
+Addressed flow-through macros default to **`done_delay=15`**, about 60 ps
+on the measured macros. This read at every corner up to 1024x148. A count
+of 3, about 20 ps, failed to flip `Q` at 256x148. Sequential macros size
+the read timer for the geometry by default. [Wide mux-1 banks](#wide-mux-1-banks)
 
 The shortest period at 50% duty, bare, at 148 bits, in ps. A two-phase period
 is twice `min_low`:
@@ -250,9 +250,9 @@ wire no faster, so a short chain leaves the far latch partly or wholly shut:
 
 `--auto-done-delay` (`auto_done_delay`, which `--auto-size` also applies to a
 flow-through macro) is fitted to fast for mux 1: 27 at 1024x592 b2 and 35 at
-1024x280 with 2 fins. **With the default of 15, a mux-1 bank of more than
-about 200 bits at 2 fins does not read at fast.** Pass `--auto-done-delay`,
-or a `--done-delay`, for one.
+1024x280 with 2 fins. **With a fixed count of 15, a mux-1 bank over about
+200 bits at 2 fins can fail at fast.** Addressed flow-through macros can
+select automatic sizing with `--auto-done-delay`.
 
 ## A clock target
 
@@ -401,9 +401,21 @@ level, with the returns held.
 last two words flipped. It ships the longer of that period and the period of
 the first three reads, which never reach a carry.
 
+The sequential read timer also needs enough time for the far sample latch
+to capture. At 1024 × 192, mux 1, 2-fin cells and straps every 16 rows, the
+former fused target of 15 left the far `SAMPLEB` low for 13.4 ps at FF and
+returned stale data. The geometry-sized target of 27 uses a 4–4–2 stack.
+At a 3 ns clock the far latch opened for 67.7 ps, the dense 1–0–1 read
+passed, and all ten reads through the first coarse carry passed. The
+ten-read walk also passed at TT and SS at 3 ns. At 1.5 ns the fused ROM
+and its plain-inverter reference both missed the last word at FF with a
+read target of 27. The longer target increased GDS area from 2177.50 to
+2181.15 µm². [Timer schematics and mux-2 measurements](delay_cells.md)
+
 **What it costs.** A carry's shift includes two round trips across the
 coarse row, and the estimate (`rom_views._carry_tail`) charges them.
-Typical-corner `min_period`, 1-fin, strap 64, stacked timers, in ps:
+The following typical-corner `min_period` estimates use 1-fin cells, straps
+every 64 rows, stacked timers and a fixed read target of 15, in ps.
 
 | Macro | Without the carry | With the carry |
 | :--- | ---: | ---: |

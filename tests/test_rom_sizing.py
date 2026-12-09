@@ -206,3 +206,9 @@ def test_routed_rc_sizing_converges_on_hero_macros_within_area_budget(
     assert sized.spec.done_delay == auto_done_delay(base)
     untuned = size_rom_decoder(base, tune_done_delay=False)
     assert untuned.spec.done_delay == base.done_delay
+
+
+def test_sequential_routed_sizing_respects_an_explicit_read_timer():
+    base = RomDecoderSpec(RomArraySpec(64, 32), sequential=True, mux=2, done_delay=15)
+    assert size_rom_decoder(base).spec.done_delay == 15
+    assert size_rom_decoder(base, tune_done_delay=True).spec.done_delay == auto_done_delay(base)

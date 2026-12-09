@@ -3462,7 +3462,7 @@ def characterize(
 
 
 def circuit_digest(spec: RomDecoderSpec) -> str:
-    """A hash of the netlist a report measures, so a changed circuit refuses it.
+    """Identify the measured netlist and the mux-2 select-buffer placement.
 
     A macro's name only says its shape.  Programming is `read_sites`, the same
     for every image.
@@ -3471,7 +3471,14 @@ def circuit_digest(spec: RomDecoderSpec) -> str:
         (d.name, d.drain, d.gate, d.source, d.bulk, d.model, d.length, d.fins)
         for d in rom_macro_devices(spec, read_sites(spec))
     )
-    return hashlib.sha256(repr(devices).encode()).hexdigest()
+    digest = hashlib.sha256(repr(devices).encode())
+    if spec.sequential and spec.mux == 2 and spec.control_row.select_buffers_before_phi1:
+        # The old select-buffers-last layout has the same devices and macro
+        # name. A report for it measured different control-wire loads.
+        placed = spec.control_row.placed_gates
+        locations = sorted((net, gate.row, gate.column) for net, gate in placed.items())
+        digest.update(repr(locations).encode())
+    return digest.hexdigest()
 
 
 def load_report(path: Path, spec: RomDecoderSpec) -> dict[str, CornerTiming]:

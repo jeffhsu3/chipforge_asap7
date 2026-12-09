@@ -138,8 +138,8 @@ class GateSpec:
     """One static CMOS gate: ``out = kind(*ins)``; ``inv`` (any ``fingers``)
     and ``nand3`` (``fingers=1`` or even) support multi-finger layouts.
 
-    ``dly`` is a stacked delay chain at least `delay` inverters slow from its
-    one input, inverting when `delay` is odd: its own stages, columns and
+    ``dly`` targets the delay of `delay` plain inverters at its modeled site.
+    An odd target inverts its one input. Its stages, columns and
     internal wiring come from `chipforge_asap7.devices.delay_cell`, and its
     internal nets (`internal_nets`) stay off the controller's tracks.
     """
@@ -646,13 +646,13 @@ def auto_done_delay(
 ) -> int:
     """Calibrated odd `done_delay` inverter count for a flow-through NOR ROM.
 
-    Trims excess read-to-sample hold time while preserving positive TT/FF/SS
-    read-to-sample margin across ``(words, bits, mux, banks, fins)``.
+    Estimate the sample window from the array dimensions, column mux, banks
+    and bitcell fins. The calibration uses TT, FF and SS read simulations.
 
     Without the far-row handshake (mux 1) the chain must outlast ``SAMPLE``
     reaching the farthest latch, which grows with the bank and does not
     speed up with the transistors: fast is the corner that needs the most
-    stages.  Wide mux-1 macros need more than the default 15.  At 1024 words
+    stages.  Wide mux-1 macros can need more than 15 inverters. At 1024 words
     and the fast corner: 1024x592 at two banks (1 fin, 64-row straps) fails a
     read at 23 and reads at 25 and 27; 1024x280 at 2 fins never opens its
     far latch at 15 and reads at 31 and 41; 1024x148 at 2 fins and 1024x198
@@ -824,9 +824,8 @@ def _delay_gates(
     vt: Literal["rvt", "lvt", "slvt", "sram"] | None = None,
 ) -> tuple[GateSpec, ...]:
     """`stages` inverters from `src` to `out` (inner nets ``<prefix><i>``), or
-    with `stacked` one ``dly`` chain at least as slow where that is narrower
-    than the inverters' two columns each."""
-    if stacked:
+    with `stacked` a narrower ``dly`` chain sized for that target."""
+    if stacked and stages > 1:
         dly = GateSpec(out, "dly", (src,), vt=vt, delay=stages)
         if dly.chain.columns < 2 * stages:
             return (dly,)
@@ -944,7 +943,7 @@ def controller_gates(
     With `mux > 1`, appends the 1-of-`mux` ``YSEL<0..mux-1>`` decoder from ``AMUX<0..mux_bits-1>``.
     With `stacked_done` and `stacked_shift` (sequential only), the ``DONE``
     and ``P2DONE`` timers are stacked delay chains
-    (`chipforge_asap7.devices.delay_cell`) at least as slow as `done_delay`
+    (`chipforge_asap7.devices.delay_cell`) sized for targets of `done_delay`
     and `shift_delay` inverters."""
     s_fingers = fingers if sample_fingers is None else sample_fingers
     if (stacked_done or stacked_shift) and not sequential:
@@ -1181,7 +1180,7 @@ class RomControlSpec:
         sample_fingers: stripes of the ``SAMPLE`` output driver; ``None`` uses
             ``max(fingers, 8)`` when ``mux >= 4`` else ``fingers``.
         stacked_done: draw the sequential controller's ``DONE`` timer as a
-            stacked delay chain at least as slow as `done_delay` inverters
+            stacked delay chain sized for `done_delay` inverters
             (`chipforge_asap7.devices.delay_cell`).
         stacked_shift: the same for the ``P2DONE`` timer and `shift_delay`.
     """
@@ -1433,6 +1432,8 @@ class RomControlSpec:
         seq_tag = f"_seq{self.shift_delay}" if self.sequential else ""
         if self.stacked:
             seq_tag += f"_sd{'d' if self.stacked_done else ''}{'s' if self.stacked_shift else ''}"
+        if self.select_buffers_before_phi1:
+            seq_tag += "_ysel_first"
         sf = self.effective_sample_fingers
         sf_tag = "" if sf == self.fingers else f"_sf{sf}"
         return (
@@ -1522,16 +1523,21 @@ class RomControlSpec:
                 num_levels=num_levels,
                 prechn_left_edge=prechn_left,
             ):
-                winning.clear()
                 winning.append(plan)
                 return True
             return False
 
-        slices = _partition_gates(
-            self.gates, rows, feasible=feasible, default_vt=default_vt
-        )
+        gates = self.gates
+        slices = _partition_gates(gates, rows, feasible=feasible, default_vt=default_vt)
+        if self.sequential and self.mux == 2 and rows > 1:
+            # Putting the two select-buffer pairs ahead of PHI1 balances the
+            # common two-row controller. A different M2 cut can favor them last.
+            phi1 = next(i for i, gate in enumerate(gates) if gate.out == "P1_RAW")
+            select = next(i for i, gate in enumerate(gates) if gate.out == "YSELB0")
+            selects_first = gates[:phi1] + gates[select:] + gates[phi1:select]
+            _partition_gates(selects_first, rows, feasible=feasible, default_vt=default_vt)
         if winning:
-            return winning[0]
+            return min(winning, key=lambda plan: plan[2])
         return _plan_slices(
             slices, input_pins, top_m3_outputs, rows, default_vt=default_vt
         )
@@ -1539,6 +1545,14 @@ class RomControlSpec:
     @cached_property
     def placed_gates(self) -> dict[str, PlacedGate]:
         return self._plan[0]
+
+    @property
+    def select_buffers_before_phi1(self) -> bool:
+        """Whether the mux-2 controller uses the alternative physical pin locations."""
+        if not self.sequential or self.mux != 2:
+            return False
+        select, phi1 = self.placed_gates["YSELB0"], self.placed_gates["P1_RAW"]
+        return (select.row, select.column) < (phi1.row, phi1.column)
 
     @cached_property
     def risers(self) -> dict[str, tuple[int, int, int]]:

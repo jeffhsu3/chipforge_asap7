@@ -209,8 +209,7 @@ def test_nor_rom_backend_sequential_helpers():
 
 
 def test_shape_trials_rederive_sequential_scaling():
-    """A shape trial re-derives the FE driver fingers and the shift pulse for its
-    own shape, and keeps values set away from auto."""
+    """A shape trial resizes automatic drivers and timers and keeps overrides."""
     base = nor_rom_spec(1024, 148, column_mux=1, sequential=True)
     fins, vt = base.array.bitcell.fins, base.array.bitcell.vt
     assert base.predecoder_driver_fingers == 16
@@ -219,9 +218,13 @@ def test_shape_trials_rederive_sequential_scaling():
         fresh = nor_rom_spec(1024, 148, column_mux=mux, sequential=True)
         assert trial.predecoder_driver_fingers == fresh.predecoder_driver_fingers
         assert trial.shift_delay == fresh.shift_delay
-    pinned = replace(base, shift_delay=12, predecoder_driver_fingers=6)
+        assert trial.done_delay == fresh.done_delay < base.done_delay
+    pinned = replace(
+        base, done_delay=int(base.done_delay), shift_delay=12, predecoder_driver_fingers=6
+    )
     trial = rom_search._trial(pinned, fins, 1, 8, False, vt, False)
     assert (trial.shift_delay, trial.predecoder_driver_fingers) == (12, 6)
+    assert trial.done_delay == base.done_delay
     # An explicit 2 is kept; the FE NAND stays at 2 fingers (4 do not fit its band).
     explicit = RomDecoderSpec(RomArraySpec(1024, 32), sequential=True, predecoder_driver_fingers=2)
     assert explicit.predecoder_driver_fingers == 2
@@ -242,6 +245,59 @@ def test_sequential_timers_are_stacked_where_that_narrows_the_controller():
     assert replace(nor_rom_spec(64, 32, column_mux=1), sequential=True).stacked_timers
     with pytest.raises(ValueError, match="stacked_delay needs a sequential"):
         replace(nor_rom_spec(64, 32, column_mux=1), stacked_delay=True)
+
+
+def test_sequential_done_uses_the_sample_path_for_its_geometry():
+    wide = nor_rom_spec(1024, 192, sequential=True)
+    done = next(g for g in wide.control_row.gates if g.out == "DONE")
+    assert wide.done_delay == 27 and done.ins == ("SN",)
+    assert done.chain.stages == (4, 4, 2)
+    assert replace(wide, stacked_delay=False).done_delay == 27
+
+    muxed = replace(nor_rom_spec(64, 32, column_mux=2), sequential=True)
+    ctrl = muxed.control_row
+    gates = {g.out: g for g in ctrl.gates}
+    assert muxed.done_delay == 3 and not ctrl.stacked_done
+    assert [(gates[n].kind, gates[n].ins) for n in ("DL0", "DL1", "DONE")] == [
+        ("inv", ("SAMPLE_ACKB",)), ("inv", ("DL0",)), ("inv", ("DL1",)),
+    ]
+    assert gates["P2DONE"].chain.stages == (3, 2)
+    single = replace(muxed, done_delay=1)
+    assert next(g for g in single.control_row.gates if g.out == "DONE").ins == ("SAMPLE_ACKB",)
+
+
+def test_sequential_cli_preserves_an_explicit_done_delay():
+    from chipforge_asap7.devices.cli import parse_spec
+
+    args = ["--array.words", "64", "--array.bits", "32", "--mux", "2", "--sequential"]
+    options = dict(description="Sequential ROM", hide=("predecoder_placement",))
+    assert parse_spec(RomDecoderSpec, args, **options).spec.done_delay == 3
+    explicit = parse_spec(RomDecoderSpec, [*args, "--done-delay", "15"], **options).spec
+    assert explicit.done_delay == replace(explicit, mux=1).done_delay == 15
+
+
+def test_automatic_done_outside_the_routed_table_uses_plain_inverters():
+    wide = RomDecoderSpec(RomArraySpec(64, 472, RomBitcellSpec(fins=2)), sequential=True)
+    ctrl = wide.control_row
+    assert wide.done_delay == 53 and not ctrl.stacked_done
+    assert replace(wide, done_delay=int(wide.done_delay)).control_row.cell_name == ctrl.cell_name
+    gates = {g.out: g for g in ctrl.gates}
+    source = "SN"
+    for out in [*(f"DL{i}" for i in range(wide.done_delay - 1)), "DONE"]:
+        assert gates[out].kind == "inv" and gates[out].ins == (source,)
+        source = out
+
+
+def test_mux2_buffer_placement_uses_the_narrower_routable_order():
+    two = nor_rom_spec(64, 32, column_mux=2, sequential=True).control_row
+    three = replace(two, rows=3, done_delay=15, stacked_done=True)
+    selects = ("YSELB0", "YSEL<0>", "YSELB1", "YSEL<1>")
+    for ctrl, buffers_first, max_columns in ((two, True, 115), (three, False, 84)):
+        positions = {name: (g.row, g.column) for name, g in ctrl.placed_gates.items()}
+        assert all((positions[n] < positions["P1_RAW"]) == buffers_first for n in selects)
+        assert ctrl.columns <= max_columns
+        # Shared GDS libraries key controller masters, including their pins, by name.
+        assert ("_ysel_first" in ctrl.cell_name) == buffers_first
 
 
 @pytest.mark.parametrize(("words", "mux", "banks"), [(64, 1, 1), (1024, 1, 1), (4096, 2, 2)])
@@ -608,6 +664,30 @@ def test_package_invariance_openroad_and_opensta(tmp_path):
 
 
 # ── BSIM-CMG 107 SPICE verification ──────────────────────────────────────────
+
+
+@pytest.mark.slow
+def test_wide_sequential_fast_corner_far_latch_captures_each_read(tmp_path):
+    if not _has_tool("ngspice"):
+        pytest.skip("ngspice not installed")
+    spec = nor_rom_spec(1024, 192, sequential=True)
+    reads = (0, 1, 2)
+    path = rom_timing.read_path(spec, rom_timing.read_sites(spec), reads, (0,))
+    stim = rom_timing.Stimulus(reads, edge=True, low=1500, high=1500, max_step=1)
+    tap = f"{spec.sense_lane.feedback_net}@{rom_timing.LADDER}"
+    wave = rom_timing.simulate(
+        spec, path, stim, rom_timing.CORNERS["fast"],
+        rom_timing.default_osdi(Path("/tmp/chipforge_osdi_cache")),
+        ("Q[0]", tap), tmp_path,
+    )
+    assert rom_timing.read_errors(wave, stim, (1, 0, 1)) == []
+    start, end = stim.rise(1), stim.rise(2)
+    opened = wave.crossing(tap, start, end, rising=False)
+    closed = wave.crossing(tap, start, end, rising=True)
+    assert opened is not None and closed is not None
+    # The former fused target of 15 left only 13 ps and returned stale data.
+    # The reference chain of 15 plain inverters gave the far latch 40 ps.
+    assert closed - opened >= 40.0
 
 
 @pytest.mark.slow

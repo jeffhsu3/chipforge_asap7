@@ -395,6 +395,19 @@ def test_digest_tells_shapes_apart_but_not_contents():
     assert circuit_digest(_macro()) != circuit_digest(_macro(32, 6))
 
 
+def test_mux2_report_from_before_the_select_buffers_moved_is_rejected(tmp_path: Path):
+    from dataclasses import replace
+
+    from chipforge_asap7.chipforge_backend.nor_rom import nor_rom_spec
+
+    spec = replace(nor_rom_spec(64, 32, column_mux=2, sequential=True), done_delay=15)
+    # This layout had the same macro name and transistors, with 164 controller columns.
+    legacy = "d6961b6bf99ee838bb8ce5cae5e071267701b67fdee78666e55f5fa50889d729"
+    with pytest.raises(ValueError, match="different circuit"):
+        load_report(_report(tmp_path, spec, circuit_sha256=legacy), spec)
+    assert load_report(_report(tmp_path, spec), spec)["typical"] == _measured()
+
+
 def test_measured_liberty_carries_the_numbers_with_margin():
     spec = _macro()
     text = rom_macro_liberty(spec, "m", "typical", 1.0, None, _measured())

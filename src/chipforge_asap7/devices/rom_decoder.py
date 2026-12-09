@@ -75,7 +75,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from hashlib import sha256
-from itertools import pairwise
+from itertools import pairwise, product
 from pathlib import Path
 from typing import Any, Literal
 
@@ -92,6 +92,7 @@ from ..layout.rules import (
     V3_M4_ENCLOSURE,
 )
 from .cli import Option, parse_spec, write_gds
+from .delay_cell import checked_in_chain
 from .finfet import (
     DEVICE_GATE_CUT_HEIGHT,
     LI_RAIL_HEIGHT,
@@ -419,6 +420,19 @@ _NEEDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
+class _ResolvedDoneDelay(int):
+    """An integer in timing views and manifests, with its setting retained for replace()."""
+
+    requested: int | None | Literal["default"]
+
+    def __new__(
+        cls, count: int, requested: int | None | Literal["default"] = "default"
+    ) -> _ResolvedDoneDelay:
+        delay = super().__new__(cls, count)
+        delay.requested = requested
+        return delay
+
+
 @dataclass(frozen=True)
 class RomDecoderSpec:
     """The post-decode AND gates and wordline drivers for `array`.
@@ -503,9 +517,11 @@ class RomDecoderSpec:
             the next read's arrives (`chipforge_asap7.devices.rom_control`).
             Turns on control, and with it the whole read path; the register
             and keepers have no part in it.
-        done_delay: odd number of inverters that hold the sample latches open.
-            With column muxing the delay starts when the farthest populated
-            row receives SAMPLE.
+        done_delay: odd inverter count for the sample window. Sequential ROMs
+            default to `auto_done_delay`, sized for SAMPLE to reach the far
+            latch at mux 1 or for the acknowledgement from the far row with
+            column muxing. Other reads default to 15. ``None`` requests
+            automatic sizing for any flow-through read.
         edge_pins: carry the interface to M5 columns reaching the macro's bottom
             edge, labelled there, as a placed block needs
             (`chipforge_asap7.devices.rom_pins`).  The bus pins become
@@ -557,8 +573,8 @@ class RomDecoderSpec:
             is ``"lvt"`` or ``"slvt"`` to raise the sense trip point.
         stacked_delay: in a sequential macro, draw the controller's ``DONE``
             and ``P2DONE`` timers as stacked delay chains
-            (`chipforge_asap7.devices.delay_cell`), each at least as slow as
-            its inverters, wherever that narrows the controller.  ``None``
+            (`chipforge_asap7.devices.delay_cell`) sized for their inverter
+            targets wherever that narrows the controller. ``None``
             (the default) is on for sequential macros.
     """
 
@@ -587,7 +603,7 @@ class RomDecoderSpec:
     control: bool = False
     control_fingers: int = 4
     flow_through: bool = False
-    done_delay: int | None = 15
+    done_delay: int | None = _ResolvedDoneDelay(15)
     edge_pins: bool = False
     mux: int = 1
     banks: int = 1
@@ -774,16 +790,21 @@ class RomDecoderSpec:
             object.__setattr__(
                 self, "predecoder_driver_fingers", self._default_predecoder_driver_fingers()
             )
-        if self.done_delay is None:
-            object.__setattr__(
-                self,
-                "done_delay",
-                auto_done_delay(self) if self.flow_through else 15,
-            )
+        # Shape trials and the CLI copy resolved specs. Reapply the original
+        # setting, including an explicit count below a previous shape's paced floor.
+        requested: int | None | Literal["default"] = self.done_delay
+        if isinstance(requested, _ResolvedDoneDelay):
+            requested = requested.requested
+        done = requested
+        if done == "default":
+            done = None if self.sequential else 15
+        if done is None:
+            done = auto_done_delay(self) if self.flow_through else 15
         if self.ce_paced:
-            object.__setattr__(
-                self, "done_delay", max(self.done_delay, auto_done_delay(self))
-            )
+            done = max(done, auto_done_delay(self))
+        object.__setattr__(
+            self, "done_delay", done if done == requested else _ResolvedDoneDelay(done, requested)
+        )
         if self.driver_fingers is None:
             default_df = self._default_driver_fingers()
             object.__setattr__(self, "driver_fingers", default_df)
@@ -3123,21 +3144,29 @@ class RomDecoderSpec:
     @cached_property
     def control_row(self) -> RomControlSpec:
         if self.sequential:
-            assert self.shift_delay is not None
+            assert self.shift_delay is not None and self.done_delay is not None
             row_choices = (
                 (3,) if (self.mux >= 4 or self.selective_precharge) else (2, 3)
             )
             last_err: ValueError | None = None
             # Each timer is stacked only where that narrows the controller:
             # its width follows where M2 congestion falls between rows.
-            combos = (
-                ((True, True), (True, False), (False, True), (False, False))
-                if self.stacked_timers
-                else ((False, False),)
-            )
+            stack_choices = (True, False) if self.stacked_timers else (False,)
+            done_choices = stack_choices
+            if self.stacked_timers:
+                site = "ack" if self.sample_feedback else "sn"
+                routed = checked_in_chain(self.done_delay, True, site)
+                # Rebuilding a manifest supplies the resolved integer. The
+                # geometry's default must build the same way in either form.
+                if routed is not None:
+                    can_stack_done = routed.columns < 2 * self.done_delay
+                else:
+                    can_stack_done = self.done_delay > 1 and self.done_delay != auto_done_delay(self)
+                if not can_stack_done:
+                    done_choices = (False,)
             for ctrl_rows in row_choices:
                 built: list[RomControlSpec] = []
-                for done, shift in combos:
+                for done, shift in product(done_choices, stack_choices):
                     try:
                         built.append(self._sequential_control(ctrl_rows, done, shift))
                     except ValueError as exc:
@@ -4948,7 +4977,7 @@ def main(argv: list[str] | None = None) -> None:
                 "auto_done_delay",
                 bool,
                 False,
-                "Auto-tune flow-through done_delay for this macro's geometry.",
+                "Size the flow-through DONE timer for this geometry (the sequential default).",
             ),
             Option(
                 "wl_load_ff",

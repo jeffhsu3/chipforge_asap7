@@ -36,7 +36,6 @@ from ..layout.grid import GATE_PITCH
 from .finfet import MAX_FINS
 from .inverter import InverterSpec
 from .nand import NandSpec
-from .rom_control import auto_done_delay
 from .rom_decoder import (
     END_CPP,
     IN_SLOT_TAP_MIN_FILLER_CPP,
@@ -803,7 +802,7 @@ def _size_routed_rc(
         "predecoder_nand_fingers": 2,
     }
     if tune_done_delay and spec.flow_through:
-        updates["done_delay"] = auto_done_delay(spec)
+        updates["done_delay"] = None
     current = replace(spec, **updates)
     return _build_sizing_report(
         current,
@@ -935,8 +934,9 @@ def size_rom_decoder(
             C/um and drawn M4/M6 rail + via R capped within physical slot/lane
             budgets. Defaults to True when ``wl_load_fF is None`` and wire
             capacitance is non-zero, else False.
-        tune_done_delay: when True (default in routed-RC mode for
-            ``flow_through`` macros), also apply ``auto_done_delay(spec)``.
+        tune_done_delay: when True, also select automatic read-timer sizing.
+            Routed-RC sizing defaults to this for addressed flow-through
+            macros. Sequential macros retain their geometry sizing or override.
     """
     if model is None and spec.array.bitcell.vt != "rvt":
         raise ValueError("non-RVT ROM sizing needs an explicit calibrated model")
@@ -970,7 +970,8 @@ def size_rom_decoder(
         use_routed_rc = False
 
     if use_routed_rc:
-        do_tune_done = spec.flow_through if tune_done_delay is None else tune_done_delay
+        if tune_done_delay is None:
+            tune_done_delay = spec.flow_through and not spec.sequential
         return _size_routed_rc(
             spec,
             model,
@@ -978,7 +979,7 @@ def size_rom_decoder(
             gate_load,
             poly_cap_fF_per_um,
             wl_wire_delay_ps,
-            do_tune_done,
+            tune_done_delay,
         )
     return _size_capacitance_only(
         spec,

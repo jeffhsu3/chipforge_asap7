@@ -63,6 +63,7 @@ __all__ = [
     "DelayFrame",
     "DelaySite",
     "chain",
+    "checked_in_chain",
     "compose",
     "plain_units",
     "route",
@@ -152,8 +153,7 @@ class DelaySite:
 #: timer, with a delay ``c0 + tau * units`` per corner: within 0.9% RMS and
 #: 1.8% at worst at TT, SS and FF (`docs/delay_cells.md`).
 SN_DRIVE, SN_LOAD = 2.5, 0.75
-#: A chain aims this much past its target, the fit's worst error and more, so
-#: it is at least as slow as the plain chain at every corner.
+#: Margin over the plain chain in the calibrated site model.
 DELAY_MARGIN = 0.03
 SITES: dict[str, DelaySite] = {
     # One inverter driving one: the fit's own setting.
@@ -578,19 +578,28 @@ def _to_json(c: DelayChain) -> dict[str, Any]:
     }
 
 
+def checked_in_chain(
+    units: int, inverting: bool, site: str = "fo1", frame: DelayFrame = DelayFrame()
+) -> DelayChain | None:
+    """Look up a routed chain without invoking the optional solver."""
+    where = SITES[site]
+    entry = _table().get(_key(units, inverting, where, frame))
+    return _from_json(entry, where) if entry is not None else None
+
+
 @cache
 def chain(
     units: int, inverting: bool, site: str = "fo1", frame: DelayFrame = DelayFrame()
 ) -> DelayChain:
-    """The checked-in chain at `site` (a `SITES` name) at least as slow as
-    `units` plain inverters there; solved here only when none is checked in
-    and OR-tools and CPCell are installed."""
-    where = SITES[site]
-    entry = _table().get(_key(units, inverting, where, frame))
-    if entry is not None:
-        return _from_json(entry, where)
+    """A routed chain targeting `units` plain inverters at the modeled `site`.
+
+    A missing table entry can be solved here with OR-tools and CPCell.
+    """
+    routed = checked_in_chain(units, inverting, site, frame)
+    if routed is not None:
+        return routed
     try:
-        return _solve(units, inverting, where, frame)
+        return _solve(units, inverting, SITES[site], frame)
     except ImportError as exc:
         raise MissingDelayChain(
             f"no checked-in delay chain for {units} inverters "

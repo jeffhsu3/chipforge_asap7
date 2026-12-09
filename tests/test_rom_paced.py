@@ -359,6 +359,11 @@ def test_a_paced_bank_reads_long_enough_for_its_width():
     assert _spec(ce_paced=True).done_delay == 15  # never under the default
     assert _wide(592, 2, ce_paced=True, done_delay=35).done_delay == 35
     assert _wide(592, 2, chip_enable=True).done_delay == 15  # plain: as given
+    # The floor of this bank conceals an explicit count. It applies again
+    # when copying the spec to a narrower bank with a lower floor.
+    requested = replace(wide, done_delay=19)
+    assert requested.done_delay == wide.done_delay
+    assert replace(requested, array=_spec().array).done_delay == 19
 
 
 def test_a_paced_plan_widens_to_two_banks_and_their_done_delay():
