@@ -45,6 +45,24 @@ SPECS = [
         export_m0=False,
         prefix="COARSE",
     ),
+    # The same with its clocks strapped on M4, and with two stages packed
+    # 10 columns apart, where one stage's Master c[7] is the next one's c[0].
+    *(
+        RomShiftRowSpec(
+            stages=4,
+            stage_cpp=12,
+            stage_columns=cols,
+            lead_column=26,
+            clk_fingers=4,
+            bottom_q_pins=True,
+            bottom_clk_pins=True,
+            return_clk_pins=True,
+            clk_straps=True,
+            export_m0=False,
+            prefix="COARSE",
+        )
+        for cols in ((0, 12, 44, 56), (0, 10, 44, 54))
+    ),
 ]
 
 

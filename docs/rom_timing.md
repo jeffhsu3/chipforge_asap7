@@ -401,20 +401,47 @@ level, with the returns held.
 last two words flipped. It ships the longer of that period and the period of
 the first three reads, which never reach a carry.
 
-**What it costs.** A carry's shift includes two round trips across the
-coarse row, and the estimate (`rom_views._carry_tail`) charges them.
-Typical-corner `min_period`, 1-fin, strap 64, stacked timers, in ps:
+**The straps.** From 16 coarse stages up, an M4 strap runs over each of the
+four clock tracks (`RomShiftRowSpec.clk_straps`). In parallel with the M2
+it cuts a track from 168 to 61 Ω/µm.
 
-| Macro | Without the carry | With the carry |
+- Row 0's two straps sit under its return tracks, and Row 1's under its ring
+  tracks, so every M4 track in the row is two tracks from the next.
+- They come down on M3 at three columns per stage that no row uses: the
+  slave's `c[0]` and `c[2]`, and the master's `c[7]`. Those columns take
+  `P1` and `P1B` in turn on Row 0, and `P2` and `P2B` on Row 1.
+- Each strap also lands on its driver's M3 column and on the far tap.
+
+Below 16 stages a strap's capacitance costs more than its resistance saves,
+20 to 30 ps in the estimate, so short rings go without.
+
+**What it costs.** A carry's shift makes two round trips across the coarse
+row. Each trip goes out along a `CK` track, through the local inverter,
+along the `CKB` track to its tap, and back on the return line. The
+estimate (`rom_views._carry_tail`) and the SPICE deck charge both tracks.
+Until the straps, both charged only the `CK` track, so the old figures were
+low. The estimated typical-corner `min_period`, 1-fin, strap 64, stacked
+timers, in ps:
+
+| Macro | Coarse stages | Without the carry | Carry, no straps | Carry, straps |
+| :--- | ---: | ---: | ---: | ---: |
+| 64x16 | 8 | 610 | 933 | — |
+| 256x32 | 32 | 807 | 1501 | 1377 |
+| 1024x72 mux 4 | 32 | 1011 | 1600 | 1502 |
+| 1024x148 | 128 | 1568 | 5092 | 3784 |
+| 1024x148, 2 banks | 128 | 1552 | 5158 | 3838 |
+
+The estimate runs well above SPICE on a long row. In SPICE at TT, the
+shortest period that walks through a carry, to within 25 to 100 ps:
+
+| Macro | No straps | Straps |
 | :--- | ---: | ---: |
-| 64x16 | 610 | 848 |
-| 256x32 | 807 | 1295 |
-| 1024x72 mux 4 | 1011 | 1436 |
-| 1024x148 | 1568 | 3750 |
-| 1024x148, 2 banks | 1552 | 3816 |
+| 256x32 | 650 | 650 |
+| 1024x148 | 2100 | 1800 |
 
-Most of each trip is the `CK`/`CKB` tracks' own RC: about 9 kΩ of M2
-loading every stage's gates at 1024x148. A shorter or wider track, or
-straps on M4, would cut it. Driving the masters one read early would take
-`CPHI1`'s trip off the carry, because a master can load during any read
-before the slave transfers.
+At 256x32 the straps change nothing measurable. At 1024x148 they cut about
+300 ps, 14%. The strapped carries also pass at FF: 1024x148 at 2000 ps,
+256x32 at 600 ps.
+
+Driving the masters one read early would take `CPHI1`'s trip off the carry,
+because a master can load during any read before the slave transfers.

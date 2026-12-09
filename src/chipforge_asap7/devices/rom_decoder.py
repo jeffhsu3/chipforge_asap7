@@ -2190,6 +2190,9 @@ class RomDecoderSpec:
             bottom_q_pins=True,
             bottom_clk_pins=True,
             return_clk_pins=True,
+            # Below 16 stages the strap's capacitance costs more than its
+            # resistance saves.
+            clk_straps=g_total >= 16,
             well_tap_columns=tap_cols,
             prefix="COARSE",
         )
