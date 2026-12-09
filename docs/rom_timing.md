@@ -401,32 +401,79 @@ level, with the returns held.
 last two words flipped. It ships the longer of that period and the period of
 the first three reads, which never reach a carry.
 
-The sequential read timer also needs enough time for the far sample latch
-to capture. At 1024 × 192, mux 1, 2-fin cells and straps every 16 rows, the
-former fused target of 15 left the far `SAMPLEB` low for 13.4 ps at FF and
-returned stale data. The geometry-sized target of 27 uses a 4–4–2 stack.
-At a 3 ns clock the far latch opened for 67.7 ps, the dense 1–0–1 read
-passed, and all ten reads through the first coarse carry passed. The
-ten-read walk also passed at TT and SS at 3 ns. At 1.5 ns the fused ROM
-and its plain-inverter reference both missed the last word at FF with a
-read target of 27. The longer target increased GDS area from 2177.50 to
-2181.15 µm². [Timer schematics and mux-2 measurements](delay_cells.md)
+**Far-latch capture.** The read timer holds the far sample latch open.
+On the 1024 × 192 mux-1 ROM with 2-fin cells and array straps every 16
+rows, the original M2 coarse-clock layout returned stale data at FF with
+a fixed fused target of 15. At a 3 ns clock, the far `SAMPLEB` pulse was
+only 13.4 ps. The geometry-sized target of 27 uses a 4–4–2 stack and
+widened that pulse to 67.7 ps. It captured the dense 1–0–1 read and
+increased macro area from 2177.50 to 2181.15 µm².
+[Timer schematic and measurements](delay_cells.md)
 
-**What it costs.** A carry's shift includes two round trips across the
-coarse row, and the estimate (`rom_views._carry_tail`) charges them.
-The following typical-corner `min_period` estimates use 1-fin cells, straps
-every 64 rows, stacked timers and a fixed read target of 15, in ps.
+**M4 clock straps.** A coarse row with at least 16 stages adds M4 in
+parallel with each of its four M2 clock tracks (`RomShiftRowSpec.clk_straps`).
+The resistance of each track falls from 168 to 61 Ω/µm.
 
-| Macro | Without the carry | With the carry |
+- Row 0's two straps sit under its return tracks, and Row 1's under its ring
+  tracks, so every M4 track in the row is two tracks from the next.
+- They come down on M3 at three columns per stage that no row uses: the
+  slave's `c[0]` and `c[2]`, and the master's `c[7]`. Those columns take
+  `P1` and `P1B` in turn on Row 0, and `P2` and `P2B` on Row 1.
+- Each strap also lands on its driver's M3 column and on the far tap.
+
+Below 16 stages a strap's capacitance costs more than its resistance saves,
+20 to 30 ps in the estimate, so short rings go without.
+
+**Carry period.** A carry makes two round trips across the coarse row.
+Each trip goes out along a `CK` track, through the local inverter, along
+the `CKB` track to its tap, and back on the return line. The estimate
+(`rom_views._carry_tail`) and the SPICE deck now include the resistance
+and capacitance of both clock tracks. The original model treated `CKB`
+as an ideal wire and underestimated the carry period. A sequential
+`--timing` report from that model can have the same transistor digest.
+Rerun `--characterize` on those macros to include the return-track load
+in the reported period.
+
+The table gives typical-corner `min_period` estimates in ps for 1-fin
+bitcells, array straps every 64 rows and stacked timers. The first three
+timing columns hold the read target at 15 to show what the M4 straps
+change. The final column uses the geometry-sized read timer and the
+16-stage strap threshold.
+
+| Macro | Coarse stages | No carry, target 15 | Carry on M2, target 15 | Carry on M2 + M4, target 15 | Carry at default settings |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| 64x16 | 8 | 610 | 933 | — | 927 |
+| 256x32 | 32 | 807 | 1501 | 1377 | 1376 |
+| 1024x72 mux 4 | 32 | 1011 | 1600 | 1502 | 1421 |
+| 1024x148 | 128 | 1568 | 5092 | 3784 | 3784 |
+| 1024x148, 2 banks | 128 | 1552 | 5158 | 3838 | 3831 |
+
+The TT SPICE search with a fixed read target of 15 found the following
+shortest passing carry periods in ps, at a resolution of 25 to 100 ps.
+
+| Macro | No straps | Straps |
 | :--- | ---: | ---: |
-| 64x16 | 610 | 848 |
-| 256x32 | 807 | 1295 |
-| 1024x72 mux 4 | 1011 | 1436 |
-| 1024x148 | 1568 | 3750 |
-| 1024x148, 2 banks | 1552 | 3816 |
+| 256x32 | 650 | 650 |
+| 1024x148 | 2100 | 1800 |
 
-Most of each trip is the `CK`/`CKB` tracks' own RC: about 9 kΩ of M2
-loading every stage's gates at 1024x148. A shorter or wider track, or
-straps on M4, would cut it. Driving the masters one read early would take
-`CPHI1`'s trip off the carry, because a master can load during any read
-before the slave transfers.
+At 1024x148 the straps shortened the tested period by 300 ps (14%).
+At FF, the strapped 1024x148 passed at 2000 ps and the 256x32 passed at
+600 ps.
+
+**Geometry-sized carry checks.** Both ROMs below used 2-fin bitcells and
+array straps every 16 rows. The SPICE simulations used 50% clock duty and
+a 1 fF load on `Q[0]`. At FF, TT and SS, both macros read every expected
+bit through the first coarse carry at the tested periods.
+
+| Macro | Read target | Coarse clock tracks | Reads checked | Clock period |
+| :--- | ---: | :--- | ---: | ---: |
+| 64 × 32, mux 2 | 3 | 4 stages, M2 | 18 | 750 ps |
+| 1024 × 192, mux 1 | 27 | 128 stages, M2 + M4 | 10 | 3 ns |
+
+On the wide ROM's second read, the far latch stayed open for 67.7,
+98.3 and 145.1 ps at FF, TT and SS respectively. At FF the plain-inverter
+reference also passed at 3 ns, with an 83.6 ps pulse. At 1.5 ns both
+versions missed word 9, as they had in the original M2-only simulations.
+
+Driving the masters one read early would take `CPHI1`'s trip off the carry,
+because a master can load during any read before the slave transfers.

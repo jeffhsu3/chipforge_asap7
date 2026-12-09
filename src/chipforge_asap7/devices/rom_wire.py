@@ -1,6 +1,6 @@
 """Resistance and lumped capacitance of the NOR ROM's signal wires."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 
 from ..layout.rules import CONTACT_SIZE, M4_WIDTH
 from ..verification.stack import STACK_CONDUCTORS
@@ -32,3 +32,14 @@ def wire_rc(
         ohms += OHM_PER_UM[layer] * um
         ff += ff_per_um * um
     return ohms, ff
+
+
+def clock_track_rc(
+    um: float, strapped: bool, ff_per_um: Mapping[str, float] | float = WIRE_FF_PER_UM
+) -> tuple[float, float]:
+    """Ohms and fF along `um` of a shift row's clock track: its M2, and the M4
+    strap above it in parallel when `strapped` (`RomShiftRowSpec.clk_straps`).
+    `ff_per_um` is one figure for every layer or one per layer."""
+    layers = ("M2", "M4") if strapped else ("M2",)
+    caps = [ff_per_um[x] if isinstance(ff_per_um, Mapping) else ff_per_um for x in layers]
+    return um / sum(1 / OHM_PER_UM[x] for x in layers), um * sum(caps)

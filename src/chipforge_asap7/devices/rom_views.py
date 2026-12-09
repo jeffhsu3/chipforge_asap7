@@ -46,7 +46,7 @@ from .rom_netlist import (
     _shift_rings,
     rom_macro_ports,
 )
-from .rom_wire import OHM_PER_UM, wire_rc
+from .rom_wire import OHM_PER_UM, clock_track_rc, wire_rc
 from .sizing import LogicalEffortModel
 
 if TYPE_CHECKING:
@@ -211,7 +211,7 @@ class TimingCalibration:
 #: writes it, between the markers, from `rom_calibration.fit_calibration`.
 # BEGIN fitted ROM_TIMING_CALIBRATION
 ROM_TIMING_CALIBRATION: TimingCalibration | None = TimingCalibration(
-    id="spice-30139ede",
+    id="spice-a73ca39f",
     delay_scale={
         ("edge_flow_through/mux1", "fast", "clk_q"): 1.424,
         ("edge_flow_through/mux1", "fast", "period"): 1.406,
@@ -1598,27 +1598,34 @@ def _carry_tail(
     (`rom_control._seq_shift_gates`): ``PHI1`` holds until ``CRB1`` falls,
     ``CPHI2`` waits until ``CRB1`` rises again, and the shift timer until
     ``CRB2`` falls.  Each wait is a trip: the controller's gate, the clock
-    out to the far end of the ring's right arm, the ring's local inverter,
-    and the return back along the row and the channel.
+    out to the far end of the ring's right arm, the ring's local inverter
+    along its ``CKB`` track, and the return back along the row and the
+    channel.  Both clock tracks carry an M4 strap when the row has them
+    (`RomShiftRowSpec.clk_straps`).
     """
     cr = spec.coarse_row
+    cap = model.wire_cap_fF_per_um
     rise_um = (spec.coarse_y - spec.latch_y) / 1000
     riser = "M5" if spec.banks == 2 else "M3"
     arm_um = (cr.return_tap_xs["P1B"] - cr.p1_x) / 1000
     chan_um = abs(spec.coarse_clk_x("CRB1") - spec.control_pin_x("CRB1")) / 1000
+    rise = wire_rc(((riser, rise_um),), cap)
+    track = clock_track_rc(arm_um, cr.clk_straps, cap)
+    back = wire_rc(((riser, rise_um), ("M4", arm_um + chan_um)), cap)
 
-    def rc(segments: tuple[tuple[str, float], ...], gates_fF: float) -> float:
-        ohms, ff = wire_rc(segments, model.wire_cap_fF_per_um)
+    def rc(*parts: tuple[float, float], gates_fF: float = 0.0) -> float:
+        ohms = sum(p[0] for p in parts)
+        ff = sum(p[1] for p in parts)
         return ohms * (ff + gates_fF) / 2000
 
     def trip(nand: str, clk: str, ret: str, sense: str) -> float:
-        out_um, back_um = rise_um + arm_um, rise_um + arm_um + chan_um
         return (
             stage(nand)
-            + stage(clk, out_um)
-            + rc(((riser, rise_um), ("M2", arm_um)), load(clk))
-            + stage(ret, back_um)
-            + rc(((riser, rise_um), ("M4", arm_um + chan_um)), 0.0)
+            + stage(clk, rise_um, track[1])
+            + rc(rise, track, gates_fF=load(clk))
+            + stage(ret, rise_um + arm_um + chan_um, track[1])
+            + rc(track, gates_fF=load(ret))
+            + rc(back)
             + stage(sense)
         )
 

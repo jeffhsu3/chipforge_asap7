@@ -45,8 +45,10 @@ from chipforge_asap7.devices.rom_decoder import (
 )
 from chipforge_asap7.devices.rom_netlist import rom_macro_cdl, rom_macro_ports
 from chipforge_asap7.devices.rom_package import sites_from_words, write_rom_package
-from chipforge_asap7.devices.rom_shift import SHIFT_STAGE_CPP
-from chipforge_asap7.devices.rom_views import rom_macro_verilog
+from chipforge_asap7.devices.rom_shift import SHIFT_STAGE_CPP, build_rom_shift_row
+from chipforge_asap7.devices.rom_views import estimate_timing, rom_macro_verilog
+from chipforge_asap7.layout.layers import LAYERS
+from chipforge_asap7.layout.rules import M4_PITCH
 from chipforge_asap7.verification import lvs as lvs_mod
 
 
@@ -317,6 +319,57 @@ def test_coarse_clocks_come_back_from_the_far_end(words, mux, banks):
         # The ring's local inverter drives the return; the controller senses it.
         assert any(line.startswith(f"MSC_MN_{local}_0 {ret} {clk} ") for line in cdl)
         assert any(line.startswith(f"MC_MN_{sense}_0 ") and f" {ret} " in line for line in cdl)
+
+
+def _strapped(spec: RomDecoderSpec, straps: bool) -> RomDecoderSpec:
+    """`spec`, its coarse row's straps forced on or off.  The row is a cached
+    property, so this sets it before anything reads it."""
+    spec.__dict__["coarse_row"] = replace(
+        RomDecoderSpec.coarse_row.func(spec), clk_straps=straps
+    )
+    return spec
+
+
+@pytest.mark.parametrize(("words", "mux", "banks"), [(64, 1, 1), (128, 1, 1), (1024, 1, 1), (4096, 2, 2)])
+def test_coarse_clock_tracks_are_strapped_on_m4(words, mux, banks):
+    """From 16 stages up, each coarse clock track has an M4 strap: on the
+    absolute M4 grid, two tracks from any other M4 in the row, over the track
+    to within a stage of each end, and tied down at least once per stage."""
+    spec = nor_rom_spec(words, 32, column_mux=mux, banks=banks, sequential=True)
+    ring = replace(spec.coarse_row, m4_y_origin=spec.coarse_y)
+    assert ring.clk_straps == (ring.stages >= 16)
+    if not ring.clk_straps:
+        return
+    lib = gdspy.current_library = gdspy.GdsLibrary(unit=1e-9, precision=1e-12)
+    polys = build_rom_shift_row(ring, lib=lib, draw_pin_labels=False).get_polygons(by_spec=True)
+
+    def layer(name):
+        return polys.get((LAYERS[name]["layer"], LAYERS[name].get("datatype", 0)), [])
+
+    tracks = sorted({round((p.min(0)[1] + p.max(0)[1]) / 2) for p in layer("M4")})
+    assert all(b - a >= 2 * M4_PITCH for a, b in pairwise(tracks))
+    first, last = ring.column_x(ring.stage_start_col(0)), ring.column_x(ring.last_stage_end)
+    for net, y in ring.strap_m4_ys.items():
+        assert (spec.coarse_y + y - 12) % M4_PITCH == 0, net
+        assert y in tracks
+        spans = [(p.min(0)[0], p.max(0)[0]) for p in layer("M4") if round((p.min(0)[1] + p.max(0)[1]) / 2) == y]
+        stage = 12 * GATE_PITCH
+        assert len(spans) == 1 and spans[0][0] < first + stage and spans[0][1] > last - stage, net
+        ties = sum(round((p.min(0)[1] + p.max(0)[1]) / 2) == y for p in layer("V3"))
+        assert ties >= ring.stages, net
+
+
+def test_coarse_clock_straps_cut_the_carry():
+    """The straps put M4 in parallel with both M2 clock tracks, and the deck
+    and the estimate both charge the ``CKB`` track before the return."""
+    plain = _strapped(nor_rom_spec(1024, 148, column_mux=1, sequential=True), False)
+    strapped = _strapped(nor_rom_spec(1024, 148, column_mux=1, sequential=True), True)
+    (track_p, _), ret_p = rom_timing._coarse_return_rc(plain)
+    (track_s, _), ret_s = rom_timing._coarse_return_rc(strapped)
+    assert ret_s == ret_p
+    assert 0.3 * track_p < track_s < 0.4 * track_p
+    assert 1 <= rom_timing._coarse_return_steps(strapped) < rom_timing._coarse_return_steps(plain)
+    assert estimate_timing(strapped).min_period < estimate_timing(plain).min_period - 1000
 
 
 def test_coarse_clock_bridge_tips_never_meet_corner_to_corner():

@@ -25,7 +25,7 @@ from typing import Any, Literal
 
 from ..layout.layers import LAYERS, require_gdspy
 from .cli import Option, parse_spec, write_gds
-from .rom_decoder import RomDecoderSpec, build_rom
+from .rom_decoder import CLI_DERIVED, RomDecoderSpec, build_rom
 
 __all__ = [
     "PROGRAMMING_LAYERS",
@@ -851,6 +851,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         argv,
         description=__doc__.partition("\n")[0],
         hide=("predecoder_placement",),
+        derived=CLI_DERIVED,
         options=(
             Option(
                 "package",

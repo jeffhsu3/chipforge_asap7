@@ -60,7 +60,7 @@ from typing import Any, Literal
 
 from ..layout.grid import FIN_WIDTH, GATE_PITCH
 from ..layout.layers import box, require_gdspy
-from ..layout.rules import M4_PITCH, M4_WIDTH, M4_X_GRID, V3_M4_ENCLOSURE
+from ..layout.rules import M4_PITCH, M4_WIDTH, M4_X_GRID, TRACK_PITCH, V3_M4_ENCLOSURE
 from .cli import parse_spec, write_gds
 from .finfet import SELECT_X_ENC
 from .rom_latch import LANDING_CLEAR, M3_EDGE
@@ -112,6 +112,8 @@ RETURN_COLUMNS = 3
 _RETURN_Y_LO = 228
 _SEGMENT_GRID = 2 * M4_X_GRID  # 48 nm
 _SEGMENT_END = HALF + V3_M4_ENCLOSURE  # 20 nm
+#: An M3 stub at least this long has long edges (M3.S.1) and its area.
+_MIN_STUB = 2 * TRACK_PITCH
 
 
 def _m4_snap(xs: list[int]) -> tuple[int, int]:
@@ -156,6 +158,10 @@ class RomShiftRowSpec:
             controller can see when the far end has switched (the coarse
             ring).  The right arm must be the longer one.  Adds
             `RETURN_COLUMNS` columns.
+        clk_straps: run an M4 strap over each of the four clock tracks
+            (``P1``, ``P1B``, ``P2``, ``P2B``), tied down at the columns that
+            carry no M3 (`strap_tie_cols`) and at the track's driver, to cut
+            the resistance of a long row's clocks (the coarse ring).
         m4_y_origin: absolute Y coordinate where this cell will be placed, used
             to snap internal M4 ring tracks onto the absolute ``12 + 48k`` grid.
         prefix: output pin prefix (e.g. ``"Q"``, ``"FINE"``, ``"YSEL"``, ``"COARSE"``).
@@ -177,6 +183,7 @@ class RomShiftRowSpec:
     bottom_q_pins: bool = False
     bottom_clk_pins: bool = False
     return_clk_pins: bool = False
+    clk_straps: bool = False
     well_tap_columns: tuple[int, ...] = ()
     m4_y_origin: int = 0
     prefix: str = "Q"
@@ -230,6 +237,16 @@ class RomShiftRowSpec:
                 raise ValueError(
                     f"return_clk_pins taps the right end, but the left arm "
                     f"({left} nm) is longer than the right ({right} nm)"
+                )
+        if self.clk_straps:
+            ys = self.strap_m4_ys
+            if ys["P1"] - _HALF_M4 < 0:
+                raise ValueError(f"the P1 strap at y={ys['P1']} leaves the row")
+            above = self.return_m4_ys["P2B"] + 2 * M4_PITCH
+            if ys["P2B"] < above:
+                raise ValueError(
+                    f"the P2B strap at y={ys['P2B']} is within a track of the "
+                    f"P2B return at y={above - 2 * M4_PITCH}"
                 )
         # Validate no overlap between lead block and any stage.
         lead_lo = self.lead_column
@@ -410,6 +427,31 @@ class RomShiftRowSpec:
         return (first_loc, first_loc + 2 * M4_PITCH, first_loc + 4 * M4_PITCH)
 
     @property
+    def strap_m4_ys(self) -> dict[str, int]:
+        """Local Y of each clock's M4 strap (``clk_straps``).  Row 0's two sit
+        under its return tracks and Row 1's under its ring tracks, so every M4
+        track in the row is two tracks from the next."""
+        r0 = self.return_m4_ys["P1B"]
+        q0 = self.ring_m4_ys[0]
+        return {
+            "P1": r0 - 4 * M4_PITCH,
+            "P1B": r0 - 2 * M4_PITCH,
+            "P2B": q0 - 4 * M4_PITCH,
+            "P2": q0 - 2 * M4_PITCH,
+        }
+
+    @property
+    def strap_tie_cols(self) -> tuple[int, ...]:
+        """Columns where the straps come down to their tracks: no row draws M3
+        in them.  Per stage, the Slave's ``c[0]`` and ``c[2]`` (a supply tie
+        at most) and the Master's ``c[7]`` (its uncontacted ``N`` node)."""
+        cols: set[int] = set()
+        for k in range(self.stages):
+            s = self.stage_start_col(k)
+            cols.update((s, s + 2, s + MASTER_COL_SHIFT + 7))
+        return tuple(sorted(cols))
+
+    @property
     def cell_name(self) -> str:
         vt_tag = "" if self.vt == "rvt" else f"_{self.vt}"
         ring_tag = "_ring" if self.ring else "_chain"
@@ -427,7 +469,7 @@ class RomShiftRowSpec:
             self.set_stage,
             self.m4_y_origin,
             self.return_clk_pins,
-        )
+        ) + ((True,) if self.clk_straps else ())
         default = (None, None, 0, (), False, 0, 0, False)
         geo_tag = (
             ""
@@ -593,6 +635,50 @@ class RomShiftRowSpec:
 # ── Layout ────────────────────────────────────────────────────────────────────
 def _reach(level: int, seam: int) -> int:
     return level - CAP if level < seam else level + CAP
+
+
+def _draw_clk_straps(
+    cell: Any,
+    spec: RomShiftRowSpec,
+    levels: dict[str, int],
+    tracks: dict[str, list[int]],
+    drivers: dict[str, list[int]],
+) -> None:
+    """Each clock's M4 strap (``clk_straps``), tied to its M2 track.
+
+    The tie columns take ``P1`` and ``P1B`` in turn on Row 0 and ``P2`` and
+    ``P2B`` on Row 1, so one column holds a stub in each row, and a column
+    past either end of a net's M2 track ties nothing for it.  The driver's
+    own M3 column, and the far return tap, which already land on the track,
+    reach up or down to the strap.
+    """
+    ys = spec.strap_m4_ys
+    xs = {net: list(cols) for net, cols in drivers.items()}
+
+    def drop(x: int, net: str, v2: bool) -> None:
+        y_m2, y_s = levels[net], ys[net]
+        lo = min(y_m2 - CAP, y_s - V3_M3_CAP)
+        hi = max(y_m2 + CAP, y_s + V3_M3_CAP)
+        short = _MIN_STUB - (hi - lo)
+        if short > 0:
+            lo -= short // 2
+            hi += short - short // 2
+        m3_column(cell, x, lo, hi, vias=[y_m2] if v2 else [])
+        box(cell, "V3", x - HALF, y_s - _HALF_M4, x + HALF, y_s + _HALF_M4)
+
+    for net, cols in drivers.items():
+        for x in cols:
+            drop(x, net, v2=False)
+    for pair in (("P1", "P1B"), ("P2", "P2B")):
+        for j, col in enumerate(spec.strap_tie_cols):
+            net = pair[j % 2]
+            x = spec.column_x(col)
+            if min(tracks[net]) <= x <= max(tracks[net]):
+                drop(x, net, v2=True)
+                xs[net].append(x)
+    for net, y in ys.items():
+        x0, x1 = _m4_snap(xs[net])
+        box(cell, "M4", x0, y - _HALF_M4, x1, y + _HALF_M4)
 
 
 def build_rom_shift_row(
@@ -1115,6 +1201,30 @@ def build_rom_shift_row(
             x0 = (x_pin - _SEGMENT_END) // _SEGMENT_GRID * _SEGMENT_GRID
             x1 = -(-(x_tap + _SEGMENT_END) // M4_X_GRID) * M4_X_GRID
             box(cell, "M4", x0, y_t - _HALF_M4, x1, y_t + _HALF_M4)
+
+    if spec.clk_straps:
+        _draw_clk_straps(
+            cell,
+            spec,
+            levels={
+                "P1": lv0["CK"],
+                "P1B": lv0["CKB"],
+                "P2": lv1["CK"],
+                "P2B": lv1["CKB"],
+            },
+            tracks={
+                "P1": [p1_x, *ck_gates[0]],
+                "P1B": [inv_m3_x, *ckb_gates[0], *far[0]],
+                "P2": [p2_x, *ck_gates[1]],
+                "P2B": [inv_m3_x, *ckb_gates[1], *far[1]],
+            },
+            drivers={
+                "P1": [p1_x],
+                "P1B": [inv_m3_x, *far[0]],
+                "P2": [p2_x],
+                "P2B": [inv_m3_x, *far[1]],
+            },
+        )
 
     if draw_pin_labels:
         for pin, (metal, origin) in spec.pin_positions.items():

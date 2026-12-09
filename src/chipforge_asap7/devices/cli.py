@@ -14,6 +14,7 @@ so the specs themselves stay free of it.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import sys
 import typing
 from collections.abc import Callable, Sequence
@@ -71,29 +72,62 @@ def _with_hidden(tyro: Any, spec_type: type, hide: Sequence[str]) -> type:
     )
 
 
+def _default_spec(spec_type: type, derived: Sequence[str]) -> Any:
+    """``spec_type()`` with each of the `derived` fields back at its declared default.
+
+    tyro takes every option's default from this instance.  A field that
+    ``__post_init__`` derives from the rest of the spec when it is unset would
+    otherwise hold the default spec's value, and reach the parsed spec as if
+    it had been given.
+    """
+    spec = spec_type()
+    declared = {field.name: field.default for field in dataclasses.fields(spec_type)}
+    for name in derived:
+        object.__setattr__(spec, name, declared[name])
+    return spec
+
+
 def parse_spec(
     spec_type: type | None,
     argv: Sequence[str] | None,
     *,
     description: str,
     hide: Sequence[str] = (),
+    derived: Sequence[str] = (),
     options: Sequence[Option] = (),
 ) -> Any:
     """Parse `argv` into ``.spec`` (a `spec_type`), ``.out`` and each of `options`.
 
     A spec that rejects the values given (its ``__post_init__`` raises) is
     reported as a usage error rather than a traceback.  `spec_type` may be
-    ``None`` for a generator whose options are not a spec's fields.
+    ``None`` for a generator whose options are not a spec's fields.  Each of
+    the `derived` fields is left for the spec to derive from the parsed
+    values unless the command line gives it.
     """
     tyro = _require_tyro()
     fields: list[tuple[str, Any, Any]] = []
     if spec_type is not None:
         parsed_type = _with_hidden(tyro, spec_type, hide) if hide else spec_type
+        declared = {field.name: field for field in dataclasses.fields(spec_type)}
+        unknown = [name for name in derived if name not in declared]
+        if unknown:
+            raise ValueError(f"{spec_type.__name__} has no fields {unknown}")
+        unset = [
+            name for name in derived if declared[name].default is dataclasses.MISSING
+        ]
+        if unset:
+            raise ValueError(
+                f"{spec_type.__name__} fields {unset} have no default to derive from"
+            )
         fields.append(
             (
                 "spec",
                 Annotated[parsed_type, tyro.conf.arg(name="")],
-                dataclasses.field(default_factory=parsed_type),
+                dataclasses.field(
+                    default_factory=functools.partial(
+                        _default_spec, parsed_type, tuple(derived)
+                    )
+                ),
             )
         )
     for option in options:

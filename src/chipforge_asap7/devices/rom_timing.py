@@ -52,7 +52,7 @@ from .rom_netlist import (
     rom_macro_devices,
 )
 from .rom_views import LIBERTY_LOADS_FF, estimate_timing
-from .rom_wire import OHM_PER_UM, WIRE_FF_PER_UM
+from .rom_wire import OHM_PER_UM, WIRE_FF_PER_UM, clock_track_rc
 from .spice import (
     _osdi_command_path,
     compile_bsimcmg107,
@@ -330,6 +330,47 @@ def _stack_rc(
         ohms += OHM_PER_UM[r_layer] * um
         ff += STACK_CAP_FF_PER_UM[layer] * um
     return ohms, ff
+
+
+def _coarse_riser(spec: RomDecoderSpec) -> tuple[float, str, float]:
+    """The coarse ring's riser from the controller: its length in um, its
+    layer, and the ohms of the via stacks at its two ends."""
+    rise_um = (spec.coarse_y - spec.latch_y) / 1000
+    layer = "M5" if spec.banks == 2 else "M3"
+    vias = 2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3 + (_R_V4 if spec.banks == 2 else 0.0))
+    return rise_um, layer, vias
+
+
+def _coarse_return_rc(
+    spec: RomDecoderSpec,
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """``(ohms, fF)`` of the two parts of ``CRB1`` / ``CRB2``.
+
+    First the ring's ``CKB`` track, from its local inverter out along the
+    right arm to the far tap: the arm's resistance and the whole row's wire,
+    since the inverter drives both arms.  Then the return: up the tap column,
+    back along Row 0's M4, down the riser and along the channel to the
+    controller.
+    """
+    cr = spec.coarse_row
+    rise_um, v_layer, extra_r = _coarse_riser(spec)
+    arm_um = (cr.return_tap_xs["P1B"] - cr.return_xs["P1B"]) / 1000
+    chan_um = abs(spec.coarse_clk_x("CRB1") - spec.control_pin_x("CRB1")) / 1000
+    track_r, _ = clock_track_rc(arm_um, cr.clk_straps, STACK_CAP_FF_PER_UM)
+    _, track_c = clock_track_rc(cr.width / 1000, cr.clk_straps, STACK_CAP_FF_PER_UM)
+    ret = _stack_rc(
+        ((v_layer, rise_um), ("M4", arm_um + chan_um)),
+        extra_ohms=extra_r + 2 * _R_V3 + 40.0,
+        extra_ff=0.15,
+    )
+    return (track_r, track_c), ret
+
+
+def _coarse_return_steps(spec: RomDecoderSpec) -> int:
+    """Ladder steps of ``CRB1`` / ``CRB2`` that stand for the ``CKB`` track,
+    where the pruned stages' gates hang; the rest is the return."""
+    (track_r, _), (ret_r, _) = _coarse_return_rc(spec)
+    return min(LADDER, max(1, round(LADDER * track_r / (track_r + ret_r))))
 
 
 def _bridge_rc(spec: RomDecoderSpec) -> dict[str, tuple[float, float, float, float]]:
@@ -628,31 +669,28 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
 
     if spec.sequential:
         # Coarse shift register clock/reset rails climb from the center-lane
-        # controller up to coarse_row and span the coarse array width on M2.
-        c_span_um = spec.coarse_row.width / 1000
-        c_rise_um = (spec.coarse_y - spec.latch_y) / 1000
-        c_v_layer = "M5" if spec.banks == 2 else "M3"
-        c_extra_r = 2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3 + (_R_V4 if spec.banks == 2 else 0.0))
-        c_clk_rc = _stack_rc(
+        # controller up to coarse_row and span the coarse array width on M2,
+        # with an M4 strap over each clock track.
+        cr = spec.coarse_row
+        c_span_um = cr.width / 1000
+        c_rise_um, c_v_layer, c_extra_r = _coarse_riser(spec)
+        rst_rc = _stack_rc(
             ((c_v_layer, c_rise_um), ("M2", 0.5 * c_span_um)),
             extra_ohms=c_extra_r + 60.0,
             extra_ff=0.5 * c_span_um * STACK_CAP_FF_PER_UM["M2"] + 0.25,
         )
-        for cnet in ("CPHI1", "CPHI2", "PTR_RSTN"):
-            decoder[re.escape(cnet)] = c_clk_rc
-        # The ring's P1B / P2B come back from the far end of its right arm on
-        # Row 0's M4, down the riser, and along the channel to the controller.
-        cr = spec.coarse_row
-        tap = cr.return_tap_xs["P1B"]
-        arm_um = (tap - cr.return_xs["P1B"]) / 1000
-        chan_um = abs(spec.coarse_clk_x("CRB1") - spec.control_pin_x("CRB1")) / 1000
-        ret_rc = _stack_rc(
-            ((c_v_layer, c_rise_um), ("M4", arm_um + chan_um)),
-            extra_ohms=c_extra_r + 2 * _R_V3 + 40.0,
-            extra_ff=0.15,
+        track_r, track_c = clock_track_rc(0.5 * c_span_um, cr.clk_straps, STACK_CAP_FF_PER_UM)
+        c_clk_rc = _stack_rc(
+            ((c_v_layer, c_rise_um),),
+            extra_ohms=c_extra_r + 60.0 + track_r,
+            extra_ff=2 * track_c + 0.25,
         )
+        decoder[re.escape("PTR_RSTN")] = rst_rc
+        for cnet in ("CPHI1", "CPHI2"):
+            decoder[re.escape(cnet)] = c_clk_rc
+        (t_r, t_c), (r_r, r_c) = _coarse_return_rc(spec)
         for cnet in COARSE_RETURNS:
-            decoder[re.escape(cnet)] = ret_rc
+            decoder[re.escape(cnet)] = (t_r + r_r, t_c + r_c)
 
     # Mux-select address latch outputs (AL<wl_bits..address_bits-1>) route from
     # the address latches across the channel to the controller's YSEL decoder.
@@ -1088,10 +1126,18 @@ def _ladders(
         return replace(d, drain=at(d.drain), gate=at(d.gate), source=at(d.source))
 
     loads = []
+    track_steps = _coarse_return_steps(spec) if spec.sequential else 0
     for load in path.loads:
-        if load.net not in wired or load.net in COARSE_RETURNS:
-            # A pruned coarse stage loads its P1B / P2B at the ring end.
+        if load.net not in wired:
             loads.append(load)
+            continue
+        if load.net in COARSE_RETURNS:
+            # A pruned coarse stage loads its P1B / P2B along the CKB track,
+            # before the return.
+            share, rest = divmod(load.fins, track_steps)
+            for step in range(track_steps):
+                if fins := share + (step < rest):
+                    loads.append(replace(load, net=_node(load.net, step + 1), fins=fins))
             continue
         if load.net in split_nets:
             # Distribute removed bank loads across both parallel H/2 branches.

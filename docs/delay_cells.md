@@ -137,9 +137,11 @@ order, this saves 22 columns at 64x32 and 11 at 1024x72 mux 4.
 
 For mux 2 the placer also tries the four `YSEL` buffer gates immediately
 before `P1_RAW` and keeps the narrower order that fits the M2 tracks.
-The measurements below use the 64 × 32 sequential ROM with 2-fin cells and
+The timer comparisons below used M2 coarse clocks and the original
+return-path model. The 64 × 32 sequential ROM had 2-fin cells and array
 straps every 16 rows. Area is the full GDS bounding box. The `REQ` pulse
 was measured on the second read at the typical corner and a 750 ps clock.
+[Carry timing with the updated clock model and M4 straps](rom_timing.md#sequential-reads-the-coarse-carry)
 
 | Select buffers | Read target | Controller columns | Area (µm²) | `REQ` high (ps) |
 | --- | ---: | ---: | ---: | ---: |
@@ -157,7 +159,7 @@ versions returned all ten expected values on `Q[0]` through the first
 coarse carry. On the second read, the far latch opened for 83.6 ps with
 plain timers and 67.7 ps with fused timers.
 
-The `Q[0]` carry test on the current 64 × 32 macro passed all 18 reads at
+The `Q[0]` carry test on the geometry-sized 64 × 32 macro passed all 18 reads at
 750 ps at FF, TT and SS. At TT and 50% duty, the shortest tested period that
 passed both a dense three-read pattern and the carry walk was 414.1 ps
 (406.25 ps failed). With the former defaults it was 484.4 ps (476.6 ps failed).

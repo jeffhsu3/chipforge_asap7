@@ -2211,6 +2211,9 @@ class RomDecoderSpec:
             bottom_q_pins=True,
             bottom_clk_pins=True,
             return_clk_pins=True,
+            # Below 16 stages the strap's capacitance costs more than its
+            # resistance saves.
+            clk_straps=g_total >= 16,
             well_tap_columns=tap_cols,
             prefix="COARSE",
         )
@@ -4950,6 +4953,12 @@ def _draw_bank_bridge(spec: RomDecoderSpec, cell: Any) -> None:
         box(cell, "M3", x_top_m3 - HALF, y_top - V3_CAP, x_top_m3 + HALF, top_lane_y)
 
 
+# Spec fields a command line leaves for the spec to derive unless it gives
+# them: the wordline drivers widen on tall or wide arrays, and a sequential
+# macro's predecoder drivers scale with its wordlines.
+CLI_DERIVED = ("driver_fingers", "predecoder_driver_fingers")
+
+
 def main(argv: list[str] | None = None) -> None:
     """Write a ROM with its decoder: ``asap7-rom --array.words 64 --array.bits 8``.
 
@@ -4960,6 +4969,7 @@ def main(argv: list[str] | None = None) -> None:
         argv,
         description="Generate an ASAP7 NOR-ROM array with its wordline decoder.",
         hide=("predecoder_placement",),
+        derived=CLI_DERIVED,
         options=(
             Option(
                 "pattern",

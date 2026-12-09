@@ -15,6 +15,7 @@ from chipforge_asap7.devices import (
 )
 from chipforge_asap7.devices.bitline_mux import main as bitline_mux_main
 from chipforge_asap7.devices.cli import Option, parse_spec
+from chipforge_asap7.devices.rom_decoder import CLI_DERIVED, RomDecoderSpec
 
 
 def test_spec_fields_are_the_options_and_tuples_are_space_separated():
@@ -82,6 +83,50 @@ def test_options_that_are_not_spec_fields():
     assert parse_spec(
         BitlineMuxSpec, ["--group"], description="", options=(group,)
     ).group
+
+
+SEQUENTIAL_1K = [
+    "--array.words",
+    "1024",
+    "--array.bits",
+    "8",
+    "--sequential",
+    "--flow-through",
+]
+
+
+@pytest.mark.parametrize("hide", [(), ("predecoder_placement",)])
+def test_a_derived_field_is_left_to_the_spec_unless_given(hide):
+    # A sequential macro's predecoder drivers scale with its wordlines; the
+    # default spec's 2 must not reach the spec as if it had been given.
+    def spec(argv):
+        return parse_spec(
+            RomDecoderSpec, argv, description="", hide=hide, derived=CLI_DERIVED
+        ).spec
+
+    derived = spec(SEQUENTIAL_1K)
+    assert derived.predecoder_driver_fingers == 16
+    assert derived == RomDecoderSpec(
+        array=derived.array, sequential=True, flow_through=True
+    )
+    # The wordline drivers widen on a wide array.
+    wide = ["--array.words", "256", "--array.bits", "148"]
+    assert spec(wide).driver_fingers == 4
+    assert spec([*wide, "--driver-fingers", "2"]).driver_fingers == 2
+    given = spec([*SEQUENTIAL_1K, "--predecoder-driver-fingers", "2"])
+    assert given.predecoder_driver_fingers == 2
+    assert spec(SEQUENTIAL_1K[:4]).predecoder_driver_fingers == 2
+
+
+def test_the_rom_command_lines_derive_the_predecoder_drivers():
+    from chipforge_asap7.devices.rom_calibration import anchor_spec
+
+    assert anchor_spec(SEQUENTIAL_1K).predecoder_driver_fingers == 16
+
+
+def test_a_derived_field_must_be_a_spec_field_with_a_default():
+    with pytest.raises(ValueError, match="no fields"):
+        parse_spec(FinFETSpec, [], description="", derived=("nonesuch",))
 
 
 def test_writing_a_gds_leaves_gdspys_current_library_alone(tmp_path):

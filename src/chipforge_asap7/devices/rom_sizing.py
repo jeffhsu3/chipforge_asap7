@@ -691,7 +691,9 @@ def _size_routed_rc(
                             df,
                             nand_fins,
                             (3, 3),
-                            2,
+                            # The spec's own: 2, or a sequential macro's
+                            # FE drivers, scaled to its wordlines.
+                            pf,
                             (3, 3),
                             total_elmore,
                         )
