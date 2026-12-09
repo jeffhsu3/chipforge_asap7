@@ -153,6 +153,16 @@ def test_rejects_invalid_loads(kwargs):
         size_rom_decoder(spec(), **kwargs)
 
 
+@pytest.mark.parametrize("routed_rc", [True, False])
+def test_sizing_keeps_a_sequential_macros_fe_drivers(routed_rc):
+    # A sequential macro has no predecoder, and its FE drivers scale with its
+    # wordlines: sizing must not pin them back to 2.
+    base = spec(256, flow_through=True, sequential=True)
+    assert base.predecoder_driver_fingers == 8
+    sized = size_rom_decoder(base, routed_rc=routed_rc)
+    assert sized.spec.predecoder_driver_fingers == 8
+
+
 def test_non_rvt_needs_an_explicit_model():
     base = spec()
     base = replace(base, array=replace(base.array, bitcell=RomBitcellSpec(vt="lvt")))
