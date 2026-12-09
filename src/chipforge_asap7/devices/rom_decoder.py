@@ -4924,6 +4924,13 @@ def _draw_bank_bridge(spec: RomDecoderSpec, cell: Any) -> None:
         box(cell, "M3", x_top_m3 - HALF, y_top - V3_CAP, x_top_m3 + HALF, top_lane_y)
 
 
+# Spec fields a command line leaves for the spec to derive unless it gives
+# them: a sequential macro's predecoder drivers scale with its wordlines.
+# driver_fingers is derived as well, but the command line has always built
+# with 2, and so were the timing calibration's anchors.
+CLI_DERIVED = ("predecoder_driver_fingers",)
+
+
 def main(argv: list[str] | None = None) -> None:
     """Write a ROM with its decoder: ``asap7-rom --array.words 64 --array.bits 8``.
 
@@ -4934,6 +4941,7 @@ def main(argv: list[str] | None = None) -> None:
         argv,
         description="Generate an ASAP7 NOR-ROM array with its wordline decoder.",
         hide=("predecoder_placement",),
+        derived=CLI_DERIVED,
         options=(
             Option(
                 "pattern",

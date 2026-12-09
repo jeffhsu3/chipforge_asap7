@@ -31,7 +31,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from .rom_decoder import RomDecoderSpec
+from .rom_decoder import CLI_DERIVED, RomDecoderSpec
 from .rom_views import (
     CALIBRATED_LIMITS,
     CORNERS,
@@ -82,7 +82,9 @@ def anchor_spec(argv: Sequence[str]) -> RomDecoderSpec:
     the edge."""
     from .cli import parse_spec
 
-    args = parse_spec(RomDecoderSpec, list(argv), description="ROM timing anchor")
+    args = parse_spec(
+        RomDecoderSpec, list(argv), description="ROM timing anchor", derived=CLI_DERIVED
+    )
     return replace(args.spec, edge_pins=True)
 
 
