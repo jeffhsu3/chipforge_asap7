@@ -404,9 +404,12 @@ supply pins.
 Omit the option for the side-by-side floorplan.
 [Electrical checks](rom_timing.md#sequential-reads-the-coarse-carry)
 
+For this ROM, `auto` picks 35 CPP, estimated at 11.556 × 11.740 µm. The
+command below reproduces the checked layout at 36 CPP.
+
 ```sh
 asap7-rom --sequential --array.words 64 --array.bits 32 --mux 2 \
-    --array.bitcell.fins 2 --array.strap-every 16 --control-inset-cpp auto \
+    --array.bitcell.fins 2 --array.strap-every 16 --control-inset-cpp 36 \
     --words words.json --package out --drc --lvs
 ```
 

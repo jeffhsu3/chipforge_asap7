@@ -449,6 +449,10 @@ change. The final column uses the geometry-sized read timer and the
 | 1024x148 | 128 | 1568 | 5092 | 3784 | 3784 |
 | 1024x148, 2 banks | 128 | 1552 | 5158 | 3838 | 3831 |
 
+These estimates predate modelling the M4 channel run from the controller to
+each coarse-clock riser. Including it raises the final column to 961, 1432,
+1489, 3893 and 3941 ps.
+
 The TT SPICE search with a fixed read target of 15 found the following
 shortest passing carry periods in ps, at a resolution of 25 to 100 ps.
 

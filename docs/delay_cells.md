@@ -194,7 +194,9 @@ controller that routes internally. It then compares the full routed macro
 envelopes, including the controller row ends, routing channel, coarse ring
 and pin space. A third row must reduce macro area and meet the two-row
 layout's estimated clock period through a coarse carry at the typical
-corner and 50% duty. Equal areas keep the two-row layout. Mux-4, mux-8
+corner and 50% duty. For a paced macro, whose clock limit is only its
+pulse widths, the comparison uses `min_period`, the read interval. Equal
+areas keep the two-row layout. Mux-4, mux-8
 and selective-precharge controllers use three rows.
 
 These pairs use identical ROM contents, 2-fin bitcells and array straps
@@ -205,8 +207,8 @@ programmed transistor netlists.
 
 | Macro | Controller columns, 2 → 3 rows | GDS area, 2 → 3 rows (µm²) | Area saved | Estimated TT period, 2 → 3 rows (ps) |
 | --- | ---: | ---: | ---: | ---: |
-| 64 × 32, mux 2 | 115 → 93 | 210.33 → 207.23 | 1.47% | 763 → 729 |
-| 1024 × 192, mux 1 | 125 → 77 | 2181.15 → 2171.04 | 0.46% | 3666 → 3565 |
+| 64 × 32, mux 2 | 115 → 93 | 210.33 → 207.23 | 1.47% | 799 → 763 |
+| 1024 × 192, mux 1 | 125 → 77 | 2181.15 → 2171.04 | 0.46% | 3763 → 3661 |
 
 On a 256 × 8 mux-1 ROM the extra row height outweighs the narrower
 controller, so the generator selects two rows. When the selected fold

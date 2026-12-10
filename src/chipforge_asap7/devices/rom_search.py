@@ -10,10 +10,10 @@ from __future__ import annotations
 
 import math
 import random
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Mapping, Sequence
 from copy import copy
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from typing import Any
 
 from ..brom.views import normalize_corner
@@ -162,9 +162,28 @@ def rom_metrics(spec: RomDecoderSpec) -> RomMetrics:
     return RomMetrics(width_nm, height_nm, sum(_wire_lengths(spec).values()), bits)
 
 
+# Automatic controller offsets, keyed by the spec's field values and its
+# side-by-side controller. Specs rebuilt by replace() without a geometry
+# change, such as the CLI's timer pass, reuse the search.
+_CONTROL_INSETS: OrderedDict[tuple[Any, ...], int | None] = OrderedDict()
+_CONTROL_INSETS_KEPT = 64
+
+
 def _choose_control_inset(spec: RomDecoderSpec) -> int | None:
     """Find a smaller sequential layout that fits within the ordinary spine."""
     ordinary = replace(spec, control_inset_cpp=None)
+    key = (*(getattr(spec, f.name) for f in fields(spec)), ordinary.control_row)
+    if key in _CONTROL_INSETS:
+        _CONTROL_INSETS.move_to_end(key)
+        return _CONTROL_INSETS[key]
+    best = _search_control_inset(spec, ordinary)
+    _CONTROL_INSETS[key] = best
+    if len(_CONTROL_INSETS) > _CONTROL_INSETS_KEPT:
+        _CONTROL_INSETS.popitem(last=False)
+    return best
+
+
+def _search_control_inset(spec: RomDecoderSpec, ordinary: RomDecoderSpec) -> int | None:
     width, height = _macro_dimensions(ordinary)
     best_area = width * height
     best = None
@@ -233,15 +252,17 @@ def _select_sequential_control(
     if compact is baseline:
         return baseline.control_row
 
-    def required_period(layout: RomDecoderSpec) -> float:
+    def read_period(layout: RomDecoderSpec) -> float:
         try:
-            return rom_timing(layout, "typical").required_period
+            timing = rom_timing(layout, "typical")
         except ValueError:
             # Some drawable macros exceed the mux-1 precharge RC limit.
             return math.inf
+        # A paced macro's clock limit leaves out min_period, its read interval.
+        return max(timing.min_period, timing.edge_period)
 
-    compact_period = required_period(compact)
-    if math.isfinite(compact_period) and compact_period <= required_period(baseline):
+    compact_period = read_period(compact)
+    if math.isfinite(compact_period) and compact_period <= read_period(baseline):
         return compact.control_row
     return baseline.control_row
 

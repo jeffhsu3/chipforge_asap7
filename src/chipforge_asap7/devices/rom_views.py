@@ -1611,7 +1611,6 @@ def _carry_tail(
     rise_um = spec.coarse_riser_um
     arm_um = (cr.return_tap_xs["P1B"] - cr.p1_x) / 1000
     chan_um = abs(spec.coarse_clk_x("CRB1") - spec.control_pin_x("CRB1")) / 1000
-    rise = wire_rc(risers, cap)
     track = clock_track_rc(arm_um, cr.clk_straps, cap)
     back = wire_rc((*risers, ("M4", arm_um + chan_um)), cap)
 
@@ -1621,9 +1620,12 @@ def _carry_tail(
         return ohms * (ff + gates_fF) / 2000
 
     def trip(nand: str, clk: str, ret: str, sense: str) -> float:
+        # The clock crosses the M4 channel from the controller to its riser.
+        out_um = abs(spec.coarse_clk_x(clk) - spec.control_pin_x(clk)) / 1000
+        rise = wire_rc((("M4", out_um), *risers), cap)
         return (
             stage(nand)
-            + stage(clk, rise_um, track[1])
+            + stage(clk, out_um + rise_um, track[1])
             + rc(rise, track, gates_fF=load(clk))
             + stage(ret, rise_um + arm_um + chan_um, track[1])
             + rc(track, gates_fF=load(ret))

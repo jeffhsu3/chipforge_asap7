@@ -330,7 +330,16 @@ def test_sequential_fold_minimizes_macro_footprint(monkeypatch, words, bits, mux
     assert selected.control_row.rows == min(areas, key=areas.__getitem__) == rows
 
 
-def test_smaller_sequential_fold_must_meet_the_previous_period(monkeypatch):
+@pytest.mark.parametrize(
+    ("words", "bits", "options"),
+    [
+        (64, 32, {"column_mux": 2}),
+        # A paced macro's CLK limit is its pulse widths; its read interval still counts.
+        (16, 104, {"fins": 1, "strap_every": 64, "ce_paced": True}),
+    ],
+)
+def test_smaller_sequential_fold_must_meet_the_previous_period(monkeypatch, words, bits, options):
+    assert nor_rom_spec(words, bits, sequential=True, **options).control_row.rows == 3
     estimate = rom_search.estimate_timing
 
     def slower_three_rows(spec, pins):
@@ -340,7 +349,7 @@ def test_smaller_sequential_fold_must_meet_the_previous_period(monkeypatch):
         return timing
 
     monkeypatch.setattr(rom_search, "estimate_timing", slower_three_rows)
-    assert nor_rom_spec(64, 32, column_mux=2, sequential=True).control_row.rows == 2
+    assert nor_rom_spec(words, bits, sequential=True, **options).control_row.rows == 2
 
 
 def test_sequential_fold_timing_with_local_output_pins():
@@ -414,6 +423,45 @@ def test_auto_controller_inset_scales_to_weight_roms(words, bits, mux, banks, se
         )
     for row in range(compact.interleave):
         assert all(b - a <= 2 * WELL_TAP_REACH for a, b in pairwise(compact.row_well_taps(row)))
+
+
+def test_auto_controller_inset_is_searched_once_per_layout(monkeypatch):
+    searches = []
+    search = rom_search._search_control_inset
+
+    def counted(spec, ordinary):
+        searches.append(spec.array.words)
+        return search(spec, ordinary)
+
+    monkeypatch.setattr(rom_search, "_search_control_inset", counted)
+    monkeypatch.setattr(rom_search, "_CONTROL_INSETS", type(rom_search._CONTROL_INSETS)())
+    spec = nor_rom_spec(16, 104, fins=1, strap_every=64, sequential=True, control_inset_cpp="auto")
+    # The CLI rebuilds a spec for its timer setting before it builds the package.
+    again = replace(spec, done_delay=spec.done_delay)
+    assert again.inset_cpp == spec.inset_cpp is not None
+    assert searches == [16]
+    _ = replace(spec, gap=8100).inset_cpp
+    assert searches == [16, 16]
+
+
+@pytest.mark.parametrize("offset", [None, 36])
+def test_coarse_clock_channel_run_counts_in_both_floorplans(monkeypatch, offset):
+    # Both floorplans route CPHI1, CPHI2 and PTR_RSTN along the M4 channel from
+    # the controller to their risers, so both models must see that wire.
+    spec = nor_rom_spec(64, 32, column_mux=2, sequential=True, control_inset_cpp=offset)
+    assert spec.control_pin_x("CPHI1") != spec.coarse_clk_x("CPHI1")
+    wires = rom_timing.wire_estimates(spec)
+    period = estimate_timing(spec, {"Q[0]": 5.0}).min_period
+    riser_x = RomDecoderSpec.coarse_clk_x
+    clocks = ("CPHI1", "CPHI2", "PTR_RSTN")
+
+    def over_the_pin(self, net):
+        return self.control_pin_x(net) if net in clocks else riser_x(self, net)
+
+    monkeypatch.setattr(RomDecoderSpec, "coarse_clk_x", over_the_pin)
+    direct = rom_timing.wire_estimates(spec)
+    assert all(direct[net][0] < wires[net][0] for net in clocks)
+    assert estimate_timing(spec, {"Q[0]": 5.0}).min_period < period
 
 
 def test_auto_controller_keeps_ordinary_layout_when_the_envelope_is_tied():

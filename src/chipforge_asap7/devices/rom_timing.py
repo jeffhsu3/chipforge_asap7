@@ -682,11 +682,11 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
         decoder[re.escape("PTR_RSTN")] = rst_rc
         for cnet in ("CPHI1", "CPHI2"):
             decoder[re.escape(cnet)] = c_clk_rc
-        if spec.inset_cpp is not None:
-            for net in ("CPHI1", "CPHI2", "PTR_RSTN"):
-                um = abs(spec.control_pin_x(net) - spec.coarse_clk_x(net)) / 1000
-                r, c = decoder[net]
-                decoder[net] = _stack_rc((("M4", um),), extra_ohms=r, extra_ff=c)
+        # Each also crosses the M4 channel from the controller to its riser.
+        for net in ("CPHI1", "CPHI2", "PTR_RSTN"):
+            um = abs(spec.control_pin_x(net) - spec.coarse_clk_x(net)) / 1000
+            r, c = decoder[net]
+            decoder[net] = _stack_rc((("M4", um),), extra_ohms=r, extra_ff=c)
         (t_r, t_c), (r_r, r_c) = _coarse_return_rc(spec)
         for cnet in COARSE_RETURNS:
             decoder[re.escape(cnet)] = (t_r + r_r, t_c + r_c)
@@ -744,7 +744,8 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
         )
     else:
         dx_pre = abs(spec.control_pin_x("PRECHN") - lane.prechn_x) / 1000 if spec.control else 0.0
-        horizontal = "M4" if spec.inset_cpp is not None else "M2"
+        # The sequential controller reaches the lane through the M4 channel.
+        horizontal = "M4" if spec.sequential else "M2"
         pre_segs: list[tuple[str, float]] = [(horizontal, dx_pre), ("M3_dense", array_um)]
         pre_extra_ff = 0.35
         if spec.mux == 1:
