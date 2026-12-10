@@ -10,9 +10,11 @@ Mirrors ``chipforge_gt2n.verify.lvs_engine``:
 ``gdsbend``
     gdsbend's native ASAP7 LVS (``tools/asap7_lvs.py engine`` in the checkout
     named by ``CHIPFORGE_GDSBEND`` or sibling ``../gdsbend``) for calls whose
-    semantics match gdsbend; KLayout for everything else (KPEX / LVSDB callers,
-    per-fin unmerged diffusion, global body ties, custom decks).  Writes a JSON
-    report to ``layout.gdsbend.json`` instead of ``layout.lvsdb.gz``.
+    semantics match gdsbend (both physically tapped blocks and ``tie_bodies=True``
+    tapless cells/SRAM macros via ``--tie-bodies``); KLayout for everything else
+    (KPEX / LVSDB callers, per-fin unmerged diffusion, ``blank_circuits``, custom
+    decks).  Writes a JSON report to ``layout.gdsbend.json`` instead of
+    ``layout.lvsdb.gz``.
 ``shadow``
     KLayout decides and returns its normal result; gdsbend also runs on
     eligible calls and both verdicts and timings are appended to the JSON-lines
@@ -146,7 +148,7 @@ def route(
     merge_fin_diffusion: bool,
     double_implant_is_tap: bool,
     blank_circuits: Sequence[str],
-    allow_hierarchical_taps: bool = False,
+    allow_series_order: bool = False,
 ) -> tuple[dict[str, Any] | None, str]:
     """Return ``(route_spec, reason)``; ``route_spec is None`` routes to KLayout."""
     if not compare:
@@ -158,21 +160,25 @@ def route(
         return None, f"custom deck {Path(deck).name} is not calibrated for gdsbend"
     if not merge_fin_diffusion:
         return None, "merge_fin_diffusion=False (per-fin series nodes) needs KLayout"
-    if tie_bodies and not allow_hierarchical_taps:
-        return None, "tie_bodies=True (tapless body ties) needs KLayout"
     if not double_implant_is_tap:
         return None, "double_implant_is_tap=False needs KLayout"
     if blank_circuits:
         return None, "blank_circuits needs KLayout"
-    mode = os.environ.get("CHIPFORGE_GDSBEND_MODE") or (
-        "sp" if allow_hierarchical_taps else "parallel"
-    )
     hier = os.environ.get("CHIPFORGE_GDSBEND_HIER", "1").lower() not in (
         "0",
         "false",
         "no",
     )
-    return {"mode": mode, "hier": hier}, "calibrated asap7 deck"
+    if tie_bodies and not hier:
+        return None, "tie_bodies=True requires gdsbend hierarchical mode"
+    mode = os.environ.get("CHIPFORGE_GDSBEND_MODE") or (
+        "sp" if allow_series_order else "parallel"
+    )
+    return {
+        "mode": mode,
+        "hier": hier,
+        "tie_bodies": tie_bodies,
+    }, "calibrated asap7 deck"
 
 
 def run_gdsbend(
@@ -183,6 +189,7 @@ def run_gdsbend(
     cell_name: str | None,
     mode: str,
     hier: bool,
+    tie_bodies: bool = False,
     timeout: float,
 ) -> tuple[str, dict[str, Any], Path, Path, tuple[str, ...]]:
     """Invoke ``tools/asap7_lvs.py engine``; returns ``(status, doc, report, log, cmd)``."""
@@ -222,6 +229,8 @@ def run_gdsbend(
         command.append("--flat")
     else:
         command.append("--match-net-labels")
+    if tie_bodies:
+        command.append("--tie-bodies")
 
     report.unlink(missing_ok=True)
     start = time.perf_counter()
@@ -285,7 +294,7 @@ def dispatch_lvs(
     blank_circuits: Sequence[str],
     timeout: float,
     engine: str | None = None,
-    allow_hierarchical_taps: bool = False,
+    allow_series_order: bool = False,
     caller: str = "run_lvs",
 ) -> LVSResult:
     """Dispatch one LVS invocation through ``klayout``, ``gdsbend``, or ``shadow``."""
@@ -317,7 +326,7 @@ def dispatch_lvs(
             merge_fin_diffusion=merge_fin_diffusion,
             double_implant_is_tap=double_implant_is_tap,
             blank_circuits=blank_circuits,
-            allow_hierarchical_taps=allow_hierarchical_taps,
+            allow_series_order=allow_series_order,
         )
         record["route"] = reason
         if spec is None:
@@ -338,6 +347,7 @@ def dispatch_lvs(
                 cell_name=cell_name,
                 mode=spec["mode"],
                 hier=spec["hier"],
+                tie_bodies=spec["tie_bodies"],
                 timeout=timeout,
             )
             record.update(
@@ -363,6 +373,7 @@ def dispatch_lvs(
             cell_name=cell_name,
             mode=spec["mode"],
             hier=spec["hier"],
+            tie_bodies=spec["tie_bodies"],
             timeout=timeout,
         )
         record.update(

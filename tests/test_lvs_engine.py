@@ -30,7 +30,9 @@ def _fake_klayout(tmp_path: Path, *, matched: bool = True) -> LVSResult:
     return LVSResult(matched, 0, report, extracted, log, ("klayout",))
 
 
-def test_route_policy_rejects_incompatible_flags(tmp_path: Path) -> None:
+def test_route_policy_rejects_incompatible_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     default = lvs_deck_path()
     # Eligible default case (merged fin diffusion + physical body taps).
     spec, _ = lvs_engine.route(
@@ -42,7 +44,43 @@ def test_route_policy_rejects_incompatible_flags(tmp_path: Path) -> None:
         double_implant_is_tap=True,
         blank_circuits=(),
     )
-    assert spec is not None and spec["mode"] == "parallel" and spec["hier"] is True
+    assert (
+        spec is not None
+        and spec["mode"] == "parallel"
+        and spec["hier"] is True
+        and spec["tie_bodies"] is False
+    )
+
+    # tie_bodies=True is eligible in hierarchical mode (passes --tie-bodies).
+    spec_tb, _ = lvs_engine.route(
+        deck=None,
+        default_deck=default,
+        compare=True,
+        tie_bodies=True,
+        merge_fin_diffusion=True,
+        double_implant_is_tap=True,
+        blank_circuits=(),
+        allow_series_order=True,
+    )
+    assert (
+        spec_tb is not None
+        and spec_tb["mode"] == "sp"
+        and spec_tb["hier"] is True
+        and spec_tb["tie_bodies"] is True
+    )
+
+    # tie_bodies=True with flat mode routes cleanly to KLayout.
+    monkeypatch.setenv("CHIPFORGE_GDSBEND_HIER", "0")
+    assert lvs_engine.route(
+        deck=None,
+        default_deck=default,
+        compare=True,
+        tie_bodies=True,
+        merge_fin_diffusion=True,
+        double_implant_is_tap=True,
+        blank_circuits=(),
+    )[0] is None
+    monkeypatch.delenv("CHIPFORGE_GDSBEND_HIER")
 
     # Each KLayout-only semantic routes cleanly to KLayout (spec=None).
     assert lvs_engine.route(
@@ -60,15 +98,6 @@ def test_route_policy_rejects_incompatible_flags(tmp_path: Path) -> None:
         compare=True,
         tie_bodies=False,
         merge_fin_diffusion=False,
-        double_implant_is_tap=True,
-        blank_circuits=(),
-    )[0] is None
-    assert lvs_engine.route(
-        deck=None,
-        default_deck=default,
-        compare=True,
-        tie_bodies=True,
-        merge_fin_diffusion=True,
         double_implant_is_tap=True,
         blank_circuits=(),
     )[0] is None
@@ -249,3 +278,72 @@ def test_gdsbend_end_to_end_on_brom_fixture(
         flat=True,
     )
     assert not res_bad.matched and res_bad.report.name == "layout.gdsbend.json"
+
+
+def test_gdsbend_end_to_end_tie_bodies_tapless_cell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = lvs_engine.gdsbend_root()
+    if root is None:
+        pytest.skip("gdsbend checkout not available")
+
+    from chipforge_asap7.devices import NandSpec, build_nand
+    from chipforge_asap7.layout.layers import require_gdspy
+    from chipforge_asap7.verification import run_hierarchical_lvs
+
+    gdspy = require_gdspy()
+    lib = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
+    gdspy.current_library = lib
+    build_nand(NandSpec(rows=((3, 3),), fingers=1, abut=False), name="ND2", lib=lib)
+    gds = tmp_path / "nd2.gds"
+    lib.write_gds(str(gds))
+
+    cdl_a = tmp_path / "nd2_a.cdl"
+    cdl_a.write_text(
+        ".SUBCKT ND2 A B Y VDD VSS\n"
+        "MN0 Y A mid VSS nmos_rvt w=81n l=20n nfin=3\n"
+        "MN1 mid B VSS VSS nmos_rvt w=81n l=20n nfin=3\n"
+        "MP0 Y A VDD VDD pmos_rvt w=81n l=20n nfin=3\n"
+        "MP1 Y B VDD VDD pmos_rvt w=81n l=20n nfin=3\n"
+        ".ENDS\n"
+    )
+    cdl_b = tmp_path / "nd2_b.cdl"
+    cdl_b.write_text(
+        ".SUBCKT ND2 A B Y VDD VSS\n"
+        "MN0 Y B mid VSS nmos_rvt w=81n l=20n nfin=3\n"
+        "MN1 mid A VSS VSS nmos_rvt w=81n l=20n nfin=3\n"
+        "MP0 Y A VDD VDD pmos_rvt w=81n l=20n nfin=3\n"
+        "MP1 Y B VDD VDD pmos_rvt w=81n l=20n nfin=3\n"
+        ".ENDS\n"
+    )
+    nor_cdl = tmp_path / "nor.cdl"
+    nor_cdl.write_text(
+        ".SUBCKT ND2 A B Y VDD VSS\n"
+        "MN0 Y A VSS VSS nmos_rvt w=81n l=20n nfin=3\n"
+        "MN1 Y B VSS VSS nmos_rvt w=81n l=20n nfin=3\n"
+        "MP0 Y A mid VDD pmos_rvt w=81n l=20n nfin=3\n"
+        "MP1 mid B VDD VDD pmos_rvt w=81n l=20n nfin=3\n"
+        ".ENDS\n"
+    )
+
+    monkeypatch.setenv("CHIPFORGE_LVS_ENGINE", "gdsbend")
+    monkeypatch.setenv("CHIPFORGE_LVS_FALLBACK", "fail")
+
+    # run_hierarchical_lvs uses --tie-bodies --mode sp: matches both series orders.
+    for tag, cdl in (("a", cdl_a), ("b", cdl_b)):
+        res = run_hierarchical_lvs(gds, cdl, tmp_path / f"hier_{tag}", cell_name="ND2")
+        assert res.matched and res.failing == ()
+        assert res.lvs.report.name == "layout.gdsbend.json"
+        assert extracted_pins(res.lvs) == {"A", "B", "Y", "VDD", "VSS"}
+
+    # Wrong gate topology still fails closed with mismatch under --tie-bodies.
+    res_nor = run_hierarchical_lvs(gds, nor_cdl, tmp_path / "hier_nor", cell_name="ND2")
+    assert not res_nor.matched and res_nor.failing == ("ND2",)
+    assert res_nor.lvs.report.name == "layout.gdsbend.json"
+
+    # run_lvs(..., asap7_standard_cell=True) passes --tie-bodies in strict parallel mode:
+    # exactly one series order matches (the drawn one), and the swapped one fails.
+    r_a = run_lvs(gds, cdl_a, tmp_path / "par_a", cell_name="ND2", asap7_standard_cell=True)
+    r_b = run_lvs(gds, cdl_b, tmp_path / "par_b", cell_name="ND2", asap7_standard_cell=True)
+    assert r_a.report.name == "layout.gdsbend.json" and r_b.report.name == "layout.gdsbend.json"
+    assert (r_a.matched, r_b.matched).count(True) == 1

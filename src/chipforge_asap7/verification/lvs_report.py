@@ -195,16 +195,6 @@ def run_hierarchical_lvs(
     if chosen == "klayout":
         return _run_klayout_hier()
 
-    # run_hierarchical_lvs runs KLayout with tie_bodies=True (implicit VDD/VSS
-    # merges and global well ties for tapless standard cells/sub-blocks).
-    # Keep it routed to KLayout unless explicitly opted in for shadow trials.
-    import os
-
-    allow_hier = os.environ.get("CHIPFORGE_GDSBEND_ALLOW_TAPLESS_HIER", "").lower() in (
-        "1",
-        "true",
-        "yes",
-    )
     spec, reason = engine_route(
         deck=None,
         default_deck=lvs_deck_path(),
@@ -213,7 +203,7 @@ def run_hierarchical_lvs(
         merge_fin_diffusion=True,
         double_implant_is_tap=double_implant_is_tap,
         blank_circuits=(),
-        allow_hierarchical_taps=allow_hier,
+        allow_series_order=True,
     )
     if spec is None:
         t0 = time.perf_counter()
@@ -243,6 +233,7 @@ def run_hierarchical_lvs(
             cell_name=cell_name,
             mode=spec["mode"],
             hier=spec["hier"],
+            tie_bodies=spec["tie_bodies"],
             timeout=timeout,
         )
         shadow_log(
@@ -277,6 +268,7 @@ def run_hierarchical_lvs(
         cell_name=cell_name,
         mode=spec["mode"],
         hier=spec["hier"],
+        tie_bodies=spec["tie_bodies"],
         timeout=timeout,
     )
     if status in ("match", "mismatch"):
