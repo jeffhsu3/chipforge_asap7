@@ -496,7 +496,7 @@ def test_wide_dual_bank_coarse_routes_clear_upper_bitline_landings(offset):
 @pytest.mark.parametrize(
     ("words", "bits", "options", "width", "height"),
     [
-        (64, 32, {"column_mux": 2, "control_inset_cpp": 36}, 11718, 11632),
+        (64, 32, {"column_mux": 2, "control_inset_cpp": 34}, 11400, 11632),
         (
             128, 33,
             {"column_mux": 4, "banks": 2, "fins": 1, "strap_every": 64,
@@ -517,6 +517,23 @@ def test_inset_controller_programmed_macro_drc_and_lvs(tmp_path, words, bits, op
     result = manifest["artifacts"]["macro"]
     assert result["drc"] == {} and result["lvs"] == "passed"
     assert result["width_nm"] == width and result["height_nm"] == height
+
+
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "banks", "max_columns"), [(1024, 72, 4, 1, 89), (4096, 148, 8, 2, 93)]
+)
+def test_wide_mux_select_buffers_can_precede_the_done_timer(words, bits, mux, banks, max_columns):
+    # Selects last, the three-row controllers are 106 and 105 columns wide.
+    spec = nor_rom_spec(words, bits, column_mux=mux, fins=1, strap_every=64, banks=banks, sequential=True)
+    ctrl = spec.control_row
+    positions = {name: (g.row, g.column) for name, g in ctrl.placed_gates.items()}
+    timer = "DL0" if "DL0" in positions else "DONE"
+    selects = [n for n in positions if n.startswith("YSEL")]
+    assert len(selects) == 2 * mux
+    assert all(positions[n] < positions[timer] for n in selects)
+    assert ctrl.select_buffers_before_done and ctrl.select_buffers_before_phi1
+    assert ctrl.columns <= max_columns
+    assert "_ysel_early" in ctrl.cell_name and "_ysel_first" not in ctrl.cell_name
 
 
 @pytest.mark.parametrize(("words", "mux", "banks"), [(64, 1, 1), (1024, 1, 1), (4096, 2, 2)])

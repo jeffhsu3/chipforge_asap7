@@ -501,6 +501,11 @@ the routed geometry for the wire model. The wide FF transient required
 a standard operating-point retry. These checks establish read correctness
 at the stated periods. [Floorplans and measured GDS areas](rom.md#placing-the-sequential-controller-inside-the-decoder)
 
+The 64 × 32 three-row layouts in these checks had a 93-column controller.
+Moving its select buffers ahead of the `DONE` timer narrowed it to 88
+columns, and that layout has not yet been simulated.
+[Controller order](delay_cells.md#in-the-controller)
+
 Driving the masters one read early would take `CPHI1`'s trip off the carry,
 because a master can load during any read before the slave transfers.
 
@@ -525,6 +530,9 @@ read on every clock. [Physical configurations and GDS dimensions](rom.md#llama-3
 | 4096 × 355, mux-4, two banks, 24-stage selective precharge | `Q[0]`, `Q[354]` | 2 ns, words 0–33 at SS and 0–2 at TT and FF | Both banks passed all 34 reads at SS. At TT and FF, `Q[0]` missed the zero at word 1 and the upper bank passed. The side-by-side layout reproduced the same miss at TT. |
 | 4096 × 355, mux-4, two banks, 32-stage selective precharge | `Q[0]`, `Q[354]` | 2 ns, words 0–2 | Both banks passed at TT. At FF the lower bank again missed word 1 and the upper bank passed. |
 | 16384 × 72, mux-8, two banks, global precharge | `Q[0]`, `Q[71]` | 6 ns, words 0–2 | Both banks passed at TT. The first coarse carry occurs at word 64, beyond this check. |
+
+Except for 16 × 104, these simulations predate moving the select buffers
+ahead of the `DONE` timer, which narrows each of these controllers.
 
 On word 1 of the 2048 × 355 TT run, the 20-stage timer held `PRECH_SELN`
 low for 169 ps. The selected bitline `BLL<1>` peaked at 0.004 V and `Q[0]`

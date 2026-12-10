@@ -392,9 +392,13 @@ supply rails of the fourth decoder pair.
 
 ![Two 64 × 32 GDS floorplans at the same scale. Moving the controller into the decoder reduces the spine from 12.96 to 8.10 µm.](images/sequential_rom_controller_floorplan.png)
 
+The figure shows the earlier 93-column controller, before its select
+buffers moved ahead of the `DONE` timer. The table gives the current
+88-column layouts.
+
 | Sequential macro | Inset (CPP) | Spine, before → after (µm) | Gap above arrays, before → after (µm) | Full GDS, width × height (µm) | Area saved |
 | --- | ---: | ---: | ---: | --- | ---: |
-| 64 × 32, mux-2 | 36 | 12.960 → 8.100 | 3.078 → 2.241 | 16.584 × 12.496 → 11.718 × 11.632 | 34.23% |
+| 64 × 32, mux-2 | 34 | 12.636 → 7.776 | 3.078 → 2.241 | 16.254 × 12.496 → 11.400 × 11.632 | 34.71% |
 | 1024 × 192, mux-1 | 50 | 10.206 → 7.938 | 2.619 → 2.079 | 94.176 × 23.053 → 91.908 × 22.540 | 4.58% |
 
 Each pair uses the same ROM contents, three-row controller, 2-fin bitcells,
@@ -404,12 +408,9 @@ supply pins.
 Omit the option for the side-by-side floorplan.
 [Electrical checks](rom_timing.md#sequential-reads-the-coarse-carry)
 
-For this ROM, `auto` picks 35 CPP, estimated at 11.556 × 11.740 µm. The
-command below reproduces the checked layout at 36 CPP.
-
 ```sh
 asap7-rom --sequential --array.words 64 --array.bits 32 --mux 2 \
-    --array.bitcell.fins 2 --array.strap-every 16 --control-inset-cpp 36 \
+    --array.bitcell.fins 2 --array.strap-every 16 --control-inset-cpp auto \
     --words words.json --package out --drc --lvs
 ```
 
@@ -489,6 +490,12 @@ corners. [Boat read results](rom_timing.md#sequential-reads-at-llama-build-sizes
 | 4096 × 355 | 2 | 1 | global | 54 | 182.472 × 47.407 | 179.550 × 47.056 | 2.33% |
 | 4096 × 355 | 4 | 2 | selective | 52 | 102.120 × 87.583 | 97.584 × 86.611 | 5.50% |
 
+These layouts predate trying the select buffers ahead of the `DONE` timer
+([controller order](delay_cells.md#in-the-controller)). That order now narrows the controllers of
+the 2048 × 266 and 2048 × 355 slices, the single-bank 4096 × 256 and
+4096 × 266 slices, and the mux-4 4096 × 354 and 4096 × 355 slices. Their
+rows and the area totals above need regenerating.
+
 #### Larger reference geometries
 
 These seven sequential pairs use array geometries from the addressed timing
@@ -516,6 +523,9 @@ floorplans matched all 1,013,496 devices and every named pin in flat LVS.
 | 4096 × 148 | 8 | 2 | global | 64 | 62.424 × 74.893 | 57.240 × 73.894 | 9.53% |
 | 8192 × 72 | 8 | 2 | global | 79 | 103.572 × 40.819 | 97.254 × 39.712 | 8.65% |
 | 16384 × 72 | 8 | 2 | global | 55 | 186.030 × 42.115 | 180.198 × 41.008 | 5.68% |
+
+These layouts also predate that select-buffer order. It narrows the
+controllers of every row except 1024 × 592 and the mux-4 4096 × 148.
 
 ### Predecoders
 

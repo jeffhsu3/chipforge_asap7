@@ -135,8 +135,17 @@ gates that share nets next to each other: each phase's raw gate, buffers
 and clock gates, then that phase's carry gates. Against the logic's own
 order, this saves 22 columns at 64x32 and 11 at 1024x72 mux 4.
 
-For mux 2 the placer also tries the four `YSEL` buffer gates immediately
-before `P1_RAW` and keeps the narrower order that fits the M2 tracks.
+With a column mux, the select buffers (`YSELB<i>` and `YSEL<i>`) end the
+gate list, so they fill the last row. The placer also tries them
+immediately before `P1_RAW` and immediately before the `DONE` timer. It
+keeps the narrowest order that fits the M2 tracks, and a tie keeps the
+earlier order. The two-row mux-2 controllers take the first, and the cell
+name gains `_ysel_first`. Most three-row controllers take the second once
+the geometry-sized timer is short, and the name gains `_ysel_early`. At
+1024x72 mux 4 (target 3) the controller narrows from 106 to 89 columns and
+the macro from 37.638 to 36.672 µm. At 4096x148 mux 8 with two banks
+(target 5) the controller narrows from 105 to 93 columns and the macro from
+62.424 to 61.776 µm.
 The timer comparisons below used two controller rows, M2 coarse clocks
 and the original return-path model. The 64 × 32 sequential ROM had 2-fin
 cells and array straps every 16 rows. Area is the full GDS bounding box.
@@ -207,7 +216,7 @@ programmed transistor netlists.
 
 | Macro | Controller columns, 2 → 3 rows | GDS area, 2 → 3 rows (µm²) | Area saved | Estimated TT period, 2 → 3 rows (ps) |
 | --- | ---: | ---: | ---: | ---: |
-| 64 × 32, mux 2 | 115 → 93 | 210.33 → 207.23 | 1.47% | 799 → 763 |
+| 64 × 32, mux 2 | 115 → 88 | 210.33 → 203.11 | 3.43% | 799 → 759 |
 | 1024 × 192, mux 1 | 125 → 77 | 2181.15 → 2171.04 | 0.46% | 3763 → 3661 |
 
 On a 256 × 8 mux-1 ROM the extra row height outweighs the narrower
