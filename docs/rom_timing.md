@@ -434,13 +434,14 @@ as an ideal wire and underestimated the carry period. A sequential
 Rerun `--characterize` on those macros to include the return-track load
 in the reported period.
 
-The table gives typical-corner `min_period` estimates in ps for 1-fin
-bitcells, array straps every 64 rows and stacked timers. The first three
+The table gives typical-corner `min_period` estimates in ps before controller
+row-count selection, for 1-fin bitcells, array straps every 64 rows and
+stacked timers. The first three
 timing columns hold the read target at 15 to show what the M4 straps
 change. The final column uses the geometry-sized read timer and the
 16-stage strap threshold.
 
-| Macro | Coarse stages | No carry, target 15 | Carry on M2, target 15 | Carry on M2 + M4, target 15 | Carry at default settings |
+| Macro | Coarse stages | No carry, target 15 | Carry on M2, target 15 | Carry on M2 + M4, target 15 | Carry with geometry-sized timer |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | 64x16 | 8 | 610 | 933 | — | 927 |
 | 256x32 | 32 | 807 | 1501 | 1377 | 1376 |
@@ -462,18 +463,83 @@ At FF, the strapped 1024x148 passed at 2000 ps and the 256x32 passed at
 
 **Geometry-sized carry checks.** Both ROMs below used 2-fin bitcells and
 array straps every 16 rows. The SPICE simulations used 50% clock duty and
-a 1 fF load on `Q[0]`. At FF, TT and SS, both macros read every expected
-bit through the first coarse carry at the tested periods.
+a 1 fF load on `Q[0]`. The original two-row controllers and the selected
+three-row controllers read every expected bit through the first coarse
+carry at FF, TT and SS at the tested periods.
+[Controller selection and GDS areas](delay_cells.md#selecting-controller-rows)
 
 | Macro | Read target | Coarse clock tracks | Reads checked | Clock period |
 | :--- | ---: | :--- | ---: | ---: |
 | 64 × 32, mux 2 | 3 | 4 stages, M2 | 18 | 750 ps |
 | 1024 × 192, mux 1 | 27 | 128 stages, M2 + M4 | 10 | 3 ns |
 
-On the wide ROM's second read, the far latch stayed open for 67.7,
-98.3 and 145.1 ps at FF, TT and SS respectively. At FF the plain-inverter
+At 414.1 ps and TT, the 64 × 32 three-row layout also passed the dense
+1–0–1 read and all 18 reads through the carry. With the same wire model
+and load the two-row layout passed the dense read and missed word 17 on
+the carry walk. Both 1024 × 192 layouts also passed the ten-read carry
+walk at 2.55 ns and TT. Using identical BSIM-CMG 107 decks, ngspice 45+
+on Boat reproduced the six three-row corner checks and all six tighter
+TT runs, including the two-row miss at word 17.
+
+On the wide ROM's second read, the far latch stayed open for 67.7, 98.3
+and 145.1 ps with two rows and for 69.8, 99.0 and 145.3 ps with three
+rows at FF, TT and SS respectively. At FF the two-row plain-inverter
 reference also passed at 3 ns, with an 83.6 ps pulse. At 1.5 ns both
-versions missed word 9, as they had in the original M2-only simulations.
+two-row versions missed word 9, as they had in the original M2-only simulations.
+
+**Controller inside the decoder.** At 50% duty and a 1 fF load on
+`Q[0]`, the 64 × 32 inset layout passed all 18 carry-walk reads at
+750 ps and the 1024 × 192 inset layout passed all ten at 3 ns, at FF,
+TT and SS. At TT the small ROM also passed the dense 1–0–1 pattern and
+the carry walk at 414.1 ps. The wide ROM passed the carry walk at
+2.55 ns. Boat ran all nine cases with ngspice 45+ and BSIM-CMG 107 using
+the routed geometry for the wire model. The wide FF transient required
+a standard operating-point retry. These checks establish read correctness
+at the stated periods. [Floorplans and measured GDS areas](rom.md#placing-the-sequential-controller-inside-the-decoder)
 
 Driving the masters one read early would take `CPHI1`'s trip off the carry,
 because a master can load during any read before the slave transfers.
+
+### Sequential reads at Llama build sizes
+
+Boat ran ngspice 45+ with BSIM-CMG 107, the geometry-based read-path model,
+50% clock duty and 1 fF per observed output. A sample passed when its voltage
+was within 0.2 × VDD of the expected supply rail. The programmed data alternated
+between adjacent words and reversed polarity at each coarse group. This
+exposes a missed carry even when the fine or way ring continues to advance.
+The dual-bank cases used complementary data on the first and last outputs.
+The 355-bit slices used a 2 ns clock with CE asserted on alternate rising
+edges, giving 4 ns per read. The 16 × 104 and 16384 × 72 cases enabled a
+read on every clock. [Physical configurations and GDS dimensions](rom.md#llama-3b-build-geometries)
+
+| Sequential layout | Outputs sampled | Clock and read window | Boat result |
+| --- | --- | --- | --- |
+| 16 × 104, global precharge | `Q[0]` | 1 ns, words 0–15 then 0 and 1 | All 18 reads passed at FF, TT and SS, including wraparound. |
+| 2048 × 355, mux-2, 20-stage selective precharge | `Q[0]` | 2 ns, words 0–17 | SS passed all 18 reads. At TT and FF all nine programmed zeros read high in both floorplans. |
+| 2048 × 355, mux-2, 32-stage selective precharge | `Q[0]` | 2 ns, words 0–17 | TT and SS passed all 18 reads. At FF all nine programmed zeros still read high. |
+| 2048 × 355, mux-2, global precharge | `Q[0]` | 2 ns, words 0–17 | All 18 reads through the first coarse carry passed at FF, TT and SS. |
+| 4096 × 355, mux-4, two banks, 24-stage selective precharge | `Q[0]`, `Q[354]` | 2 ns, words 0–33 at SS and 0–2 at TT and FF | Both banks passed all 34 reads at SS. At TT and FF, `Q[0]` missed the zero at word 1 and the upper bank passed. The side-by-side layout reproduced the same miss at TT. |
+| 4096 × 355, mux-4, two banks, 32-stage selective precharge | `Q[0]`, `Q[354]` | 2 ns, words 0–2 | Both banks passed at TT. At FF the lower bank again missed word 1 and the upper bank passed. |
+| 16384 × 72, mux-8, two banks, global precharge | `Q[0]`, `Q[71]` | 6 ns, words 0–2 | Both banks passed at TT. The first coarse carry occurs at word 64, beyond this check. |
+
+On word 1 of the 2048 × 355 TT run, the 20-stage timer held `PRECH_SELN`
+low for 169 ps. The selected bitline `BLL<1>` peaked at 0.004 V and `Q[0]`
+stayed high at 0.70 V. At 32 stages, the pulse widened to 209 ps, the
+bitline reached 0.647 V and `Q[0]` went low. With `--prech-delay 32` the
+automatic inset moved from 51 to 53 CPP. The GDS kept its 96.288 × 45.733 µm
+footprint and passed full-macro DRC and LVS. On the 4096 × 355 layout the
+same timer selected 50 CPP, held the 97.584 × 86.611 µm footprint and passed
+DRC. The 34-read TT run with the 24-stage timer reached its 90-minute
+simulator limit. The completed three-read TT waveform captures the failure
+on the second read.
+
+Global precharge on the 2048 × 355 slice puts the controller at 50 CPP.
+Its inset measures 96.606 × 45.760 µm, 0.39% more area than the selective
+inset. It saves 3.48% against the 98.232 × 46.624 µm side-by-side layout
+with the same global precharge. The global inset passed DRC and LVS.
+
+```sh
+asap7-rom --sequential --flow-through --ce-paced --array.words 2048 \
+    --array.bits 355 --array.bitcell.fins 1 --array.strap-every 64 --mux 2 \
+    --control-inset-cpp auto --words words.json --package out --drc --lvs
+```

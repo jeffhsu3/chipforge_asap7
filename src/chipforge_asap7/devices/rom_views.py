@@ -848,7 +848,10 @@ def estimate_timing(
     raises ``ValueError`` (`chipforge_asap7.devices.rom_timing.check_mux1_precharge`)
     rather than get timing it would not meet.
     """
-    _need(spec)
+    # The sequential layout also compares the internal carry period before
+    # adding optional edge-pin routes. Such a macro labels its outputs Q<i>.
+    if not spec.sequential:
+        _need(spec)
     from .rom_timing import check_mux1_precharge
 
     check_mux1_precharge(spec)
@@ -866,6 +869,7 @@ def estimate_timing(
     # analytically: no path below queries array bitline/floating drains or VSS,
     # avoiding constructing O(words * bits) bitcell Transistor objects.
     names = spec.port_names
+    q0 = names.get("Q<0>", "Q<0>")
     periphery = _decoder(spec)
     if spec.sense:
         periphery += _lane(spec)
@@ -914,15 +918,10 @@ def estimate_timing(
             else 0
         )
     ) / 1000
-    ready_um = (
-        (
-            abs(spec.latch_y - lane.ready_track)
-            + abs(spec.control_pin_x("READY") - lane.ready_x)
-        )
-        / 1000
-        if spec.control
-        else across_um
-    )
+    ready_um = across_um
+    if spec.control:
+        y = spec.latch_y if spec.inset_cpp is None else spec.control_terminal_y
+        ready_um = (abs(y - lane.ready_track) + abs(spec.control_pin_x("READY") - lane.ready_x)) / 1000
 
     def load(net: str, wire_um: float = 0.0, extra_fF: float = 0.0) -> float:
         cap = gates[net] * c_fin + DIFFUSION_RATIO * diffusion[net] * c_fin
@@ -969,7 +968,10 @@ def estimate_timing(
     )
     sample_col_rc = OHM_PER_UM["M3"] * column * sample_branch_cap / 2000
 
-    q_um = max((um for pin, um in columns.items() if pin.startswith("Q[")), default=0)
+    q_um = max(
+        (um for pin, um in columns.items() if pin.startswith(("Q[", "Q<"))),
+        default=0,
+    )
     request = stage("C_REQ")
     # CLK rises: REQ falls, SAMPLE falls down the M3 column, each row's SAMPLEB
     # rises and its copy of SAMPLE falls, the register latch opens, and its two
@@ -983,9 +985,9 @@ def estimate_timing(
         + stage(f"S_SAMPLEL_R{worst_row}", lane_row_um)
         + stage("S_RX0")
         + stage("S_RY0")
-        + stage("Q[0]", q_um, OUTPUT_LOAD_FF)
+        + stage(q0, q_um, OUTPUT_LOAD_FF)
     )
-    slew = 2 * stage("Q[0]", q_um, OUTPUT_LOAD_FF)
+    slew = 2 * stage(q0, q_um, OUTPUT_LOAD_FF)
     # CLK falls: REQ rises, PRECHN rises, the latches' clock closes.
     if spec.sequential:
         prechn_um = sample_um if spec.selective_precharge else across_um
@@ -1106,7 +1108,7 @@ def estimate_timing(
             + stage(f"S_SAMPLEL_R{worst_row}", lane_row_um)
             + stage("S_LX0")
             + stage("S_LY0")
-            + stage("Q[0]", q_um, OUTPUT_LOAD_FF)
+            + stage(q0, q_um, OUTPUT_LOAD_FF)
         )
         if spec.sequential:
             hold = edge + stage("C_EN")
@@ -1167,7 +1169,7 @@ def estimate_timing(
         + load("S_LY0")
         + (load("S_LQ0") + load("S_RX0") + load("S_RY0") if spec.register else 0.0)
     )
-    q_int_fF = load("Q[0]", q_um, 0.0)
+    q_int_fF = load(q0, q_um, 0.0)
     q_load_fF = q_int_fF + OUTPUT_LOAD_FF
     bl_ways = 1.0 if spec.selective_precharge else float(spec.mux)
     bit_energy_fj = (
@@ -1605,13 +1607,13 @@ def _carry_tail(
     """
     cr = spec.coarse_row
     cap = model.wire_cap_fF_per_um
-    rise_um = (spec.coarse_y - spec.latch_y) / 1000
-    riser = "M5" if spec.banks == 2 else "M3"
+    risers = spec.coarse_riser_segments
+    rise_um = spec.coarse_riser_um
     arm_um = (cr.return_tap_xs["P1B"] - cr.p1_x) / 1000
     chan_um = abs(spec.coarse_clk_x("CRB1") - spec.control_pin_x("CRB1")) / 1000
-    rise = wire_rc(((riser, rise_um),), cap)
+    rise = wire_rc(risers, cap)
     track = clock_track_rc(arm_um, cr.clk_straps, cap)
-    back = wire_rc(((riser, rise_um), ("M4", arm_um + chan_um)), cap)
+    back = wire_rc((*risers, ("M4", arm_um + chan_um)), cap)
 
     def rc(*parts: tuple[float, float], gates_fF: float = 0.0) -> float:
         ohms = sum(p[0] for p in parts)

@@ -332,13 +332,8 @@ def _stack_rc(
     return ohms, ff
 
 
-def _coarse_riser(spec: RomDecoderSpec) -> tuple[float, str, float]:
-    """The coarse ring's riser from the controller: its length in um, its
-    layer, and the ohms of the via stacks at its two ends."""
-    rise_um = (spec.coarse_y - spec.latch_y) / 1000
-    layer = "M5" if spec.banks == 2 else "M3"
-    vias = 2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3 + (_R_V4 if spec.banks == 2 else 0.0))
-    return rise_um, layer, vias
+def _coarse_riser_via_ohms(spec: RomDecoderSpec) -> float:
+    return 2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3 + (_R_V4 if spec.banks == 2 else 0.0))
 
 
 def _coarse_return_rc(
@@ -353,14 +348,13 @@ def _coarse_return_rc(
     controller.
     """
     cr = spec.coarse_row
-    rise_um, v_layer, extra_r = _coarse_riser(spec)
     arm_um = (cr.return_tap_xs["P1B"] - cr.return_xs["P1B"]) / 1000
     chan_um = abs(spec.coarse_clk_x("CRB1") - spec.control_pin_x("CRB1")) / 1000
     track_r, _ = clock_track_rc(arm_um, cr.clk_straps, STACK_CAP_FF_PER_UM)
     _, track_c = clock_track_rc(cr.width / 1000, cr.clk_straps, STACK_CAP_FF_PER_UM)
     ret = _stack_rc(
-        ((v_layer, rise_um), ("M4", arm_um + chan_um)),
-        extra_ohms=extra_r + 2 * _R_V3 + 40.0,
+        (*spec.coarse_riser_segments, ("M4", arm_um + chan_um)),
+        extra_ohms=_coarse_riser_via_ohms(spec) + 2 * _R_V3 + 40.0,
         extra_ff=0.15,
     )
     return (track_r, track_c), ret
@@ -673,21 +667,26 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
         # with an M4 strap over each clock track.
         cr = spec.coarse_row
         c_span_um = cr.width / 1000
-        c_rise_um, c_v_layer, c_extra_r = _coarse_riser(spec)
+        c_extra_r = _coarse_riser_via_ohms(spec)
         rst_rc = _stack_rc(
-            ((c_v_layer, c_rise_um), ("M2", 0.5 * c_span_um)),
+            (*spec.coarse_riser_segments, ("M2", 0.5 * c_span_um)),
             extra_ohms=c_extra_r + 60.0,
             extra_ff=0.5 * c_span_um * STACK_CAP_FF_PER_UM["M2"] + 0.25,
         )
         track_r, track_c = clock_track_rc(0.5 * c_span_um, cr.clk_straps, STACK_CAP_FF_PER_UM)
         c_clk_rc = _stack_rc(
-            ((c_v_layer, c_rise_um),),
+            spec.coarse_riser_segments,
             extra_ohms=c_extra_r + 60.0 + track_r,
             extra_ff=2 * track_c + 0.25,
         )
         decoder[re.escape("PTR_RSTN")] = rst_rc
         for cnet in ("CPHI1", "CPHI2"):
             decoder[re.escape(cnet)] = c_clk_rc
+        if spec.inset_cpp is not None:
+            for net in ("CPHI1", "CPHI2", "PTR_RSTN"):
+                um = abs(spec.control_pin_x(net) - spec.coarse_clk_x(net)) / 1000
+                r, c = decoder[net]
+                decoder[net] = _stack_rc((("M4", um),), extra_ohms=r, extra_ff=c)
         (t_r, t_c), (r_r, r_c) = _coarse_return_rc(spec)
         for cnet in COARSE_RETURNS:
             decoder[re.escape(cnet)] = (t_r + r_r, t_c + r_c)
@@ -745,7 +744,8 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
         )
     else:
         dx_pre = abs(spec.control_pin_x("PRECHN") - lane.prechn_x) / 1000 if spec.control else 0.0
-        pre_segs: list[tuple[str, float]] = [("M2", dx_pre), ("M3_dense", array_um)]
+        horizontal = "M4" if spec.inset_cpp is not None else "M2"
+        pre_segs: list[tuple[str, float]] = [(horizontal, dx_pre), ("M3_dense", array_um)]
         pre_extra_ff = 0.35
         if spec.mux == 1:
             # Unbuffered mux=1 rows distribute PRECHN across every row on M2.
@@ -796,6 +796,18 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
         extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2),
     )
 
+    if spec.inset_cpp is not None:
+        # The lane column ends at its top rail. The remaining M3 runs from
+        # that rail to the channel and from the channel to the mirrored pin.
+        um = (spec.control_terminal_y - lane.height) / 1000
+        controls = [spec.lane_prech_net, "SAMPLE"]
+        if spec.mux > 1:
+            controls.extend(f"YSEL<{way}>" for way in range(spec.mux))
+        for net in controls:
+            key = re.escape(net)
+            r, c = ctrl_nets[key]
+            ctrl_nets[key] = _stack_rc((("M3", um),), extra_ohms=r, extra_ff=c)
+
     # Feedback SAMPLEB row carries the additional vertical+horizontal riser back
     # to the controller's SAMPLE_FB input.
     fb_nets: dict[str, tuple[float, float]] = {}
@@ -806,6 +818,10 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
             if spec.control
             else 0.5 * lane_um
         )
+        if spec.inset_cpp is not None:
+            route = spec.sample_return_segments
+            m3_fb = sum(length for layer, length in route if layer == "M3")
+            m4_fb = sum(length for layer, length in route if layer == "M4")
         fb_c = (
             row_long_rc[1]
             + m3_fb * STACK_CAP_FF_PER_UM["M3"]
@@ -830,8 +846,11 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
         if (spec.control and lane.replica)
         else array_um
     )
+    ready_m3 = 1.1
+    if spec.inset_cpp is not None:
+        ready_m3 += (spec.control_terminal_y - rdy_top_y) / 1000
     ready_rc = _stack_rc(
-        (("M4", dx_rdy + 0.3), ("M5", m5_rdy), ("M3", 1.1), ("M2", 1.0)),
+        (("M4", dx_rdy + 0.3), ("M5", m5_rdy), ("M3", ready_m3), ("M2", 1.0)),
         extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3 + _R_V4),
         extra_ff=0.40,
     )
@@ -882,62 +901,16 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
     ce_nets: dict[str, tuple[float, float]] = {}
     if spec.chip_enable:
         cs = spec.control_row
-        ce_m3_um = cs.height / 1000
-        ce_m2_um = (
-            sum(
-                hi - lo
-                for spans in cs.row_spans
-                if "CE" in spans
-                for lo, hi in (spans["CE"],)
-            )
-            / 1000
-        )
-        if spec.edge_pins:
-            ce_nets[r"CE"] = _stack_rc(
-                (
-                    ("M5", (spec.latch_y + cs.height) / 1000),
-                    ("M4", 0.25),
-                    ("M3", ce_m3_um),
-                    ("M2", max(0.15, ce_m2_um)),
-                ),
-                extra_ohms=_R_V4 + _R_V3 + _R_V2 + _R_V1 + _R_V0,
-            )
-        else:
-            ce_nets[r"CE"] = _stack_rc(
-                (
-                    ("M3", ce_m3_um),
-                    ("M2", max(0.15, ce_m2_um)),
-                ),
-                extra_ohms=_R_V2 + _R_V1 + _R_V0,
-            )
-
-    if spec.sequential:
-        cs = spec.control_row
-        rw_m3_um = cs.height / 1000
-        rw_m2_um = (
-            sum(
-                hi - lo
-                for spans in cs.row_spans
-                if "REWIND" in spans
-                for lo, hi in (spans["REWIND"],)
-            )
-            / 1000
-        )
-        if spec.edge_pins:
-            ce_nets[r"REWIND"] = _stack_rc(
-                (
-                    ("M5", (spec.latch_y + cs.height) / 1000),
-                    ("M4", 0.25),
-                    ("M3", rw_m3_um),
-                    ("M2", max(0.15, rw_m2_um)),
-                ),
-                extra_ohms=_R_V4 + _R_V3 + _R_V2 + _R_V1 + _R_V0,
-            )
-        else:
-            ce_nets[r"REWIND"] = _stack_rc(
-                (("M3", rw_m3_um), ("M2", max(0.15, rw_m2_um))),
-                extra_ohms=_R_V2 + _R_V1 + _R_V0,
-            )
+        control_inputs = ("CE", "REWIND") if spec.sequential else ("CE",)
+        for net in control_inputs:
+            m2_nm = sum(row[net][1] - row[net][0] for row in cs.row_spans if net in row)
+            segments = [("M3", cs.height / 1000), ("M2", max(0.15, m2_nm / 1000))]
+            via_r = _R_V2 + _R_V1 + _R_V0
+            if spec.edge_pins:
+                y = spec.latch_y + cs.height if spec.inset_cpp is None else spec.control_terminal_y
+                segments = [("M5", y / 1000), ("M4", 0.25), *segments]
+                via_r = _R_V4 + _R_V3 + _R_V2 + _R_V1 + _R_V0
+            ce_nets[net] = _stack_rc(segments, extra_ohms=via_r)
 
     return {
         **bitlines,
@@ -3508,7 +3481,7 @@ def characterize(
 
 
 def circuit_digest(spec: RomDecoderSpec) -> str:
-    """Identify the measured netlist and the mux-2 select-buffer placement.
+    """Identify the measured netlist and the selected controller placement.
 
     A macro's name only says its shape.  Programming is `read_sites`, the same
     for every image.
@@ -3518,12 +3491,18 @@ def circuit_digest(spec: RomDecoderSpec) -> str:
         for d in rom_macro_devices(spec, read_sites(spec))
     )
     digest = hashlib.sha256(repr(devices).encode())
-    if spec.sequential and spec.mux == 2 and spec.control_row.select_buffers_before_phi1:
-        # The old select-buffers-last layout has the same devices and macro
-        # name. A report for it measured different control-wire loads.
+    if spec.sequential and (
+        spec.control_row.select_buffers_before_phi1
+        or spec.control_row.rows != spec._sequential_control_rows[0]
+    ):
+        # Moving the select buffers or folding into another row changes the
+        # wire loads even when the transistor netlist stays the same.
         placed = spec.control_row.placed_gates
         locations = sorted((net, gate.row, gate.column) for net, gate in placed.items())
         digest.update(repr(locations).encode())
+    if spec.inset_cpp is not None:
+        routing = (spec.control_x, spec.control_terminal_y, sorted(spec.channel_track_y.items()))
+        digest.update(repr(routing).encode())
     return digest.hexdigest()
 
 

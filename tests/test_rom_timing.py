@@ -408,6 +408,25 @@ def test_mux2_report_from_before_the_select_buffers_moved_is_rejected(tmp_path: 
     assert load_report(_report(tmp_path, spec), spec)["typical"] == _measured()
 
 
+def test_sequential_fold_separates_layouts_with_the_same_gap(tmp_path, monkeypatch):
+    def macro():
+        return RomDecoderSpec(
+            RomArraySpec(64, 32), sequential=True, edge_pins=True, gap=5400
+        )
+
+    with monkeypatch.context() as fixed:
+        fixed.setattr(RomDecoderSpec, "_sequential_control_rows", (2,))
+        previous = macro()
+        report = _report(tmp_path, previous)
+    current = macro()
+    assert previous.effective_gap == current.effective_gap == 5400
+    assert (previous.control_row.rows, current.control_row.rows) == (2, 3)
+    assert previous.macro_name != current.macro_name
+    assert circuit_digest(previous) != circuit_digest(current)
+    with pytest.raises(ValueError, match="measured"):
+        load_report(report, current)
+
+
 def test_measured_liberty_carries_the_numbers_with_margin():
     spec = _macro()
     text = rom_macro_liberty(spec, "m", "typical", 1.0, None, _measured())

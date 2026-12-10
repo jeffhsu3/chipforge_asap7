@@ -12,19 +12,24 @@ import math
 import random
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from copy import copy
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from ..brom.views import normalize_corner
-from ..layout.grid import FIN_PITCH
+from ..layout.grid import FIN_PITCH, GATE_PITCH
 from ..optimization import bounded_search, pareto_front
-from .rom_control import auto_shift_delay
+from .finfet import DEVICE_GATE_CUT_HEIGHT
+from .rom_control import RomControlSpec, auto_shift_delay
 from .rom_decoder import (
     _HALF_M4,
     _HALF_M6,
+    COARSE_CLOCK_NETS,
+    END_CPP,
     M5_PITCH,
     SEGMENT_END,
     SEGMENT_GRID,
+    TRACK_PITCH,
     RomDecoderSpec,
 )
 from .rom_predecoder import Placement, network
@@ -86,7 +91,8 @@ class RomMetrics:
         return self.area_um2, self.wire_length_um
 
 
-def rom_metrics(spec: RomDecoderSpec) -> RomMetrics:
+def _macro_dimensions(spec: RomDecoderSpec) -> tuple[int, int]:
+    """Width and height of the routed macro envelope in nm."""
     x_lo, x_hi = spec.rows_span
     x_lo = min(x_lo, 0)
     x_hi = max(x_hi, spec.half_xs[-1] + spec.half.width)
@@ -119,7 +125,7 @@ def rom_metrics(spec: RomDecoderSpec) -> RomMetrics:
         x_lo = min(x_lo, vx0)
         x_hi = max(x_hi, vx1)
 
-    if spec.latch:
+    if spec.latch or spec.sequential:
         lx0, lx1 = spec.latch_ends
         x_lo = min(x_lo, lx0)
         x_hi = max(x_hi, lx1)
@@ -131,7 +137,10 @@ def rom_metrics(spec: RomDecoderSpec) -> RomMetrics:
             spec.fine_x + spec.fine_row.width,
             (spec.ysel_x + spec.ysel_row.width) if spec.ysel_row is not None else 0,
         )
-        y_hi = max(y_hi, spec.coarse_y + spec.coarse_row.height + FIN_PITCH)
+        # The uppermost coarse-row gate cut straddles the top rail.
+        y_hi = max(
+            y_hi, spec.coarse_y + spec.coarse_row.height + DEVICE_GATE_CUT_HEIGHT // 2
+        )
     if spec.control:
         x_hi = max(x_hi, spec.control_x + spec.control_row.width)
 
@@ -144,9 +153,97 @@ def rom_metrics(spec: RomDecoderSpec) -> RomMetrics:
         )
         width_nm = max(width_nm, n_pins * M5_PITCH)
 
-    height_nm = y_hi - y_lo
+    return width_nm, y_hi - y_lo
+
+
+def rom_metrics(spec: RomDecoderSpec) -> RomMetrics:
+    width_nm, height_nm = _macro_dimensions(spec)
     bits = spec.array.words * spec.array.bits
     return RomMetrics(width_nm, height_nm, sum(_wire_lengths(spec).values()), bits)
+
+
+def _choose_control_inset(spec: RomDecoderSpec) -> int | None:
+    """Find a smaller sequential layout that fits within the ordinary spine."""
+    ordinary = replace(spec, control_inset_cpp=None)
+    width, height = _macro_dimensions(ordinary)
+    best_area = width * height
+    best = None
+    pitch = GATE_PITCH
+    end = END_CPP * pitch
+    origin = ordinary.half.width
+    # Preserve the ordinary riser corridor to the left. On the right reserve
+    # the four end cells of the window plus the decoder tap and its filler.
+    risers = (
+        *ordinary.joins.values(),
+        *(ordinary.coarse_clk_x(net) for net in COARSE_CLOCK_NETS),
+    )
+    first = (max(risers) + TRACK_PITCH + 2 * end - origin) // pitch + 1
+    last = (ordinary.side_span(1)[0] - 6 * end - ordinary.control_row.width - origin) // pitch
+
+    # inset_cpp is being resolved for the first time. No cached property of
+    # spec can yet depend on its value. Share the fixed controller and lane
+    # plans, then give each trial its own gap, decoder and bridge routing.
+    template = copy(spec)
+    object.__setattr__(template, "control_row", ordinary.control_row)
+    object.__setattr__(template, "_min_lane", ordinary._min_lane)
+    if ordinary.banks == 2:
+        object.__setattr__(template, "_top_min_lane", ordinary._top_min_lane)
+    for cpp in range(max(1, first), last + 1):
+        trial = copy(template)
+        object.__setattr__(trial, "control_inset_cpp", cpp)
+        try:
+            w, h = _macro_dimensions(trial)
+            if w > width or h > height or w * h >= best_area:
+                continue
+            trial._check_inset_window()
+            trial._check_decoder_taps()
+            if trial.banks == 2:
+                _ = trial.coarse_m5_xs  # Each coarse output needs a clear upper-bank crossing.
+        except ValueError:
+            continue
+        best_area, best = w * h, cpp
+    return best
+
+
+def _select_sequential_control(
+    spec: RomDecoderSpec, folds: Sequence[Sequence[RomControlSpec]]
+) -> RomControlSpec:
+    """Pick the smaller routed macro if it meets the original fold's clock period."""
+    layouts: list[tuple[int, RomDecoderSpec]] = []
+    last_error: ValueError | None = None
+    for variants in folds:
+        for control in variants:
+            # control_row is being resolved on spec. Each trial pins that cached
+            # property before computing its own channel, row ends and clock wires.
+            trial = copy(spec)
+            object.__setattr__(trial, "control_row", control)
+            try:
+                width, height = _macro_dimensions(trial)
+            except ValueError as exc:
+                last_error = exc
+                continue
+            # First (narrowest) controller of this row count that routes in the macro.
+            layouts.append((width * height, trial))
+            break
+    if not layouts:
+        assert last_error is not None
+        raise last_error
+    baseline = layouts[0][1]
+    _, compact = min(layouts, key=lambda layout: layout[0])
+    if compact is baseline:
+        return baseline.control_row
+
+    def required_period(layout: RomDecoderSpec) -> float:
+        try:
+            return rom_timing(layout, "typical").required_period
+        except ValueError:
+            # Some drawable macros exceed the mux-1 precharge RC limit.
+            return math.inf
+
+    compact_period = required_period(compact)
+    if math.isfinite(compact_period) and compact_period <= required_period(baseline):
+        return compact.control_row
+    return baseline.control_row
 
 
 @dataclass(frozen=True)
@@ -516,12 +613,12 @@ def rom_timing(spec: RomDecoderSpec, corner: str = "slow") -> LibertyTiming:
     """`spec`'s estimated Liberty clock limits at `corner`, without drawing it.
 
     The same numbers `rom_macro_views` ships for an unmeasured corner, with
-    the pin columns estimated rather than drawn (within about 1 ps).
+    the pin columns estimated rather than drawn (within about 1 ps). A
+    sequential layout without edge pins has no M5 pin-column load.
     """
     corner = normalize_corner(corner)
-    return liberty_timing(
-        spec, corner, estimate_timing(spec, estimated_pin_columns(spec))
-    )
+    columns = estimated_pin_columns(spec) if spec.edge_pins else None
+    return liberty_timing(spec, corner, estimate_timing(spec, columns))
 
 
 class RomTargetError(ValueError):

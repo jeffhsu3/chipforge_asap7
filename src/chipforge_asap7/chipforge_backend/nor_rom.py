@@ -324,6 +324,7 @@ def nor_rom_spec(
     skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
     ce_paced: bool = NOR_ROM_DEFAULT_CE_PACED,
     sequential: bool = NOR_ROM_DEFAULT_SEQUENTIAL,
+    control_inset_cpp: int | Literal["auto"] | None = None,
 ) -> RomDecoderSpec:
     """Build the edge-pinned `RomDecoderSpec` for one bank slice.
 
@@ -333,7 +334,8 @@ def nor_rom_spec(
     ``ce_paced=True`` needs the flow-through read, turns on chip enable and
     allows up to `NOR_ROM_MAX_PACED_BITS` bits.  ``sequential=True`` builds a
     sequential-wordline streaming NOR ROM (edge flow-through, chip-enabled,
-    no address bus, synchronous ``REWIND``).
+    no address bus, synchronous ``REWIND``). For a sequential macro,
+    ``control_inset_cpp="auto"`` searches for a smaller controller floorplan.
     """
     _validate_nor_rom_options(
         column_mux,
@@ -391,6 +393,7 @@ def nor_rom_spec(
         ce_paced=ce_paced,
         sequential=sequential,
         selective_precharge=selective_precharge,
+        control_inset_cpp=control_inset_cpp,
         m5_mesh=m5_mesh,
         periph_vt=periph_vt,
         skew_sense=skew_sense,

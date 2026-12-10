@@ -746,7 +746,7 @@ def write_rom_package(
         }
 
     report = {
-        "spec": asdict(spec),
+        "spec": {**asdict(spec), "control_inset_cpp": spec.inset_cpp},
         "top_cell": name,
         "programming": {
             "digest": programming_digest(sites),
