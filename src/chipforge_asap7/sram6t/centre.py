@@ -161,9 +161,14 @@ def centre_targets(
     _, _, strip_end, _ = edge_boundary(next(r.cell for r in strips.references))
     # Each B riser on its own track inside its rails' ends, so its V4's pad
     # stops short of them: M4.S.4 wants rail ends aligned or 40 nm apart.
+    # They take their tracks before the DLs (`first`): a B riser must land on
+    # its own strip's rail, while a DL may take any track right of D.  Placed
+    # after them, from about 50 bits the DLs filled the right strip's inner
+    # end and pushed its B risers past the centre, onto no rail.
     for j in range(4):
         inset = 0.048 + j * TRACK / 1000
-        targets += [Target(f"B[{j}]", strip_end - inset), Target(f"B[{j}]", width - strip_end + inset)]
+        targets += [Target(f"B[{j}]", strip_end - inset, first=True),
+                    Target(f"B[{j}]", width - strip_end + inset, first=True)]  # fmt: skip
     for i, net in enumerate(rows["L"].right):
         targets.append(Target(net, centre + 0.15 + i * LITERAL_PITCH, ("top",), pad=True, direction=1))
     for net, x in replica_targets(spec, cells).items():
@@ -322,7 +327,9 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
         elif t.net in ("RWLR", "RBLR"):  # drawn with the replica column
             continue
         elif t.net.startswith("B["):
-            right = x > centre
+            right = t.x > centre
+            if (x < width - strip_end) if right else (x > strip_end):
+                raise RuntimeError(f"{t.net}'s {'right' if right else 'left'} riser at {x:.3f} um is off its strip")
             rail = b_rails[t.net.replace("B[", "B_R[") if right else t.net] * 1000
             for y in (band_top + rail, foot - rail):
                 cell.add(gdstk.Reference(via45, (x, um(y))))

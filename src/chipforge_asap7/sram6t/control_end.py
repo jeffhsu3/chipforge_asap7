@@ -101,6 +101,10 @@ class Target:
     pad: bool = False
     #: Search for a free track on one side of `x` only: +1 right, -1 left.
     direction: int = 0
+    #: Take a track before the other targets, whose order is the block's pin
+    #: order: for a riser that must land on one place, beside others that may
+    #: go anywhere.
+    first: bool = False
 
 
 @dataclass(frozen=True)
@@ -431,17 +435,26 @@ def route_control_end(
     by_net: dict[str, list[Target]] = defaultdict(list)
     for t in targets:
         by_net[t.net].append(t)
-    for net, ts in by_net.items():
+    # Nets with a `first` target take their tracks first; the block's pins
+    # and `placed_targets` keep the targets' order.
+    placed: dict[int, tuple[Target, float]] = {}
+    riser_of: dict[int, tuple[str, int, int, int]] = {}
+    for net in sorted(by_net, key=lambda n: not any(t.first for t in by_net[n])):
         if net not in where:
             raise RuntimeError(f"target {net} is on no row")
         cs = where[net]
-        for t in ts:
+        for t in by_net[net]:
             lo, hi = -1, top_edge
             if partial and t.edges == ("top",):
                 lo = min(cs)
             elif partial and t.edges == ("bottom",):
                 hi = max(cs)
-            placed_targets.append((t, place(net, t.x * 1000, lo, hi, t.pad, t.direction) / 1000))
+            placed[id(t)] = (t, place(net, t.x * 1000, lo, hi, t.pad, t.direction) / 1000)
+            riser_of[id(t)] = risers[-1]
+    in_order = [t for ts in by_net.values() for t in ts]
+    placed_targets += [placed[id(t)] for t in in_order]
+    # The trunks are assigned in riser order: keep it the targets' order too.
+    risers[:] = [riser_of[id(t)] for t in in_order]
     for net, cs in where.items():
         if len(cs) > 1 and net not in by_net:
             xs = [x for c in cs for x, _ in channels[c].pins[net]]
