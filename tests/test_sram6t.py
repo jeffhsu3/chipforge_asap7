@@ -566,7 +566,7 @@ def test_the_centre_band_hands_each_column_line_to_its_edges(cells):
 
 @pytest.mark.parametrize(
     ("wordlines", "bits"),
-    [(8, 2), (16, 32), (64, 2), (128, 2), pytest.param(256, 2, marks=pytest.mark.slow)],  # 256: 10 min
+    [(8, 2), (16, 32), (64, 2), (64, 64), (128, 2), pytest.param(256, 2, marks=pytest.mark.slow)],  # 256: 10 min
 )
 def test_the_centre_band_matches_its_netlist(tmp_path: Path, require_klayout, wordlines, bits):
     from chipforge_asap7.sram6t.centre import build_centre_band
