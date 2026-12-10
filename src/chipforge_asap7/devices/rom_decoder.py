@@ -814,7 +814,9 @@ class RomDecoderSpec:
         # ``None`` is auto: an explicit finger count, even 2, is kept as given.
         if self.predecoder_driver_fingers is None:
             object.__setattr__(
-                self, "predecoder_driver_fingers", self._default_predecoder_driver_fingers()
+                self,
+                "predecoder_driver_fingers",
+                self._default_predecoder_driver_fingers(),
             )
         # Shape trials and the CLI copy resolved specs. Reapply the original
         # setting, including an explicit count below a previous shape's paced floor.
@@ -829,7 +831,9 @@ class RomDecoderSpec:
         if self.ce_paced:
             done = max(done, auto_done_delay(self))
         object.__setattr__(
-            self, "done_delay", done if done == requested else _ResolvedDoneDelay(done, requested)
+            self,
+            "done_delay",
+            done if done == requested else _ResolvedDoneDelay(done, requested),
         )
         if self.driver_fingers is None:
             default_df = self._default_driver_fingers()
@@ -944,7 +948,9 @@ class RomDecoderSpec:
         slot_cpp = (self.interleave * self.array.bitcell.word_pitch) // GATE_PITCH
         nand_cpp = 2 * self.nand_fingers
         inv4_cpp = 5  # 4 fingers + 1 shared edge gate
-        req_filler = IN_SLOT_TAP_MIN_FILLER_CPP if self._needs_in_slot_taps() else END_CPP
+        req_filler = (
+            IN_SLOT_TAP_MIN_FILLER_CPP if self._needs_in_slot_taps() else END_CPP
+        )
         if slot_cpp - nand_cpp - inv4_cpp >= req_filler:
             return 4
         return 2
@@ -1134,7 +1140,11 @@ class RomDecoderSpec:
 
     @cached_property
     def stack(self) -> RowStack:
-        sizes = self.cell_fins if (self.predecode or self.sequential) else self.cell_fins[:2]
+        sizes = (
+            self.cell_fins
+            if (self.predecode or self.sequential)
+            else self.cell_fins[:2]
+        )
         return RowStack(
             rows=(tuple(max(self.rows[0][i], *(s[i] for s in sizes)) for i in (0, 1)),),
             vt=self.effective_periph_vt,
@@ -1143,7 +1153,11 @@ class RomDecoderSpec:
     @property
     def band_height(self) -> tuple[int, int] | None:
         # Preserve the original geometry/names when all roles have one size.
-        sizes = self.cell_fins if (self.predecode or self.sequential) else self.cell_fins[:2]
+        sizes = (
+            self.cell_fins
+            if (self.predecode or self.sequential)
+            else self.cell_fins[:2]
+        )
         if all(size == self.stack.rows[0] for size in sizes):
             return None
         return tuple(b.height for b in self.stack.bands())
@@ -1278,7 +1292,9 @@ class RomDecoderSpec:
                 if last is not None and last[0] == height and last[1] is not None:
                     return height, *last[1]
                 return height, segments, {k: "M4" for k in segments}, {}
-        raise ValueError("ROM M4/M6 segments do not fit within the row-pair routing bound")
+        raise ValueError(
+            "ROM M4/M6 segments do not fit within the row-pair routing bound"
+        )
 
     @cached_property
     def pair_height(self) -> int:
@@ -1422,17 +1438,15 @@ class RomDecoderSpec:
 
     def _pack_m4_m6(
         self, height: int, m4_reserve: int
-    ) -> (
+    ) -> tuple[
+        bool,
         tuple[
-            bool,
-            tuple[
-                dict[tuple[int, str], tuple[int, int, int]],
-                dict[tuple[int, str], Literal["M4", "M6"]],
-                dict[tuple[int, str], list[tuple[int, int, int, int, int, int, int]]],
-            ]
-            | None,
+            dict[tuple[int, str], tuple[int, int, int]],
+            dict[tuple[int, str], Literal["M4", "M6"]],
+            dict[tuple[int, str], list[tuple[int, int, int, int, int, int, int]]],
         ]
-    ):
+        | None,
+    ]:
         """Pack PA on M4 and split PB + predecoder internal nets across M4 and M6.
 
         Returns ``(tracks_fit, plan_or_none)`` so callers only retry with larger
@@ -1447,7 +1461,9 @@ class RomDecoderSpec:
         m6_ys_all = [self._m6_tracks(p, height) for p in range(self.pairs)]
         plan_mut: dict[tuple[int, str], tuple[int, Any]] = {}
         layers: dict[tuple[int, str], Literal["M4", "M6"]] = {}
-        drops: dict[tuple[int, str], list[tuple[int, int, int, int, int, int, int]]] = {}
+        drops: dict[
+            tuple[int, str], list[tuple[int, int, int, int, int, int, int]]
+        ] = {}
 
         # 1. Fixed PA rails on M4 (lower at bottom, upper at top of each pair).
         for pair in range(self.pairs):
@@ -1494,7 +1510,7 @@ class RomDecoderSpec:
             remaining = [
                 line
                 for line in sorted(
-                    spans, key=lambda l: (not l.startswith("PB<"), spans[l])
+                    spans, key=lambda name: (not name.startswith("PB<"), spans[name])
                 )
                 if (pair, line) not in plan_mut
             ]
@@ -1561,8 +1577,12 @@ class RomDecoderSpec:
                     x_m5 = M5_TRACK_OFFSET + (m0 + dm) * M5_PITCH
                     if x_m5 - _HALF_M5 < x_min or x_m5 + _HALF_M5 > x_max:
                         continue
-                    new_x0 = min(seg[0], (x_m5 - V5_M6_CAP) // SEGMENT_GRID * SEGMENT_GRID)
-                    new_x1 = max(seg[1], -(-(x_m5 + V5_M6_CAP) // SEGMENT_GRID) * SEGMENT_GRID)
+                    new_x0 = min(
+                        seg[0], (x_m5 - V5_M6_CAP) // SEGMENT_GRID * SEGMENT_GRID
+                    )
+                    new_x1 = max(
+                        seg[1], -(-(x_m5 + V5_M6_CAP) // SEGMENT_GRID) * SEGMENT_GRID
+                    )
                     if (new_x0, new_x1) != (seg[0], seg[1]) and not _fits_track(
                         m6_taken, y6, M6_PITCH, new_x0, new_x1, ignore=seg
                     ):
@@ -1579,7 +1599,9 @@ class RomDecoderSpec:
                         * SEGMENT_GRID
                     )
                     for y4 in cand_y4:
-                        if not _via_clear(v4_pts, x_m5, y4, M5_WIDTH, M4_WIDTH, V4_SPACE):
+                        if not _via_clear(
+                            v4_pts, x_m5, y4, M5_WIDTH, M4_WIDTH, V4_SPACE
+                        ):
                             continue
                         m5_y0 = (
                             min(y4 - V4_M5_CAP, y6 - V5_M5_CAP)
@@ -1635,7 +1657,10 @@ class RomDecoderSpec:
         | None
     ):
         """Try M4-only first (zero M5/M6 vias when M4 suffices), else split M4+M6."""
-        if all(len(self._tracks(p, height)) >= self._max_pair_clique for p in range(self.pairs)):
+        if all(
+            len(self._tracks(p, height)) >= self._max_pair_clique
+            for p in range(self.pairs)
+        ):
             m4_only = self._pack_m4_only(height)
             if m4_only is not None:
                 return m4_only
@@ -1792,7 +1817,11 @@ class RomDecoderSpec:
                     buckets[3].append((lo, hi, line))
                 else:
                     cols = pre_cols_of.get(line)
-                    if self.pre_columns > 1 and cols and (min(cols) + max(cols)) / 2.0 < mid_col:
+                    if (
+                        self.pre_columns > 1
+                        and cols
+                        and (min(cols) + max(cols)) / 2.0 < mid_col
+                    ):
                         buckets[1].append((lo, hi, line))
                     else:
                         buckets[2].append((lo, hi, line))
@@ -1850,9 +1879,7 @@ class RomDecoderSpec:
                 out[line] = last - (n_rpb - 1 - c) * TRACK_PITCH
             if n_rint:
                 end_int = (
-                    last - (n_rpb - 1) * TRACK_PITCH - JOIN_GROUP_GAP
-                    if n_rpb
-                    else last
+                    last - (n_rpb - 1) * TRACK_PITCH - JOIN_GROUP_GAP if n_rpb else last
                 )
                 for line, c in rint.items():
                     out[line] = end_int - (n_rint - 1 - c) * TRACK_PITCH
@@ -1975,9 +2002,7 @@ class RomDecoderSpec:
         """The top physical array for ``banks == 2``: ``(wl_words, top_phys_data_bits)``."""
         if self.banks != 2:
             raise ValueError("only a dual-bank ROM (banks=2) has a top array")
-        cells = replace(
-            self.array, words=self.wl_words, bits=self.top_phys_data_bits
-        )
+        cells = replace(self.array, words=self.wl_words, bits=self.top_phys_data_bits)
         if not self.sense:
             return cells
         every = cells.strap_every
@@ -2230,7 +2255,10 @@ class RomDecoderSpec:
         g_total = self.coarse_stages
         g_half = g_total // 2
         s0 = self.slot_x(0)
-        stage_cols = tuple((self.slot_x(self.interleave * g) - s0) // GATE_PITCH for g in range(g_total))
+        stage_cols = tuple(
+            (self.slot_x(self.interleave * g) - s0) // GATE_PITCH
+            for g in range(g_total)
+        )
         clk_fingers = 4 if g_total >= 16 else 2
         lead_w = 4 + clk_fingers
         # Place clock/reset block in the center lane, clear of left stages,
@@ -2240,7 +2268,9 @@ class RomDecoderSpec:
         min_x = max(
             self.pre_x(self.pre_columns) + 2 * GATE_PITCH,
             max(self.joins.values(), default=0) + 3 * GATE_PITCH,
-            (self.lane_tap_x + 3 * END_CPP * GATE_PITCH) if self.lane_tap_x is not None else 0,
+            (self.lane_tap_x + 3 * END_CPP * GATE_PITCH)
+            if self.lane_tap_x is not None
+            else 0,
         )
         # Convert macro X to coarse_row column index (M3 of col c is at coarse_x0 + (c+1)*54).
         lead_col = max(left_stage_hi + 3, -(-(min_x - self.coarse_x0) // GATE_PITCH))
@@ -2400,7 +2430,11 @@ class RomDecoderSpec:
         if not (self.sequential and self.banks == 2):
             return ()
         lane = self._lane()
-        used: set[int] = {lane.ready_x - M5_PITCH, lane.ready_x, lane.ready_x + M5_PITCH}
+        used: set[int] = {
+            lane.ready_x - M5_PITCH,
+            lane.ready_x,
+            lane.ready_x + M5_PITCH,
+        }
         used.update(self.top_sense_lane.m5_bitline_keepout)
         for tracks in self.bridge_m5_tracks.values():
             for x_br in tracks:
@@ -2525,11 +2559,15 @@ class RomDecoderSpec:
             trial = copy(self)
             object.__setattr__(trial, "bridge_m5_tracks", tracks)
             blocked = trial.top_sense_lane.m5_bitline_keepout
-            if all(tracks[net][0] not in blocked for net in self.coarse_clk_bridge_nets):
+            if all(
+                tracks[net][0] not in blocked for net in self.coarse_clk_bridge_nets
+            ):
                 return tracks
             avoid |= blocked
 
-    def _allocate_bridge_tracks(self, top_keepout: frozenset[int]) -> dict[str, tuple[int, ...]]:
+    def _allocate_bridge_tracks(
+        self, top_keepout: frozenset[int]
+    ) -> dict[str, tuple[int, ...]]:
         nets = self.bridge_nets
         lane = self._lane()
         used: set[int] = (
@@ -2566,7 +2604,9 @@ class RomDecoderSpec:
 
         # Pass 1: primary M5 column near each net's target entry.
         first = {
-            net: alloc_near(lane_target(net), across_top=net in self.coarse_clk_bridge_nets)
+            net: alloc_near(
+                lane_target(net), across_top=net in self.coarse_clk_bridge_nets
+            )
             for net in nets
         }
         # Pass 2: parallel M5 strap near the controller pin for sense-lane nets;
@@ -2609,14 +2649,24 @@ class RomDecoderSpec:
             assert yr is not None
             yx = self.ysel_x
             for way in range(self.mux):
-                out[f"YSEL<{way}>"] = (self.control_pin_x(f"YSEL<{way}>"), lane.ysel_x(way))
-                out[f"YSEL_Q<{way}>"] = (yx + yr.q_top_x(way), self.control_pin_x(f"YSEL_Q<{way}>"))
+                out[f"YSEL<{way}>"] = (
+                    self.control_pin_x(f"YSEL<{way}>"),
+                    lane.ysel_x(way),
+                )
+                out[f"YSEL_Q<{way}>"] = (
+                    yx + yr.q_top_x(way),
+                    self.control_pin_x(f"YSEL_Q<{way}>"),
+                )
             out["YSEL_M<0>"] = (yx + yr.m_x(0), self.control_pin_x("YSEL_M<0>"))
             out["PHI1"] = (self.control_pin_x("PHI1"), yx + yr.p1_x)
             out["PHI2"] = (self.control_pin_x("PHI2"), yx + yr.p2_x)
             out["FPHI1"] = (self.control_pin_x("FPHI1"), fx + fr.p1_x)
             out["FPHI2"] = (self.control_pin_x("FPHI2"), fx + fr.p2_x)
-            out["PTR_RSTN"] = (self.control_pin_x("PTR_RSTN"), fx + fr.rstn_x, yx + yr.rstn_x)
+            out["PTR_RSTN"] = (
+                self.control_pin_x("PTR_RSTN"),
+                fx + fr.rstn_x,
+                yx + yr.rstn_x,
+            )
         else:
             out["PHI1"] = (self.control_pin_x("PHI1"), fx + fr.p1_x)
             out["PHI2"] = (self.control_pin_x("PHI2"), fx + fr.p2_x)
@@ -2731,7 +2781,9 @@ class RomDecoderSpec:
         elif net.startswith("YSEL<") or net == "SAMPLE_ACKB":
             lane = self._lane()
             xc = self.control_pin_x(net)
-            x_far = lane.sense_x if net == "SAMPLE_ACKB" else lane.ysel_x(int(net[5:-1]))
+            x_far = (
+                lane.sense_x if net == "SAMPLE_ACKB" else lane.ysel_x(int(net[5:-1]))
+            )
             x0 = min(xc, x_far) - SEGMENT_END
             x1 = max(xc, x_far) + SEGMENT_END
         elif net.startswith("AMUX<"):
@@ -2905,7 +2957,9 @@ class RomDecoderSpec:
                 )
             ]
             if not ready:
-                raise ValueError("sequential channel outputs and join columns cannot be ordered")
+                raise ValueError(
+                    "sequential channel outputs and join columns cannot be ordered"
+                )
             b = min(
                 ready,
                 key=lambda n: min(abs(sx - joins[n]) for sx in sources[n]),  # type: ignore[operator]
@@ -2949,7 +3003,9 @@ class RomDecoderSpec:
             jx = joins[b]
             assert jx is not None
             if any(abs(jx - sx) < GATE_PITCH for sx in strap_xs):
-                while (first + lo_t * M4_PITCH - V3_CAP) - strap_top < LATCH_STRAP_CLEAR:
+                while (
+                    first + lo_t * M4_PITCH - V3_CAP
+                ) - strap_top < LATCH_STRAP_CLEAR:
                     lo_t += 1
             for p, pt in idx_of.items():
                 if (p in below and b in below[p]) or (
@@ -2985,8 +3041,10 @@ class RomDecoderSpec:
         # endpoints. The lower pin's M4 track must precede the upper one.
         before = {
             net: {
-                other for other, pins in lower.items()
-                if other != net and any(abs(a - b) < GATE_PITCH for a in pins for b in ends)
+                other
+                for other, pins in lower.items()
+                if other != net
+                and any(abs(a - b) < GATE_PITCH for a in pins for b in ends)
             }
             for net, ends in upper.items()
         }
@@ -2996,7 +3054,9 @@ class RomDecoderSpec:
         while len(tracks) < len(spans):
             ready = [n for n in spans if n not in tracks and before[n] <= tracks.keys()]
             if not ready:
-                raise ValueError("controller inset creates a cycle between opposed M3 pins")
+                raise ValueError(
+                    "controller inset creates a cycle between opposed M3 pins"
+                )
             net = max(ready, key=lambda n: spans[n][1] - spans[n][0])
             y = max((tracks[n] + 2 * M4_PITCH for n in before[net]), default=first)
             if any(
@@ -3004,7 +3064,13 @@ class RomDecoderSpec:
                 for x in upper[net]
                 for strap in self.latch_strap_xs.values()
             ):
-                clearance = self.latch_y + self.fine_row.height + CAP + LATCH_STRAP_CLEAR + V3_CAP
+                clearance = (
+                    self.latch_y
+                    + self.fine_row.height
+                    + CAP
+                    + LATCH_STRAP_CLEAR
+                    + V3_CAP
+                )
                 y = max(y, clearance + (M4_TRACK_OFFSET - clearance) % M4_PITCH)
             while not _fits_track(taken, y, M4_PITCH, *spans[net]):
                 y += M4_PITCH
@@ -3037,9 +3103,7 @@ class RomDecoderSpec:
         """Where each signal pin meets its M3, in macro coordinates."""
         lane = self.sense_lane
         names = self.port_names
-        q_pts = {
-            names[f"Q<{b}>"]: lane.q_pin(b) for b in range(self.bot_bits)
-        }
+        q_pts = {names[f"Q<{b}>"]: lane.q_pin(b) for b in range(self.bot_bits)}
         if self.banks == 2:
             top_lane = self.top_sense_lane
             for b in range(self.top_bits):
@@ -3086,12 +3150,7 @@ class RomDecoderSpec:
         if n_straps == 1:
             return (0,)
         return tuple(
-            sorted(
-                {
-                    round(i * (tiles - 1) / (n_straps - 1))
-                    for i in range(n_straps)
-                }
-            )
+            sorted({round(i * (tiles - 1) / (n_straps - 1)) for i in range(n_straps)})
         )
 
     @cached_property
@@ -3300,7 +3359,9 @@ class RomDecoderSpec:
                 if routed is not None:
                     can_stack_done = routed.columns < 2 * self.done_delay
                 else:
-                    can_stack_done = self.done_delay > 1 and self.done_delay != auto_done_delay(self)
+                    can_stack_done = (
+                        self.done_delay > 1 and self.done_delay != auto_done_delay(self)
+                    )
                 if not can_stack_done:
                     done_choices = (False,)
             folds: list[list[RomControlSpec]] = []
@@ -3338,25 +3399,25 @@ class RomDecoderSpec:
     ) -> RomControlSpec:
         assert self.shift_delay is not None
         return RomControlSpec(
-                        fingers=self.control_fingers,
-                        edge=True,
-                        sample_feedback=self.sample_feedback,
-                        done_delay=self.done_delay,
-                        n_fins=4,
-                        p_fins=4,
-                        band_height=SHIFT_BAND_HEIGHT,
-                        vt=self.effective_periph_vt,
-                        rows=ctrl_rows,
-                        mux=self.mux,
-                        selective_precharge=self.selective_precharge,
-                        prech_delay=self.prech_delay or 4,
-                        chip_enable=True,
-                        sample_fingers=self.effective_sample_fingers,
-                        sequential=True,
-                        shift_delay=self.shift_delay,
-                        stacked_done=stacked_done,
-                        stacked_shift=stacked_shift,
-                    )
+            fingers=self.control_fingers,
+            edge=True,
+            sample_feedback=self.sample_feedback,
+            done_delay=self.done_delay,
+            n_fins=4,
+            p_fins=4,
+            band_height=SHIFT_BAND_HEIGHT,
+            vt=self.effective_periph_vt,
+            rows=ctrl_rows,
+            mux=self.mux,
+            selective_precharge=self.selective_precharge,
+            prech_delay=self.prech_delay or 4,
+            chip_enable=True,
+            sample_fingers=self.effective_sample_fingers,
+            sequential=True,
+            shift_delay=self.shift_delay,
+            stacked_done=stacked_done,
+            stacked_shift=stacked_shift,
+        )
 
     @property
     def _plain_control_row(self) -> RomControlSpec:
@@ -3389,9 +3450,7 @@ class RomDecoderSpec:
             assert last_err is not None
             raise last_err
         assert self.prech_delay is not None
-        row_choices = (
-            (3,) if self.mux == 8 and self.prech_delay > 14 else (2, 3)
-        )
+        row_choices = (3,) if self.mux == 8 and self.prech_delay > 14 else (2, 3)
         last_err = None
         for ctrl_rows in row_choices:
             try:
@@ -3435,7 +3494,10 @@ class RomDecoderSpec:
     def control_window(self) -> tuple[int, int]:
         """Opening in the first three decoder row pairs, including end cells and well spacing."""
         end = END_CPP * GATE_PITCH
-        return self.control_x - 2 * end, self.control_x + self.control_row.width + 4 * end
+        return (
+            self.control_x - 2 * end,
+            self.control_x + self.control_row.width + 4 * end,
+        )
 
     @property
     def control_terminal_y(self) -> int:
@@ -3524,7 +3586,9 @@ class RomDecoderSpec:
     def join_bottom(self, line: str) -> int:
         """Bottom of `line`'s join column as the decoder draws it."""
         x = self.joins[line]
-        return min(self.pin_v3_y(pair, line, x) for pair in self.presence[line]) - V3_CAP
+        return (
+            min(self.pin_v3_y(pair, line, x) for pair in self.presence[line]) - V3_CAP
+        )
 
     @cached_property
     def latch_tracks(self) -> dict[str, int]:
@@ -3575,9 +3639,7 @@ class RomDecoderSpec:
     @cached_property
     def _top_min_lane(self) -> RomLaneSpec:
         """Cached narrowest top sense lane at ``array_y=0`` (for width sizing)."""
-        return self._top_lane_of(
-            self.top_half, None, y_origin=2 * FIN_PITCH, array_y=0
-        )
+        return self._top_lane_of(self.top_half, None, y_origin=2 * FIN_PITCH, array_y=0)
 
     def _lane(self, right_x: int | None = None) -> RomLaneSpec:
         """The bottom sense lane, at `right_x` or at its narrowest."""
@@ -3704,7 +3766,9 @@ class RomDecoderSpec:
                 # Leave a tap on each cut well and at least one legal filler
                 # between that tap and the previous cell on either side.
                 if left - start < 2 * end or stop - right < 2 * end:
-                    raise ValueError(f"controller inset does not fit the filler in decoder row {row}")
+                    raise ValueError(
+                        f"controller inset does not fit the filler in decoder row {row}"
+                    )
                 lane[-1:] = [(start, left - end), (right + end, stop)]
             spans = [
                 (lo, xs[0]),
@@ -3828,7 +3892,10 @@ class RomDecoderSpec:
         skew_tag = "_sk" if self.skew_sense else ""
         seq_tag = f"_seq{self.shift_delay}" if self.sequential else ""
         seq_tag += "_sd" if self.stacked_timers else ""
-        if self.sequential and self.control_row.rows != self._sequential_control_rows[0]:
+        if (
+            self.sequential
+            and self.control_row.rows != self._sequential_control_rows[0]
+        ):
             seq_tag += f"_r{self.control_row.rows}"
         if self.inset_cpp is not None:
             seq_tag += f"_inset{self.inset_cpp}"
@@ -4215,9 +4282,7 @@ def build_rom_decoder(
         xs = [spec.slot_x(w) for w in words]
         slot = _word_slot(spec, row % 2, lib)
         tapped_words = spec.slot_tap_words
-        slot_tap = (
-            _word_slot(spec, row % 2, lib, tapped=True) if tapped_words else None
-        )
+        slot_tap = _word_slot(spec, row % 2, lib, tapped=True) if tapped_words else None
         for w, x in zip(words, xs):
             put(slot_tap if w in tapped_words else slot, x)
         # Filler under the join columns, and to pad every row to one span.
@@ -4290,7 +4355,14 @@ def build_rom_decoder(
             opening, closing = spec.control_window
             spans = [(x0, opening), (closing, x1)]
         for start, stop in spans:
-            box(cell, "GATE_CUT", start, y_below - half_cut, stop, spec.row_y(above) + half_cut)
+            box(
+                cell,
+                "GATE_CUT",
+                start,
+                y_below - half_cut,
+                stop,
+                spec.row_y(above) + half_cut,
+            )
 
     # M4/M6 horizontal segments, M6 via stacks, and M3 join columns across pairs.
     labelled = set()
@@ -4315,9 +4387,23 @@ def build_rom_decoder(
             seg_drops = drops[pair, line]
             for x_m3, y4, pad_x0, pad_x1, x_m5, m5_y0, m5_y1 in seg_drops:
                 box(cell, "M4", pad_x0, y4 - _HALF_M4, pad_x1, y4 + _HALF_M4)
-                box(cell, "V4", x_m5 - _HALF_M5, y4 - _HALF_M4, x_m5 + _HALF_M5, y4 + _HALF_M4)
+                box(
+                    cell,
+                    "V4",
+                    x_m5 - _HALF_M5,
+                    y4 - _HALF_M4,
+                    x_m5 + _HALF_M5,
+                    y4 + _HALF_M4,
+                )
                 box(cell, "M5", x_m5 - _HALF_M5, m5_y0, x_m5 + _HALF_M5, m5_y1)
-                box(cell, "V5", x_m5 - _HALF_M5, y - _HALF_M6, x_m5 + _HALF_M5, y + _HALF_M6)
+                box(
+                    cell,
+                    "V5",
+                    x_m5 - _HALF_M5,
+                    y - _HALF_M6,
+                    x_m5 + _HALF_M5,
+                    y + _HALF_M6,
+                )
             if line in spec.joins:
                 x = spec.joins[line]
                 y_v3 = spec.pin_v3_y(pair, line, x)
@@ -4501,9 +4587,7 @@ def build_rom(
         _draw_seq_shift_and_control(spec, cell, lib)
         _draw_coarse_shift(spec, cell, lib)
     if spec.banks == 2 and spec.sense:
-        top_lane = build_rom_lane(
-            spec.top_sense_lane, top=spec.top_array_y, lib=lib
-        )
+        top_lane = build_rom_lane(spec.top_sense_lane, top=spec.top_array_y, lib=lib)
         cell.add(gdspy.CellReference(top_lane))
         _tie_top_lane_vdd(spec, cell)
         _draw_bank_bridge(spec, cell)
@@ -4514,7 +4598,9 @@ def build_rom(
     return cell
 
 
-def _draw_inset_control(spec: RomDecoderSpec, cell: Any, lib: Any, controller: Any) -> None:
+def _draw_inset_control(
+    spec: RomDecoderSpec, cell: Any, lib: Any, controller: Any
+) -> None:
     """Place the controller over the channel, under the decoder's M4 and M6 wires."""
     gdspy = require_gdspy()
     cs = spec.control_row
@@ -4530,7 +4616,8 @@ def _draw_inset_control(spec: RomDecoderSpec, cell: Any, lib: Any, controller: A
     ):
         support = RowSupportSpec(stack=cs.stack, kind=kind, width_cpp=END_CPP)
         item = _shared(
-            lib, support.cell_name,
+            lib,
+            support.cell_name,
             lambda s=support: build_row_support(s, lib=lib, draw_pin_labels=False),
         )
         cell.add(gdspy.CellReference(item, (x, top), x_reflection=True))
@@ -4540,7 +4627,9 @@ def _draw_inset_control(spec: RomDecoderSpec, cell: Any, lib: Any, controller: A
     for i, net in enumerate(("VSS", "VDD"), 1):
         x = right + 2 * end + i * TRACK_PITCH
         rails = [top - y for y, name in cs.rails if name == net]
-        feed = min(y for y, name in spec.supply_rails if y >= spec.row_y(6) and name == net)
+        feed = min(
+            y for y, name in spec.supply_rails if y >= spec.row_y(6) and name == net
+        )
         rails.append(feed)
         box(cell, "M3", x - HALF, min(rails) - CAP, x + HALF, max(rails) + CAP)
         for y in rails:
@@ -4588,11 +4677,19 @@ def _draw_seq_shift_and_control(spec: RomDecoderSpec, cell: Any, lib: Any) -> No
 
     def support_2(kind: str, cpp: int) -> Any:
         s = RowSupportSpec(stack=row_stack_2, kind=kind, width_cpp=cpp)  # type: ignore[arg-type]
-        return _shared(lib, s.cell_name, lambda: build_row_support(s, lib=lib, draw_pin_labels=False))
+        return _shared(
+            lib,
+            s.cell_name,
+            lambda: build_row_support(s, lib=lib, draw_pin_labels=False),
+        )
 
     def support_1(kind: str, cpp: int) -> Any:
         s = RowSupportSpec(stack=row_stack_1, kind=kind, width_cpp=cpp)  # type: ignore[arg-type]
-        return _shared(lib, s.cell_name, lambda: build_row_support(s, lib=lib, draw_pin_labels=False))
+        return _shared(
+            lib,
+            s.cell_name,
+            lambda: build_row_support(s, lib=lib, draw_pin_labels=False),
+        )
 
     # Bottom 2 rows (rows 0..1): filler + FINE [+ filler + YSEL] + filler + CTRL[0..1] + right ends.
     cell.add(gdspy.CellReference(support_2("filler", END_CPP), (spec.latch_ends[0], y)))
@@ -4707,7 +4804,14 @@ def _draw_seq_shift_and_control(spec: RomDecoderSpec, cell: Any, lib: Any) -> No
 
     if spec.sample_feedback:
         x_fb, yf = lane.sense_x, lane.feedback_y
-        box(cell, "M2", x_fb - PAD, yf - HALF, lane.sample_x + GATE_PITCH + PAD, yf + HALF)
+        box(
+            cell,
+            "M2",
+            x_fb - PAD,
+            yf - HALF,
+            lane.sample_x + GATE_PITCH + PAD,
+            yf + HALF,
+        )
         box(cell, "V2", x_fb - HALF, yf - HALF, x_fb + HALF, yf + HALF)
         tr_fb = draw_m4_seg("SAMPLE_ACKB")
         connect_control("SAMPLE_ACKB", tr_fb)
@@ -4808,7 +4912,11 @@ def _draw_coarse_shift(spec: RomDecoderSpec, cell: Any, lib: Any) -> None:
 
     def support(kind: str, cpp: int) -> Any:
         s = RowSupportSpec(stack=cr_placed.stack, kind=kind, width_cpp=cpp)  # type: ignore[arg-type]
-        return _shared(lib, s.cell_name, lambda: build_row_support(s, lib=lib, draw_pin_labels=False))
+        return _shared(
+            lib,
+            s.cell_name,
+            lambda: build_row_support(s, lib=lib, draw_pin_labels=False),
+        )
 
     # Left & right outer row ends matching decoder rows_span and strap_xs.
     x_left, x_right = spec.rows_span[0], spec.slots_span[1]
@@ -4817,7 +4925,9 @@ def _draw_coarse_shift(spec: RomDecoderSpec, cell: Any, lib: Any) -> None:
     cell.add(gdspy.CellReference(support("tap", END_CPP), (x_left + end_w, cy)))
     left_in_cpp = (cx0 - (x_left + 2 * end_w)) // GATE_PITCH
     assert left_in_cpp >= 2, f"coarse left filler too narrow: {left_in_cpp} CPP"
-    cell.add(gdspy.CellReference(support("filler", left_in_cpp), (x_left + 2 * end_w, cy)))
+    cell.add(
+        gdspy.CellReference(support("filler", left_in_cpp), (x_left + 2 * end_w, cy))
+    )
 
     x_coarse_end = cx0 + cr_placed.width
     right_in_cpp = (x_right - x_coarse_end) // GATE_PITCH
@@ -4831,8 +4941,14 @@ def _draw_coarse_shift(spec: RomDecoderSpec, cell: Any, lib: Any) -> None:
     for net, xs in spec.strap_xs.items():
         net_rails = [cy + ry for ry, rn in cr_placed.rails if rn == net]
         dec_rails = [y_r for y_r, rn in spec.supply_rails if rn == net]
-        y_start = spec.top_array_y if (spec.banks == 2 and net == "VSS") else (
-            spec.top_vdd_stripe_y if (spec.banks == 2 and net == "VDD") else max(dec_rails)
+        y_start = (
+            spec.top_array_y
+            if (spec.banks == 2 and net == "VSS")
+            else (
+                spec.top_vdd_stripe_y
+                if (spec.banks == 2 and net == "VDD")
+                else max(dec_rails)
+            )
         )
         for x in xs:
             box(cell, "M3", x - HALF, y_start, x + HALF, coarse_top + CAP)
@@ -4864,22 +4980,52 @@ def _draw_coarse_shift(spec: RomDecoderSpec, cell: Any, lib: Any) -> None:
             bx0 -= bx0 % SEGMENT_GRID
             bx1 += -bx1 % SEGMENT_GRID
             box(cell, "M4", bx0, y_drop - _HALF_M4, bx1, y_drop + _HALF_M4)
-            box(cell, "V4", xm5 - _HALF_M5, y_drop - _HALF_M4, xm5 + _HALF_M5, y_drop + _HALF_M4)
+            box(
+                cell,
+                "V4",
+                xm5 - _HALF_M5,
+                y_drop - _HALF_M4,
+                xm5 + _HALF_M5,
+                y_drop + _HALF_M4,
+            )
             # Vertical M5 across top array.
-            box(cell, "M5", xm5 - _HALF_M5, y_drop - V4_M5_CAP, xm5 + _HALF_M5, y_top_jog + V4_M5_CAP)
-            box(cell, "V4", xm5 - _HALF_M5, y_top_jog - _HALF_M4, xm5 + _HALF_M5, y_top_jog + _HALF_M4)
+            box(
+                cell,
+                "M5",
+                xm5 - _HALF_M5,
+                y_drop - V4_M5_CAP,
+                xm5 + _HALF_M5,
+                y_top_jog + V4_M5_CAP,
+            )
+            box(
+                cell,
+                "V4",
+                xm5 - _HALF_M5,
+                y_top_jog - _HALF_M4,
+                xm5 + _HALF_M5,
+                y_top_jog + _HALF_M4,
+            )
             # Top jog at y_top_jog: xm5 <-> xq (V3) -> M3 up into coarse_row.
             tx0 = min(xq - SEGMENT_END, xm5 - V4_M4_CAP)
             tx1 = max(xq + SEGMENT_END, xm5 + V4_M4_CAP)
             tx0 -= tx0 % SEGMENT_GRID
             tx1 += -tx1 % SEGMENT_GRID
             box(cell, "M4", tx0, y_top_jog - _HALF_M4, tx1, y_top_jog + _HALF_M4)
-            box(cell, "V3", xq - HALF, y_top_jog - _HALF_M4, xq + HALF, y_top_jog + _HALF_M4)
+            box(
+                cell,
+                "V3",
+                xq - HALF,
+                y_top_jog - _HALF_M4,
+                xq + HALF,
+                y_top_jog + _HALF_M4,
+            )
             box(cell, "M3", xq - HALF, y_top_jog - V3_CAP, xq + HALF, cy)
 
         # M5 bridges for the coarse clocks, PTR_RSTN and the returns, from the
         # bottom-gap channel up to coarse_row, each on its own M4 track there.
-        nets = sorted(spec.coarse_clk_bridge_nets, key=spec.top_coarse_clk_ys.__getitem__)
+        nets = sorted(
+            spec.coarse_clk_bridge_nets, key=spec.top_coarse_clk_ys.__getitem__
+        )
         spans = []
         for cnet in nets:
             xm5 = spec.bridge_m5_tracks[cnet][0]
@@ -4892,11 +5038,39 @@ def _draw_coarse_shift(spec: RomDecoderSpec, cell: Any, lib: Any) -> None:
             y_top = spec.top_coarse_clk_ys[cnet]
             xm5 = spec.bridge_m5_tracks[cnet][0]
             x_clk = spec.coarse_clk_x(cnet)
-            box(cell, "V4", xm5 - _HALF_M5, y_bot - _HALF_M4, xm5 + _HALF_M5, y_bot + _HALF_M4)
-            box(cell, "M5", xm5 - _HALF_M5, y_bot - V4_M5_CAP, xm5 + _HALF_M5, y_top + V4_M5_CAP)
-            box(cell, "V4", xm5 - _HALF_M5, y_top - _HALF_M4, xm5 + _HALF_M5, y_top + _HALF_M4)
+            box(
+                cell,
+                "V4",
+                xm5 - _HALF_M5,
+                y_bot - _HALF_M4,
+                xm5 + _HALF_M5,
+                y_bot + _HALF_M4,
+            )
+            box(
+                cell,
+                "M5",
+                xm5 - _HALF_M5,
+                y_bot - V4_M5_CAP,
+                xm5 + _HALF_M5,
+                y_top + V4_M5_CAP,
+            )
+            box(
+                cell,
+                "V4",
+                xm5 - _HALF_M5,
+                y_top - _HALF_M4,
+                xm5 + _HALF_M5,
+                y_top + _HALF_M4,
+            )
             box(cell, "M4", cx_lo, y_top - _HALF_M4, cx_hi, y_top + _HALF_M4)
-            box(cell, "V3", x_clk - HALF, y_top - _HALF_M4, x_clk + HALF, y_top + _HALF_M4)
+            box(
+                cell,
+                "V3",
+                x_clk - HALF,
+                y_top - _HALF_M4,
+                x_clk + HALF,
+                y_top + _HALF_M4,
+            )
             box(cell, "M3", x_clk - HALF, y_top - V3_CAP, x_clk + HALF, cy)
 
 
@@ -5004,7 +5178,9 @@ def _draw_address_latches(spec: RomDecoderSpec, cell: Any, lib: Any) -> None:
         ):
             track = spec.channel_track_y[net]
             box(cell, "M3", x_m3 - HALF, y_bot_m3, x_m3 + HALF, track + V3_CAP)
-            box(cell, "V3", x_m3 - HALF, track - _HALF_M4, x_m3 + HALF, track + _HALF_M4)
+            box(
+                cell, "V3", x_m3 - HALF, track - _HALF_M4, x_m3 + HALF, track + _HALF_M4
+            )
             x0, x1 = spec._channel_span(net)
             box(cell, "M4", x0, track - _HALF_M4, x1, track + _HALF_M4)
     for line in spec.channel_lines:
@@ -5194,8 +5370,22 @@ def _draw_bank_bridge(spec: RomDecoderSpec, cell: Any) -> None:
         if not (spec.latch or spec.sequential):
             # Bare dual-bank sense lane without latches: launch M3 -> V3 -> M4 in bottom gap.
             x_bot_m3 = bot_lane.prechn_x if net == "PRECHN" else bot_lane.sample_x
-            box(cell, "M3", x_bot_m3 - HALF, bot_lane.height, x_bot_m3 + HALF, y_bot + V3_CAP)
-            box(cell, "V3", x_bot_m3 - HALF, y_bot - _HALF_M4, x_bot_m3 + HALF, y_bot + _HALF_M4)
+            box(
+                cell,
+                "M3",
+                x_bot_m3 - HALF,
+                bot_lane.height,
+                x_bot_m3 + HALF,
+                y_bot + V3_CAP,
+            )
+            box(
+                cell,
+                "V3",
+                x_bot_m3 - HALF,
+                y_bot - _HALF_M4,
+                x_bot_m3 + HALF,
+                y_bot + _HALF_M4,
+            )
             bx0 = min(x_bot_m3 - SEGMENT_END, min(xs_m5) - V4_M4_CAP)
             bx1 = max(x_bot_m3 + SEGMENT_END, max(xs_m5) + V4_M4_CAP)
             bx0 -= bx0 % SEGMENT_GRID
@@ -5203,12 +5393,40 @@ def _draw_bank_bridge(spec: RomDecoderSpec, cell: Any) -> None:
             box(cell, "M4", bx0, y_bot - _HALF_M4, bx1, y_bot + _HALF_M4)
         # Parallel bottom V4 -> vertical M5 bridges -> top V4 -> top M4 -> top V3 -> top lane M3.
         for x_m5 in xs_m5:
-            box(cell, "V4", x_m5 - _HALF_M5, y_bot - _HALF_M4, x_m5 + _HALF_M5, y_bot + _HALF_M4)
-            box(cell, "M5", x_m5 - _HALF_M5, y_bot - V4_M5_CAP, x_m5 + _HALF_M5, y_top + V4_M5_CAP)
-            box(cell, "V4", x_m5 - _HALF_M5, y_top - _HALF_M4, x_m5 + _HALF_M5, y_top + _HALF_M4)
+            box(
+                cell,
+                "V4",
+                x_m5 - _HALF_M5,
+                y_bot - _HALF_M4,
+                x_m5 + _HALF_M5,
+                y_bot + _HALF_M4,
+            )
+            box(
+                cell,
+                "M5",
+                x_m5 - _HALF_M5,
+                y_bot - V4_M5_CAP,
+                x_m5 + _HALF_M5,
+                y_top + V4_M5_CAP,
+            )
+            box(
+                cell,
+                "V4",
+                x_m5 - _HALF_M5,
+                y_top - _HALF_M4,
+                x_m5 + _HALF_M5,
+                y_top + _HALF_M4,
+            )
         tx0, tx1 = spec._top_bridge_span(net)
         box(cell, "M4", tx0, y_top - _HALF_M4, tx1, y_top + _HALF_M4)
-        box(cell, "V3", x_top_m3 - HALF, y_top - _HALF_M4, x_top_m3 + HALF, y_top + _HALF_M4)
+        box(
+            cell,
+            "V3",
+            x_top_m3 - HALF,
+            y_top - _HALF_M4,
+            x_top_m3 + HALF,
+            y_top + _HALF_M4,
+        )
         box(cell, "M3", x_top_m3 - HALF, y_top - V3_CAP, x_top_m3 + HALF, top_lane_y)
 
 
@@ -5646,10 +5864,14 @@ def main(argv: list[str] | None = None) -> None:
             )
         checks = manifest["artifacts"]["macro"]
         drc = checks.get("drc")
-        if (isinstance(drc, dict) and drc) or checks.get("lvs") in ("failed", "timed_out"):
+        if (isinstance(drc, dict) and drc) or checks.get("lvs") in (
+            "failed",
+            "timed_out",
+        ):
             problems.append("ROM physical checks failed")
         raise SystemExit(
-            "; ".join(problems or ["ROM checks failed"]) + "; see manifest.json and reports"
+            "; ".join(problems or ["ROM checks failed"])
+            + "; see manifest.json and reports"
         )
 
 
