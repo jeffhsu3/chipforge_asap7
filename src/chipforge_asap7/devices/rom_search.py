@@ -665,6 +665,8 @@ class RomTargetPlan:
     notes: tuple[str, ...] = ()
     #: Clock edges between reads (S): more than one only for a paced macro.
     read_interval_cycles: int = 1
+    #: Optional carry-aware spacing (S_carry >= S) after each 1/K coarse carry.
+    carry_spacing_cycles: int | None = None
 
     @property
     def met(self) -> bool:
@@ -672,7 +674,11 @@ class RomTargetPlan:
 
     def meets(self, timing: LibertyTiming) -> bool:
         return _meets(
-            timing, self.target_period_ps, self.max_clk_q_ps, self.read_interval_cycles
+            timing,
+            self.target_period_ps,
+            self.max_clk_q_ps,
+            self.read_interval_cycles,
+            self.carry_spacing_cycles,
         )
 
     def report(self) -> dict[str, Any]:
@@ -729,9 +735,15 @@ def _label(spec: RomDecoderSpec) -> str:
 
 
 def _meets(
-    t: LibertyTiming, period: float, max_clk_q: float | None, every: int = 1
+    t: LibertyTiming,
+    period: float,
+    max_clk_q: float | None,
+    every: int = 1,
+    carry_every: int | None = None,
 ) -> bool:
-    return t.period_for(every) <= period and (max_clk_q is None or t.clk_q <= max_clk_q)
+    return t.period_for(every, carry_spacing_cycles=carry_every) <= period and (
+        max_clk_q is None or t.clk_q <= max_clk_q
+    )
 
 
 def _shape_scaled(spec: RomDecoderSpec) -> dict[str, Any]:
@@ -818,6 +830,8 @@ def plan_rom_target(
     seed: int = 0,
     jobs: int = 1,
     read_interval_cycles: int = 1,
+    carry_spacing_cycles: int | None = None,
+    carry_period: int | None = None,
 ) -> RomTargetPlan:
     """The smallest macro like `spec` whose Liberty meets `target_period_ps`.
 
@@ -862,6 +876,28 @@ def plan_rom_target(
             "read_interval_cycles > 1 needs a paced macro (ce_paced): a plain "
             "one reads on every enabled edge"
         )
+    carry_every = carry_spacing_cycles
+    if carry_every is not None:
+        if (
+            isinstance(carry_every, bool)
+            or not isinstance(carry_every, int)
+            or carry_every < every
+        ):
+            raise ValueError(
+                f"carry_spacing_cycles must be an integer >= read_interval_cycles "
+                f"({every}), got {carry_every!r}"
+            )
+        if not (spec.ce_paced and spec.sequential):
+            raise ValueError(
+                "carry_spacing_cycles requires a paced sequential macro "
+                "(ce_paced=True, sequential=True)"
+            )
+    if carry_period is not None and (
+        isinstance(carry_period, bool)
+        or not isinstance(carry_period, int)
+        or carry_period < 1
+    ):
+        raise ValueError(f"carry_period must be a positive integer, got {carry_period!r}")
     corner = normalize_corner(corner)
     spec = replace(spec, edge_pins=True)
     choices = {
@@ -897,6 +933,17 @@ def plan_rom_target(
         for f in choices["fins"]:
             for b in choices["banks"]:
                 for m in choices["muxes"]:
+                    if (
+                        carry_period is not None
+                        and spec.interleave * m != carry_period
+                    ):
+                        reject(
+                            f,
+                            b,
+                            m,
+                            f"carry period {spec.interleave * m} != {carry_period}",
+                        )
+                        continue
                     lines = spec.array.words // m
                     if max_wordlines is not None and lines > max_wordlines:
                         reject(f, b, m, f"{lines} wordlines, over {max_wordlines}")
@@ -924,12 +971,15 @@ def plan_rom_target(
                 continue
             candidates.append(result)
             assert result.timing is not None
-            if _meets(result.timing, target_period_ps, max_clk_q_ps, every):
+            if _meets(result.timing, target_period_ps, max_clk_q_ps, every, carry_every):
                 screened.append(result)
             else:
+                req_ps = result.timing.period_for(
+                    every, carry_spacing_cycles=carry_every
+                )
                 reject(
                     f, b, m,
-                    f"fastest periphery needs {result.timing.period_for(every):.0f} ps"
+                    f"fastest periphery needs {req_ps:.0f} ps"
                     f" (clk_q {result.timing.clk_q:.0f} ps) at {corner}",
                 )  # fmt: skip
         screened.sort(
@@ -948,7 +998,9 @@ def plan_rom_target(
                     continue
                 candidates.append(result)
                 assert result.timing is not None
-                if _meets(result.timing, target_period_ps, max_clk_q_ps, every):
+                if _meets(
+                    result.timing, target_period_ps, max_clk_q_ps, every, carry_every
+                ):
                     return result
             return fastest
         return None
@@ -967,7 +1019,7 @@ def plan_rom_target(
             best.spec, evaluations=packing_evaluations, seed=seed
         ).selected
         timing = rom_timing(packed.spec, corner)
-        if _meets(timing, target_period_ps, max_clk_q_ps, every):
+        if _meets(timing, target_period_ps, max_clk_q_ps, every, carry_every):
             best = replace(packed, timing=timing)
         else:
             notes.append(
@@ -975,7 +1027,10 @@ def plan_rom_target(
             )
     fastest = min(
         candidates,
-        key=lambda c: (c.timing.period_for(every), c.metrics.area_um2),  # type: ignore[union-attr]
+        key=lambda c: (
+            c.timing.period_for(every, carry_spacing_cycles=carry_every),  # type: ignore[union-attr]
+            c.metrics.area_um2,
+        ),
         default=None,
     )
     plan = RomTargetPlan(
@@ -988,6 +1043,7 @@ def plan_rom_target(
         fastest,
         tuple(notes),
         every,
+        carry_every,
     )
     if best is None:
         if fastest is None:
@@ -996,10 +1052,11 @@ def plan_rom_target(
                 f"no legal shape for {spec.array.words} words: {reasons}", plan
             )
         assert fastest.timing is not None
+        req_ps = fastest.timing.period_for(every, carry_spacing_cycles=carry_every)
         raise RomTargetError(
             f"no {spec.array.words}x{spec.array.bits} shape meets "
             f"{target_period_ps:g} ps at {corner}: the fastest, "
-            f"{_label(fastest.spec)}, needs {fastest.timing.period_for(every):.0f} ps"
+            f"{_label(fastest.spec)}, needs {req_ps:.0f} ps"
             + (
                 f" with clk_q {fastest.timing.clk_q:.0f} ps"
                 if max_clk_q_ps is not None
