@@ -1641,6 +1641,22 @@ def liberty_timing(
     paced = getattr(measured, "read_interval", None)
     if spec.ce_paced and paced is not None:
         period = max(period, paced)
+    # A carry keeps a sequential macro for `carry_time`: a read sooner than
+    # that after the one that carries is held back.  The walk behind
+    # `min_period` passes while the held read still lands by the edge after
+    # its own, which a paced reader on a faster clock does not wait for.
+    carry_time = getattr(measured, "carry_time", None)
+    if spec.sequential and spec.ce_paced and carry_time is not None:
+        period = max(period, carry_time)
+    # A sequential macro's read that does not carry: its period before the
+    # carry walk lengthened it, or the paced reads' interval if that is longer.
+    normal = getattr(measured, "normal_min_period", None)
+    if spec.sequential and normal is not None:
+        if spec.ce_paced and paced is not None:
+            normal = max(normal, paced)
+        normal *= MEASURED_MARGIN
+    else:
+        normal = None
     return LibertyTiming(
         corner,
         MEASURED_MARGIN * max(measured.clk_q_rise[load], measured.clk_q_fall[load]),
@@ -1649,6 +1665,7 @@ def liberty_timing(
         MEASURED_MARGIN * measured.min_high,
         "spice",
         paced=spec.ce_paced,
+        normal_read_interval=normal,
         carry_period=(spec.interleave * spec.mux) if spec.sequential else None,
     )
 

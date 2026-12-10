@@ -557,7 +557,10 @@ def write_rom_package(
     reads; default 1), ``"capture_cycles"`` (C, the edges from a read to the
     one that captures ``Q``) and ``"capture_margin_ps"`` (default 0): it is
     met when the pulse widths fit the period, the read interval fits S
-    periods and, with C, clk_q plus the margin fits C periods.
+    periods and, with C, clk_q plus the margin fits C periods.  A sequential
+    paced macro's may add ``"carry_spacing_cycles"``, the edges from a read
+    whose shift carries to the next: the interval of a read that does not
+    carry then has to fit S periods, and the carry read's that many.
     """
     from .rom_netlist import rom_macro_cdl, rom_macro_devices, rom_macro_ports
     from .rom_timing import load_report
@@ -570,11 +573,20 @@ def write_rom_package(
     )
 
     if target is not None and not spec.ce_paced:
-        for key in ("read_interval_cycles", "capture_cycles", "capture_margin_ps"):
+        for key in (
+            "read_interval_cycles",
+            "capture_cycles",
+            "capture_margin_ps",
+            "carry_spacing_cycles",
+        ):
             if key in target and not (
                 key == "read_interval_cycles" and target[key] == 1
             ):
                 raise ValueError(f"a clock target's {key} needs a ce_paced macro")
+    if target is not None and "carry_spacing_cycles" in target and not spec.sequential:
+        raise ValueError(
+            "a clock target's carry_spacing_cycles needs a sequential macro"
+        )
     sites = sorted(set(programmed))
     measured = load_report(timing, spec) if timing is not None else {}
     out.mkdir(parents=True, exist_ok=True)
@@ -781,6 +793,15 @@ def write_rom_package(
         report["read"]["read_interval_ps"] = {
             corner: round(limits.read_interval, 2) for corner, limits in shipped.items()
         }
+        normal = {
+            corner: round(limits.normal_read_interval, 2)
+            for corner, limits in shipped.items()
+            if limits.normal_read_interval is not None
+        }
+        if spec.sequential and normal:
+            # All but one read in `carry_period` take the shorter interval.
+            report["read"]["normal_read_interval_ps"] = normal
+            report["read"]["carry_period"] = spec.interleave * spec.mux
 
     failed = False
     if target is not None:
@@ -793,7 +814,12 @@ def write_rom_package(
         limits = shipped[corner]
         period = float(target["period_ps"])
         every = int(target.get("read_interval_cycles", 1))
-        required = limits.period_for(every)
+        carry_every = target.get("carry_spacing_cycles")
+        required = (
+            limits.period_for(every)
+            if carry_every is None
+            else limits.period_for(every, carry_spacing_cycles=int(carry_every))
+        )
         met = required <= period
         paced: dict[str, Any] = {}
         if spec.ce_paced:
@@ -802,6 +828,16 @@ def write_rom_package(
                 "edge_period_ps": round(limits.edge_period, 2),
                 "read_interval_ps": round(limits.read_interval, 2),
             }
+            if carry_every is not None:
+                paced |= {
+                    "carry_spacing_cycles": int(carry_every),
+                    "carry_period": spec.interleave * spec.mux,
+                    "normal_read_interval_ps": (
+                        None
+                        if limits.normal_read_interval is None
+                        else round(limits.normal_read_interval, 2)
+                    ),
+                }
             capture = target.get("capture_cycles")
             if capture is not None:
                 margin = float(target.get("capture_margin_ps", 0.0))

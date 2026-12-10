@@ -854,6 +854,62 @@ def test_extracted_switch_level_matches_verilog_full_walk(tmp_path, words, bits,
             )
 
 
+@pytest.mark.parametrize(("words", "mux"), [(16, 1), (32, 2)])
+def test_the_coarse_ring_turns_after_the_last_read_of_each_group(tmp_path, words, mux):
+    """Which read carries, for a reader that paces around it (`carry_gaps`):
+    read ``interleave * mux - 1`` counted from reset or ``REWIND``, and every
+    ``interleave * mux`` after it.  The extracted ring has turned by the time
+    that read's cycle settles, and not a read sooner."""
+    from chipforge_asap7.devices.rom_timing import carry_gaps
+
+    spec = RomDecoderSpec(
+        RomArraySpec(words, 4, RomBitcellSpec(fins=2), strap_every=8),
+        mux=mux,
+        banks=1,
+        sequential=True,
+        edge_pins=False,
+    )
+    group = spec.interleave * spec.mux
+    devices, labels, net = _extract_macro(tmp_path, spec, [])
+    clk, rstn, ce, rw = net["CLK"], net["RESETN"], net["CE"], net["REWIND"]
+    coarse = [net[f"COARSE<{g}>"] for g in range(spec.coarse_stages)]
+
+    def cycle(state, ce_v: int, rw_v: int):
+        for clk_v in (0, 1, 0):
+            state = _settle_macro(
+                devices, labels, {clk: clk_v, rstn: 1, ce: ce_v, rw: rw_v}, state
+            )
+        return state
+
+    def stage(state) -> int:
+        on = [g for g, n in enumerate(coarse) if state[n] == 1]
+        assert len(on) == 1
+        return on[0]
+
+    state = _settle_macro(devices, labels, {clk: 0, rstn: 0, ce: 0, rw: 0}, {})
+    state = _settle_macro(devices, labels, {clk: 0, rstn: 1, ce: 0, rw: 0}, state)
+    turned = []
+    for k in range(group + 3):
+        before = stage(state)
+        state = cycle(state, 1, 0)
+        if stage(state) != before:
+            turned.append(k)
+    assert turned == [group - 1]
+    slow = carry_gaps(spec, group + 3, 1, 2)
+    assert [k for k, gap in enumerate(slow) if gap == 2] == turned
+
+    # A rewind three words into the second group starts the count again.
+    state = cycle(state, 1, 1)
+    assert stage(state) == 0
+    turned = []
+    for k in range(group):
+        before = stage(state)
+        state = cycle(state, 1, 0)
+        if stage(state) != before:
+            turned.append(k)
+    assert turned == [group - 1]
+
+
 # ── Package invariance, OpenROAD LEF, and OpenSTA Liberty ─────────────────────
 
 
@@ -1004,6 +1060,35 @@ def test_inset_llama_global_precharge_reads_through_carry_at_fast_corner(tmp_pat
         rom_timing.default_osdi(Path("/tmp/chipforge_osdi_cache")), ("Q[0]",), tmp_path,
     )
     assert rom_timing.paced_read_errors(wave, stimulus, [data[w] for w in reads], 2) == []
+
+
+@pytest.mark.slow
+def test_a_reader_that_waits_after_the_carry_read_meets_a_faster_clock(tmp_path):
+    """A 128-stage coarse ring at the slow corner on an 800 ps clock.  Reads
+    two edges apart: the carry holds the next read back past its capture and
+    the one after is lost.  Four edges after the read that carries
+    (`rom_timing.carry_gaps`): every word is read, and that read is on time."""
+    if not _has_tool("ngspice"):
+        pytest.skip("ngspice not installed")
+    spec = nor_rom_spec(
+        1024, 16, column_mux=1, fins=1, strap_every=64, sequential=True,
+        ce_paced=True, selective_precharge=False,
+    )  # fmt: skip
+    assert spec.coarse_stages == 128
+    osdi = rom_timing.default_osdi(Path("/tmp/chipforge_osdi_cache"))
+
+    def walk(carry_every: int):
+        return rom_timing.check_carry_pacing(
+            spec, rom_timing.CORNERS["slow"], osdi, tmp_path / f"carry{carry_every}",
+            period=800.0, every=2, carry_every=carry_every,
+        )  # fmt: skip
+
+    paced = walk(4)
+    assert paced.passed, paced.errors
+    assert abs(paced.late_after_carry_ps) < 100.0
+    plain = walk(2)
+    assert not plain.passed and plain.samples == plain.reads - 1
+    assert [e[:7] for e in plain.errors] == ["read 8:", "read 9:"]
 
 
 @pytest.mark.slow

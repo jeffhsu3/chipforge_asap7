@@ -5637,12 +5637,45 @@ def main(argv: list[str] | None = None) -> None:
                 "What --capture-cycles leaves after clk_q, in ps: the capture "
                 "path's wire, mux and setup.",
             ),
+            Option(
+                "carry_spacing_cycles",
+                int | None,
+                None,
+                "With --sequential and --ce-paced: clock edges from a read "
+                "whose shift carries, the last of each interleave * mux, to "
+                "the next (at least S).  The other reads' interval must then "
+                "fit S periods and only a carry read's this many.",
+            ),
+            Option(
+                "check_carry_pacing",
+                Path | None,
+                None,
+                "Simulate a walk through the first coarse carry on a "
+                "--clock-period-ps clock, reads --read-interval-cycles edges "
+                "apart and --carry-spacing-cycles after the one that carries, "
+                "and write the result here instead of a macro; its working "
+                "files go beside it.  Needs --sequential and --ce-paced.",
+            ),
+            Option(
+                "clock_period_ps",
+                float | None,
+                None,
+                "The clock --check-carry-pacing runs at, in ps.",
+            ),
         ),
     )
     spec: RomDecoderSpec = args.spec
     if args.auto_done_delay and spec.flow_through:
         spec = replace(spec, done_delay=None)
-    if any(path is not None for path in (args.views, args.package, args.characterize)):
+    if any(
+        path is not None
+        for path in (
+            args.views,
+            args.package,
+            args.characterize,
+            args.check_carry_pacing,
+        )
+    ):
         # A macro that is placed or simulated has its pins at its edge.
         spec = replace(spec, edge_pins=True)
     sizing = None
@@ -5683,6 +5716,9 @@ def main(argv: list[str] | None = None) -> None:
             if report["failed"]:
                 reasons = "; ".join(f"{c}: {r}" for c, r in report["failed"].items())
                 raise SystemExit(f"error: corners failed: {reasons}")
+            return
+        if args.check_carry_pacing is not None:
+            _check_carry_pacing(args, spec)
             return
         if args.timing is not None and args.package is None and args.views is None:
             raise ValueError("--timing is for --package or --views")
@@ -5884,7 +5920,81 @@ def _paced_target(args: Any) -> dict[str, Any]:
     if args.capture_cycles is not None:
         out["capture_cycles"] = args.capture_cycles
         out["capture_margin_ps"] = args.capture_margin_ps
+    out |= _carry_spacing(args)
     return out
+
+
+def _carry_spacing(args: Any) -> dict[str, Any]:
+    """``--carry-spacing-cycles``, where given, as a keyword."""
+    if args.carry_spacing_cycles is None:
+        return {}
+    return {"carry_spacing_cycles": args.carry_spacing_cycles}
+
+
+def _check_carry_pacing(args: Any, spec: RomDecoderSpec) -> None:
+    """Run ``--check-carry-pacing`` at each of ``--corners`` and write the
+    report; a corner whose walk fails exits 1."""
+    import json
+    import subprocess
+    from concurrent.futures import ThreadPoolExecutor
+
+    from .rom_timing import CORNERS, check_carry_pacing, circuit_digest, default_osdi
+
+    if args.clock_period_ps is None:
+        raise ValueError("--check-carry-pacing needs --clock-period-ps")
+    if not (spec.sequential and spec.ce_paced):
+        raise ValueError("--check-carry-pacing needs --sequential and --ce-paced")
+    every = args.read_interval_cycles
+    carry_every = (
+        every if args.carry_spacing_cycles is None else args.carry_spacing_cycles
+    )
+    if every < 1 or carry_every < every:
+        raise ValueError(
+            "--carry-spacing-cycles must be at least --read-interval-cycles, "
+            f"which is at least 1: got {carry_every} and {every}"
+        )
+    work = args.check_carry_pacing.with_suffix(".work")
+    osdi = args.osdi or default_osdi(work / "model")
+
+    def walk(corner: str) -> dict[str, Any]:
+        try:
+            return check_carry_pacing(
+                spec, CORNERS[corner], osdi, work / corner,
+                period=args.clock_period_ps, every=every, carry_every=carry_every,
+                capture=args.capture_cycles,
+            ).report()  # fmt: skip
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            return {"passed": False, "errors": [str(exc)]}
+
+    with ThreadPoolExecutor(max(1, min(args.jobs, len(args.corners)))) as pool:
+        corners = dict(zip(args.corners, pool.map(walk, args.corners), strict=True))
+    report = {
+        "macro": spec.macro_name,
+        "circuit_sha256": circuit_digest(spec),
+        "clock_period_ps": args.clock_period_ps,
+        "read_interval_cycles": every,
+        "carry_spacing_cycles": carry_every,
+        "carry_period": spec.interleave * spec.mux,
+        "corners": corners,
+    }
+    args.check_carry_pacing.parent.mkdir(parents=True, exist_ok=True)
+    args.check_carry_pacing.write_text(json.dumps(report, indent=2) + "\n")
+    failed = [corner for corner, result in corners.items() if not result["passed"]]
+    mark = "✗" if failed else "✓"
+    print(
+        f"{mark} {spec.macro_name}: a carry walk at {args.clock_period_ps:g} ps, "
+        f"reads {every} edges apart and {carry_every} after a carry "
+        f"-> {args.check_carry_pacing}"
+    )
+    if failed:
+
+        def reason(result: dict[str, Any]) -> str:
+            if result["errors"]:
+                return result["errors"][0]
+            return f"SAMPLE pulsed {result['samples']} times in {result['reads']} reads"
+
+        reasons = "; ".join(f"{c}: {reason(corners[c])}" for c in failed)
+        raise SystemExit(f"error: corners failed: {reasons}")
 
 
 def _plan_target(args: Any, spec: RomDecoderSpec, size_options: Any) -> Any:
@@ -5904,6 +6014,7 @@ def _plan_target(args: Any, spec: RomDecoderSpec, size_options: Any) -> Any:
             "with --search, --pack, --auto-size or --wl-load-ff"
         )
     paced = _paced_target(args)
+    carry = _carry_spacing(args)
     max_clk_q = (
         None
         if "capture_cycles" not in paced
@@ -5913,6 +6024,7 @@ def _plan_target(args: Any, spec: RomDecoderSpec, size_options: Any) -> Any:
         plan = plan_rom_target(
             spec, args.target_period_ps, corner=args.target_corner, jobs=args.jobs,
             read_interval_cycles=args.read_interval_cycles, max_clk_q_ps=max_clk_q,
+            **carry,
         )  # fmt: skip
     except RomTargetError as exc:
         words = max_words_for_target(
@@ -5922,6 +6034,7 @@ def _plan_target(args: Any, spec: RomDecoderSpec, size_options: Any) -> Any:
             jobs=args.jobs,
             read_interval_cycles=args.read_interval_cycles,
             max_clk_q_ps=max_clk_q,
+            **carry,
         ) if spec.array.words >= 32 else 0  # fmt: skip
         hint = (
             f"; banks of {words} words would meet it"
@@ -5940,11 +6053,20 @@ def _plan_target(args: Any, spec: RomDecoderSpec, size_options: Any) -> Any:
         f"✓ target {plan.target_period_ps:g} ps at {plan.corner}: "
         f"m{best.spec.mux} b{best.spec.banks} f{best.spec.array.bitcell.fins} "
         f"{best.spec.effective_periph_vt}{'+skew' if best.spec.skew_sense else ''} "
-        f"needs {t.period_for(plan.read_interval_cycles):.0f} ps (clk_q {t.clk_q:.0f} ps"
+        f"needs {t.period_for(plan.read_interval_cycles, **carry):.0f} ps "
+        f"(clk_q {t.clk_q:.0f} ps"
         + (
             f", read interval {t.read_interval:.0f} ps over "
             f"{plan.read_interval_cycles} edges"
-            if plan.read_interval_cycles > 1
+            if plan.read_interval_cycles > 1 and not carry
+            else ""
+        )
+        + (
+            f", read interval {t.normal_read_interval:.0f} ps over "
+            f"{plan.read_interval_cycles} edges and {t.read_interval:.0f} ps over "
+            f"{args.carry_spacing_cycles} after each carry, one read in "
+            f"{t.carry_period}"
+            if carry and t.normal_read_interval is not None
             else ""
         )
         + "), "

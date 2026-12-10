@@ -397,9 +397,11 @@ can glitch. Without a carry, `CRB1` and `CRB2` stay high and the phases run
 unchanged. `tests/test_rom_control.py` checks both cases at the switch
 level, with the returns held.
 
-**Characterization** walks a carry, `interleave * mux + 2` reads with the
-last two words flipped. It ships the longer of that period and the period of
+**Characterization** walks a carry, `interleave * mux + 2` reads. The last
+two words differ from the first two, and each of the last three differs from
+the word before it. It ships the longer of that period and the period of
 the first three reads, which never reach a carry.
+[What the walk leaves out](#pacing-around-the-carry)
 
 **Far-latch capture.** The read timer holds the far sample latch open.
 On the 1024 × 192 mux-1 ROM with 2-fin cells and array straps every 16
@@ -508,6 +510,123 @@ columns, and that layout has not yet been simulated.
 
 Driving the masters one read early would take `CPHI1`'s trip off the carry,
 because a master can load during any read before the slave transfers.
+
+### Pacing around the carry
+
+Only one read in `K = 8 * mux` carries, so a paced sequential macro
+(`--sequential --ce-paced`) states two read intervals. A reader that counts
+its reads can then space most of them `S` edges apart and wait `S_carry` edges
+only after a read that carries.
+
+**Which read carries.** The read of the last word of each coarse group: read
+`K - 1` counted from reset or `REWIND`, and every `K` reads after it. Its
+shift turns the coarse ring, so the long gap goes between that read and the
+next. `rom_timing.carry_gaps` gives the gaps, and
+`tests/test_rom_sequential.py` checks on the extracted macro that the ring has
+turned once that read's cycle settles and not a read sooner, from reset and
+after a rewind. Nothing in the macro reports the carry: the reader keeps the
+count.
+
+**A read during the carry.** A read whose edge comes before the carry has
+ended is not lost. The controller holds the request and starts the read when
+the carry ends, so its word arrives late by as long as the carry still had to
+run. The read after that one is lost if its edge comes while the held read is
+under way. So the gap after a read that carries has to cover the whole carry:
+a shorter one makes the next word later than `clk_q` says.
+
+**The Liberty.** `rom_read_interval` stays the carry read's interval `R`, so a
+reader that ignores the rest is still safe. Two more cell attributes say what
+the other reads need:
+
+| Attribute | Meaning |
+| :--- | :--- |
+| `rom_read_interval` | `R`: from a read that carries to the next read |
+| `rom_normal_read_interval` | `R_n`: from any other read to the next |
+| `rom_carry_period` | `K`: reads from one carry to the next |
+
+**The target rule.** With `--carry-spacing-cycles S_carry`, a paced sequential
+macro meets `T` when
+`max(2*min_pulse_width_low, 2*min_pulse_width_high, R_n/S, R/S_carry) <= T`,
+and the capture rule is unchanged. `plan_rom_target(...,
+carry_spacing_cycles=S_carry)`, the backend's `plan_nor_rom` and the
+manifest's `target` block use it; the manifest's `read` block lists
+`normal_read_interval_ps` per corner and `carry_period`. The search may change
+the mux, and with it `K`, so read `K` from the plan or the Liberty rather than
+assuming it.
+
+**Measured.** `--characterize` already searches the period of reads 0 to 2,
+which do not carry, before its walk through the first carry lengthens
+`min_period`. The report keeps the first as `normal_min_period`, and the
+Liberty ships `R_n` as 1.25 times the longer of that and the paced interval.
+
+The walk reads at every edge and judges each word at the next edge, so it
+passes on a period shorter than the carry while the held read still lands in
+time. The report therefore also gives `carry_time`: the walk's period plus how
+much later `SAMPLE` rose in the read after the carry than in the reads before
+it. A paced macro's Liberty ships `R` as 1.25 times the longest of
+`min_period`, the paced interval and `carry_time`. A report from before these
+fields has no `R_n`, every read is held to `R`, and `R` is the walk's.
+
+1024x16 mux 1 has the same 128 coarse stages as 4096x355 mux 4 and a walk of
+only 10 reads. At the slow corner, with ngspice 47 and BSIM-CMG 107, a normal
+read's `SAMPLE` rose about 970 ps after its edge. The walk at every edge, in
+ps:
+
+| Period | Walk | Read after the carry held back | Period + held |
+| ---: | :--- | ---: | ---: |
+| 1800 | fails | — | — |
+| 2000 | fails: the last read is lost | 914 | 2914 |
+| 2200 | passes | 718 | 2918 |
+| 2600 | passes | 323 | 2923 |
+
+So the carry keeps this macro about 2920 ps, and the walk passes 720 ps short
+of that. The estimate of its carry read at this corner is 3116 ps before the
+margin. The same macro read two edges apart on an 800 ps clock:
+
+| Gap after the read that carries | Result |
+| :--- | :--- |
+| 4 edges, 3200 ps | Passes. The next read is on time, within 22 ps. |
+| 2 edges, 1600 ps | Fails. The next read is held 1290 ps, past its capture, and the one after is lost. |
+| 2 edges, and 4 after the next read instead | Fails. The next read is held 1290 ps, past its capture. |
+
+A 64x16 macro has 8 coarse stages and too short a carry to tell the spacings
+apart: both passed on a 300 ps clock and both failed at 250 ps. Its slow
+corner, characterized to 25 ps, gave a `normal_min_period` of 491 ps, a
+`min_period` of 603 ps and a `carry_time` of 749 ps.
+
+**Estimates.** 4096x355, mux 4, two banks, RVT periphery, global precharge,
+1-fin bitcells, array straps every 64 rows and the automatic controller inset,
+in ps. `K` is 32. The last column is the clock the rule above needs at
+`S = 2` and `S_carry = 4`.
+
+| Corner | `clk_q` | `R_n` | `R` | Clock at `S = 2`, `S_carry = 4` |
+| :--- | ---: | ---: | ---: | ---: |
+| slow | 2521 | 2872 | 6586 | 1647 |
+| typical | 1955 | 2213 | 5075 | 1269 |
+| fast | 1565 | 1771 | 4063 | 1016 |
+
+At `S_carry = 3` the slow corner needs 2195 ps. Without carry spacing it needs
+3293 ps, because every read is held to `R`.
+
+**The check at the reader's clock.** `--check-carry-pacing` runs one transient
+per corner: the walk through the first carry, `K + 2` reads, on a
+`--clock-period-ps` clock with `CE` high `S` edges apart and `S_carry` after
+read `K - 1`. A corner passes when every word is on `Q[0]` `C` edges after
+its read (`--capture-cycles`, `S` if not given), is still there at the next
+read's edge, and `SAMPLE` pulsed once per read. The walk's words differ on
+each side of the carry, so a held read shows as the word before it. The
+result, written as JSON, also lists when each read sampled
+(`sample_delays_ps`) and how long the read after the carry was held
+(`late_after_carry_ps`, about zero when the gap covers the carry). The command
+exits 1 if a corner fails. It is a check at one clock, not a search:
+`--characterize` finds the limits.
+
+```sh
+asap7-rom --sequential --flow-through --ce-paced --array.words 4096 \
+    --array.bits 355 --array.bitcell.fins 1 --array.strap-every 64 --mux 4 \
+    --banks 2 --control-inset-cpp auto --check-carry-pacing carry.json \
+    --clock-period-ps 2000 --read-interval-cycles 2 --carry-spacing-cycles 4
+```
 
 ### Sequential reads at Llama build sizes
 
