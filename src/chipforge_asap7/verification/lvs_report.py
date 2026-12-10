@@ -291,7 +291,15 @@ def run_hierarchical_lvs(
             command=cmd,
         )
         summary = summarize_gdsbend_report(report)
-        failing = () if status == "match" else (cell_name,)
+        failing = (
+            ()
+            if status == "match"
+            else tuple(
+                c["layout"] or c["reference"] or cell_name
+                for c in summary["circuits"]
+                if c["status"] != "match"
+            )
+        )
         return HierarchicalLVSResult(
             matched=(status == "match"),
             lvs=lvs,

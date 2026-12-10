@@ -104,24 +104,190 @@ def is_gdsbend_report(path: str | Path) -> bool:
         return False
 
 
+def _fmt_coord(item: dict[str, Any]) -> str:
+    if "x_nm" in item and "y_nm" in item:
+        return f" @({item['x_nm']}nm,{item['y_nm']}nm)"
+    return ""
+
+
+def _fmt_diag_example(kind: str, item: dict[str, Any]) -> str:
+    if kind == "device":
+        pins = item.get("pins") or {}
+        nfin = item.get("nfin")
+        w = f"nfin={nfin}" if nfin is not None else f"w={item.get('width_nm', '?')}nm"
+        pin_s = f"d={pins.get('d', '?')},g={pins.get('g', '?')},s={pins.get('s', '?')}"
+        return f"{item.get('name', '?')} {item.get('model', '?')} {w} ({pin_s}){_fmt_coord(item)}"
+    if kind == "inst":
+        pin_s = ",".join(str(p) for p in (item.get("pins") or [])[:4])
+        return f"{item.get('name', '?')} {item.get('model', '?')} ({pin_s}){_fmt_coord(item)}"
+    inc = ",".join(str(x) for x in (item.get("incident") or [])[:2])
+    inc_s = f" [{inc}]" if inc else ""
+    return f"{item.get('name', '?')} deg={item.get('degree', 0)}{inc_s}{_fmt_coord(item)}"
+
+
+def _zip_diag_examples(
+    kind: str, gds_ex: Sequence[dict[str, Any]], cdl_ex: Sequence[dict[str, Any]]
+) -> list[tuple[str, str]]:
+    n = min(4, max(len(gds_ex), len(cdl_ex)))
+    pairs: list[tuple[str, str]] = []
+    for i in range(n):
+        left = _fmt_diag_example(kind, gds_ex[i]) if i < len(gds_ex) else "(none)"
+        right = _fmt_diag_example(kind, cdl_ex[i]) if i < len(cdl_ex) else "(none)"
+        pairs.append((left, right))
+    return pairs
+
+
 def summarize_gdsbend_report(report: str | Path) -> dict[str, Any]:
     """Translate a ``gdsbend.asap7_lvs_report.v1`` JSON report into ``summarize_lvsdb`` shape."""
     doc = json.loads(Path(report).read_text())
     matched = bool(doc.get("matched"))
     status = "match" if matched else "mismatch"
+    top_name = doc.get("top") or ""
+    subckt_name = doc.get("subckt") or ""
+    diag = doc.get("diagnostics")
+    raw_counts = dict(doc.get("counts", {}))
+
+    counts: dict[str, dict[str, int]] = {}
+    examples: dict[str, list[tuple[str, str]]] = {}
+    supply_shorts: list[dict[str, Any]] = []
+    circuit_layout = top_name
+    circuit_ref = subckt_name
+
+    if isinstance(diag, dict) and not matched:
+        stage = diag.get("stage")
+        cell = diag.get("cell") or top_name
+        if stage == "leaf" and cell:
+            circuit_layout = cell
+            circuit_ref = cell
+        dc = diag.get("counts") or {}
+        ports = diag.get("ports") or {}
+
+        pin_ex: list[tuple[str, str]] = []
+        for p in ports.get("only_gds") or []:
+            pin_ex.append((str(p), "(missing)"))
+        for p in ports.get("only_cdl") or []:
+            pin_ex.append(("(missing)", str(p)))
+        for grp in ports.get("shorted_gds") or []:
+            pin_ex.append(("shorted:" + "=".join(str(x) for x in grp), "separate"))
+        for grp in ports.get("shorted_cdl") or []:
+            pin_ex.append(("separate", "shorted:" + "=".join(str(x) for x in grp)))
+        for sp in ports.get("split_ports") or []:
+            pin_ex.append(
+                (f"split:{sp.get('name', '?')} ({sp.get('nets', '?')} nets)", str(sp.get("name", "?")))
+            )
+        if pin_ex or dc.get("gds_ports") != dc.get("cdl_ports"):
+            pin_tally: dict[str, int] = {
+                "layout": int(dc.get("gds_ports", 0)),
+                "reference": int(dc.get("cdl_ports", 0)),
+            }
+            if ports.get("shorted_gds"):
+                pin_tally["shorted_layout"] = len(ports["shorted_gds"])
+            if ports.get("split_ports"):
+                pin_tally["split_layout"] = len(ports["split_ports"])
+            counts["pins"] = pin_tally
+            if pin_ex:
+                examples["pins"] = pin_ex[:4]
+
+        imb = diag.get("imbalance") if isinstance(diag.get("imbalance"), dict) else None
+        dev_diffs = diag.get("device_diffs") or []
+        dev_ex: list[tuple[str, str]] = []
+        if imb and imb.get("kind") == "device":
+            dev_ex.extend(
+                _zip_diag_examples(
+                    "device", imb.get("gds_examples") or [], imb.get("cdl_examples") or []
+                )
+            )
+        for d in dev_diffs:
+            w = f"nfin={d['nfin']}" if d.get("nfin") is not None else f"w={d.get('width_nm', '?')}nm"
+            spec = f"{d.get('model', '?')} L={d.get('length_nm', '?')}nm {w}"
+            dev_ex.append((f"{spec} x{d.get('gds', 0)}", f"{spec} x{d.get('cdl', 0)}"))
+        if dev_ex or dc.get("gds_devices") != dc.get("cdl_devices"):
+            dev_tally: dict[str, int] = {
+                "layout": int(dc.get("gds_devices", 0)),
+                "reference": int(dc.get("cdl_devices", 0)),
+            }
+            if imb and imb.get("kind") == "device":
+                dev_tally["imbalanced_layout"] = int(imb.get("gds_count", 0))
+                dev_tally["imbalanced_reference"] = int(imb.get("cdl_count", 0))
+            counts["devices"] = dev_tally
+            if dev_ex:
+                examples["devices"] = dev_ex[:4]
+
+        inst_diffs = diag.get("inst_diffs") or []
+        inst_ex: list[tuple[str, str]] = []
+        if imb and imb.get("kind") == "inst":
+            inst_ex.extend(
+                _zip_diag_examples(
+                    "inst", imb.get("gds_examples") or [], imb.get("cdl_examples") or []
+                )
+            )
+        for d in inst_diffs:
+            inst_ex.append(
+                (f"{d.get('model', '?')} x{d.get('gds', 0)}", f"{d.get('model', '?')} x{d.get('cdl', 0)}")
+            )
+        if inst_ex or dc.get("gds_insts") != dc.get("cdl_insts"):
+            inst_tally: dict[str, int] = {
+                "layout": int(dc.get("gds_insts", 0)),
+                "reference": int(dc.get("cdl_insts", 0)),
+            }
+            if imb and imb.get("kind") == "inst":
+                inst_tally["imbalanced_layout"] = int(imb.get("gds_count", 0))
+                inst_tally["imbalanced_reference"] = int(imb.get("cdl_count", 0))
+            counts["subcircuits"] = inst_tally
+            if inst_ex:
+                examples["subcircuits"] = inst_ex[:4]
+
+        net_ex: list[tuple[str, str]] = []
+        if imb and imb.get("kind") == "net":
+            net_ex.extend(
+                _zip_diag_examples(
+                    "net", imb.get("gds_examples") or [], imb.get("cdl_examples") or []
+                )
+            )
+        if net_ex or dc.get("gds_nets") != dc.get("cdl_nets"):
+            net_tally: dict[str, int] = {
+                "layout": int(dc.get("gds_nets", 0)),
+                "reference": int(dc.get("cdl_nets", 0)),
+            }
+            if imb and imb.get("kind") == "net":
+                net_tally["imbalanced_layout"] = int(imb.get("gds_count", 0))
+                net_tally["imbalanced_reference"] = int(imb.get("cdl_count", 0))
+            counts["nets"] = net_tally
+            if net_ex:
+                examples["nets"] = net_ex[:4]
+
+        for s in diag.get("supply_shorts") or []:
+            nm = str(s.get("name", "?"))
+            if s.get("kind") == "inst_pin" and "." in nm:
+                c_name, p_name = nm.split(".", 1)
+            else:
+                c_name, p_name = cell, nm
+            supply_shorts.append(
+                {
+                    "supply": str(s.get("supply", "?")),
+                    "circuit": c_name,
+                    "pin": p_name,
+                    "count": int(s.get("count", 1)),
+                }
+            )
+
     return {
         "matched": matched,
-        "top": doc.get("top") or "",
+        "top": top_name,
         "engine": "gdsbend",
+        "diagnostics": diag,
         "circuits": [
             {
-                "layout": doc.get("top") or "",
-                "reference": doc.get("subckt") or "",
+                "layout": circuit_layout,
+                "reference": circuit_ref,
                 "status": status,
                 "renamed_pins": list(doc.get("renamed_pins", [])),
-                "counts": dict(doc.get("counts", {})),
-                "examples": {},
+                "counts": counts,
+                "raw_counts": raw_counts,
+                "examples": examples,
+                "supply_shorts": supply_shorts,
                 "reason": doc.get("reason"),
+                "diagnostics": diag,
             }
         ],
     }

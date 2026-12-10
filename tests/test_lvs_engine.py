@@ -278,6 +278,10 @@ def test_gdsbend_end_to_end_on_brom_fixture(
         flat=True,
     )
     assert not res_bad.matched and res_bad.report.name == "layout.gdsbend.json"
+    bad_summary = summarize_lvsdb(res_bad.report)
+    assert bad_summary["matched"] is False and bad_summary["diagnostics"] is not None
+    assert bad_summary["circuits"][0]["counts"]["devices"]
+    assert bad_summary["circuits"][0]["examples"]["devices"]
 
 
 def test_gdsbend_end_to_end_tie_bodies_tapless_cell(
@@ -340,6 +344,10 @@ def test_gdsbend_end_to_end_tie_bodies_tapless_cell(
     res_nor = run_hierarchical_lvs(gds, nor_cdl, tmp_path / "hier_nor", cell_name="ND2")
     assert not res_nor.matched and res_nor.failing == ("ND2",)
     assert res_nor.lvs.report.name == "layout.gdsbend.json"
+    assert res_nor.summary["diagnostics"] is not None
+    desc = res_nor.describe()
+    assert "LVS MISMATCH: ND2" in desc
+    assert "layout " in desc and "reference " in desc
 
     # run_lvs(..., asap7_standard_cell=True) passes --tie-bodies in strict parallel mode:
     # exactly one series order matches (the drawn one), and the swapped one fails.
@@ -347,3 +355,94 @@ def test_gdsbend_end_to_end_tie_bodies_tapless_cell(
     r_b = run_lvs(gds, cdl_b, tmp_path / "par_b", cell_name="ND2", asap7_standard_cell=True)
     assert r_a.report.name == "layout.gdsbend.json" and r_b.report.name == "layout.gdsbend.json"
     assert (r_a.matched, r_b.matched).count(True) == 1
+
+
+def test_summarize_gdsbend_report_diagnostics_and_describe(tmp_path: Path) -> None:
+    from chipforge_asap7.verification.lvs_report import HierarchicalLVSResult
+
+    report = tmp_path / "layout.gdsbend.json"
+    report.write_text(
+        json.dumps(
+            {
+                "format": lvs_engine.REPORT_FORMAT,
+                "status": "mismatch",
+                "matched": False,
+                "reason": "parent_count_mismatch",
+                "top": "TOP_TILE",
+                "subckt": "TOP_TILE",
+                "extracted_pins": ["A", "VDD", "VSS", "Y"],
+                "renamed_pins": [],
+                "counts": {"leaves": 4},
+                "diagnostics": {
+                    "stage": "parent",
+                    "cell": "TOP_TILE",
+                    "diff_kind": "parent_count_mismatch",
+                    "counts": {
+                        "gds_nets": 10,
+                        "cdl_nets": 11,
+                        "gds_devices": 0,
+                        "cdl_devices": 0,
+                        "gds_ports": 4,
+                        "cdl_ports": 4,
+                        "gds_insts": 7,
+                        "cdl_insts": 6,
+                    },
+                    "ports": {
+                        "only_gds": [],
+                        "only_cdl": [],
+                        "shorted_gds": [["VSS", "Y"]],
+                        "shorted_cdl": [],
+                        "split_ports": [],
+                    },
+                    "supply_shorts": [
+                        {"supply": "VSS", "kind": "port", "name": "Y", "count": 1},
+                        {"supply": "VDD", "kind": "inst_pin", "name": "INVX1.pin1", "count": 2},
+                    ],
+                    "device_diffs": [],
+                    "inst_diffs": [{"model": "DECAPX10_ASAP7_75T_R", "gds": 2, "cdl": 1}],
+                    "imbalance": {
+                        "kind": "net",
+                        "gds_count": 1,
+                        "cdl_count": 2,
+                        "gds_examples": [
+                            {
+                                "name": "n4",
+                                "degree": 3,
+                                "incident": ["u0(INVX1)"],
+                                "x_nm": 120.5,
+                                "y_nm": 54,
+                            }
+                        ],
+                        "cdl_examples": [
+                            {"name": "wl_0", "degree": 2, "incident": ["X0(INVX1)"]}
+                        ],
+                    },
+                },
+            }
+        )
+    )
+    summary = lvs_engine.summarize_gdsbend_report(report)
+    assert summary["matched"] is False
+    c = summary["circuits"][0]
+    assert c["counts"]["pins"]["shorted_layout"] == 1
+    assert c["counts"]["subcircuits"] == {"layout": 7, "reference": 6}
+    assert c["counts"]["nets"]["imbalanced_layout"] == 1
+    assert "@(120.5nm,54nm)" in c["examples"]["nets"][0][0]
+    assert len(c["supply_shorts"]) == 2
+    assert c["supply_shorts"][1] == {
+        "supply": "VDD",
+        "circuit": "INVX1",
+        "pin": "pin1",
+        "count": 2,
+    }
+
+    fake_lvs = LVSResult(False, 1, report, tmp_path / "pins", tmp_path / "log", ())
+    hr = HierarchicalLVSResult(
+        matched=False, lvs=fake_lvs, summary=summary, failing=("TOP_TILE",)
+    )
+    desc = hr.describe()
+    assert "LVS MISMATCH: TOP_TILE" in desc
+    assert "DECAPX10_ASAP7_75T_R x2" in desc
+    assert "@(120.5nm,54nm)" in desc
+    assert "VDD <- INVX1.pin1 x2" in desc
+    assert "VSS <- TOP_TILE.Y x1" in desc
