@@ -74,7 +74,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from copy import copy
 from dataclasses import dataclass, field, replace
-from functools import cached_property
+from functools import cached_property, lru_cache
 from hashlib import sha256
 from itertools import pairwise, product
 from pathlib import Path
@@ -432,6 +432,16 @@ class _ResolvedDoneDelay(int):
         delay = super().__new__(cls, count)
         delay.requested = requested
         return delay
+
+
+@lru_cache(maxsize=256)
+def _shared_lane(half: RomArraySpec, **options: Any) -> RomLaneSpec:
+    """One sense lane per geometry and options.
+
+    A lane plans its bitline routes as it is built. Spec rebuilds and the
+    automatic controller search request the same lanes many times.
+    """
+    return RomLaneSpec(half, **options)
 
 
 @dataclass(frozen=True)
@@ -3576,7 +3586,7 @@ class RomDecoderSpec:
         return self._lane_of(self.half, right_x)
 
     def _lane_of(self, half: RomArraySpec, right_x: int | None = None) -> RomLaneSpec:
-        return RomLaneSpec(
+        return _shared_lane(
             half,
             right_x=right_x,
             vt=self.effective_periph_vt,
@@ -3598,7 +3608,7 @@ class RomDecoderSpec:
         y_origin: int = 2 * FIN_PITCH,
         array_y: int = 0,
     ) -> RomLaneSpec:
-        return RomLaneSpec(
+        return _shared_lane(
             half,
             right_x=right_x,
             vt=self.effective_periph_vt,
