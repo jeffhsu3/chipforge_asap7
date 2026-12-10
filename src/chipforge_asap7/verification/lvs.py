@@ -718,6 +718,7 @@ def run_lvs(
     double_implant_is_tap: bool = True,
     flat: bool = False,
     timeout: float = 1800,
+    engine: str | None = None,
 ) -> LVSResult:
     """Run ASAP7 KLayout LVS and retain the LVSDB needed by KPEX.
 
@@ -763,68 +764,92 @@ def run_lvs(
     out.mkdir(parents=True, exist_ok=True)
     tie = asap7_standard_cell if tie_bodies is None else tie_bodies
     merge = asap7_standard_cell if merge_fin_diffusion is None else merge_fin_diffusion
-    if asap7_standard_cell:
-        schematic_path = normalize_asap7_cdl_reference(
-            schematic_path, out / "reference_unit_fins.cdl"
-        )
-    report = out / "layout.lvsdb.gz"
-    extracted = out / "layout_extracted.spice"
-    log = out / "klayout_lvs.log"
-    command = [
-        str(find_klayout(klayout)),
-        "-b",
-        "-r",
-        str(Path(deck).resolve() if deck else lvs_deck_path()),
-        "-rd",
-        f"input={gds_path}",
-        "-rd",
-        f"schematic={schematic_path}",
-        "-rd",
-        f"report={report}",
-        "-rd",
-        f"target_netlist={extracted}",
-        "-rd",
-        f"compare={'true' if compare else 'false'}",
-        "-rd",
-        f"tie_standard_cell_bodies={'true' if tie else 'false'}",
-        "-rd",
-        f"merge_fin_diffusion={'true' if merge else 'false'}",
-        "-rd",
-        f"double_implant_is_tap={'true' if double_implant_is_tap else 'false'}",
-        "-rd",
-        f"flatten_circuits={','.join(flatten_circuits)}",
-        "-rd",
-        f"blank_circuits={','.join(blank_circuits)}",
-        "-rd",
-        f"run_mode={'flat' if flat else 'deep'}",
-        "-rd",
-        "top_lvl_pins=true",
-    ]
-    if cell_name:
-        command.extend(["-rd", f"topcell={cell_name}"])
+    raw_schematic_path = schematic_path
 
-    completed = subprocess.run(
-        command,
-        check=False,
-        capture_output=True,
-        text=True,
+    def _run_klayout() -> LVSResult:
+        kl_schematic = raw_schematic_path
+        if asap7_standard_cell:
+            kl_schematic = normalize_asap7_cdl_reference(
+                raw_schematic_path, out / "reference_unit_fins.cdl"
+            )
+        report = out / "layout.lvsdb.gz"
+        extracted = out / "layout_extracted.spice"
+        log = out / "klayout_lvs.log"
+        command = [
+            str(find_klayout(klayout)),
+            "-b",
+            "-r",
+            str(Path(deck).resolve() if deck else lvs_deck_path()),
+            "-rd",
+            f"input={gds_path}",
+            "-rd",
+            f"schematic={kl_schematic}",
+            "-rd",
+            f"report={report}",
+            "-rd",
+            f"target_netlist={extracted}",
+            "-rd",
+            f"compare={'true' if compare else 'false'}",
+            "-rd",
+            f"tie_standard_cell_bodies={'true' if tie else 'false'}",
+            "-rd",
+            f"merge_fin_diffusion={'true' if merge else 'false'}",
+            "-rd",
+            f"double_implant_is_tap={'true' if double_implant_is_tap else 'false'}",
+            "-rd",
+            f"flatten_circuits={','.join(flatten_circuits)}",
+            "-rd",
+            f"blank_circuits={','.join(blank_circuits)}",
+            "-rd",
+            f"run_mode={'flat' if flat else 'deep'}",
+            "-rd",
+            "top_lvl_pins=true",
+        ]
+        if cell_name:
+            command.extend(["-rd", f"topcell={cell_name}"])
+
+        completed = subprocess.run(
+            command,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        log_text = completed.stdout + completed.stderr
+        log.write_text(log_text)
+        if completed.returncode != 0:
+            raise RuntimeError(
+                f"KLayout LVS failed with exit {completed.returncode}; see {log}"
+            )
+        if not report.is_file() or not extracted.is_file():
+            raise RuntimeError(f"KLayout did not create the expected outputs; see {log}")
+
+        matched = _report_matched(report, log_text) if compare else True
+        return LVSResult(
+            matched=matched,
+            returncode=completed.returncode,
+            report=report,
+            extracted_netlist=extracted,
+            log=log,
+            command=tuple(command),
+        )
+
+    from .lvs_engine import dispatch_lvs
+
+    return dispatch_lvs(
+        _run_klayout,
+        gds=gds_path,
+        schematic=raw_schematic_path,
+        output_dir=out,
+        cell_name=cell_name,
+        deck=deck,
+        default_deck=lvs_deck_path(),
+        compare=compare,
+        tie_bodies=tie,
+        merge_fin_diffusion=merge,
+        double_implant_is_tap=double_implant_is_tap,
+        blank_circuits=blank_circuits,
         timeout=timeout,
-    )
-    log_text = completed.stdout + completed.stderr
-    log.write_text(log_text)
-    if completed.returncode != 0:
-        raise RuntimeError(
-            f"KLayout LVS failed with exit {completed.returncode}; see {log}"
-        )
-    if not report.is_file() or not extracted.is_file():
-        raise RuntimeError(f"KLayout did not create the expected outputs; see {log}")
-
-    matched = _report_matched(report, log_text) if compare else True
-    return LVSResult(
-        matched=matched,
-        returncode=completed.returncode,
-        report=report,
-        extracted_netlist=extracted,
-        log=log,
-        command=tuple(command),
+        engine=engine,
+        caller="run_lvs",
     )

@@ -482,6 +482,7 @@ def _run_lvs(
     every label the macro should have and no other.
     """
     from ..verification.lvs import run_lvs
+    from ..verification.lvs_engine import extracted_pins, is_gdsbend_report
     from ..verification.lvs_report import summarize_lvsdb
     from ..verification.rom_macro_lvs import floating_drains, label_floating_drains
     from .rom_netlist import rom_macro_pins, rom_macro_ports
@@ -510,16 +511,20 @@ def _run_lvs(
         return True
     summary = summarize_lvsdb(result.report)
     renamed = [p for c in summary["circuits"] for p in c["renamed_pins"]]
-    pins = {
-        line.removeprefix("* pin ").strip()
-        for line in result.extracted_netlist.read_text().splitlines()
-        if line.startswith("* pin ")
-    }
-    expected = {
-        *rom_macro_ports(spec),
-        *rom_macro_pins(spec),
-        *(net for net, _ in floating_drains(spec, sites)),
-    }
+    pins = extracted_pins(result)
+    if is_gdsbend_report(result.report):
+        # Hierarchical gdsbend extraction reports top-cell labels only;
+        # subcell internal labels (rom_macro_pins) are not promoted to top pins.
+        expected = {
+            *rom_macro_ports(spec),
+            *(net for net, _ in floating_drains(spec, sites)),
+        }
+    else:
+        expected = {
+            *rom_macro_ports(spec),
+            *rom_macro_pins(spec),
+            *(net for net, _ in floating_drains(spec, sites)),
+        }
     missing, extra = sorted(expected - pins), sorted(pins - expected)
     matched = result.matched and not renamed and not missing and not extra
     record["lvs"] = "passed" if matched else "failed"

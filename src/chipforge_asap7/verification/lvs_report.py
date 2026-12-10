@@ -32,7 +32,17 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
-from .lvs import LVSResult, find_klayout, run_lvs
+from .lvs import LVSResult, find_klayout, lvs_deck_path, run_lvs
+from .lvs_engine import (
+    LvsEngineError,
+    fallback as engine_fallback,
+    is_gdsbend_report,
+    route as engine_route,
+    run_gdsbend,
+    selected as selected_engine,
+    shadow_log,
+    summarize_gdsbend_report,
+)
 
 __all__ = ["HierarchicalLVSResult", "run_hierarchical_lvs", "summarize_lvsdb"]
 
@@ -58,6 +68,8 @@ def summarize_lvsdb(
     report_path = Path(report).expanduser().resolve()
     if not report_path.is_file():
         raise FileNotFoundError(f"LVS report does not exist: {report_path}")
+    if is_gdsbend_report(report_path):
+        return summarize_gdsbend_report(report_path)
     out = report_path.with_name(report_path.name.split(".")[0] + ".summary.json")
     completed = subprocess.run(
         [
@@ -134,6 +146,7 @@ def run_hierarchical_lvs(
     double_implant_is_tap: bool = True,
     klayout: str | Path | None = None,
     timeout: float = 3600,
+    engine: str | None = None,
 ) -> HierarchicalLVSResult:
     """Transistor-level LVS of an assembled macro; see the module docstring.
 
@@ -141,36 +154,160 @@ def run_hierarchical_lvs(
     tied by declaration, because tapless library cells expose their wells as
     pins otherwise; that the taps exist is DRC's question (``ACTIVE.LUP.1``).
     """
+    import time
+
     out = Path(output_dir).expanduser().resolve()
+    chosen = selected_engine(engine)
 
-    def one_pass(tag: str, blank: Sequence[str]) -> tuple[LVSResult, dict[str, Any]]:
-        lvs = run_lvs(
-            gds, schematic, out / tag, cell_name=cell_name, klayout=klayout,
-            asap7_standard_cell=True, flatten_circuits=flatten_circuits, blank_circuits=blank,
-            double_implant_is_tap=double_implant_is_tap, timeout=timeout,
-        )  # fmt: skip
-        return lvs, summarize_lvsdb(lvs.report, klayout=klayout, timeout=timeout)
+    def _run_klayout_hier() -> HierarchicalLVSResult:
+        def one_pass(tag: str, blank: Sequence[str]) -> tuple[LVSResult, dict[str, Any]]:
+            lvs = run_lvs(
+                gds, schematic, out / tag, cell_name=cell_name, klayout=klayout,
+                asap7_standard_cell=True, flatten_circuits=flatten_circuits, blank_circuits=blank,
+                double_implant_is_tap=double_implant_is_tap, timeout=timeout, engine="klayout",
+            )  # fmt: skip
+            return lvs, summarize_lvsdb(lvs.report, klayout=klayout, timeout=timeout)
 
-    lvs, summary = one_pass("pass1", ())
-    excused = tuple(
-        circuit["layout"]
-        for circuit in summary["circuits"]
-        if circuit["layout"]
-        and fnmatchcase(circuit["layout"], library_cells)
-        and (circuit["status"] != "match" or circuit["renamed_pins"])
-        and circuit.get("series_order_only") is True
+        lvs, summary = one_pass("pass1", ())
+        excused = tuple(
+            circuit["layout"]
+            for circuit in summary["circuits"]
+            if circuit["layout"]
+            and fnmatchcase(circuit["layout"], library_cells)
+            and (circuit["status"] != "match" or circuit["renamed_pins"])
+            and circuit.get("series_order_only") is True
+        )
+        if excused:
+            lvs, summary = one_pass("pass2", excused)
+        failing = tuple(
+            circuit["layout"] or circuit["reference"]
+            for circuit in summary["circuits"]
+            if circuit["status"] in ("mismatch", "nomatch")
+        )
+        return HierarchicalLVSResult(
+            matched=bool(summary["matched"]) and lvs.matched,
+            lvs=lvs,
+            summary=summary,
+            series_order_cells=excused,
+            failing=failing,
+        )
+
+    if chosen == "klayout":
+        return _run_klayout_hier()
+
+    # run_hierarchical_lvs runs KLayout with tie_bodies=True (implicit VDD/VSS
+    # merges and global well ties for tapless standard cells/sub-blocks).
+    # Keep it routed to KLayout unless explicitly opted in for shadow trials.
+    import os
+
+    allow_hier = os.environ.get("CHIPFORGE_GDSBEND_ALLOW_TAPLESS_HIER", "").lower() in (
+        "1",
+        "true",
+        "yes",
     )
-    if excused:
-        lvs, summary = one_pass("pass2", excused)
-    failing = tuple(
-        circuit["layout"] or circuit["reference"]
-        for circuit in summary["circuits"]
-        if circuit["status"] in ("mismatch", "nomatch")
+    spec, reason = engine_route(
+        deck=None,
+        default_deck=lvs_deck_path(),
+        compare=True,
+        tie_bodies=True,
+        merge_fin_diffusion=True,
+        double_implant_is_tap=double_implant_is_tap,
+        blank_circuits=(),
+        allow_hierarchical_taps=allow_hier,
     )
-    return HierarchicalLVSResult(
-        matched=bool(summary["matched"]) and lvs.matched,
-        lvs=lvs,
-        summary=summary,
-        series_order_cells=excused,
-        failing=failing,
+    if spec is None:
+        t0 = time.perf_counter()
+        res = _run_klayout_hier()
+        if chosen == "shadow":
+            shadow_log(
+                {
+                    "caller": "run_hierarchical_lvs",
+                    "engine": chosen,
+                    "top": cell_name,
+                    "route": reason,
+                    "routed": "klayout",
+                    "klayout_matched": res.matched,
+                    "klayout_seconds": round(time.perf_counter() - t0, 3),
+                }
+            )
+        return res
+
+    if chosen == "shadow":
+        t0 = time.perf_counter()
+        res = _run_klayout_hier()
+        kl_s = round(time.perf_counter() - t0, 3)
+        status, doc, _, _, _ = run_gdsbend(
+            gds,
+            schematic,
+            out / "gdsbend_shadow",
+            cell_name=cell_name,
+            mode=spec["mode"],
+            hier=spec["hier"],
+            timeout=timeout,
+        )
+        shadow_log(
+            {
+                "caller": "run_hierarchical_lvs",
+                "engine": chosen,
+                "top": cell_name,
+                "route": reason,
+                "spec": spec,
+                "klayout_matched": res.matched,
+                "klayout_seconds": kl_s,
+                "series_order_cells": list(res.series_order_cells),
+                "gdsbend_status": status,
+                "gdsbend_matched": (status == "match")
+                if status in ("match", "mismatch")
+                else None,
+                "gdsbend_seconds": round(float(doc.get("seconds", 0.0)), 3),
+                "gdsbend_reason": doc.get("reason"),
+                "gdsbend_counts": doc.get("counts"),
+                "agree": (status == "match") == bool(res.matched)
+                if status in ("match", "mismatch")
+                else None,
+            }
+        )
+        return res
+
+    # chosen == "gdsbend"
+    status, doc, report, log, cmd = run_gdsbend(
+        gds,
+        schematic,
+        out / "gdsbend",
+        cell_name=cell_name,
+        mode=spec["mode"],
+        hier=spec["hier"],
+        timeout=timeout,
     )
+    if status in ("match", "mismatch"):
+        pin_stub = out / "gdsbend" / "layout_extracted.gdsbend.pins"
+        pin_stub.write_text(
+            "\n".join(
+                [
+                    f"* cell {doc.get('top') or cell_name}",
+                    *(f"* pin {p}" for p in doc.get("extracted_pins", ())),
+                    "",
+                ]
+            )
+        )
+        lvs = LVSResult(
+            matched=(status == "match"),
+            returncode=0 if status == "match" else 1,
+            report=report,
+            extracted_netlist=pin_stub,
+            log=log,
+            command=cmd,
+        )
+        summary = summarize_gdsbend_report(report)
+        failing = () if status == "match" else (cell_name,)
+        return HierarchicalLVSResult(
+            matched=(status == "match"),
+            lvs=lvs,
+            summary=summary,
+            series_order_cells=(),
+            failing=failing,
+        )
+    message = f"gdsbend hierarchical LVS of {cell_name} is {status}: {doc.get('reason')}"
+    if engine_fallback() == "fail":
+        raise LvsEngineError(message)
+    return _run_klayout_hier()

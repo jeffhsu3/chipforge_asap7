@@ -1,0 +1,462 @@
+"""Optional gdsbend ASAP7 LVS engine with KLayout fallback and shadow mode.
+
+Mirrors ``chipforge_gt2n.verify.lvs_engine``:
+
+``CHIPFORGE_LVS_ENGINE`` selects the engine for verification ``run_lvs`` and
+``run_hierarchical_lvs`` calls:
+
+``klayout`` (default)
+    KLayout with ``asap7.lvs``, unchanged.
+``gdsbend``
+    gdsbend's native ASAP7 LVS (``tools/asap7_lvs.py engine`` in the checkout
+    named by ``CHIPFORGE_GDSBEND`` or sibling ``../gdsbend``) for calls whose
+    semantics match gdsbend; KLayout for everything else (KPEX / LVSDB callers,
+    per-fin unmerged diffusion, global body ties, custom decks).  Writes a JSON
+    report to ``layout.gdsbend.json`` instead of ``layout.lvsdb.gz``.
+``shadow``
+    KLayout decides and returns its normal result; gdsbend also runs on
+    eligible calls and both verdicts and timings are appended to the JSON-lines
+    file named by ``CHIPFORGE_LVS_SHADOW_LOG``.
+
+gdsbend answers ``match``, ``mismatch``, ``undecided``, or ``unsupported``.  A
+mismatch is a verdict.  ``undecided`` and ``unsupported`` fall back to KLayout
+when ``CHIPFORGE_LVS_FALLBACK`` is ``klayout`` (default) and raise
+:class:`LvsEngineError` when it is ``fail``.
+
+``CHIPFORGE_LVS_RECORD=<dir>`` copies every dispatched call's inputs and
+results into ``<dir>`` for replay and benchmarking.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .lvs import LVSResult
+
+LOG = logging.getLogger(__name__)
+ENGINES = ("klayout", "gdsbend", "shadow")
+FALLBACKS = ("klayout", "fail")
+REPORT_FORMAT = "gdsbend.asap7_lvs_report.v1"
+CALIBRATED_DECK_SHA256 = (
+    "18a34fc0efe2f841720b2c1f25b65a3e95aa0748d122395483d25c67ceb6e867"
+)
+EXIT = {0: "match", 1: "mismatch", 3: "undecided", 4: "unsupported"}
+
+
+class LvsEngineError(RuntimeError):
+    """gdsbend could not decide and CHIPFORGE_LVS_FALLBACK=fail."""
+
+
+def digest(path: str | Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def selected(engine: str | None = None) -> str:
+    value = engine or os.environ.get("CHIPFORGE_LVS_ENGINE") or "klayout"
+    if value not in ENGINES:
+        raise ValueError(
+            f"CHIPFORGE_LVS_ENGINE must be one of {ENGINES}, not {value!r}"
+        )
+    return value
+
+
+def fallback() -> str:
+    value = os.environ.get("CHIPFORGE_LVS_FALLBACK") or "klayout"
+    if value not in FALLBACKS:
+        raise ValueError(
+            f"CHIPFORGE_LVS_FALLBACK must be one of {FALLBACKS}, not {value!r}"
+        )
+    return value
+
+
+def gdsbend_root() -> Path | None:
+    env = os.environ.get("CHIPFORGE_GDSBEND")
+    if env:
+        return Path(env).expanduser().resolve()
+    # Convenience fallback for sibling checkout in /home/.../repos/gdsbend.
+    sibling = Path(__file__).resolve().parents[4] / "gdsbend"
+    if (sibling / "tools/asap7_lvs.py").is_file():
+        return sibling
+    return None
+
+
+def is_gdsbend_report(path: str | Path) -> bool:
+    p = Path(path)
+    if p.suffix != ".json" or not p.is_file():
+        return False
+    try:
+        return json.loads(p.read_text()).get("format") == REPORT_FORMAT
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def summarize_gdsbend_report(report: str | Path) -> dict[str, Any]:
+    """Translate a ``gdsbend.asap7_lvs_report.v1`` JSON report into ``summarize_lvsdb`` shape."""
+    doc = json.loads(Path(report).read_text())
+    matched = bool(doc.get("matched"))
+    status = "match" if matched else "mismatch"
+    return {
+        "matched": matched,
+        "top": doc.get("top") or "",
+        "engine": "gdsbend",
+        "circuits": [
+            {
+                "layout": doc.get("top") or "",
+                "reference": doc.get("subckt") or "",
+                "status": status,
+                "renamed_pins": list(doc.get("renamed_pins", [])),
+                "counts": dict(doc.get("counts", {})),
+                "examples": {},
+                "reason": doc.get("reason"),
+            }
+        ],
+    }
+
+
+def extracted_pins(result: LVSResult) -> set[str]:
+    """Return top-level extracted pin names from either a KLayout or gdsbend LVSResult."""
+    if is_gdsbend_report(result.report):
+        doc = json.loads(result.report.read_text())
+        return set(doc.get("extracted_pins", []))
+    return {
+        line.removeprefix("* pin ").strip()
+        for line in result.extracted_netlist.read_text().splitlines()
+        if line.startswith("* pin ")
+    }
+
+
+def route(
+    *,
+    deck: str | Path | None,
+    default_deck: Path,
+    compare: bool,
+    tie_bodies: bool,
+    merge_fin_diffusion: bool,
+    double_implant_is_tap: bool,
+    blank_circuits: Sequence[str],
+    allow_hierarchical_taps: bool = False,
+) -> tuple[dict[str, Any] | None, str]:
+    """Return ``(route_spec, reason)``; ``route_spec is None`` routes to KLayout."""
+    if not compare:
+        return None, "compare=False needs KLayout extraction"
+    base_sha = digest(default_deck)
+    if base_sha != CALIBRATED_DECK_SHA256:
+        return None, "default asap7.lvs deck changed since gdsbend calibration"
+    if deck is not None and Path(deck).resolve() != default_deck.resolve():
+        return None, f"custom deck {Path(deck).name} is not calibrated for gdsbend"
+    if not merge_fin_diffusion:
+        return None, "merge_fin_diffusion=False (per-fin series nodes) needs KLayout"
+    if tie_bodies and not allow_hierarchical_taps:
+        return None, "tie_bodies=True (tapless body ties) needs KLayout"
+    if not double_implant_is_tap:
+        return None, "double_implant_is_tap=False needs KLayout"
+    if blank_circuits:
+        return None, "blank_circuits needs KLayout"
+    mode = os.environ.get("CHIPFORGE_GDSBEND_MODE") or (
+        "sp" if allow_hierarchical_taps else "parallel"
+    )
+    hier = os.environ.get("CHIPFORGE_GDSBEND_HIER", "1").lower() not in (
+        "0",
+        "false",
+        "no",
+    )
+    return {"mode": mode, "hier": hier}, "calibrated asap7 deck"
+
+
+def run_gdsbend(
+    gds: str | Path,
+    schematic: str | Path,
+    output_dir: str | Path,
+    *,
+    cell_name: str | None,
+    mode: str,
+    hier: bool,
+    timeout: float,
+) -> tuple[str, dict[str, Any], Path, Path, tuple[str, ...]]:
+    """Invoke ``tools/asap7_lvs.py engine``; returns ``(status, doc, report, log, cmd)``."""
+    out = Path(output_dir).expanduser().resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    report = out / "layout.gdsbend.json"
+    log = out / "gdsbend_lvs.log"
+    root = gdsbend_root()
+    if root is None or not (root / "tools/asap7_lvs.py").is_file():
+        msg = "CHIPFORGE_GDSBEND does not name a gdsbend checkout with tools/asap7_lvs.py"
+        log.write_text(msg + "\n")
+        return "error", {"reason": msg, "seconds": 0.0}, report, log, ()
+
+    python = root / ".venv/bin/python"
+    exe = str(python) if python.exists() else sys.executable
+    threads = os.environ.get("CHIPFORGE_GDSBEND_THREADS", "4")
+    command = [
+        exe,
+        str(root / "tools/asap7_lvs.py"),
+        "engine",
+        "--gds",
+        str(Path(gds).expanduser().resolve()),
+        "--cdl",
+        str(Path(schematic).expanduser().resolve()),
+        "--report",
+        str(report),
+        "--mode",
+        mode,
+        "--threads",
+        threads,
+        "--timeout",
+        str(int(timeout)),
+    ]
+    if cell_name:
+        command.extend(["--top", cell_name, "--subckt", cell_name])
+    if not hier:
+        command.append("--flat")
+    else:
+        command.append("--match-net-labels")
+
+    report.unlink(missing_ok=True)
+    start = time.perf_counter()
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=root,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        seconds = time.perf_counter() - start
+        log.write_text(f"gdsbend timed out after {seconds:.2f}s\n")
+        return (
+            "undecided",
+            {"reason": f"timeout_after_{int(timeout)}s", "seconds": seconds},
+            report,
+            log,
+            tuple(command),
+        )
+    seconds = time.perf_counter() - start
+    log_text = completed.stdout + completed.stderr
+    log.write_text(log_text)
+    status = EXIT.get(completed.returncode)
+    if status is None or not report.is_file():
+        return (
+            "error",
+            {
+                "reason": f"gdsbend exited {completed.returncode}: {log_text.strip()[-1500:]}",
+                "seconds": seconds,
+            },
+            report,
+            log,
+            tuple(command),
+        )
+    doc = json.loads(report.read_text())
+    doc["seconds"] = seconds
+    return status, doc, report, log, tuple(command)
+
+
+def _write_pin_stub(path: Path, top: str, pins: Sequence[str]) -> None:
+    lines = [f"* cell {top}", *(f"* pin {pin}" for pin in pins), ""]
+    path.write_text("\n".join(lines))
+
+
+def dispatch_lvs(
+    klayout_fn: Callable[[], LVSResult],
+    *,
+    gds: Path,
+    schematic: Path,
+    output_dir: Path,
+    cell_name: str | None,
+    deck: str | Path | None,
+    default_deck: Path,
+    compare: bool,
+    tie_bodies: bool,
+    merge_fin_diffusion: bool,
+    double_implant_is_tap: bool,
+    blank_circuits: Sequence[str],
+    timeout: float,
+    engine: str | None = None,
+    allow_hierarchical_taps: bool = False,
+    caller: str = "run_lvs",
+) -> LVSResult:
+    """Dispatch one LVS invocation through ``klayout``, ``gdsbend``, or ``shadow``."""
+    from .lvs import LVSResult
+
+    chosen = selected(engine)
+    record: dict[str, Any] = {
+        "caller": caller,
+        "engine": chosen,
+        "top": cell_name or "",
+    }
+
+    def on_klayout() -> LVSResult:
+        start = time.perf_counter()
+        result = klayout_fn()
+        record["klayout_matched"] = bool(result.matched)
+        record["klayout_seconds"] = round(time.perf_counter() - start, 3)
+        return result
+
+    try:
+        if chosen == "klayout":
+            return on_klayout()
+
+        spec, reason = route(
+            deck=deck,
+            default_deck=default_deck,
+            compare=compare,
+            tie_bodies=tie_bodies,
+            merge_fin_diffusion=merge_fin_diffusion,
+            double_implant_is_tap=double_implant_is_tap,
+            blank_circuits=blank_circuits,
+            allow_hierarchical_taps=allow_hierarchical_taps,
+        )
+        record["route"] = reason
+        if spec is None:
+            LOG.info("LVS of %s on KLayout: %s", cell_name, reason)
+            record["routed"] = "klayout"
+            result = on_klayout()
+            if chosen == "shadow":
+                shadow_log(record)
+            return result
+
+        record["spec"] = spec
+        if chosen == "shadow":
+            result = on_klayout()
+            status, doc, _, _, _ = run_gdsbend(
+                gds,
+                schematic,
+                output_dir,
+                cell_name=cell_name,
+                mode=spec["mode"],
+                hier=spec["hier"],
+                timeout=timeout,
+            )
+            record.update(
+                gdsbend_status=status,
+                gdsbend_matched=(status == "match")
+                if status in ("match", "mismatch")
+                else None,
+                gdsbend_seconds=round(float(doc.get("seconds", 0.0)), 3),
+                gdsbend_reason=doc.get("reason"),
+                gdsbend_counts=doc.get("counts"),
+                agree=(status == "match") == bool(result.matched)
+                if status in ("match", "mismatch")
+                else None,
+            )
+            shadow_log(record)
+            return result
+
+        # chosen == "gdsbend"
+        status, doc, report, log, cmd = run_gdsbend(
+            gds,
+            schematic,
+            output_dir,
+            cell_name=cell_name,
+            mode=spec["mode"],
+            hier=spec["hier"],
+            timeout=timeout,
+        )
+        record.update(
+            gdsbend_status=status,
+            gdsbend_matched=(status == "match")
+            if status in ("match", "mismatch")
+            else None,
+            gdsbend_seconds=round(float(doc.get("seconds", 0.0)), 3),
+            gdsbend_reason=doc.get("reason"),
+        )
+        if status in ("match", "mismatch"):
+            record["routed"] = "gdsbend"
+            pin_stub = output_dir / "layout_extracted.gdsbend.pins"
+            _write_pin_stub(
+                pin_stub,
+                doc.get("top") or cell_name or "",
+                doc.get("extracted_pins", ()),
+            )
+            return LVSResult(
+                matched=(status == "match"),
+                returncode=EXIT_CODE_FROM_STATUS[status],
+                report=report,
+                extracted_netlist=pin_stub,
+                log=log,
+                command=cmd,
+            )
+
+        message = f"gdsbend LVS of {cell_name} is {status}: {doc.get('reason')}"
+        if fallback() == "fail":
+            raise LvsEngineError(message)
+        LOG.warning("%s; falling back to KLayout", message)
+        record["routed"] = "klayout_fallback"
+        return on_klayout()
+    except Exception as error:
+        record["error"] = repr(error)[-2000:]
+        raise
+    finally:
+        try:
+            record_call(
+                record,
+                gds=gds,
+                schematic=schematic,
+                cell_name=cell_name,
+                tie_bodies=tie_bodies,
+                merge_fin_diffusion=merge_fin_diffusion,
+            )
+        except OSError as error:
+            LOG.warning("could not record LVS call: %s", error)
+
+
+EXIT_CODE_FROM_STATUS = {v: k for k, v in EXIT.items()}
+
+
+def shadow_log(row: dict[str, Any]) -> None:
+    path = os.environ.get("CHIPFORGE_LVS_SHADOW_LOG")
+    if not path:
+        return
+    entry = {
+        "time": time.time(),
+        "pid": os.getpid(),
+        "test": os.environ.get("PYTEST_CURRENT_TEST"),
+        **row,
+    }
+    target = Path(path).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(target, "a") as handle:
+        handle.write(json.dumps(entry, default=str) + "\n")
+
+
+def record_call(
+    row: dict[str, Any],
+    *,
+    gds: Path,
+    schematic: Path,
+    cell_name: str | None,
+    tie_bodies: bool,
+    merge_fin_diffusion: bool,
+) -> None:
+    directory = os.environ.get("CHIPFORGE_LVS_RECORD")
+    if not directory:
+        return
+    target = (
+        Path(directory).expanduser()
+        / f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
+    )
+    target.mkdir(parents=True)
+    shutil.copyfile(gds, target / "layout.gds")
+    shutil.copyfile(schematic, target / "reference.cdl")
+    meta = {
+        "test": os.environ.get("PYTEST_CURRENT_TEST"),
+        "argv": sys.argv,
+        "cell_name": cell_name,
+        "tie_bodies": tie_bodies,
+        "merge_fin_diffusion": merge_fin_diffusion,
+        **row,
+    }
+    (target / "meta.json").write_text(json.dumps(meta, indent=1, default=str) + "\n")
