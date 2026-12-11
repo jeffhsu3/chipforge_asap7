@@ -1432,7 +1432,9 @@ class RomControlSpec:
         seq_tag = f"_seq{self.shift_delay}" if self.sequential else ""
         if self.stacked:
             seq_tag += f"_sd{'d' if self.stacked_done else ''}{'s' if self.stacked_shift else ''}"
-        if self.select_buffers_before_phi1:
+        if self.select_buffers_before_done:
+            seq_tag += "_ysel_early"
+        elif self.select_buffers_before_phi1:
             seq_tag += "_ysel_first"
         sf = self.effective_sample_fingers
         sf_tag = "" if sf == self.fingers else f"_sf{sf}"
@@ -1529,13 +1531,16 @@ class RomControlSpec:
 
         gates = self.gates
         slices = _partition_gates(gates, rows, feasible=feasible, default_vt=default_vt)
-        if self.sequential and self.mux == 2 and rows > 1:
-            # Putting the two select-buffer pairs ahead of PHI1 balances the
-            # common two-row controller. A different M2 cut can favor them last.
-            phi1 = next(i for i, gate in enumerate(gates) if gate.out == "P1_RAW")
-            select = next(i for i, gate in enumerate(gates) if gate.out == "YSELB0")
-            selects_first = gates[:phi1] + gates[select:] + gates[phi1:select]
-            _partition_gates(selects_first, rows, feasible=feasible, default_vt=default_vt)
+        if self.sequential and self.mux >= 2 and rows > 1:
+            # The select-buffer pairs end the list, so they fill the last row.
+            # Ahead of PHI1 they balance the common two-row mux-2 controller;
+            # ahead of the DONE timer, the three-row mux-4 and mux-8 ones. A
+            # different M2 cut can favor them last. Ties keep the earlier order.
+            outs = [gate.out for gate in gates]
+            select = outs.index("YSELB0")
+            for start in (outs.index("P1_RAW"), self._done_timer_start):
+                moved = gates[:start] + gates[select:] + gates[start:select]
+                _partition_gates(moved, rows, feasible=feasible, default_vt=default_vt)
         if winning:
             return min(winning, key=lambda plan: plan[2])
         return _plan_slices(
@@ -1547,12 +1552,30 @@ class RomControlSpec:
         return self._plan[0]
 
     @property
+    def _done_timer_start(self) -> int:
+        """Index in `gates` of the ``DONE`` timer's first gate: ``DL0`` for an
+        inverter chain, ``DONE`` itself for one inverter or a stacked chain."""
+        outs = [gate.out for gate in self.gates]
+        return outs.index("DL0") if "DL0" in outs else outs.index("DONE")
+
+    def _select_buffers_before(self, net: str) -> bool:
+        select, other = self.placed_gates["YSELB0"], self.placed_gates[net]
+        return (select.row, select.column) < (other.row, other.column)
+
+    @property
     def select_buffers_before_phi1(self) -> bool:
-        """Whether the mux-2 controller uses the alternative physical pin locations."""
-        if not self.sequential or self.mux != 2:
+        """Whether a muxed sequential controller uses alternative physical pin
+        locations, with its select buffers ahead of ``PHI1``."""
+        if not self.sequential or self.mux < 2:
             return False
-        select, phi1 = self.placed_gates["YSELB0"], self.placed_gates["P1_RAW"]
-        return (select.row, select.column) < (phi1.row, phi1.column)
+        return self._select_buffers_before("P1_RAW")
+
+    @property
+    def select_buffers_before_done(self) -> bool:
+        """Whether its select buffers also come ahead of the ``DONE`` timer."""
+        if not self.sequential or self.mux < 2:
+            return False
+        return self._select_buffers_before(self.gates[self._done_timer_start].out)
 
     @cached_property
     def risers(self) -> dict[str, tuple[int, int, int]]:

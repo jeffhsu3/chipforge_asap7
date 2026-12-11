@@ -135,19 +135,29 @@ gates that share nets next to each other: each phase's raw gate, buffers
 and clock gates, then that phase's carry gates. Against the logic's own
 order, this saves 22 columns at 64x32 and 11 at 1024x72 mux 4.
 
-For mux 2 the placer also tries the four `YSEL` buffer gates immediately
-before `P1_RAW` and keeps the narrower order that fits the M2 tracks.
-The timer comparisons below used M2 coarse clocks and the original
-return-path model. The 64 × 32 sequential ROM had 2-fin cells and array
-straps every 16 rows. Area is the full GDS bounding box. The `REQ` pulse
-was measured on the second read at the typical corner and a 750 ps clock.
+With a column mux, the select buffers (`YSELB<i>` and `YSEL<i>`) end the
+gate list, so they fill the last row. The placer also tries them
+immediately before `P1_RAW` and immediately before the `DONE` timer. It
+keeps the narrowest order that fits the M2 tracks, and a tie keeps the
+earlier order. The two-row mux-2 controllers take the first, and the cell
+name gains `_ysel_first`. Most three-row controllers take the second once
+the geometry-sized timer is short, and the name gains `_ysel_early`. At
+1024x72 mux 4 (target 3) the controller narrows from 106 to 89 columns and
+the macro from 37.638 to 36.672 µm. At 4096x148 mux 8 with two banks
+(target 5) the controller narrows from 105 to 93 columns and the macro from
+62.424 to 61.776 µm.
+The timer comparisons below used two controller rows, M2 coarse clocks
+and the original return-path model. The 64 × 32 sequential ROM had 2-fin
+cells and array straps every 16 rows. Area is the full GDS bounding box.
+The `REQ` pulse was measured on the second read at the typical corner
+and a 750 ps clock.
 [Carry timing with the updated clock model and M4 straps](rom_timing.md#sequential-reads-the-coarse-carry)
 
 | Select buffers | Read target | Controller columns | Area (µm²) | `REQ` high (ps) |
 | --- | ---: | ---: | ---: | ---: |
 | At the end of the controller | 15 | 164 | 241.11 | 325.2 |
 | Before `P1_RAW` | 15 | 121 | 214.18 | 323.1 |
-| Before `P1_RAW` (current default) | 3 | 115 | 210.33 | 269.0 |
+| Before `P1_RAW` | 3 | 115 | 210.33 | 269.0 |
 
 Holding the new select-buffer order and target of 3 fixed, the 64 × 32
 macro occupies 210.33 µm² with either a fused or plain shift timer. The
@@ -159,8 +169,9 @@ versions returned all ten expected values on `Q[0]` through the first
 coarse carry. On the second read, the far latch opened for 83.6 ps with
 plain timers and 67.7 ps with fused timers.
 
-The `Q[0]` carry test on the geometry-sized 64 × 32 macro passed all 18 reads at
-750 ps at FF, TT and SS. At TT and 50% duty, the shortest tested period that
+The `Q[0]` carry test on the two-row, geometry-sized 64 × 32 macro passed all
+18 reads at 750 ps at FF, TT and SS. With the original return-path model at
+TT and 50% duty, the shortest tested period that
 passed both a dense three-read pattern and the carry walk was 414.1 ps
 (406.25 ps failed). With the former defaults it was 484.4 ps (476.6 ps failed).
 
@@ -183,3 +194,31 @@ the same four transitions and load as the first pair.
 units of one controller inverter driving its twin. Against plain chains,
 stacked timers move a sequential macro's estimated `min_period` by −35 to
 +25 ps.
+
+## Selecting controller rows
+
+For sequential mux-1 and mux-2 ROMs with global precharge, the generator
+tries both two and three rows. At each row count it keeps the narrowest
+controller that routes internally. It then compares the full routed macro
+envelopes, including the controller row ends, routing channel, coarse ring
+and pin space. A third row must reduce macro area and meet the two-row
+layout's estimated clock period through a coarse carry at the typical
+corner and 50% duty. For a paced macro, whose clock limit is only its
+pulse widths, the comparison uses `min_period`, the read interval. Equal
+areas keep the two-row layout. Mux-4, mux-8
+and selective-precharge controllers use three rows.
+
+These pairs use identical ROM contents, 2-fin bitcells and array straps
+every 16 rows. Area is the bounding box of the generated GDS. Both
+three-row layouts passed gdscheck DRC and KLayout LVS against their
+programmed transistor netlists.
+[SPICE carry checks](rom_timing.md#sequential-reads-the-coarse-carry)
+
+| Macro | Controller columns, 2 → 3 rows | GDS area, 2 → 3 rows (µm²) | Area saved | Estimated TT period, 2 → 3 rows (ps) |
+| --- | ---: | ---: | ---: | ---: |
+| 64 × 32, mux 2 | 115 → 88 | 210.33 → 203.11 | 3.43% | 799 → 759 |
+| 1024 × 192, mux 1 | 125 → 77 | 2181.15 → 2171.04 | 0.46% | 3763 → 3661 |
+
+On a 256 × 8 mux-1 ROM the extra row height outweighs the narrower
+controller, so the generator selects two rows. When the selected fold
+changes, regenerate the timing report for the new layout.

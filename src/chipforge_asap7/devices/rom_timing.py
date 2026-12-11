@@ -37,6 +37,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from functools import cache
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -332,13 +333,8 @@ def _stack_rc(
     return ohms, ff
 
 
-def _coarse_riser(spec: RomDecoderSpec) -> tuple[float, str, float]:
-    """The coarse ring's riser from the controller: its length in um, its
-    layer, and the ohms of the via stacks at its two ends."""
-    rise_um = (spec.coarse_y - spec.latch_y) / 1000
-    layer = "M5" if spec.banks == 2 else "M3"
-    vias = 2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3 + (_R_V4 if spec.banks == 2 else 0.0))
-    return rise_um, layer, vias
+def _coarse_riser_via_ohms(spec: RomDecoderSpec) -> float:
+    return 2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3 + (_R_V4 if spec.banks == 2 else 0.0))
 
 
 def _coarse_return_rc(
@@ -353,14 +349,13 @@ def _coarse_return_rc(
     controller.
     """
     cr = spec.coarse_row
-    rise_um, v_layer, extra_r = _coarse_riser(spec)
     arm_um = (cr.return_tap_xs["P1B"] - cr.return_xs["P1B"]) / 1000
     chan_um = abs(spec.coarse_clk_x("CRB1") - spec.control_pin_x("CRB1")) / 1000
     track_r, _ = clock_track_rc(arm_um, cr.clk_straps, STACK_CAP_FF_PER_UM)
     _, track_c = clock_track_rc(cr.width / 1000, cr.clk_straps, STACK_CAP_FF_PER_UM)
     ret = _stack_rc(
-        ((v_layer, rise_um), ("M4", arm_um + chan_um)),
-        extra_ohms=extra_r + 2 * _R_V3 + 40.0,
+        (*spec.coarse_riser_segments, ("M4", arm_um + chan_um)),
+        extra_ohms=_coarse_riser_via_ohms(spec) + 2 * _R_V3 + 40.0,
         extra_ff=0.15,
     )
     return (track_r, track_c), ret
@@ -673,21 +668,26 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
         # with an M4 strap over each clock track.
         cr = spec.coarse_row
         c_span_um = cr.width / 1000
-        c_rise_um, c_v_layer, c_extra_r = _coarse_riser(spec)
+        c_extra_r = _coarse_riser_via_ohms(spec)
         rst_rc = _stack_rc(
-            ((c_v_layer, c_rise_um), ("M2", 0.5 * c_span_um)),
+            (*spec.coarse_riser_segments, ("M2", 0.5 * c_span_um)),
             extra_ohms=c_extra_r + 60.0,
             extra_ff=0.5 * c_span_um * STACK_CAP_FF_PER_UM["M2"] + 0.25,
         )
         track_r, track_c = clock_track_rc(0.5 * c_span_um, cr.clk_straps, STACK_CAP_FF_PER_UM)
         c_clk_rc = _stack_rc(
-            ((c_v_layer, c_rise_um),),
+            spec.coarse_riser_segments,
             extra_ohms=c_extra_r + 60.0 + track_r,
             extra_ff=2 * track_c + 0.25,
         )
         decoder[re.escape("PTR_RSTN")] = rst_rc
         for cnet in ("CPHI1", "CPHI2"):
             decoder[re.escape(cnet)] = c_clk_rc
+        # Each also crosses the M4 channel from the controller to its riser.
+        for net in ("CPHI1", "CPHI2", "PTR_RSTN"):
+            um = abs(spec.control_pin_x(net) - spec.coarse_clk_x(net)) / 1000
+            r, c = decoder[net]
+            decoder[net] = _stack_rc((("M4", um),), extra_ohms=r, extra_ff=c)
         (t_r, t_c), (r_r, r_c) = _coarse_return_rc(spec)
         for cnet in COARSE_RETURNS:
             decoder[re.escape(cnet)] = (t_r + r_r, t_c + r_c)
@@ -745,7 +745,9 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
         )
     else:
         dx_pre = abs(spec.control_pin_x("PRECHN") - lane.prechn_x) / 1000 if spec.control else 0.0
-        pre_segs: list[tuple[str, float]] = [("M2", dx_pre), ("M3_dense", array_um)]
+        # The sequential controller reaches the lane through the M4 channel.
+        horizontal = "M4" if spec.sequential else "M2"
+        pre_segs: list[tuple[str, float]] = [(horizontal, dx_pre), ("M3_dense", array_um)]
         pre_extra_ff = 0.35
         if spec.mux == 1:
             # Unbuffered mux=1 rows distribute PRECHN across every row on M2.
@@ -796,6 +798,18 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
         extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2),
     )
 
+    if spec.inset_cpp is not None:
+        # The lane column ends at its top rail. The remaining M3 runs from
+        # that rail to the channel and from the channel to the mirrored pin.
+        um = (spec.control_terminal_y - lane.height) / 1000
+        controls = [spec.lane_prech_net, "SAMPLE"]
+        if spec.mux > 1:
+            controls.extend(f"YSEL<{way}>" for way in range(spec.mux))
+        for net in controls:
+            key = re.escape(net)
+            r, c = ctrl_nets[key]
+            ctrl_nets[key] = _stack_rc((("M3", um),), extra_ohms=r, extra_ff=c)
+
     # Feedback SAMPLEB row carries the additional vertical+horizontal riser back
     # to the controller's SAMPLE_FB input.
     fb_nets: dict[str, tuple[float, float]] = {}
@@ -806,6 +820,10 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
             if spec.control
             else 0.5 * lane_um
         )
+        if spec.inset_cpp is not None:
+            route = spec.sample_return_segments
+            m3_fb = sum(length for layer, length in route if layer == "M3")
+            m4_fb = sum(length for layer, length in route if layer == "M4")
         fb_c = (
             row_long_rc[1]
             + m3_fb * STACK_CAP_FF_PER_UM["M3"]
@@ -830,8 +848,11 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
         if (spec.control and lane.replica)
         else array_um
     )
+    ready_m3 = 1.1
+    if spec.inset_cpp is not None:
+        ready_m3 += (spec.control_terminal_y - rdy_top_y) / 1000
     ready_rc = _stack_rc(
-        (("M4", dx_rdy + 0.3), ("M5", m5_rdy), ("M3", 1.1), ("M2", 1.0)),
+        (("M4", dx_rdy + 0.3), ("M5", m5_rdy), ("M3", ready_m3), ("M2", 1.0)),
         extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3 + _R_V4),
         extra_ff=0.40,
     )
@@ -882,62 +903,16 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
     ce_nets: dict[str, tuple[float, float]] = {}
     if spec.chip_enable:
         cs = spec.control_row
-        ce_m3_um = cs.height / 1000
-        ce_m2_um = (
-            sum(
-                hi - lo
-                for spans in cs.row_spans
-                if "CE" in spans
-                for lo, hi in (spans["CE"],)
-            )
-            / 1000
-        )
-        if spec.edge_pins:
-            ce_nets[r"CE"] = _stack_rc(
-                (
-                    ("M5", (spec.latch_y + cs.height) / 1000),
-                    ("M4", 0.25),
-                    ("M3", ce_m3_um),
-                    ("M2", max(0.15, ce_m2_um)),
-                ),
-                extra_ohms=_R_V4 + _R_V3 + _R_V2 + _R_V1 + _R_V0,
-            )
-        else:
-            ce_nets[r"CE"] = _stack_rc(
-                (
-                    ("M3", ce_m3_um),
-                    ("M2", max(0.15, ce_m2_um)),
-                ),
-                extra_ohms=_R_V2 + _R_V1 + _R_V0,
-            )
-
-    if spec.sequential:
-        cs = spec.control_row
-        rw_m3_um = cs.height / 1000
-        rw_m2_um = (
-            sum(
-                hi - lo
-                for spans in cs.row_spans
-                if "REWIND" in spans
-                for lo, hi in (spans["REWIND"],)
-            )
-            / 1000
-        )
-        if spec.edge_pins:
-            ce_nets[r"REWIND"] = _stack_rc(
-                (
-                    ("M5", (spec.latch_y + cs.height) / 1000),
-                    ("M4", 0.25),
-                    ("M3", rw_m3_um),
-                    ("M2", max(0.15, rw_m2_um)),
-                ),
-                extra_ohms=_R_V4 + _R_V3 + _R_V2 + _R_V1 + _R_V0,
-            )
-        else:
-            ce_nets[r"REWIND"] = _stack_rc(
-                (("M3", rw_m3_um), ("M2", max(0.15, rw_m2_um))),
-                extra_ohms=_R_V2 + _R_V1 + _R_V0,
-            )
+        control_inputs = ("CE", "REWIND") if spec.sequential else ("CE",)
+        for net in control_inputs:
+            m2_nm = sum(row[net][1] - row[net][0] for row in cs.row_spans if net in row)
+            segments = [("M3", cs.height / 1000), ("M2", max(0.15, m2_nm / 1000))]
+            via_r = _R_V2 + _R_V1 + _R_V0
+            if spec.edge_pins:
+                y = spec.latch_y + cs.height if spec.inset_cpp is None else spec.control_terminal_y
+                segments = [("M5", y / 1000), ("M4", 0.25), *segments]
+                via_r = _R_V4 + _R_V3 + _R_V2 + _R_V1 + _R_V0
+            ce_nets[net] = _stack_rc(segments, extra_ohms=via_r)
 
     return {
         **bitlines,
@@ -1617,7 +1592,13 @@ class CornerTiming:
 
     ``read_interval`` is a paced (``ce_paced``) macro's: the shortest time
     between reads with ``CE`` high on every other edge (`find_read_interval`),
-    or ``None``.
+    or ``None``.  ``normal_min_period`` is a sequential macro's ``min_period``
+    before its walk through a coarse carry lengthened it: the period of a read
+    that does not carry, as all but one in ``interleave * mux`` do not.
+    ``carry_time`` is how long a carry keeps a sequential macro, from the edge
+    of the read whose shift carries: a read sooner than that is held back
+    until then (`held_back`).  The walk passes on a shorter period, as long as
+    the held read still lands by the edge after its own.
     """
 
     clk_q_rise: tuple[float, ...]
@@ -1650,6 +1631,8 @@ class CornerTiming:
     rewind_setup: float | None = None
     rewind_hold: float | None = None
     read_interval: float | None = None
+    normal_min_period: float | None = None
+    carry_time: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1730,6 +1713,21 @@ def search_limit(
 
 
 # ── Paced reads ───────────────────────────────────────────────────────────────
+def _read_gaps(reads: int, every: int, gaps: Sequence[int] | None) -> tuple[int, ...]:
+    """The clock edges from each of `reads` paced reads to the next: `gaps`,
+    or `every` for each."""
+    if every < 1:
+        raise ValueError(f"every must be at least 1, got {every}")
+    if gaps is None:
+        return (every,) * reads
+    gaps = tuple(gaps)
+    if len(gaps) != reads or any(gap < 1 for gap in gaps):
+        raise ValueError(
+            f"gaps must be {reads} edge counts of at least 1, got {gaps!r}"
+        )
+    return gaps
+
+
 def paced_stimulus(
     reads: Sequence[int],
     others: Sequence[int],
@@ -1737,21 +1735,23 @@ def paced_stimulus(
     period: float,
     *,
     setup: float = 200.0,
+    gaps: Sequence[int] | None = None,
 ) -> Stimulus:
     """Flow-through reads of `reads` on a clock `every` times as fast.
 
     ``CE`` is high at every `every`-th rising edge only.  The edges between
     have ``CE`` low and the address of ``others[k]``, the word opposite read
     k's, so a read one of them started would show on ``Q``.  The address and
-    ``CE`` turn half a period (at most `setup`) before each edge.
+    ``CE`` turn half a period (at most `setup`) before each edge.  `gaps`, one
+    per read, are the edges from each read to the next where some differ from
+    `every` (`carry_gaps`).
     """
-    if every < 1:
-        raise ValueError(f"every must be at least 1, got {every}")
     cycles: list[int] = []
     enables: list[int] = []
-    for word, other in zip(reads, others, strict=True):
-        cycles += [word, *([other] * (every - 1))]
-        enables += [1, *([0] * (every - 1))]
+    spacing = _read_gaps(len(reads), every, gaps)
+    for word, other, gap in zip(reads, others, spacing, strict=True):
+        cycles += [word, *([other] * (gap - 1))]
+        enables += [1, *([0] * (gap - 1))]
     half = period / 2
     return Stimulus(
         tuple(cycles),
@@ -1769,23 +1769,35 @@ def paced_read_errors(
     expected: Sequence[int],
     every: int,
     net: str = "Q[0]",
+    *,
+    gaps: Sequence[int] | None = None,
+    capture: int | None = None,
 ) -> list[str]:
     """What is wrong with `net` over a `paced_stimulus`; empty if nothing is.
 
     Read k's word has to be on `net` when the clock rises for read k + 1,
-    `every` edges later: the last edge a reader can take it at before the
-    next read may change it.
+    `every` edges later (or its entry of `gaps`, as `paced_stimulus` takes
+    them): the last edge a reader can take it at before the next read may
+    change it.  With `capture`, it also has to be there that many edges after
+    its own read, where the gap is longer: a reader with a fixed latency takes
+    it then, however long it waits to read again.
     """
     errors = []
     swing = LEVEL_TOLERANCE * w.vdd
-    for k, want in enumerate(expected):
-        due = (k + 1) * every
-        when = stimulus.rise(due) if due < len(stimulus.reads) else stimulus.stop
-        value = w.at(net, when)
-        if abs(value - want * w.vdd) > swing:
-            errors.append(
-                f"read {k}: {net} is {value:.3f} V at {when:g} ps, not {want}"
-            )
+    edge = 0
+    spacing = _read_gaps(len(expected), every, gaps)
+    for k, (want, gap) in enumerate(zip(expected, spacing, strict=True)):
+        dues = [edge + gap]
+        if capture is not None and capture < gap:
+            dues.insert(0, edge + capture)
+        edge += gap
+        for due in dues:
+            when = stimulus.rise(due) if due < len(stimulus.reads) else stimulus.stop
+            value = w.at(net, when)
+            if abs(value - want * w.vdd) > swing:
+                errors.append(
+                    f"read {k}: {net} is {value:.3f} V at {when:g} ps, not {want}"
+                )
     return errors
 
 
@@ -1882,6 +1894,170 @@ def find_read_interval(
         w, stimulus.rise(every) + settle, stimulus.rise(2 * every), rising=False
     )
     return PacedRead(every, period, clk_q)
+
+
+def carry_walk(spec: RomDecoderSpec) -> tuple[tuple[int, ...], ReadPath]:
+    """A sequential macro's walk through its first coarse carry: bit 0 of each
+    word it reads, and the read path of an image with those words.
+
+    A coarse carry runs longer than any other shift
+    (`rom_control._seq_shift_gates`), and the pointer starts at word 0, so the
+    walk takes ``interleave * mux + 2`` reads.  Its last two words differ from
+    the first two, so a carry that left the coarse ring where it was reads
+    them wrong.  Each of its last three also differs from the word before it:
+    a read that comes while the carry is still running is not lost but held
+    back until it ends, and its word then shows late.
+    """
+    if not spec.sequential:
+        raise ValueError("only a sequential macro has a coarse carry to walk through")
+    words = spec.interleave * spec.mux + 2
+    image = [w % 2 == 0 for w in range(words)]
+    image[-4:] = [False, True, False, True]
+    path = read_path(
+        spec, [(w, 0) for w, b in enumerate(image) if b], tuple(range(words)), (0,)
+    )
+    return tuple(int(b) for b in image), path
+
+
+def carry_gaps(
+    spec: RomDecoderSpec, reads: int, every: int, carry_every: int
+) -> tuple[int, ...]:
+    """The clock edges from each of a sequential macro's first `reads` reads
+    to the next, for a reader that paces around the carry: `carry_every` after
+    a read whose shift carries, `every` after the others.
+
+    The pointer counts from reset or ``REWIND``.  The read of the last word of
+    a coarse group, word ``interleave * mux - 1`` and every ``interleave *
+    mux`` after it, is the one whose shift carries: the coarse ring turns
+    before the next read.
+    """
+    if not spec.sequential:
+        raise ValueError("only a sequential macro's reads carry")
+    if every < 1 or carry_every < every:
+        raise ValueError(
+            f"carry_every must be at least every, which is at least 1: got "
+            f"every {every}, carry_every {carry_every}"
+        )
+    group = spec.interleave * spec.mux
+    return tuple(carry_every if (k + 1) % group == 0 else every for k in range(reads))
+
+
+def sample_delays(w: Waveforms, edges: Sequence[float]) -> tuple[float | None, ...]:
+    """From each read's clock edge to ``SAMPLE`` rising, in ps: `edges` are the
+    reads' edges and then the end of the last one.  ``None`` for a read that
+    had not sampled by the next one's edge."""
+    hits = (
+        (start, w.crossing("SAMPLE", start, end, rising=True))
+        for start, end in itertools.pairwise(edges)
+    )
+    return tuple(None if hit is None else round(hit - start, 1) for start, hit in hits)
+
+
+def held_back(delays: Sequence[float | None]) -> float | None:
+    """How much later ``SAMPLE`` rose in the read after a carry walk's carry
+    than in the reads before it (their median), from the walk's
+    `sample_delays`.
+
+    A read whose edge comes while the carry is still running is not lost: it
+    starts when the carry ends.  So this, added to the time from the carry
+    read's edge to that read's, is how long the carry kept the macro: the
+    shortest gap that leaves the next read on time.  About zero for a gap
+    that covers the carry.
+    """
+    if len(delays) < 3:
+        return None
+    *before, after, _ = delays
+    known = [delay for delay in before if delay is not None]
+    if after is None or not known:
+        return None
+    return round(after - float(np.median(known)), 1)
+
+
+@dataclass(frozen=True)
+class CarryPacing:
+    """A walk through a coarse carry at one clock, from `check_carry_pacing`."""
+
+    period_ps: float
+    every: int
+    carry_every: int
+    #: Reads in the walk, and how many times ``SAMPLE`` pulsed over it.
+    reads: int
+    samples: int
+    errors: tuple[str, ...]
+    #: From each read's clock edge to ``SAMPLE`` rising, in ps; ``None`` for a
+    #: read that had not sampled by the next one's edge.
+    sample_delays_ps: tuple[float | None, ...] = ()
+
+    @property
+    def passed(self) -> bool:
+        return not self.errors and self.samples == self.reads
+
+    @property
+    def late_after_carry_ps(self) -> float | None:
+        """How long the carry held the read after it back (`held_back`)."""
+        return held_back(self.sample_delays_ps)
+
+    def report(self) -> dict[str, Any]:
+        return {
+            **asdict(self),
+            "errors": list(self.errors),
+            "sample_delays_ps": list(self.sample_delays_ps),
+            "late_after_carry_ps": self.late_after_carry_ps,
+            "passed": self.passed,
+        }
+
+
+def check_carry_pacing(
+    spec: RomDecoderSpec,
+    corner: RomCorner,
+    osdi: Path,
+    out: Path,
+    *,
+    period: float,
+    every: int,
+    carry_every: int,
+    capture: int | None = None,
+    timeout_s: float | None = 3600,
+) -> CarryPacing:
+    """Walk a sequential macro through its first coarse carry on a `period` ps
+    clock, read as a carry-aware reader reads it: `every` edges apart, and
+    `carry_every` after the read that carries (`carry_gaps`).
+
+    One transient at the reader's own clock, not a search: `characterize`
+    finds the limits, on a clock that reads at every edge.  The walk passes
+    when each word is on ``Q[0]`` `capture` edges after its read (`every` by
+    default), is still there at the next read's edge, and ``SAMPLE`` pulsed
+    once per read: an edge with ``CE`` low that started a read fails it.  A
+    read whose edge comes before the carry ends is held back, not lost, so
+    the result also says when each read sampled (`CarryPacing`).
+    `timeout_s` is three reads' worth, as `characterize`'s is.
+    """
+    if not (spec.sequential and spec.chip_enable and spec.flow_through):
+        raise ValueError(
+            "carry pacing needs a sequential flow-through macro with chip_enable"
+        )
+    expected, path = carry_walk(spec)
+    words = tuple(range(len(expected)))
+    gaps = carry_gaps(spec, len(words), every, carry_every)
+    stimulus = paced_stimulus(words, words, every, period, gaps=gaps)
+    w = simulate(
+        spec, path, stimulus, corner, osdi, ("Q[0]", "SAMPLE"), out,
+        timeout_s=None if timeout_s is None else timeout_s * len(words) / 3,
+    )  # fmt: skip
+    errors = paced_read_errors(
+        w, stimulus, expected, every, gaps=gaps, capture=capture or every
+    )
+    edges = [stimulus.rise(edge) for edge in itertools.accumulate(gaps, initial=0)]
+    edges[-1] = stimulus.stop
+    return CarryPacing(
+        period,
+        every,
+        carry_every,
+        len(words),
+        rising_edges(w, "SAMPLE"),
+        tuple(errors),
+        sample_delays(w, edges),
+    )
 
 
 def default_osdi(build: Path) -> Path:
@@ -2860,7 +3036,8 @@ def characterize_corner(
     A read of the two furthest words back and forth takes ``Q[0]`` both ways.
     Every limit is searched with the others relaxed, so they don't add: a
     period at both minimums together has not been run.  A sequential macro's
-    period also covers a walk through its first coarse carry.  Also measures full-macro
+    period also covers a walk through its first coarse carry, and the period
+    before that is kept as ``normal_min_period``.  Also measures full-macro
     scaled dynamic read energy and idle static leakage, a ``chip_enable``
     macro's clock energy with ``CE`` low (`measure_idle_energy`), and a paced
     (``ce_paced``) macro's read interval with ``CE`` high on every other edge.
@@ -2872,6 +3049,8 @@ def characterize_corner(
     path = path or read_path(spec, read_sites(spec), path_words, (0,))
     aborted: list[Stimulus] = []
     numbers = itertools.count()
+    normal_min_period: float | None = None
+    carry_time: float | None = None
 
     def run(stimulus: Stimulus) -> Waveforms:
         return simulate(
@@ -3012,25 +3191,14 @@ def characterize_corner(
                 resolution=resolution,
             )
 
-        # A sequential macro's coarse carry runs longer than the reads above
-        # (`rom_control._seq_shift_gates`), and the pointer starts at word 0,
-        # so a walk through the first carry takes interleave * mux + 2 reads.
-        # Its last two words differ from the first two, so a carry that left
-        # the coarse ring where it was reads them wrong.
-        carry_words = spec.interleave * spec.mux + 2 if spec.sequential and edge else 0
-        carry_image = [w % 2 == 0 for w in range(carry_words)]
-        carry_image[-2:] = [False, True]
-        carry_expected = tuple(int(b) for b in carry_image)
-        carry_path = (
-            read_path(
-                spec,
-                [(w, 0) for w, b in enumerate(carry_image) if b],
-                tuple(range(carry_words)),
-                (0,),
-            )
-            if carry_words
-            else None
-        )
+        # A sequential macro's coarse carry runs longer than the reads above,
+        # which never reach one (`carry_walk`).
+        carry_expected: tuple[int, ...] = ()
+        carry_path = None
+        if spec.sequential and edge:
+            carry_expected, carry_path = carry_walk(spec)
+        carry_words = len(carry_expected)
+        carry_held: dict[float, float | None] = {}
 
         def carry_good(period: float) -> bool:
             assert carry_path is not None
@@ -3044,11 +3212,17 @@ def characterize_corner(
             scale = carry_words / len(reads)
             try:
                 w = simulate(
-                    spec, carry_path, stimulus, corner, osdi, ("Q[0]",),
+                    spec, carry_path, stimulus, corner, osdi, ("Q[0]", "SAMPLE"),
                     out / f"carry{next(numbers):03d}",
                     timeout_s=None if timeout_s is None else timeout_s * scale,
                 )  # fmt: skip
-                return not read_errors(w, stimulus, carry_expected)
+                if read_errors(w, stimulus, carry_expected):
+                    return False
+                edges = [stimulus.rise(k) for k in range(carry_words)]
+                carry_held[period] = held_back(
+                    sample_delays(w, [*edges, stimulus.stop])
+                )
+                return True
             except (RuntimeError, subprocess.TimeoutExpired):
                 aborted.append(stimulus)
                 return False
@@ -3348,7 +3522,13 @@ def characterize_corner(
             min_period = f_min_period.result()
             carry_period = find_carry_period(min_period)
             if carry_period is not None and min_period is not None:
+                normal_min_period = min_period
                 min_period = max(min_period, carry_period)
+                # The read after the carry came one period after the read that
+                # carries, and started as much later as the carry still ran.
+                held = carry_held.get(carry_period)
+                if held is not None:
+                    carry_time = carry_period + max(0.0, held)
             droop, max_low = f_droop.result()
             energy = f_energy.result()
             leakage_uw = f_leakage.result()
@@ -3400,6 +3580,10 @@ def characterize_corner(
         rewind_setup=None if rw_setup is None else round(rw_setup, 2),
         rewind_hold=None if rw_hold is None else round(rw_hold, 2),
         read_interval=None if read_interval is None else round(read_interval, 2),
+        normal_min_period=(
+            None if normal_min_period is None else round(normal_min_period, 2)
+        ),
+        carry_time=None if carry_time is None else round(carry_time, 2),
     )
 
 
@@ -3508,7 +3692,7 @@ def characterize(
 
 
 def circuit_digest(spec: RomDecoderSpec) -> str:
-    """Identify the measured netlist and the mux-2 select-buffer placement.
+    """Identify the measured netlist and the selected controller placement.
 
     A macro's name only says its shape.  Programming is `read_sites`, the same
     for every image.
@@ -3518,12 +3702,18 @@ def circuit_digest(spec: RomDecoderSpec) -> str:
         for d in rom_macro_devices(spec, read_sites(spec))
     )
     digest = hashlib.sha256(repr(devices).encode())
-    if spec.sequential and spec.mux == 2 and spec.control_row.select_buffers_before_phi1:
-        # The old select-buffers-last layout has the same devices and macro
-        # name. A report for it measured different control-wire loads.
+    if spec.sequential and (
+        spec.control_row.select_buffers_before_phi1
+        or spec.control_row.rows != spec._sequential_control_rows[0]
+    ):
+        # Moving the select buffers or folding into another row changes the
+        # wire loads even when the transistor netlist stays the same.
         placed = spec.control_row.placed_gates
         locations = sorted((net, gate.row, gate.column) for net, gate in placed.items())
         digest.update(repr(locations).encode())
+    if spec.inset_cpp is not None:
+        routing = (spec.control_x, spec.control_terminal_y, sorted(spec.channel_track_y.items()))
+        digest.update(repr(routing).encode())
     return digest.hexdigest()
 
 

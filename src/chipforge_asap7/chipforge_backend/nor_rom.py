@@ -324,6 +324,7 @@ def nor_rom_spec(
     skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
     ce_paced: bool = NOR_ROM_DEFAULT_CE_PACED,
     sequential: bool = NOR_ROM_DEFAULT_SEQUENTIAL,
+    control_inset_cpp: int | Literal["auto"] | None = None,
 ) -> RomDecoderSpec:
     """Build the edge-pinned `RomDecoderSpec` for one bank slice.
 
@@ -333,7 +334,8 @@ def nor_rom_spec(
     ``ce_paced=True`` needs the flow-through read, turns on chip enable and
     allows up to `NOR_ROM_MAX_PACED_BITS` bits.  ``sequential=True`` builds a
     sequential-wordline streaming NOR ROM (edge flow-through, chip-enabled,
-    no address bus, synchronous ``REWIND``).
+    no address bus, synchronous ``REWIND``). For a sequential macro,
+    ``control_inset_cpp="auto"`` searches for a smaller controller floorplan.
     """
     _validate_nor_rom_options(
         column_mux,
@@ -391,6 +393,7 @@ def nor_rom_spec(
         ce_paced=ce_paced,
         sequential=sequential,
         selective_precharge=selective_precharge,
+        control_inset_cpp=control_inset_cpp,
         m5_mesh=m5_mesh,
         periph_vt=periph_vt,
         skew_sense=skew_sense,
@@ -425,6 +428,9 @@ class NorRomPlan:
     report: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
     read_interval_cycles: int = 1
     read_interval_ps: float | None = None
+    normal_read_interval_ps: float | None = None
+    carry_period: int | None = None
+    carry_spacing_cycles: int | None = None
 
 
 def _plan_geometry(spec: RomDecoderSpec) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -490,6 +496,8 @@ def plan_nor_rom(
     ce_paced: bool = NOR_ROM_DEFAULT_CE_PACED,
     read_interval_cycles: int = 1,
     sequential: bool = NOR_ROM_DEFAULT_SEQUENTIAL,
+    carry_spacing_cycles: int | None = None,
+    carry_period: int | None = None,
 ) -> NorRomPlan:
     """The smallest `words` x `bits` bank whose Liberty meets `target_period_ps`
     at `corner` (`chipforge_asap7.devices.rom_search.plan_rom_target`).
@@ -532,6 +540,8 @@ def plan_nor_rom(
             selective_precharge=selective_precharge,
             jobs=jobs,
             read_interval_cycles=read_interval_cycles,
+            carry_spacing_cycles=carry_spacing_cycles,
+            carry_period=carry_period,
         )
         chosen, met = plan.best, True
     except RomTargetError as exc:
@@ -546,7 +556,9 @@ def plan_nor_rom(
         target_period_ps=float(target_period_ps),
         corner=plan.corner,
         met=met,
-        required_period_ps=chosen.timing.period_for(read_interval_cycles),
+        required_period_ps=chosen.timing.period_for(
+            read_interval_cycles, carry_spacing_cycles=carry_spacing_cycles
+        ),
         clk_q_ps=chosen.timing.clk_q,
         area_um2=chosen.metrics.area_um2,
         spec=chosen.spec if met else None,
@@ -556,6 +568,11 @@ def plan_nor_rom(
         report=plan.report(),
         read_interval_cycles=read_interval_cycles,
         read_interval_ps=chosen.timing.read_interval if ce_paced else None,
+        normal_read_interval_ps=(
+            chosen.timing.normal_read_interval if (ce_paced and sequential) else None
+        ),
+        carry_period=chosen.timing.carry_period if sequential else None,
+        carry_spacing_cycles=carry_spacing_cycles,
     )
 
 

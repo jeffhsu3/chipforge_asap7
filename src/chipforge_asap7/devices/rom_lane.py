@@ -902,6 +902,18 @@ class RomLaneSpec:
         """Number of M6 lift columns per side (0 when all bits fit on M4)."""
         return max((p.lift for p in self.plan if p.layer == "M6"), default=-1) + 1
 
+    @cached_property
+    def m5_bitline_keepout(self) -> frozenset[int]:
+        """M5 tracks that a wire crossing this lane must leave clear of M6 bitline stubs."""
+        stubs: set[int] = set()
+        for p in self.plan:
+            if p.layer == "M6":
+                way = 0 if self.replica and p.bit == self.replica_bit else p.way
+                for side in (0, 1):
+                    stubs.add(self._nearest_m5(self.m6_lift_x(side, p.lift)))
+                    stubs.add(self._nearest_m5(self.leaf_bl_x(p.slot, side, way)))
+        return frozenset(x + delta for x in stubs for delta in (-M5_PITCH, 0, M5_PITCH))
+
     def row_leaves(self, row: int) -> int:
         return sum(1 for p in self.leaf_plan if p.row == row)
 

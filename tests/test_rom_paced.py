@@ -447,3 +447,272 @@ def test_opensta_scales_paced_rom_power_with_ce_duty_cycle(tmp_path, external_to
     expected_quarter = (0.25 * est.clk_energy_pj + 0.75 * est.idle_clk_energy_pj) * 1e-3
     assert p_quarter == pytest.approx(expected_quarter, rel=0.05)
     assert p_idle < p_quarter < p_active * 0.35
+
+
+# ── Pacing around a sequential macro's coarse carry ──────────────────────────
+def _seq(words: int = 64, **kw) -> RomDecoderSpec:
+    return _spec(words, 16, sequential=True, ce_paced=True, **kw)
+
+
+def test_a_sequential_limit_splits_the_read_that_carries_from_the_rest():
+    """One read in ``interleave * mux`` carries; the others' interval is
+    shorter, and a reader that waits longer after a carry needs only that."""
+    t = liberty_timing(_seq(), "slow")
+    assert t.carry_period == 8
+    assert t.edge_period < t.normal_read_interval < t.read_interval
+    assert t.period_for(2) == pytest.approx(t.read_interval / 2)
+    assert t.period_for(2, carry_spacing_cycles=4) == pytest.approx(
+        max(t.normal_read_interval / 2, t.read_interval / 4)
+    )
+    assert t.period_for(2, carry_spacing_cycles=2) == t.period_for(2)
+    report = t.report()
+    assert report["carry_period"] == 8
+    assert report["normal_read_interval_ps"] == round(t.normal_read_interval, 2)
+    assert liberty_timing(_seq(mux=2), "slow").carry_period == 16
+    with pytest.raises(ValueError, match="carry_spacing_cycles must be an int >="):
+        t.period_for(2, carry_spacing_cycles=1)
+    plain = liberty_timing(_spec(ce_paced=True), "slow")
+    assert plain.normal_read_interval is None and plain.carry_period is None
+    assert plain.period_for(2, carry_spacing_cycles=4) == plain.period_for(2)
+    unpaced = liberty_timing(_spec(sequential=True), "slow")
+    with pytest.raises(ValueError, match="only a paced"):
+        unpaced.period_for(1, carry_spacing_cycles=2)
+
+
+def test_a_sequential_paced_liberty_names_both_intervals_and_the_carry_period():
+    seq = _seq()
+    for corner in CORNERS:
+        t = liberty_timing(seq, corner)
+        text = rom_macro_liberty(seq, "m", corner, 10.0)
+        for name, value in (
+            ("rom_read_interval", t.read_interval),
+            ("rom_normal_read_interval", t.normal_read_interval),
+            ("rom_carry_period", 8.0),
+        ):
+            assert f"  define ({name}, cell, float);\n" in text
+            assert f"    {name} : {value:.2f};\n" in text
+    plain = rom_macro_liberty(_spec(ce_paced=True), "m", "slow", 10.0)
+    assert "rom_normal_read_interval" not in plain and "rom_carry_period" not in plain
+
+
+def test_carry_spacing_meets_a_clock_the_carry_read_would_miss():
+    from chipforge_asap7.devices.rom_search import RomTargetError
+
+    spec = _seq()
+    loose = plan_rom_target(spec, 1e6, read_interval_cycles=2)
+    without = min(c.timing.period_for(2) for c in loose.candidates)
+    paced = min(
+        c.timing.period_for(2, carry_spacing_cycles=4) for c in loose.candidates
+    )
+    assert paced < without
+    period = (paced + without) / 2
+    with pytest.raises(RomTargetError):
+        plan_rom_target(spec, period, read_interval_cycles=2)
+    plan = plan_rom_target(spec, period, read_interval_cycles=2, carry_spacing_cycles=4)
+    t = plan.best.timing
+    assert plan.met and plan.carry_spacing_cycles == 4
+    assert t.normal_read_interval <= 2 * period and t.read_interval <= 4 * period
+    assert t.read_interval > 2 * period
+    # The chosen mux sets how often a read carries.
+    assert t.carry_period == plan.best.spec.interleave * plan.best.spec.mux
+    with pytest.raises(ValueError, match="requires a paced sequential macro"):
+        plan_rom_target(
+            _spec(ce_paced=True), period, read_interval_cycles=2,
+            carry_spacing_cycles=4,
+        )  # fmt: skip
+    with pytest.raises(ValueError, match="carry_spacing_cycles must be an integer"):
+        plan_rom_target(spec, period, read_interval_cycles=2, carry_spacing_cycles=1)
+
+
+def test_the_backend_plan_reports_the_carry_terms():
+    from chipforge_asap7.chipforge_backend.nor_rom import plan_nor_rom
+
+    kw = {
+        "ce_paced": True,
+        "sequential": True,
+        "selective_precharge": False,
+        "read_interval_cycles": 2,
+    }
+    loose = plan_nor_rom(64, 16, target_period_ps=1e6, **kw)
+    assert loose.met and loose.carry_spacing_cycles is None
+    assert loose.normal_read_interval_ps < loose.read_interval_ps
+    fastest = plan_nor_rom(64, 16, target_period_ps=1.0, **kw)
+    paced = plan_nor_rom(64, 16, target_period_ps=1.0, carry_spacing_cycles=4, **kw)
+    assert not fastest.met and not paced.met
+    assert paced.required_period_ps < fastest.required_period_ps
+    period = (paced.required_period_ps + fastest.required_period_ps) / 2
+    plan = plan_nor_rom(64, 16, target_period_ps=period, carry_spacing_cycles=4, **kw)
+    assert plan.met and plan.carry_spacing_cycles == 4
+    assert plan.required_period_ps <= period
+    assert plan.carry_period == plan.spec.interleave * plan.spec.mux
+    assert not plan_nor_rom(64, 16, target_period_ps=period, **kw).met
+
+
+@pytest.fixture(scope="module")
+def carry_package(tmp_path_factory):
+    out = tmp_path_factory.mktemp("carry")
+    spec = _seq()
+    slow = rom_timing(spec)
+    period = slow.period_for(2, carry_spacing_cycles=4) + 1.0
+    target = {
+        "period_ps": period,
+        "corner": "slow",
+        "read_interval_cycles": 2,
+        "carry_spacing_cycles": 4,
+    }
+    failed = write_rom_package(spec, [], out, target=target)
+    return failed, json.loads((out / "manifest.json").read_text()), slow, out
+
+
+def test_a_package_records_the_carry_spacing_its_target_took(carry_package):
+    failed, manifest, slow, out = carry_package
+    read, target = manifest["read"], manifest["target"]
+    assert not failed and target["met"] is True
+    assert target["read_interval_cycles"] == 2 and target["carry_spacing_cycles"] == 4
+    assert target["carry_period"] == read["carry_period"] == 8
+    assert target["normal_read_interval_ps"] == round(slow.normal_read_interval, 2)
+    assert target["required_period_ps"] == pytest.approx(
+        slow.period_for(2, carry_spacing_cycles=4), abs=0.01
+    )
+    assert target["read_interval_ps"] > 2 * target["period_ps"]
+    assert set(read["normal_read_interval_ps"]) == set(read["read_interval_ps"])
+    for corner, normal in read["normal_read_interval_ps"].items():
+        assert normal < read["read_interval_ps"][corner]
+    lib = (out / "macro_ss.lib").read_text()
+    assert f"rom_normal_read_interval : {slow.normal_read_interval:.2f};" in lib
+    assert "rom_carry_period : 8.00;" in lib
+
+
+def test_a_target_without_carry_spacing_still_takes_the_carry_read(
+    carry_package, tmp_path
+):
+    _, manifest, _, _ = carry_package
+    period = manifest["target"]["period_ps"]
+    plain = {"period_ps": period, "read_interval_cycles": 2}
+    assert write_rom_package(_seq(), [], tmp_path / "a", target=plain)
+    missed = json.loads((tmp_path / "a" / "manifest.json").read_text())["target"]
+    assert missed["met"] is False and "carry_spacing_cycles" not in missed
+    with pytest.raises(ValueError, match="carry_spacing_cycles needs a sequential"):
+        write_rom_package(
+            _spec(ce_paced=True), [], tmp_path / "b",
+            target={"period_ps": 1e6, "carry_spacing_cycles": 4},
+        )  # fmt: skip
+    with pytest.raises(ValueError, match="carry_spacing_cycles needs a ce_paced"):
+        write_rom_package(
+            _spec(sequential=True), [], tmp_path / "c",
+            target={"period_ps": 1e6, "carry_spacing_cycles": 4},
+        )  # fmt: skip
+
+
+_SEQ_CLI = [
+    "--array.words", "64", "--array.bits", "16", "--array.strap-every", "64",
+    "--array.bitcell.fins", "1", "--sequential", "--flow-through", "--ce-paced",
+]  # fmt: skip
+
+
+def test_the_cli_plans_a_target_with_carry_spacing(capsys):
+    from chipforge_asap7.devices.rom_decoder import main
+
+    slow = rom_timing(_seq())
+    period = slow.read_interval / 2 - 1.0  # a carry read misses two edges
+    args = [
+        *_SEQ_CLI, "--target-period-ps", f"{period:g}", "--read-interval-cycles", "2",
+        "--plan-only",
+    ]  # fmt: skip
+    main([*args, "--carry-spacing-cycles", "4"])
+    out, err = capsys.readouterr()
+    assert json.loads(out)["met"] is True
+    assert "after each carry, one read in" in err
+
+
+def test_the_cli_checks_carry_pacing_at_each_corner(tmp_path, capsys, monkeypatch):
+    import chipforge_asap7.devices.rom_timing as rt
+    from chipforge_asap7.devices.rom_decoder import main
+
+    calls = []
+
+    def fake(spec, corner, osdi, out, *, period, every, carry_every, capture):
+        calls.append((corner.name, period, every, carry_every, capture, out))
+        errors = ("read 8: late",) if corner.name == "slow" and period < 500 else ()
+        delays = (900.0,) * 10
+        return rt.CarryPacing(period, every, carry_every, 10, 10, errors, delays)
+
+    monkeypatch.setattr(rt, "check_carry_pacing", fake)
+    monkeypatch.setattr(rt, "default_osdi", lambda build: Path("x.osdi"))
+    report = tmp_path / "carry.json"
+    args = [
+        *_SEQ_CLI, "--check-carry-pacing", str(report), "--read-interval-cycles", "2",
+        "--carry-spacing-cycles", "4", "--corners", "slow", "fast",
+    ]  # fmt: skip
+    main([*args, "--clock-period-ps", "2000"])
+    written = json.loads(report.read_text())
+    assert written["clock_period_ps"] == 2000.0 and written["carry_period"] == 8
+    assert (written["read_interval_cycles"], written["carry_spacing_cycles"]) == (2, 4)
+    assert written["macro"] == replace(_seq(), edge_pins=True).macro_name
+    assert all(c["passed"] for c in written["corners"].values())
+    assert written["corners"]["slow"]["late_after_carry_ps"] == 0.0
+    assert sorted(c[:5] for c in calls) == [
+        ("fast", 2000.0, 2, 4, None),
+        ("slow", 2000.0, 2, 4, None),
+    ]
+    assert calls[0][5].parent == report.with_suffix(".work")
+    assert "✓" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit, match="corners failed: slow"):
+        main([*args, "--clock-period-ps", "400"])
+    assert json.loads(report.read_text())["corners"]["slow"]["passed"] is False
+    with pytest.raises(SystemExit) as missing:
+        main(args)
+    assert missing.value.code == 2
+    assert "needs --clock-period-ps" in capsys.readouterr().err
+
+
+def test_a_measured_limit_keeps_the_interval_of_a_read_that_does_not_carry():
+    """`characterize` keeps the period before its carry walk; a report from
+    before it did leaves every read on the carry's interval."""
+    from chipforge_asap7.devices.rom_views import MEASURED_MARGIN
+
+    seq = _seq()
+    walked = replace(_measured(1100.0), min_period=3000.0, normal_min_period=1000.0)
+    t = liberty_timing(seq, "slow", measured=walked)
+    assert t.source == "spice" and t.carry_period == 8
+    assert t.read_interval == pytest.approx(MEASURED_MARGIN * 3000.0)
+    # The paced reads' interval is the longer of the two that do not carry.
+    assert t.normal_read_interval == pytest.approx(MEASURED_MARGIN * 1100.0)
+    assert t.period_for(2, carry_spacing_cycles=4) == pytest.approx(
+        MEASURED_MARGIN * 3000.0 / 4
+    )
+    assert t.period_for(2, carry_spacing_cycles=8) == pytest.approx(
+        MEASURED_MARGIN * 1100.0 / 2
+    )
+    quick = liberty_timing(seq, "slow", measured=replace(walked, read_interval=900.0))
+    assert quick.normal_read_interval == pytest.approx(MEASURED_MARGIN * 1000.0)
+    text = rom_macro_liberty(seq, "m", "slow", 10.0, measured=walked)
+    assert f"    rom_normal_read_interval : {t.normal_read_interval:.2f};\n" in text
+    old = liberty_timing(seq, "slow", measured=replace(walked, normal_min_period=None))
+    assert old.normal_read_interval is None
+    assert old.period_for(2, carry_spacing_cycles=4) == old.period_for(2)
+    plain = liberty_timing(_spec(ce_paced=True), "slow", measured=walked)
+    assert plain.normal_read_interval is None
+
+
+def test_a_paced_sequential_limit_covers_the_time_the_carry_takes():
+    """The carry walk passes on a period shorter than the carry, with the next
+    read held back; a paced reader's gap after a carry read has to cover it."""
+    from chipforge_asap7.devices.rom_views import MEASURED_MARGIN
+
+    seq = _seq()
+    walked = replace(
+        _measured(1100.0), min_period=2200.0, normal_min_period=1000.0,
+        carry_time=2900.0,
+    )  # fmt: skip
+    t = liberty_timing(seq, "slow", measured=walked)
+    assert t.read_interval == pytest.approx(MEASURED_MARGIN * 2900.0)
+    assert t.normal_read_interval == pytest.approx(MEASURED_MARGIN * 1100.0)
+    covered = replace(walked, carry_time=2000.0)
+    assert liberty_timing(seq, "slow", measured=covered).read_interval == (
+        pytest.approx(MEASURED_MARGIN * 2200.0)
+    )
+    # A reader at every edge takes each word at the next one, as the walk did.
+    unpaced = liberty_timing(_spec(sequential=True), "slow", measured=walked)
+    assert unpaced.min_period == pytest.approx(MEASURED_MARGIN * 2200.0)
