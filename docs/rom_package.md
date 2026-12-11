@@ -42,6 +42,35 @@ a word into macros of up to 280 bits, and takes paced macros up to 592 bits.
 An array taller than 30 µm gets intermediate tap rows
 ([rom.md](rom.md#tap-row)).
 
+The pins set a second limit on width, because every lane row's outputs leave at
+the same few x positions and each needs its own M5 column down to the bottom
+edge. A mux-2 lane has six such positions, so a 2048 × 532 macro stacks 104
+outputs at each. The pin escape (`devices/rom_pins.py`) tries two orders:
+
+- **Nearest column first.** Each pin gets the column that moves it least, and a
+  pin that is shut out goes first on the next of up to 40 passes. This routes
+  every shape that built before, and draws it as before. A 2048 × 444 mux-2
+  macro takes all 40 passes.
+- **Bottom row first.** A taller lane routes from the bottom row up, each
+  output to the free column nearest it. The lowest rows fill the lane's own M5
+  and the rest cross on M6 to columns over the arrays, up to 15 µm away at 532
+  bits. This takes one pass.
+
+A macro that needs the second order runs the 40 passes of the first before it.
+Both together take about 10 s at 532 bits and 30 s at 1064.
+
+| Mux-2 sequential macro | Banks | Pin order | Full-macro DRC | Flat LVS |
+|---|---:|---|---|---|
+| 2048 × 444 | 1 | nearest column, 40 passes | not run | not run |
+| 2048 × 532 | 1 | bottom row | clean | matches |
+| 2048 × 532 | 2 | bottom row | clean | matches |
+| 2048 × 1064 | 2 | bottom row | clean | not run |
+
+LVS of a 532-bit macro compares 1.67 million transistors and takes about half
+an hour. None of these has been simulated. Their timing is an extrapolated
+estimate, and its output wire is the M5 column alone: it leaves out the M6 or
+M4 run from the lane to the column.
+
 A narrow array adds strap rows to make room for another lane row, which is the
 only way the lane gets more tracks: 8 bits draws a strap every 8 rows, 3 bits
 every 2, and 2 bits every row. The manifest's `strap_every` records what was

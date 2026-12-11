@@ -13,7 +13,7 @@ from pathlib import Path
 import gdspy
 import pytest
 
-from chipforge_asap7.devices import RomDecoderSpec, build_rom
+from chipforge_asap7.devices import RomDecoderSpec, build_rom, rom_pins
 from chipforge_asap7.devices.rom_bitcell import (
     RomArraySpec,
     RomBitcellSpec,
@@ -408,11 +408,23 @@ def test_widths_once_refused_get_their_pins(bits, register):
 
 def test_a_pin_shut_out_of_the_first_routing_pass_goes_first(monkeypatch):
     """One pure-M4 pass refuses a saturated 200-bit latched macro; retrying with M6 builds it."""
-    monkeypatch.setattr("chipforge_asap7.devices.rom_pins.MAX_ROUTING_PASSES", 1)
+    refused = []
+    route = rom_pins._route_in_order
+
+    def spy(order, *args, **kwargs):
+        result = route(order, *args, **kwargs)
+        refused.append(result.port if isinstance(result, rom_pins._Pin) else None)
+        # The pin a pass refuses heads the next one.
+        assert len(refused) == 1 or refused[-2] in (None, order[0].port)
+        return result
+
+    monkeypatch.setattr(rom_pins, "_route_in_order", spy)
+    monkeypatch.setattr(rom_pins, "_rising", lambda pins: pytest.fail("the first order routes it"))
     library = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
     gdspy.current_library = library
-    with pytest.raises(ValueError, match="in 1 passes"):
-        build_rom(_macro(200, register=False), lib=library)
+    top = build_rom(_macro(200, register=False), lib=library)
+    assert refused[0] is not None and refused[-1] is None
+    assert {f"Q[{b}]" for b in range(200)} <= {label.text for label in top.get_labels()}
 
 
 @pytest.mark.parametrize(
