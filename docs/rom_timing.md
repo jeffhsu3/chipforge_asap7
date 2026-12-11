@@ -568,26 +568,29 @@ it. A paced macro's Liberty ships `R` as 1.25 times the longest of
 fields has no `R_n`, every read is held to `R`, and `R` is the walk's.
 
 1024x16 mux 1 has the same 128 coarse stages as 4096x355 mux 4 and a walk of
-only 10 reads. At the slow corner, with ngspice 47 and BSIM-CMG 107, a normal
-read's `SAMPLE` rose about 970 ps after its edge. The walk at every edge, in
-ps:
+only 10 reads. These measurements are of its inset layout, where the automatic
+inset selected 50 CPP. At the slow corner, with ngspice 47 and BSIM-CMG 107, a
+normal read's `SAMPLE` rose about 955 ps after its edge. The walk at every
+edge, in ps:
 
 | Period | Walk | Read after the carry held back | Period + held |
 | ---: | :--- | ---: | ---: |
 | 1800 | fails | — | — |
-| 2000 | fails: the last read is lost | 914 | 2914 |
-| 2200 | passes | 718 | 2918 |
-| 2600 | passes | 323 | 2923 |
+| 2000 | passes | 750 | 2750 |
+| 2200 | passes | 554 | 2754 |
+| 2600 | passes | 159 | 2759 |
 
-So the carry keeps this macro about 2920 ps, and the walk passes 720 ps short
-of that. The estimate of its carry read at this corner is 3116 ps before the
-margin. The same macro read two edges apart on an 800 ps clock:
+So the carry keeps this macro 2750 to 2760 ps, and the walk passes about
+750 ps short of that. The estimate of its carry read at this corner is 2914 ps
+before the margin. The side-by-side layout is 2.6 µm wider and its carry takes
+about 2920 ps: its walk failed at 2000 ps and passed at 2200 ps. The inset
+macro read two edges apart on an 800 ps clock:
 
 | Gap after the read that carries | Result |
 | :--- | :--- |
-| 4 edges, 3200 ps | Passes. The next read is on time, within 22 ps. |
-| 2 edges, 1600 ps | Fails. The next read is held 1290 ps, past its capture, and the one after is lost. |
-| 2 edges, and 4 after the next read instead | Fails. The next read is held 1290 ps, past its capture. |
+| 4 edges, 3200 ps | Passes. The next read is on time, within 20 ps. |
+| 2 edges, 1600 ps | Fails. The next read is held 1130 ps, past its capture, and the one after is lost. |
+| 2 edges, and 4 after the next read instead | Fails. The next read is held 1130 ps, past its capture. |
 
 A 64x16 macro has 8 coarse stages and too short a carry to tell the spacings
 apart: both passed on a 300 ps clock and both failed at 250 ps. Its slow
