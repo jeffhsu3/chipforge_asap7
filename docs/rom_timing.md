@@ -592,10 +592,11 @@ macro read two edges apart on an 800 ps clock:
 | 2 edges, 1600 ps | Fails. The next read is held 1130 ps, past its capture, and the one after is lost. |
 | 2 edges, and 4 after the next read instead | Fails. The next read is held 1130 ps, past its capture. |
 
-A 64x16 macro has 8 coarse stages and too short a carry to tell the spacings
-apart: both passed on a 300 ps clock and both failed at 250 ps. Its slow
-corner, characterized to 25 ps, gave a `normal_min_period` of 491 ps, a
-`min_period` of 603 ps and a `carry_time` of 749 ps.
+A 64x16 macro has 8 coarse stages and a much shorter carry. On its inset
+layout, at 35 CPP, both spacings passed on a 300 ps clock. At 250 ps the
+4-edge gap passed and the 2-edge gap failed. Its slow
+corner, characterized to 25 ps, gave a `normal_min_period` of 493 ps, a
+`min_period` of 570 ps and a `carry_time` of 691 ps.
 
 **Estimates.** 4096x355, mux 4, two banks, RVT periphery, global precharge,
 1-fin bitcells, array straps every 64 rows and the automatic controller inset,
