@@ -46,7 +46,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from ..layout.layers import LAYERS
@@ -113,7 +113,7 @@ def _column_specs(spec: MacroSpec, n: int, tracks: int | None = None) -> list[Co
     def track(j: int) -> int | None:
         return None if tracks is None else (tracks - END - j * COLUMN) % LATTICE
 
-    return [ColumnSpec(spec.wordlines, bottom=j == 0, top=j == n - 1, m4_track=track(j)) for j in range(n)]
+    return [replace(spec.column, bottom=j == 0, top=j == n - 1, m4_track=track(j)) for j in range(n)]
 
 
 def _spine_m4(column: Any) -> list[Shape]:
@@ -190,7 +190,7 @@ def build_stack(
     obstacles, supply_ties = [], []
     for s, y in zip(specs, ys, strict=True):
         spine = [Shape(m.x0, m.y0 + y, m.x1, m.y1 + y) for m in
-                 _spine_m4(build_column(cells, ColumnSpec(spec.wordlines, bottom=False, top=False, m4_track=s.m4_track)))]  # fmt: skip
+                 _spine_m4(build_column(cells, replace(s, bottom=False, top=False)))]  # fmt: skip
         obstacles += spine
         if supply:
             supply_ties += column_ties(io_x, supply, y, s.m4_track, spine)

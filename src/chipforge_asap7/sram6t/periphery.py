@@ -67,10 +67,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 
-from ..devices.driver_slice import DriverSliceSpec
+from ..devices.driver_slice import RUNSET_ACTIVE_FINS, DriverSliceSpec
+from ..devices.finfet import MAX_FINS
 from ..devices.gate_row import Gate, GateRowSpec
 from ..devices.rom_latch import RomAddressLatchRowSpec
 from ..devices.rom_netlist import Transistor
+from ..devices.rom_wire import OHM_PER_UM, WIRE_FF_PER_UM
 from ..devices.sizing import LogicalEffortModel, size_decoder
 from ..sram1r1w.periphery import (
     FINGER_FINS,
@@ -85,6 +87,7 @@ from ..sram1r1w.periphery import (
     _taper,
 )
 from ..sram1r1w.periphery import control_row as _edge_controller
+from .array import WORDLINE_M3_NM
 from .column import MUX, ColumnSpec, column_netlist, column_pins, io_spec
 
 __all__ = [
@@ -105,9 +108,49 @@ __all__ = [
 
 #: One column's height, um: a wordline crosses this much of each bit.
 COLUMN_UM = MUX * 0.270
-#: What one 6T cell presents to its wordline: its two 2-fin pass gates (the
-#: 8T figure, 0.181 fF, less its 0.594 um of wire) and its 0.270 um of M3.
-WORDLINE_FF_PER_CELL = 0.181 - 0.594 * 0.2 + 0.270 * 0.2
+#: What one 6T cell's two 2-fin pass gates present to its wordline: the 8T
+#: figure, 0.181 fF, less its 0.594 um of wire.
+WORDLINE_GATE_FF_PER_CELL = 0.181 - 0.594 * WIRE_FF_PER_UM
+#: The tallest post-decode NAND a wordline driver slice takes (fins): the
+#: tallest device there is (`finfet.MAX_FINS`, from the released collateral).
+#: ASAP7's ACTIVE.W.2 asks for a whole number of fins and names no maximum;
+#: the public KLayout runset lists heights to 12 fins only
+#: (`RUNSET_ACTIVE_FINS`) and reports a taller NAND falsely, so a slice past
+#: 64 bits is not `drc_verifiable` there.  gdscheck checks the rule itself.
+#: The driver's own rows are still cut at 12 fins: more rows cost them nothing.
+SLICE_NAND_FINS = MAX_FINS
+#: The wide wordline's capacitance over the bitcell's, per um.  A field solve
+#: (``scripts/sram6t_wordline_cap.py``, FasterCap) of one wordline among its
+#: neighbours, over the array's own M1 and M2 and under each column's two M4
+#: ties, at the open stack's heights and k = 2.7, gives 0.185 fF/um at 54 nm
+#: against 0.119 at 18 nm: 1.51 and 1.60 at solver tolerances of 5 and 3%.
+#: Scaling the nominal figure by the ratio (0.31 fF/um) is the heavier
+#: reading; adding the solved difference to it would give 0.27.
+WIDE_WORDLINE_CAP_RATIO = 1.55
+#: A stack this many bits wide or less keeps the bitcell's own 18 nm wordline;
+#: a wider one (more than 32 columns a half) draws `WIDE_WORDLINE_M3_NM`.
+#: At 64 columns the 18 nm line is 11.6 kOhm from end to end: the far cell's
+#: wordline rises late and low, and neither a longer sense delay nor more
+#: ``SAE`` risers recover the far read.
+WIDE_WORDLINE_BITS = 64
+#: The wide wordline: three times the bitcell's, 54 nm from the next one.
+WIDE_WORDLINE_M3_NM = 54
+#: A wordline's M3 capacitance (fF/um) by its width (nm): the bitcell's is
+#: the nominal wire figure, the wide one's that times the solved ratio.
+WORDLINE_M3_FF_PER_UM = {WORDLINE_M3_NM: WIRE_FF_PER_UM, WIDE_WORDLINE_M3_NM: WIRE_FF_PER_UM * WIDE_WORDLINE_CAP_RATIO}
+
+
+def wordline_ff_per_cell(m3_nm: int = WORDLINE_M3_NM) -> float:
+    """What one 6T cell presents to its wordline: its pass gates and its 0.270 um of M3."""
+    return WORDLINE_GATE_FF_PER_CELL + 0.270 * WORDLINE_M3_FF_PER_UM[m3_nm]
+
+
+def wordline_ohm_per_um(m3_nm: int = WORDLINE_M3_NM) -> float:
+    """A wordline's M3 resistance by its drawn width: the layer's sheet resistance."""
+    return OHM_PER_UM["M3"] * WORDLINE_M3_NM / m3_nm
+
+
+WORDLINE_FF_PER_CELL = wordline_ff_per_cell()
 #: Fins each select line drives per bit: two 3-fin mux pass gates (one leaf).
 SELECT_FINS_PER_BIT = 6
 #: Fins ``SAE`` drives per bit: the amplifier's two 3-fin tails and four
@@ -130,7 +173,8 @@ GATE_PITCH_NM, LATCH_TAP_NM = 54, 108
 #: the strips' margin (`strips.ONE_TAP_STRIP_UM`).  A wider macro's control
 #: end (past 128 word slots a side) takes more rows.
 ROW_TAP_REACH_NM = 28_000
-#: The most fingers the replica's ``RB`` load takes in one gate (21.7 um):
+#: The most fingers the replica's ``RB`` load takes in one gate (21.7 um),
+#: or as many as a narrower control-end row holds (`_load_gate_fingers`):
 #: a heavier load is cut into equal gates, each its own net, that fit
 #: control-end rows (at 128 word slots a side and 64 bits it is 572).
 MAX_LOAD_FINGERS = 400
@@ -147,9 +191,15 @@ def auto_control_fingers(wordlines: int, bits: int) -> int:
 
 
 def auto_done_delay(wordlines: int, bits: int) -> int:
-    """Default odd ``done_delay`` inverter count scaling with M5 ``SAE`` riser RC."""
+    """Default odd ``done_delay`` inverter count scaling with M5 ``SAE`` riser RC.
+
+    Past `WIDE_WORDLINE_BITS` the far column waits on its wordline too, and
+    13 inverters fire ``SAE`` before its bitlines have split.
+    """
     _ = wordlines
-    return 9 if bits <= 32 else 13
+    if bits <= 32:
+        return 9
+    return 13 if bits <= WIDE_WORDLINE_BITS else 21
 
 
 @dataclass(frozen=True)
@@ -225,16 +275,29 @@ class MacroSpec:
         return self.column.location(address)
 
     @property
+    def wordline_m3_nm(self) -> int:
+        """The wordlines' width on M3: the bitcell's, or wide past `WIDE_WORDLINE_BITS`."""
+        return WIDE_WORDLINE_M3_NM if self.bits > WIDE_WORDLINE_BITS else WORDLINE_M3_NM
+
+    @property
+    def wordline_ohm_per_um(self) -> float:
+        return wordline_ohm_per_um(self.wordline_m3_nm)
+
+    @property
+    def wordline_wire_ff_per_um(self) -> float:
+        return WORDLINE_M3_FF_PER_UM[self.wordline_m3_nm]
+
+    @property
     def column(self) -> ColumnSpec:
         """A column inside a stack: without its dummy end rows."""
-        return ColumnSpec(self.wordlines, bottom=False, top=False)
+        return ColumnSpec(self.wordlines, bottom=False, top=False, wordline_m3=self.wordline_m3_nm)
 
     def column_of(self, bit: int) -> ColumnSpec:
         """Bit `bit`'s column: the dummy end row closes its half's stack below
         the column next to the band and above the last (`stack.py`)."""
         bits = self.halves[self.half_of(bit)]
         j = bits.index(bit)
-        return ColumnSpec(self.wordlines, bottom=j == 0, top=j == len(bits) - 1)
+        return replace(self.column, bottom=j == 0, top=j == len(bits) - 1)
 
     @property
     def name(self) -> str:
@@ -243,11 +306,31 @@ class MacroSpec:
     @property
     def wordline_load_ff(self) -> float:
         """One half's wordline: every cell along it."""
-        return WORDLINE_FF_PER_CELL * len(self.halves["U"]) * MUX
+        return wordline_ff_per_cell(self.wordline_m3_nm) * len(self.halves["U"]) * MUX
+
+    @property
+    def slice_stage_effort(self) -> float:
+        """The wordline driver's stage effort: 4, raised when the NAND would outgrow a device.
+
+        At 4 the post-decode NAND grows with the wordline's load.  To 64 bits
+        it is 12 fins at most.  Past that it is taller, up to
+        `SLICE_NAND_FINS`; where the load asks for more still, a higher
+        effort holds the NAND there and gives the driver fewer fins than the
+        load asks at 4.
+        """
+
+        def nand_fins(effort: float) -> int:
+            return size_decoder(self.wordline_load_ff, self.wordlines, stage_effort=effort).nand_rows[0][0]
+
+        effort = 4.0
+        while nand_fins(effort) > SLICE_NAND_FINS:
+            effort += 0.25
+        return effort
 
     @cached_property
     def slice(self) -> DriverSliceSpec:
-        return DriverSliceSpec.from_sizing(size_decoder(self.wordline_load_ff, self.wordlines), max_active_fins=12)
+        sizing = size_decoder(self.wordline_load_ff, self.wordlines, stage_effort=self.slice_stage_effort)
+        return DriverSliceSpec.from_sizing(sizing, max_active_fins=RUNSET_ACTIVE_FINS)
 
     # ── Sizing ────────────────────────────────────────────────────────────────
     @property
@@ -270,8 +353,15 @@ class MacroSpec:
 
     @property
     def sae_m5_tracks(self) -> int:
-        """Parallel M5 risers carrying ``SAE`` up each column stack."""
-        return 2 if self.bits > 32 else 1
+        """Parallel M5 risers carrying ``SAE`` up each column stack.
+
+        One to 32 bits, two to 64.  Past that the pulse reaches the far
+        column of a 64-column stack too low on two risers to fire its sense
+        amplifier, so it takes four.
+        """
+        if self.bits <= 32:
+            return 1
+        return 2 if self.bits <= WIDE_WORDLINE_BITS else 4
 
     # ── Rows ──────────────────────────────────────────────────────────────────
     @property
@@ -490,6 +580,14 @@ def decode_devices(spec: MacroSpec) -> list[Transistor]:
     return _gate_row(spec.select, "S_") + _gate_row(spec.rank, "K_") + _slices(spec)
 
 
+def _load_gate_fingers(spec: MacroSpec) -> int:
+    """The most fingers one ``RB`` load gate takes: `MAX_LOAD_FINGERS`, or
+    what a control-end row holds beside its tap where that is fewer (at 64
+    word slots a side, 320)."""
+    alone = GateRowSpec((Gate("RBX", "inv", ("RB",), 1),), inputs=("RB",), outputs=(), tap=True, name="load")
+    return min(MAX_LOAD_FINGERS, spec.control_row_nm // GATE_PITCH_NM - alone.columns)
+
+
 def replica_row(spec: MacroSpec) -> GateRowSpec:
     """The replica wordline's driver: ``RWLR`` from ``RB`` as a slice drives a
     wordline from its ``B`` line (a NAND, then an inverter), and on ``RB`` an
@@ -500,7 +598,7 @@ def replica_row(spec: MacroSpec) -> GateRowSpec:
     gate_fins = 4 + 4  # one finger of a row's inverter: 4 fins each way
     drive = inverter.fingers * inverter.rows[0][0]
     fingers = max(1, round(load_fins / gate_fins))
-    parts = -(-fingers // MAX_LOAD_FINGERS)
+    parts = -(-fingers // _load_gate_fingers(spec))
     loads = tuple(
         Gate("RBX" if parts == 1 else f"RBX{k}", "inv", ("RB",), fingers // parts + (k < fingers % parts))
         for k in range(parts)

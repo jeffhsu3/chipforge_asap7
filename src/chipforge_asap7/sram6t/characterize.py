@@ -100,6 +100,7 @@ __all__ = [
     "CAP_M3_FF_PER_UM",
     "CAP_M4_FF_PER_UM",
     "CAP_M5_FF_PER_UM",
+    "COLUMNS_PER_SEGMENT",
     "LADDER_SEGMENTS",
     "LeakageBreakdown",
     "ReducedCycleResult",
@@ -116,10 +117,20 @@ __all__ = [
     "resolve_osdi",
     "run_reduced_cycles",
     "save_sram_timing_report",
+    "stack_segments",
 ]
 
 #: Segments per distributed pi-ladder RC line.
 LADDER_SEGMENTS = 4
+#: Columns per segment of a wordline or M5 riser past 32 columns a side, where
+#: four segments put 8 or more columns' gates on each tap.
+COLUMNS_PER_SEGMENT = 8
+
+
+def stack_segments(columns: int) -> int:
+    """Pi-ladder segments for a line across `columns` columns of a stack."""
+    return LADDER_SEGMENTS if columns <= 32 else -(-columns // COLUMNS_PER_SEGMENT)
+
 #: FasterCap-calibrated ASAP7 interconnect capacitances (fF/um).
 CAP_M2_FF_PER_UM = WIRE_FF_PER_UM  # 0.200
 CAP_M3_FF_PER_UM = WIRE_FF_PER_UM  # 0.200
@@ -1065,9 +1076,11 @@ def reduced_macro_netlist(
 
     # Wordlines (both halves, both sides, active slots).
     for half, n_cols_half, n_omit_half in (("U", h_u, omitted_u), ("L", h_l, omitted_l)):
+        seg = stack_segments(n_cols_half)
         wl_len_um = n_cols_half * COLUMN_UM
-        wl_r_ohm = OHM_PER_UM["M3"] * wl_len_um
-        wl_c_ff = wl_len_um * CAP_M3_FF_PER_UM
+        # By the wordline's drawn width: the bitcell's 18 nm, or the wide line of a tall stack.
+        wl_r_ohm = spec.wordline_ohm_per_um * wl_len_um
+        wl_c_ff = wl_len_um * spec.wordline_wire_ff_per_um
         for side in SIDES:
             for k in slots:
                 root = _node(wordline_net(half, side, k))
@@ -1077,21 +1090,22 @@ def reduced_macro_netlist(
                         root,
                         wl_r_ohm,
                         wl_c_ff,
+                        segments=seg,
                         gnd="vss",
                     )
                     top_body.extend(rc_lines)
                 else:
-                    taps = [root] * (LADDER_SEGMENTS + 1)
+                    taps = [root] * (seg + 1)
                     if wm == "bench":
                         top_body.append(f"C_{root} {root} vss {wl_c_ff:.4f}f")
 
                 # Attach instrumented columns to near/far taps.
                 if half == "U":
-                    near_wl[side, k] = taps[0] if spec.bits >= 3 else taps[LADDER_SEGMENTS]
+                    near_wl[side, k] = taps[0] if spec.bits >= 3 else taps[seg]
                     if far_half == "U":
-                        far_wl[side, k] = taps[LADDER_SEGMENTS]
+                        far_wl[side, k] = taps[seg]
                 elif far_half == "L":
-                    far_wl[side, k] = taps[LADDER_SEGMENTS]
+                    far_wl[side, k] = taps[seg]
 
                 # Passive omitted columns' WL pass-gate loads (16 fins nmos_sram/col, 50/50 lo/hi).
                 if n_omit_half > 0:
@@ -1099,9 +1113,9 @@ def reduced_macro_netlist(
                         # Upper half has Xbit0 at tap 0 & Xbit_far at tap 4 -> distribute across 1..3;
                         # Lower half has all omitted columns -> distribute across 1..4.
                         tap_indices = (
-                            list(range(1, LADDER_SEGMENTS))
+                            list(range(1, seg))
                             if half == "U" and far_half == "U"
-                            else list(range(1, LADDER_SEGMENTS + 1))
+                            else list(range(1, seg + 1))
                         )
                         shares = _distribute_int(n_omit_half, len(tap_indices))
                         for ti, cols_here in zip(tap_indices, shares, strict=True):
@@ -1136,7 +1150,7 @@ def reduced_macro_netlist(
                         top_body,
                         models,
                         f"wl_end_{half.lower()}{side.lower()}{k}",
-                        taps[LADDER_SEGMENTS] if wm == "rc" else root,
+                        taps[seg] if wm == "rc" else root,
                         "nmos_rvt",
                         4,
                         bias="lo",
@@ -1148,6 +1162,7 @@ def reduced_macro_netlist(
     if wm == "rc":
         u_riser_um = max(0.5, h_u - 1) * COLUMN_UM
         l_riser_um = max(0.5, h_l - 1) * COLUMN_UM
+        seg_u, seg_l = stack_segments(h_u), stack_segments(h_l)
         for net, n_fins_col, p_fins_col in (
             ("sae", 6, 12),
             ("wrena", WRENA_FINS_PER_BIT, 0),
@@ -1162,24 +1177,25 @@ def reduced_macro_netlist(
                 net,
                 r_m5_eff * u_riser_um,
                 c_m5_eff * u_riser_um,
+                segments=seg_u,
                 gnd="vss",
             )
             top_body.extend(u_lines)
             if net == "sae":
-                near_sae = u_taps[0] if spec.bits >= 3 else u_taps[LADDER_SEGMENTS]
+                near_sae = u_taps[0] if spec.bits >= 3 else u_taps[seg_u]
                 if far_half == "U":
-                    far_sae = u_taps[LADDER_SEGMENTS]
+                    far_sae = u_taps[seg_u]
             elif net == "wrena":
-                near_wrena = u_taps[0] if spec.bits >= 3 else u_taps[LADDER_SEGMENTS]
+                near_wrena = u_taps[0] if spec.bits >= 3 else u_taps[seg_u]
                 if far_half == "U":
-                    far_wrena = u_taps[LADDER_SEGMENTS]
+                    far_wrena = u_taps[seg_u]
             else:
-                near_wrenan = u_taps[0] if spec.bits >= 3 else u_taps[LADDER_SEGMENTS]
+                near_wrenan = u_taps[0] if spec.bits >= 3 else u_taps[seg_u]
                 if far_half == "U":
-                    far_wrenan = u_taps[LADDER_SEGMENTS]
+                    far_wrenan = u_taps[seg_u]
 
             if omitted_u > 0:
-                shares = _distribute_int(omitted_u, LADDER_SEGMENTS - 1)
+                shares = _distribute_int(omitted_u, seg_u - 1)
                 for idx, cols_here in enumerate(shares, start=1):
                     if cols_here > 0:
                         if n_fins_col:
@@ -1213,18 +1229,19 @@ def reduced_macro_netlist(
                 net,
                 r_m5_eff * l_riser_um,
                 c_m5_eff * l_riser_um,
+                segments=seg_l,
                 gnd="vss",
             )
             top_body.extend(l_lines)
             if far_half == "L":
                 if net == "sae":
-                    far_sae = l_taps[LADDER_SEGMENTS]
+                    far_sae = l_taps[seg_l]
                 elif net == "wrena":
-                    far_wrena = l_taps[LADDER_SEGMENTS]
+                    far_wrena = l_taps[seg_l]
                 else:
-                    far_wrenan = l_taps[LADDER_SEGMENTS]
+                    far_wrenan = l_taps[seg_l]
             if omitted_l > 0:
-                shares = _distribute_int(omitted_l, LADDER_SEGMENTS)
+                shares = _distribute_int(omitted_l, seg_l)
                 for idx, cols_here in enumerate(shares, start=1):
                     if cols_here > 0:
                         if n_fins_col:

@@ -25,6 +25,7 @@ __all__ = [
     "END_ROW_MARGIN",
     "build_array",
     "build_end_row",
+    "WORDLINE_M3_NM",
     "build_half",
     "build_row",
     "half_geometry",
@@ -37,6 +38,21 @@ GCUT = 10
 PIN_TEXTTYPE = 251
 #: The released dummy row (`dummy_vertical_array_X64`) is 283.5 nm.
 END_ROW_HEIGHT = 0.2835
+#: The bitcell's own wordline width on M3 (nm).  A long wordline is drawn
+#: wider over the same track (`wordline_m3`): its neighbours on M3 are the
+#: other wordlines, 108 nm away, so 54 nm still leaves 54 nm between them.
+WORDLINE_M3_NM = 18
+
+
+def _wide(wordline_m3: int) -> str:
+    """The cell-name tag of a wordline width other than the bitcell's."""
+    if wordline_m3 < WORDLINE_M3_NM or wordline_m3 % 2:
+        raise ValueError(
+            f"wordline_m3 must be even and at least {WORDLINE_M3_NM} nm, got {wordline_m3}"
+        )
+    return "" if wordline_m3 == WORDLINE_M3_NM else f"_wl{wordline_m3}"
+
+
 #: Past the dummy row to the half's edge (OpenFinRAM's tile: an odd number of
 #: half fin pitches, so the edge falls on a fin and on the DEF grid).
 END_ROW_MARGIN = 0.0405
@@ -55,23 +71,27 @@ def _label(cell: Any, text: str, point: tuple[float, float], layer: int) -> None
     cell.add(gdstk.Label(text, point, layer=layer, texttype=PIN_TEXTTYPE))
 
 
-def build_row(cells: CellLibrary, wordlines: int) -> Any:
+def build_row(
+    cells: CellLibrary, wordlines: int, wordline_m3: int = WORDLINE_M3_NM
+) -> Any:
     """One bitline pair's row: `wordlines` bitcells, alternate ones mirrored, then the dummy and the tap.
 
-    Labels ``WL[k]`` on each cell's M3 wordline track.
+    Labels ``WL[k]`` on each cell's M3 wordline track.  `wordline_m3` (nm)
+    wider than the bitcell's own draws each wordline that wide over it.
     """
     gdstk = require_gdstk()
     library = cells.library
-    name = f"sramcol_x{wordlines}_6t"
+    name = f"sramcol_x{wordlines}_6t{_wide(wordline_m3)}"
     if (found := _existing(library, name)) is not None:
         return found
     bitcell, dummy, tap = cells.cells[BITCELL], cells.cells[DUMMY], cells.cells[TAP]
     x0, y0, x1, y1 = _box(bitcell)
     width = x1 - x0
-    (tx0, _), (tx1, _) = next(
+    (tx0, ty0), (tx1, ty1) = next(
         p for p in bitcell.polygons if p.layer == M3
     ).bounding_box()
     track = (float(tx0) + float(tx1)) / 2 - x0
+    half_w = wordline_m3 / 2000
     row = library.new_cell(name)
     for k in range(wordlines):
         if k % 2:
@@ -88,6 +108,8 @@ def build_row(cells: CellLibrary, wordlines: int) -> Any:
             row.add(gdstk.Reference(bitcell, origin=(k * width - x0, -y0)))
             lx = k * width + track
         _label(row, f"WL[{k}]", (lx, (y1 - y0) / 2), M3)
+        if wordline_m3 != WORDLINE_M3_NM:  # over the cell's line, end to end
+            rect(row, (lx - half_w, float(ty0) - y0, lx + half_w, float(ty1) - y0), M3)
     for slot, master in ((wordlines, dummy), (wordlines + 1, tap)):
         mx0, my0, _, _ = _box(master)
         row.add(gdstk.Reference(master, origin=(slot * width - mx0, -my0)))
@@ -95,14 +117,16 @@ def build_row(cells: CellLibrary, wordlines: int) -> Any:
     return row
 
 
-def build_array(cells: CellLibrary, wordlines: int, mux: int = 4) -> Any:
+def build_array(
+    cells: CellLibrary, wordlines: int, mux: int = 4, wordline_m3: int = WORDLINE_M3_NM
+) -> Any:
     """``cap | rows``: `mux` rows, alternate ones mirrored in y, the cap column at their left (x < 0)."""
     gdstk = require_gdstk()
     library = cells.library
-    name = f"array_x{wordlines}x{mux}_6t"
+    name = f"array_x{wordlines}x{mux}_6t{_wide(wordline_m3)}"
     if (found := _existing(library, name)) is not None:
         return found
-    row = build_row(cells, wordlines)
+    row = build_row(cells, wordlines, wordline_m3)
     _, _, row_width, pitch = _box(row)
     array = library.new_cell(name)
     for r in range(mux):
@@ -142,17 +166,20 @@ def half_geometry(cells: CellLibrary, wordlines: int, mux: int = 4) -> dict[str,
     }
 
 
-def build_end_row(cells: CellLibrary, wordlines: int) -> Any:
+def build_end_row(
+    cells: CellLibrary, wordlines: int, wordline_m3: int = WORDLINE_M3_NM
+) -> Any:
     """The dummy row below row 0 (``y`` in ``[-END_ROW_HEIGHT, 0]``), in the half's x.
 
     Over each bitcell a ``dummy_vertical_6t122`` whose wordline stub
     continues the column's; ``dummy_corner`` over the dummy,
     ``tapcell_dummy_6t122`` over the tap, ``dummy_corner_v2`` over the cap,
     two blank fillers over the edge filler, as the released row places them.
+    A `wordline_m3` wider than the bitcell's is drawn over each stub too.
     """
     gdstk = require_gdstk()
     library = cells.library
-    name = f"end_row_x{wordlines}_6t"
+    name = f"end_row_x{wordlines}_6t{_wide(wordline_m3)}"
     if (found := _existing(library, name)) is not None:
         return found
     c = cells.cells
@@ -203,10 +230,13 @@ def build_end_row(cells: CellLibrary, wordlines: int) -> Any:
         (array_x - 0.108, dy - END_ROW_MARGIN, array_x + (wordlines + 1) * 0.108, dy),
         GCUT,
     )
-    # Each wordline on across the margin to the half's edge.
+    # Each wordline on across the margin to the half's edge; a wide one
+    # across the dummy row as well, up to the array's own.
+    half_w = wordline_m3 / 2000
+    top = dy + 0.010 if wordline_m3 == WORDLINE_M3_NM else 0.0
     for k in range(wordlines):
         x = array_x + 0.054 + 0.108 * k
-        rect(row, (x - 0.009, dy - END_ROW_MARGIN, x + 0.009, dy + 0.010), M3)
+        rect(row, (x - half_w, dy - END_ROW_MARGIN, x + half_w, top), M3)
     rect(row, (0.0, dy, array_x + (wordlines + 2) * 0.108, 0.0), BOUNDARY)
     return row
 
@@ -218,11 +248,12 @@ def build_half(
     *,
     bottom: bool = True,
     top: bool = True,
+    wordline_m3: int = WORDLINE_M3_NM,
 ) -> Any:
     """``edge filler | cap | array (rows, dummy, tap)``, row 0 at y = 0, end rows as asked.
 
     Labels ``WL[k]`` on the array's wordlines.  The boundary takes in the
-    end rows and their margin.
+    end rows and their margin.  `wordline_m3` is the wordlines' width (nm).
     """
     gdstk = require_gdstk()
     library = cells.library
@@ -232,11 +263,11 @@ def build_half(
         (False, True): "_endt",
         (False, False): "_noend",
     }[(bottom, top)]
-    name = f"half_x{wordlines}x{mux}_6t{tag}"
+    name = f"half_x{wordlines}x{mux}_6t{tag}{_wide(wordline_m3)}"
     if (found := _existing(library, name)) is not None:
         return found
     g = half_geometry(cells, wordlines, mux)
-    array = build_array(cells, wordlines, mux)
+    array = build_array(cells, wordlines, mux, wordline_m3)
     height = g["height"]
     filler = cells.cells[EDGE_FILLER]
     fx0, fy0, _, _ = _box(filler)
@@ -253,7 +284,7 @@ def build_half(
     for lb in array.labels:
         x, y = map(float, lb.origin)
         _label(half, lb.text, (g["array_x"] + x, y), lb.layer)
-    end_row = build_end_row(cells, wordlines)
+    end_row = build_end_row(cells, wordlines, wordline_m3)
     if bottom:
         half.add(gdstk.Reference(end_row))
     if top:

@@ -37,6 +37,7 @@ from pathlib import Path
 import numpy as np
 
 from ..devices.rom_timing import CORNERS, RomCorner, default_osdi
+from ..devices.rom_wire import WIRE_FF_PER_UM
 from ..devices.spice import _osdi_command_path, translate_asap7_model
 from ..sram1r1w.macro_bench import _crossings, _node, _osdi_netlist, _pwl
 from .column import MUX
@@ -257,7 +258,9 @@ def render_deck(
                     net = f"{prefix}{side}_{k}"
                     lines.append(f"C{b}{net} xm.xbit{b}.{net} 0 {wire:.3f}f")
     for half, bits in spec.halves.items() if wire_estimates else ():
-        wordline_ff = len(bits) * COLUMN_UM * spec.model.wire_cap_fF_per_um
+        # The model's wire figure, by the wordline's drawn width.
+        by_width = spec.wordline_wire_ff_per_um / WIRE_FF_PER_UM
+        wordline_ff = len(bits) * COLUMN_UM * spec.model.wire_cap_fF_per_um * by_width
         for side in SIDES:
             for i in range(spec.wordlines):
                 net = _node(wordline_net(half, side, i))

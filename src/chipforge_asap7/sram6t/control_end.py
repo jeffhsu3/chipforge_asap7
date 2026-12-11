@@ -74,6 +74,11 @@ FIN = 27
 #: A trunk's first track from the row edge below, and its last from the row
 #: edge above: the V3's M3 (17 nm) and the M4 (12 nm) clear the row's M3 pin ends.
 CHANNEL_MARGIN = 30
+#: The least height of a channel (nm, four fins).  The rows on its two sides
+#: turn their N-wells to it, each to its row's edge, and WELL.S.1 asks 108 nm
+#: between them.  A channel of one track is 81 or 108 nm by its track's
+#: phase, so without this floor it is a finding half the time.
+CHANNEL_MIN = 108
 #: A trunk's ends: half a column past a pin column (the columns are on the
 #: block's 54 nm grid), and its vias' pads inside.  Ends on one 54 nm grid keep
 #: M4's rules for neighbouring tracks (M4.S.4: tips aligned or 40 nm apart;
@@ -276,7 +281,7 @@ def _assign_tracks(
     while left:
         ready = sorted(
             (n for n in left if all(m in ch.tracks and ch.tracks[m] <= track - FACING_TRACKS for m in below[n])),
-            key=lambda n: spans[n][0],
+            key=lambda n: (spans[n][0], n),  # by name on a tie: `left` is a set
         )
         end = None
         under = [spans[m] for m, t in ch.tracks.items() if t == track - 1]
@@ -479,7 +484,7 @@ def route_control_end(
         if flipped:
             ch = channels[s // 2]
             last = max(ch.tracks.values(), default=0)
-            top = ch.y0 + last * TRACK + CHANNEL_MARGIN
+            top = max(ch.y0 + last * TRACK + CHANNEL_MARGIN, ch.bottom + CHANNEL_MIN)
             y = -(-top // FIN) * FIN
             ch.top = y
         placed.append((it, y, flipped))
