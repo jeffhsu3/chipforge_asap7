@@ -33,6 +33,17 @@ than it must.  Nothing else on M5 runs low in the macro: only the replica's
 Pads share a row's few free tracks and columns fill a slot's M5, so on a wide
 macro an early pin can still shut a later one out.  That pin then goes first and
 the signals route again, up to `MAX_ROUTING_PASSES` times.
+
+A pin with no column in reach on M4 hops over its neighbours: a short M5 stub
+beside its M3, an M6 wire out of the lane, and its column where M5 is free.  The
+stub needs an M5 track that is free at the pin's own height, and a column takes
+its track from the bottom edge up to its pin.  So in a tall lane the columns of
+the higher pins, placed by the smallest displacement, stand where the lower
+pins' stubs must, and a pass frees one such pin: a mux-2 lane of 87 rows
+(2048x444) takes all 40, and one of 104 rows (2048x532) runs out.  The signals
+then route from the bottom of the macro up (`_rising`), each to the free column
+nearest its M3, so every column ends below the stubs still to come.  That
+routes the 104 rows in one pass, and two banks of them (2048x1064).
 """
 
 from __future__ import annotations
@@ -40,7 +51,7 @@ from __future__ import annotations
 import heapq
 import math
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from ..layout.layers import LAYERS, PIN_LAYERS, box, require_gdspy
@@ -76,7 +87,7 @@ V5_SPACE = 33  # V5.S.2
 REACH = 128  # minimum M5 tracks either side of its M3 that a pin may reach
 M6_STUB_REACH = 8  # local M5 tracks around px to try for an M6 escape stub
 M6_TRACK_REACH = 8  # M6 tracks above/below track to try for an M6 escape
-MAX_ROUTING_PASSES = 40  # tries at the signals, each with a shut-out pin first
+MAX_ROUTING_PASSES = 40  # tries at the signals in one order, a shut-out pin first
 
 Rect = tuple[float, float, float, float]
 
@@ -198,15 +209,27 @@ def _m5_clear(column: Rect, m5: Iterable[Rect]) -> bool:
     return True
 
 
+def _via_clear(
+    x0: float, y0: float, x1: float, y1: float, vias: Iterable[Rect], space: int
+) -> bool:
+    """Whether the cut ``(x0, y0, x1, y1)`` stands `space` from each of `vias`,
+    corners by distance.  Most of a macro's cuts are far off along x, and those
+    are passed over before any distance is worked out."""
+    lo, hi = x0 - space, x1 + space
+    for r in vias:
+        if r[0] >= hi or r[2] <= lo:
+            continue
+        gx = max(r[0] - x1, x0 - r[2], 0)
+        gy = max(r[1] - y1, y0 - r[3], 0)
+        if math.hypot(gx, gy) < space:
+            return False
+    return True
+
+
 def _v4_clear(x: int, track: int, v4: Iterable[Rect]) -> bool:
     """V4.S.2: 33 nm to any other V4, corners by distance."""
     h = M5_WIDTH // 2
-    for r in v4:
-        gx = max(_gap(x - h, x + h, r[0], r[2]), 0)
-        gy = max(_gap(track - h, track + h, r[1], r[3]), 0)
-        if math.hypot(gx, gy) < V4_SPACE:
-            return False
-    return True
+    return _via_clear(x - h, track - h, x + h, track + h, v4, V4_SPACE)
 
 
 def _m6_tracks(lo: float, hi: float) -> range:
@@ -234,23 +257,13 @@ def _m6_clear(pad: tuple[int, int], track: int, m6: Iterable[Rect]) -> bool:
 def _v3_clear(x: int, track: int, v3: Iterable[Rect]) -> bool:
     """V3.S.2: 26 nm corner-to-corner clearance to any other V3."""
     hx, hy = HALF, M4_WIDTH // 2
-    for r in v3:
-        gx = max(_gap(x - hx, x + hx, r[0], r[2]), 0)
-        gy = max(_gap(track - hy, track + hy, r[1], r[3]), 0)
-        if math.hypot(gx, gy) < V3_SPACE:
-            return False
-    return True
+    return _via_clear(x - hx, track - hy, x + hx, track + hy, v3, V3_SPACE)
 
 
 def _v5_clear(x: int, track: int, v5: Iterable[Rect]) -> bool:
     """V5.S.2: 33 nm to any other V5, corners by distance."""
     hx, hy = M5_WIDTH // 2, M6_WIDTH // 2
-    for r in v5:
-        gx = max(_gap(x - hx, x + hx, r[0], r[2]), 0)
-        gy = max(_gap(track - hy, track + hy, r[1], r[3]), 0)
-        if math.hypot(gx, gy) < V5_SPACE:
-            return False
-    return True
+    return _via_clear(x - hx, track - hy, x + hx, track + hy, v5, V5_SPACE)
 
 
 def _pad(px: int, cx: int) -> tuple[int, int]:
@@ -267,14 +280,14 @@ def _m6_pad(x_a: int, x_b: int) -> tuple[int, int]:
 
 def _near(m4: Iterable[Rect], track: int) -> list[Rect]:
     """The M4 a wire on `track` has to mind."""
-    h = M4_WIDTH // 2
-    return [r for r in m4 if _gap(track - h, track + h, r[1], r[3]) < ADJACENT]
+    lo, hi = track - M4_WIDTH // 2 - ADJACENT, track + M4_WIDTH // 2 + ADJACENT
+    return [r for r in m4 if r[1] < hi and r[3] > lo]
 
 
 def _near_m6(m6: Iterable[Rect], track: int) -> list[Rect]:
     """The M6 a wire on `track` has to mind."""
-    h = M6_WIDTH // 2
-    return [r for r in m6 if _gap(track - h, track + h, r[1], r[3]) < M6_ADJACENT]
+    lo, hi = track - M6_WIDTH // 2 - M6_ADJACENT, track + M6_WIDTH // 2 + M6_ADJACENT
+    return [r for r in m6 if r[1] < hi and r[3] > lo]
 
 
 def _bar(pad: tuple[int, int], track: int) -> Rect:
@@ -371,8 +384,8 @@ def _match(spans: list[tuple[int, int, int]], pins: list[_Pin]) -> bool:
 
 def _near_m5(m5: Iterable[Rect], cx: int) -> list[Rect]:
     """The M5 a column or stub at `cx` has to mind."""
-    h = M5_WIDTH // 2
-    return [r for r in m5 if _gap(cx - h, cx + h, r[0], r[2]) < ADJACENT]
+    lo, hi = cx - M5_WIDTH // 2 - ADJACENT, cx + M5_WIDTH // 2 + ADJACENT
+    return [r for r in m5 if r[0] < hi and r[2] > lo]
 
 
 def _escape(
@@ -558,6 +571,23 @@ def _land(
     return None
 
 
+def _rising(pins: list[_Pin]) -> list[_Pin]:
+    """`pins` from the bottom of the macro up, each aimed at its own M3.
+
+    A column fills its M5 track from the bottom edge up to its pin, so one low
+    in the macro leaves the track free above it, where a higher pin's stub to M6
+    can stand, while a high pin's column takes the track from every pin below.
+    Routed in this order, each output finds the tracks beside its M3 as free as
+    they will ever be: the lowest rows fill the lane's own M5 and the rest hop
+    over them on M6 to columns further out.  The few pins that are not outputs
+    go first, to keep their columns over their M3.
+    """
+    return sorted(
+        (replace(p, target=p.x) for p in pins),
+        key=lambda p: (p.port.startswith("Q["), min(p.tracks), p.x),
+    )
+
+
 def _route_signals(
     order: list[_Pin],
     reserved: dict[str, Rect],
@@ -576,33 +606,40 @@ def _route_signals(
     Direct M4 escapes are tried first.  If a pin is blocked on M4 (e.g. wide
     flow-through macros where stacked Q columns fill a row's free M4 tracks),
     it falls back to an M6 hop out to a free M5 column.
+
+    When the passes in `order` run out, the pins route in `_rising`'s order,
+    with the M6 hop from the first pass.  A macro that routes in `order` is
+    drawn as it always was.
     """
-    order = list(order)
     # First try pure M4 (preserving zero-M6 routes when M4 suffices); if a pass
     # fails on M4, allow M6 fallback for blocked pins.
-    for attempt in range(MAX_ROUTING_PASSES):
-        allow_m6 = attempt >= 2
-        passed = _route_in_order(
-            order,
-            reserved,
-            bottom,
-            m4,
-            m5,
-            m6,
-            v4,
-            v5,
-            allow_m6=allow_m6,
-            reach_tracks=reach_tracks,
-            x_bounds=x_bounds,
-        )
-        if isinstance(passed, _Pin):
-            order.remove(passed)
-            order.insert(0, passed)
-            continue
-        return passed
+    shut_out: _Pin | None = None
+    for rising in (False, True):
+        plan = _rising(order) if rising else list(order)
+        first_m6_pass = 0 if rising else 2
+        for attempt in range(MAX_ROUTING_PASSES):
+            passed = _route_in_order(
+                plan,
+                reserved,
+                bottom,
+                m4,
+                m5,
+                m6,
+                v4,
+                v5,
+                allow_m6=attempt >= first_m6_pass,
+                reach_tracks=reach_tracks,
+                x_bounds=x_bounds,
+            )
+            if not isinstance(passed, _Pin):
+                return passed
+            shut_out = passed
+            plan.remove(passed)
+            plan.insert(0, passed)
+    assert shut_out is not None
     raise ValueError(
-        f"no free M4/M6 track and M5 column for {passed.port} "
-        f"({len(passed.tracks)} free tracks) in {MAX_ROUTING_PASSES} passes"
+        f"no free M4/M6 track and M5 column for {shut_out.port} "
+        f"({len(shut_out.tracks)} free tracks) in {MAX_ROUTING_PASSES} passes"
     )
 
 
