@@ -64,10 +64,16 @@ def ft():
     return _spec()
 
 
-def test_a_calibration_replaces_the_margin_on_the_read_delays_only(ft):
-    plain = estimate_timing(ft, calibration=None)
-    cal = estimate_timing(ft, calibration=CAL)
+@pytest.mark.parametrize("sequential", [False, True], ids=["addressed", "sequential"])
+def test_a_calibration_replaces_the_margin_on_the_read_delays_only(sequential):
+    spec = _spec(sequential=sequential)
+    plain = estimate_timing(spec, calibration=None)
+    cal = estimate_timing(spec, calibration=CAL)
     for key, scale in CALIBRATED_DELAYS.items():
+        if key == "normal_min_period" and not sequential:
+            # Only a sequential macro has a read that carries to tell it from.
+            assert plain.normal_min_period is None and cal.normal_min_period is None
+            continue
         want = {"clk_q": 1.4, "period": 1.2}[scale]
         assert getattr(cal, key) == pytest.approx(getattr(plain, key) / MARGIN * want)
     assert (cal.setup, cal.hold) == (plain.setup, plain.hold)

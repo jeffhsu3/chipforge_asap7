@@ -388,6 +388,7 @@ def _run_lvs(
     flat: bool = True,
 ) -> bool:
     from ..verification.lvs import run_lvs
+    from ..verification.lvs_engine import extracted_pins
     from ..verification.lvs_report import summarize_lvsdb
 
     try:
@@ -408,11 +409,7 @@ def _run_lvs(
         return True
     summary = summarize_lvsdb(result.report)
     renamed = [p for c in summary["circuits"] for p in c["renamed_pins"]]
-    pins = {
-        line.removeprefix("* pin ").strip()
-        for line in result.extracted_netlist.read_text().splitlines()
-        if line.startswith("* pin ")
-    }
+    pins = extracted_pins(result)
     missing = sorted(set(pins_expected) - pins)
     extra = sorted(pins - set(pins_expected))
     record["missing_pins"] = missing

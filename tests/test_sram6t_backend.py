@@ -28,8 +28,8 @@ from chipforge_asap7.chipforge_backend.sram6t import (
 from chipforge_asap7.sram6t.periphery import MacroSpec
 from chipforge_asap7.sram6t.views import macro_verilog
 
-SHAPES = [(32, 8), (64, 16), (128, 32), (256, 64), (512, 64), (1024, 64), (1024, 128),
-          (2048, 64), (4096, 64), (58104, 128)]  # fmt: skip
+SHAPES = [(32, 8), (64, 16), (128, 32), (256, 64), (512, 64), (512, 128), (1024, 64), (1024, 128),
+          (1024, 148), (2048, 64), (2048, 128), (4096, 64), (58104, 128)]  # fmt: skip
 
 
 def test_importing_package_registers_asap7_sram6t_provider():
@@ -42,8 +42,13 @@ def test_importing_package_registers_asap7_sram6t_provider():
     assert sram.macro_names == ["sram6t_256x64"]
     sram1024 = provider.create_sram(1024, 128)
     assert isinstance(sram1024, Asap7Sram6tBanked)
-    assert sram1024.macro_names == ["sram6t_1024x64"]
-    assert (sram1024.plan.banks, sram1024.plan.slices) == (1, (64, 64))
+    assert sram1024.macro_names == ["sram6t_1024x128"]
+    assert (sram1024.plan.banks, sram1024.plan.slices) == (1, (128,))
+    # Past 128 bits the word is cut evenly; 512 words still stop at 64 bits.
+    assert provider.create_sram(1024, 148).plan.slices == (74, 74)
+    assert provider.create_sram(512, 128).plan.slices == (64, 64)
+    deep128 = provider.create_sram(4096, 128)
+    assert deep128.macro_names == ["sram6t_2048x128"] and deep128.plan.banks == 2
     sram2048 = provider.create_sram(2048, 64)
     assert sram2048.macro_names == ["sram6t_2048x64"] and sram2048.plan.banks == 1
     deep = provider.create_sram(4096, 64)
@@ -215,13 +220,17 @@ def test_real_write_views_sram6t_64x8(tmp_path: Path):
     assert manifest["timing"]["source"] == "estimate"
 
 
-@pytest.mark.parametrize(("words", "top_addr"), [(512, 8), (1024, 9), (2048, 10)])
-def test_real_write_views_sram6t_deep_x64(tmp_path: Path, words, top_addr):
+@pytest.mark.parametrize(
+    ("words", "top_addr", "bits"),
+    [(512, 8, 64), (1024, 9, 64), (2048, 10, 64), (1024, 9, 128), (2048, 10, 128)],
+)
+def test_real_write_views_sram6t_deep(tmp_path: Path, words, top_addr, bits):
     """Draw real `sram6t_512x64` (WL=64), `sram6t_1024x64` (WL=128) and
-    `sram6t_2048x64` (WL=256) GDS/CDL/LEF/Verilog/Liberty/manifest."""
+    `sram6t_2048x64` (WL=256) GDS/CDL/LEF/Verilog/Liberty/manifest, and the
+    128-bit macros of the two deepest."""
     import json
 
-    name = f"sram6t_{words}x64"
+    name = f"sram6t_{words}x{bits}"
     paths = macro_views(name, root=tmp_path, build=True)
     for key in ("gds", "cdl", "lef", "v", "tt", "ff", "ss", "manifest"):
         assert paths[key].is_file() and paths[key].stat().st_size > 0
@@ -234,13 +243,14 @@ def test_real_write_views_sram6t_deep_x64(tmp_path: Path, words, top_addr):
         "ADDR[0]",
         f"ADDR[{top_addr}]",
         "DIN[0]",
-        "DIN[63]",
+        f"DIN[{bits - 1}]",
         "DOUT[0]",
-        "DOUT[63]",
+        f"DOUT[{bits - 1}]",
         "VDD",
         "VSS",
     ):
         assert f"PIN {pin}" in lef
+    assert f"PIN DIN[{bits}]" not in lef
     tt = paths["tt"].read_text()
     ss = paths["ss"].read_text()
     assert f"cell({name})" in tt

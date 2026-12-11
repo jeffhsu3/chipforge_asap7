@@ -48,7 +48,7 @@ from ..devices.io_column import io_column_pins
 from ..devices.io_column_270 import sideways_block_netlist
 from ..devices.io_column_270_split import SplitIoColumnSpec, build_split_io_column
 from ..layout.transform import edge_boundary, rect, require_gdstk
-from .array import build_half, half_geometry
+from .array import WORDLINE_M3_NM, build_half, half_geometry
 from .cells import BITCELL, CellLibrary
 
 __all__ = [
@@ -79,12 +79,16 @@ class ColumnSpec:
             on those tracks (`SidewaysIoColumnSpec.m4_grid`, M4.AUX); a stack
             of columns 1080 nm tall alternates between two.  None keeps the
             block's own heights.
+        wordline_m3: the wordlines' width on M3 (nm): the bitcell's 18, or
+            wider for a tall stack, whose wordline resistance it divides.
+            The netlist is the same.
     """
 
     wordlines: int = 16
     bottom: bool = True
     top: bool = True
     m4_track: int | None = None
+    wordline_m3: int = WORDLINE_M3_NM
 
     def __post_init__(self) -> None:
         if self.wordlines < 2 or self.wordlines % 2:
@@ -105,7 +109,8 @@ class ColumnSpec:
             (False, False): "_noend",
         }
         track = "" if self.m4_track is None else f"_t{self.m4_track % 48}"
-        return f"col6t_split_x{self.wordlines}x{MUX}{ends[(self.bottom, self.top)]}{track}"
+        wide = "" if self.wordline_m3 == WORDLINE_M3_NM else f"_wl{self.wordline_m3}"
+        return f"col6t_split_x{self.wordlines}x{MUX}{ends[(self.bottom, self.top)]}{track}{wide}"
 
     def location(self, address: int) -> dict[str, Any]:
         """Where logical word `address` lives: its side, word slot and mux row."""
@@ -229,7 +234,7 @@ def build_column(cells: CellLibrary, spec: ColumnSpec | None = None) -> Any:
         raise RuntimeError(
             f"the spine is {io.height} nm, {MUX} rows {MUX * cells.height(BITCELL)} um"
         )
-    half = build_half(cells, spec.wordlines, MUX, bottom=spec.bottom, top=spec.top)
+    half = build_half(cells, spec.wordlines, MUX, bottom=spec.bottom, top=spec.top, wordline_m3=spec.wordline_m3)
     g = half_geometry(cells, spec.wordlines, MUX)
     spine = _spine_io(library, io)
     io_x = g["width"]

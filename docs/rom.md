@@ -359,6 +359,174 @@ in every row. `lane=False` puts the predecoders at the rows' left end and the
 bitlines `BL<b>` out of the array's left edge, with `_edge` in the cell name.
 It is the only floorplan at 8 words.
 
+### Placing the sequential controller inside the decoder
+
+In the side-by-side floorplan, the FINE ring, optional YSEL ring and read
+controller sit end to end above the bit arrays. The right array must clear
+their row ends so its wordlines can reach the decoder on M3. This sets the
+spine width even when the sense rows and bitline connections need less room.
+
+For a sequential ROM with one or two banks, `--control-inset-cpp` moves the controller
+into the filler between the left and right wordline drivers in the first
+three decoder row pairs. Its value locates the controller's left edge in
+54 nm gate pitches from the inner edge of the left array. The FINE and YSEL
+rings stay next to the array. Mirroring the controller vertically brings
+its pins down to the rings. The band above the arrays then accommodates
+the rings and their M4 channel. A dual-bank macro carries the coarse clocks
+and sense controls across the upper array on its M5 bridges.
+
+Use `--control-inset-cpp auto` to pick the offset for a new size. The
+generator tries gate columns between the decoder risers and the first
+right-hand wordline slot. It checks the channel, row ends and well taps,
+then picks the smallest estimated area that fits within the estimated
+width and height of the side-by-side layout. A tie keeps that layout. The
+package manifest records the selected integer offset, or `null` for
+side-by-side. An explicit integer reproduces a particular placement.
+
+The wordlines keep their M3 drops into the arrays. Four decoder segments
+cross the controller on M4 in the 64 × 32 layout and five in the
+1024 × 192 layout. The channel router orders its M4 tracks to keep M3
+pins approaching from opposite directions clear of one another. Each cut
+decoder well gets a tap. Two local M3 straps tie the controller to the
+supply rails of the fourth decoder pair.
+
+![Two 64 × 32 GDS floorplans at the same scale. Moving the controller into the decoder reduces the spine from 12.96 to 8.10 µm.](images/sequential_rom_controller_floorplan.png)
+
+The figure shows the earlier 93-column controller, before its select
+buffers moved ahead of the `DONE` timer. The table gives the current
+88-column layouts.
+
+| Sequential macro | Inset (CPP) | Spine, before → after (µm) | Gap above arrays, before → after (µm) | Full GDS, width × height (µm) | Area saved |
+| --- | ---: | ---: | ---: | --- | ---: |
+| 64 × 32, mux-2 | 34 | 12.636 → 7.776 | 3.078 → 2.241 | 16.254 × 12.496 → 11.400 × 11.632 | 34.71% |
+| 1024 × 192, mux-1 | 50 | 10.206 → 7.938 | 2.619 → 2.079 | 94.176 × 23.053 → 91.908 × 22.540 | 4.58% |
+
+Each pair uses the same ROM contents, three-row controller, 2-fin bitcells,
+and straps every 16 rows. Both inset macros passed gdscheck DRC and KLayout
+LVS against their programmed transistor netlists, including all signal and
+supply pins.
+Omit the option for the side-by-side floorplan.
+[Electrical checks](rom_timing.md#sequential-reads-the-coarse-carry)
+
+```sh
+asap7-rom --sequential --array.words 64 --array.bits 32 --mux 2 \
+    --array.bitcell.fins 2 --array.strap-every 16 --control-inset-cpp auto \
+    --words words.json --package out --drc --lvs
+```
+
+#### Llama 3B build geometries
+
+The ChipForge build inventories list 14 physical NOR-ROM sizes in 17
+configurations across the full, mini and sequential-mini Llama 3B builds.
+The sequential mini build instantiates the 16 × 104 macro 256 times.
+The other entries use an address bus in their original builds. The table
+compares two **sequential** implementations of each geometry. Applying the
+same savings to an addressed build would require a separate interface change.
+
+The 28-layer 500 MHz build instantiates 2,048 of the 2048 × 354 mux-2
+dual-bank slice, 4,096 of the 2048 × 355 mux-2 single-bank slice, 16 of
+the 4096 × 256 mux-4 dual-bank slice, and 2,048 and 4,096 of the
+4096 × 354 and 4096 × 355 mux-4 dual-bank slices, respectively. These
+counts come from `macros.json` under
+`build/llama32_3b_hier_full_28layer_roma_parity_m2_500mhz`. The sequential
+mini inventory is in `build/llama_seq_mini_roma/macros.json`.
+
+Weighting the five sequential comparisons by those 12,304 instances gives
+83.74 mm² of side-by-side macro area and 79.22 mm² with the inset, a 5.39%
+reduction before top-level placement and routing.
+
+Both sides of each comparison use the current generator, the same controller,
+the same ROM contents and routed edge pins. The array uses the build's 1-fin
+bitcells and 64-row strap setting. The mini case preserves the build's read
+and shift delay targets of 15 and 6 and its all-zero physical image. The other
+pairs use geometry-sized sequential timers and three programmed sites spanning
+the two halves. Dimensions are bounding boxes of emitted GDS, including pin
+escape. The M4 pin pads added up to 12 nm to the estimated width in these
+48 layouts. All 24 inset layouts passed full-macro gdscheck DRC. Of those,
+21 shrank along both axes, two shrank only in height, and one shrank only
+in width.
+
+The archived sequential mini GDS measures 15.606 × 11.821 µm. Its current
+inset implementation measures 12.216 × 11.794 µm, 21.90% smaller than
+that archive. The 12.27% in the table isolates placement by using the
+current controller fold on both sides.
+
+KLayout flat LVS matched the 16 × 104, 256 × 266, 2048 × 355 mux-2
+and 4096 × 355 mux-4 dual-bank inset layouts to their respective CDLs.
+The last two comparisons matched 1,217,808 and 2,344,496 extracted devices.
+All four matched every named signal and supply pin. A separate 128 × 33
+dual-bank test also passed DRC and LVS with selective precharge and an M5
+power mesh.
+
+The 355-bit sequential slices also need a selective-precharge timing check.
+On the 2048 × 355 slice the side-by-side and inset layouts both missed zeros
+at the fast and typical corners with the usual 20-stage timer. Increasing
+the timer to 32 stages kept the same GDS dimensions and recovered the
+typical corner. The fast corner still missed zeros. With global precharge,
+the inset passed through the first carry at all three corners and saved
+3.48% against the global-precharge side-by-side layout. Using global precharge
+for those 4,096 copies on both sides gives 83.46 → 79.29 mm² across the
+five shapes, a 4.99% area reduction. The default 4096 × 355 selective slice
+still missed the second read on its lower bank at the typical and fast
+corners. [Boat read results](rom_timing.md#sequential-reads-at-llama-build-sizes)
+
+| Words × bits | Mux | Banks | Precharge | Inset (CPP) | Side-by-side GDS (µm) | Inset GDS (µm) | Area saved |
+| --- | ---: | ---: | --- | ---: | --- | --- | ---: |
+| 16 × 104 | 1 | 1 | global | 34 | 13.344 × 12.307 | 12.216 × 11.794 | 12.27% |
+| 32 × 52 | 1 | 1 | global | 34 | 14.958 × 9.445 | 14.958 × 8.797 | 6.86% |
+| 64 × 64 | 1 | 1 | global | 35 | 17.064 × 10.147 | 15.768 × 9.634 | 12.27% |
+| 128 × 52 | 1 | 1 | global | 38 | 22.734 × 9.445 | 22.734 × 8.851 | 6.29% |
+| 256 × 52 | 1 | 1 | global | 42 | 35.208 × 8.851 | 33.102 × 8.851 | 5.98% |
+| 256 × 266 | 1 | 1 | global | 42 | 32.616 × 21.379 | 31.320 × 20.866 | 6.28% |
+| 512 × 266 | 1 | 1 | global | 50 | 53.352 × 21.379 | 52.056 × 20.866 | 4.77% |
+| 2048 × 266 | 4 | 1 | selective | 62 | 60.648 × 66.496 | 56.430 × 65.551 | 8.28% |
+| 2048 × 354 | 2 | 2 | selective | 51 | 99.846 × 47.353 | 96.606 × 46.489 | 5.01% |
+| 2048 × 355 | 2 | 1 | selective | 51 | 99.684 × 46.624 | 96.288 × 45.733 | 5.25% |
+| 4096 × 256 | 4 | 1 | selective | 55 | 102.276 × 64.336 | 97.902 × 63.391 | 5.68% |
+| 4096 × 256 | 4 | 2 | global | 51 | 99.048 × 65.173 | 94.344 × 64.309 | 6.01% |
+| 4096 × 266 | 4 | 1 | selective | 55 | 102.276 × 66.496 | 97.902 × 65.551 | 5.64% |
+| 4096 × 354 | 2 | 1 | global | 71 | 182.304 × 47.245 | 179.064 × 46.975 | 2.34% |
+| 4096 × 354 | 4 | 2 | selective | 52 | 102.120 × 87.394 | 97.584 × 86.422 | 5.50% |
+| 4096 × 355 | 2 | 1 | global | 54 | 182.472 × 47.407 | 179.550 × 47.056 | 2.33% |
+| 4096 × 355 | 4 | 2 | selective | 52 | 102.120 × 87.583 | 97.584 × 86.611 | 5.50% |
+
+These layouts predate trying the select buffers ahead of the `DONE` timer
+([controller order](delay_cells.md#in-the-controller)). That order now narrows the controllers of
+the 2048 × 266 and 2048 × 355 slices, the single-bank 4096 × 256 and
+4096 × 266 slices, and the mux-4 4096 × 354 and 4096 × 355 slices. Their
+rows and the area totals above need regenerating.
+
+#### Larger reference geometries
+
+These seven sequential pairs use array geometries from the addressed timing
+anchors, including both precharge modes and the LVT skewed sense variant.
+Each inset GDS passed full-macro gdscheck DRC. Flat LVS matched 987,164
+devices at 8192 × 72 and 1,951,276 devices at 16384 × 72. Both layouts
+preserved every named signal and supply pin. Wide shift-ring lanes can
+leave the last decoder well tap too far from the right end when a four-finger
+wordline driver fills its slot. The generator moves the existing lane tap
+in its filler to bring both ends within reach. [Timing anchors](../tests/data/rom_timing_anchors.json)
+
+At 1024 × 592, flat LVS exposed a short in both floorplans. The pointer-reset
+wire shared an M5 track with 32 upper-bank bitlines where they connect to M6.
+The router now leaves two M5 pitches between these landings and any coarse
+clock, reset or data wire crossing the upper bank. Moving reset by 96 nm
+preserved the compact macro's 93.864 × 39.766 µm footprint. Both corrected
+floorplans matched all 1,013,496 devices and every named pin in flat LVS.
+
+| Words × bits | Mux | Banks | Precharge | Inset (CPP) | Side-by-side GDS (µm) | Inset GDS (µm) | Area saved |
+| --- | ---: | ---: | --- | ---: | --- | --- | ---: |
+| 1024 × 592 | 1 | 2 | global | 50 | 94.824 × 40.333 | 93.864 × 39.766 | 2.40% |
+| 4096 × 72 | 4 | 1 | global | 50 | 99.846 × 23.107 | 94.176 × 22.243 | 9.21% |
+| 4096 × 72 | 4 | 1 | selective | 50 | 101.952 × 23.107 | 97.584 × 22.243 | 7.86% |
+| 4096 × 148 | 4 | 1 | global, LVT/skew | 50 | 99.360 × 40.252 | 94.992 × 39.280 | 6.70% |
+| 4096 × 148 | 8 | 2 | global | 64 | 62.424 × 74.893 | 57.240 × 73.894 | 9.53% |
+| 8192 × 72 | 8 | 2 | global | 79 | 103.572 × 40.819 | 97.254 × 39.712 | 8.65% |
+| 16384 × 72 | 8 | 2 | global | 55 | 186.030 × 42.115 | 180.198 × 41.008 | 5.68% |
+
+These layouts also predate that select-buffer order. It narrows the
+controllers of every row except 1024 × 592 and the mux-4 4096 × 148.
+
 ### Predecoders
 
 The predecoders (`rom_predecoder.py`) turn the address pins `A<i>` into the

@@ -423,18 +423,49 @@ _WIDTH_ANCHORS: dict[str, tuple[tuple[int, tuple[float, ...]], ...]] = {
 }
 
 
+#: Columns a half of the anchors past 64 bits: 66, 96 and 128 bits.  From 33
+#: columns a stack draws its wordlines wide, waits 21 inverters for ``SAE``
+#: and carries it on four risers (`periphery.WIDE_WORDLINE_BITS`), so the
+#: delay does not carry on from `_WIDTH_ANCHORS`' last column: at 66 bits it
+#: is within a few ps of 64 bits', the later ``SAE`` taking what the faster
+#: wordline gives.  These are a table of their own.
+_WIDE_WIDTH_COLUMNS = (33, 48, 64)
+#: As `_WIDTH_ANCHORS`, at `_WIDE_WIDTH_COLUMNS` and at 128 and 256 word
+#: slots a side, the depths the provider offers past 64 bits; a shallower
+#: macro takes the 128-slot row, which the 256-slot one is within 3 ps of.
+#: The 2-bit runs they are taken from are 302.7, 223.9 and 432.8 ps (typical,
+#: fast, slow) at 128 slots and `_WIDTH_ANCHORS`' own at 256.
+_WIDE_WIDTH_ANCHORS: dict[str, tuple[tuple[int, tuple[float, ...]], ...]] = {
+    "tt": (
+        (128, (217.5, 309.1, 411.1)),
+        (256, (217.8, 310.4, 413.7)),
+    ),
+    "ff": (
+        (128, (165.5, 239.6, 324.7)),
+        (256, (166.7, 241.3, 327.6)),
+    ),
+    "ss": (
+        (128, (308.8, 433.2, 569.1)),
+        (256, (307.7, 433.4, 570.4)),
+    ),
+}
+
+
 def _width_delay(wordlines: int, columns: int, c_key: str, c_fin: float) -> float:
     """CLK to DOUT that `columns` a half add over one: linear in columns between
     `_WIDTH_COLUMNS` (the last two past them), and in `_depth_metric` between the
-    `_WIDTH_ANCHORS` depths (held at the end ones outside them)."""
-    xs = _WIDTH_COLUMNS
+    `_WIDTH_ANCHORS` depths (held at the end ones outside them).  Past 32
+    columns, the same over `_WIDE_WIDTH_COLUMNS` and `_WIDE_WIDTH_ANCHORS`."""
+    wide = columns > _WIDTH_COLUMNS[-1]
+    xs = _WIDE_WIDTH_COLUMNS if wide else _WIDTH_COLUMNS
+    anchors = (_WIDE_WIDTH_ANCHORS if wide else _WIDTH_ANCHORS)[c_key]
     i = next((k for k in range(1, len(xs) - 1) if columns <= xs[k]), len(xs) - 1)
 
     def along(row: tuple[float, ...]) -> float:
         frac = (columns - xs[i - 1]) / (xs[i] - xs[i - 1])
         return row[i - 1] + (row[i] - row[i - 1]) * frac
 
-    pts = [(_depth_metric(wl, c_fin), along(row)) for wl, row in _WIDTH_ANCHORS[c_key]]
+    pts = [(_depth_metric(wl, c_fin), along(row)) for wl, row in anchors]
     m = _depth_metric(wordlines, c_fin)
     if m <= pts[0][0]:
         return pts[0][1]

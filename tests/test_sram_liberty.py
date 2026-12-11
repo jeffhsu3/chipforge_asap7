@@ -220,27 +220,42 @@ def test_sram6t_width_follows_the_reduced_netlist_anchors():
 
     from chipforge_asap7.sram6t import views
 
-    for c_key, rows in views._WIDTH_ANCHORS.items():
-        for wl, deltas in rows:
-            nominal = []
-            for columns, delta in zip(views._WIDTH_COLUMNS, deltas, strict=True):
-                spec = Sram6tSpec(wl, 2 * columns)
-                t = estimate_6t(spec, c_key)
-                # The 2 fF column, interpolated to the anchors' 20 ps slew.
-                at_2ff = [row[INDEX_LOADS_FF.index(2.0)] for row in t.clk_q_rise]
-                lo = max(i for i, s in enumerate(INDEX_SLEWS_PS) if s <= 20.0)
-                frac = (20.0 - INDEX_SLEWS_PS[lo]) / (INDEX_SLEWS_PS[lo + 1] - INDEX_SLEWS_PS[lo])
-                q = (at_2ff[lo] + (at_2ff[lo + 1] - at_2ff[lo]) * frac) / views.MARGIN
-                base = views._anchored_clk_dout(wl, c_key, spec.model.c_fin_fF)
-                assert q == pytest.approx(base + delta, abs=0.02), (c_key, wl, columns)
-                nominal.append(q)
-            assert all(a < b for a, b in pairwise(nominal)), (c_key, wl, nominal)
-    # Between anchors, odd widths and depths interpolate monotonically.
+    # To 64 bits, and the wide-wordline stacks past them (66, 96 and 128 bits).
+    tables = (
+        (views._WIDTH_COLUMNS, views._WIDTH_ANCHORS),
+        (views._WIDE_WIDTH_COLUMNS, views._WIDE_WIDTH_ANCHORS),
+    )
+    for xs, anchors in tables:
+        for c_key, rows in anchors.items():
+            for wl, deltas in rows:
+                nominal = []
+                for columns, delta in zip(xs, deltas, strict=True):
+                    spec = Sram6tSpec(wl, 2 * columns)
+                    t = estimate_6t(spec, c_key)
+                    # The 2 fF column, interpolated to the anchors' 20 ps slew.
+                    at_2ff = [row[INDEX_LOADS_FF.index(2.0)] for row in t.clk_q_rise]
+                    lo = max(i for i, s in enumerate(INDEX_SLEWS_PS) if s <= 20.0)
+                    frac = (20.0 - INDEX_SLEWS_PS[lo]) / (INDEX_SLEWS_PS[lo + 1] - INDEX_SLEWS_PS[lo])
+                    q = (at_2ff[lo] + (at_2ff[lo + 1] - at_2ff[lo]) * frac) / views.MARGIN
+                    base = views._anchored_clk_dout(wl, c_key, spec.model.c_fin_fF)
+                    assert q == pytest.approx(base + delta, abs=0.02), (c_key, wl, columns)
+                    nominal.append(q)
+                assert all(a < b for a, b in pairwise(nominal)), (c_key, wl, nominal)
+    assert [wl for wl, _ in views._WIDE_WIDTH_ANCHORS["tt"]] == [128, 256]
+    # Between anchors, odd widths and depths interpolate monotonically.  From 64
+    # to 66 bits the stack changes (a wide wordline, a later ``SAE``) and the
+    # delay barely moves.
     for c_key in ("tt", "ff", "ss"):
         for wl in (16, 32, 128):
             widths = (2, 3, 6, 12, 24, 48, 64)
             qs = [estimate_6t(Sram6tSpec(wl, b), c_key).clk_q_rise[1][1] for b in widths]
             assert all(a < b for a, b in pairwise(qs)), (c_key, wl, qs)
+        for wl in (128, 256):
+            widths = (66, 74, 96, 100, 128)
+            qs = [estimate_6t(Sram6tSpec(wl, b), c_key).clk_q_rise[1][1] for b in widths]
+            assert all(a < b for a, b in pairwise(qs)), (c_key, wl, qs)
+            at_64 = estimate_6t(Sram6tSpec(wl, 64), c_key).clk_q_rise[1][1]
+            assert qs[0] == pytest.approx(at_64, rel=0.02) and qs[-1] > 1.3 * at_64
 
 
 def test_wordlines_and_bits_scaling_is_monotonic():

@@ -643,6 +643,7 @@ def run_open_pex(
         tie_bodies=tie_bodies,
         merge_fin_diffusion=merge_fin_diffusion,
         timeout=timeout,
+        engine="klayout",
     )
     if not lvs.matched:
         raise RuntimeError(

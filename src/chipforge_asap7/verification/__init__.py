@@ -25,6 +25,7 @@ from .lvs import (
     render_write_driver_lvs_schematic,
     run_lvs,
 )
+from .lvs_engine import LvsEngineError, extracted_pins
 from .lvs_report import HierarchicalLVSResult, run_hierarchical_lvs, summarize_lvsdb
 from .parasitics import Parasitics, effective_resistance
 from .pex import PEXResult, find_fastercap, run_open_pex
@@ -95,6 +96,7 @@ __all__ = [
     "EDGE_CELL_NAMES",
     "HierarchicalLVSResult",
     "LVSResult",
+    "LvsEngineError",
     "METALS",
     "MetalGraph",
     "ORIENTATIONS",
@@ -112,6 +114,7 @@ __all__ = [
     "drc_counts",
     "effective_resistance",
     "extract_connectivity",
+    "extracted_pins",
     "filtered_polygon_fingerprint",
     "fin_grid_offset",
     "find_fastercap",

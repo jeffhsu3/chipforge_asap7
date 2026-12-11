@@ -1,0 +1,448 @@
+"""Tests for optional gdsbend ASAP7 LVS engine, KLayout fallback, and shadow mode."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from chipforge_asap7.verification import (
+    LVSResult,
+    LvsEngineError,
+    extracted_pins,
+    lvs_engine,
+    run_lvs,
+    summarize_lvsdb,
+)
+from chipforge_asap7.verification.lvs import lvs_deck_path
+
+
+def _fake_klayout(tmp_path: Path, *, matched: bool = True) -> LVSResult:
+    out = tmp_path / "kl"
+    out.mkdir(parents=True, exist_ok=True)
+    report = out / "layout.lvsdb.gz"
+    report.write_bytes(b"fake")
+    extracted = out / "layout_extracted.spice"
+    extracted.write_text("* cell TOP\n* pin A\n* pin VDD\n* pin VSS\n")
+    log = out / "klayout_lvs.log"
+    log.write_text("LVS completed successfully: circuits match\n" if matched else "mismatch\n")
+    return LVSResult(matched, 0, report, extracted, log, ("klayout",))
+
+
+def test_route_policy_rejects_incompatible_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    default = lvs_deck_path()
+    # Eligible default case (merged fin diffusion + physical body taps).
+    spec, _ = lvs_engine.route(
+        deck=None,
+        default_deck=default,
+        compare=True,
+        tie_bodies=False,
+        merge_fin_diffusion=True,
+        double_implant_is_tap=True,
+        blank_circuits=(),
+    )
+    assert (
+        spec is not None
+        and spec["mode"] == "parallel"
+        and spec["hier"] is True
+        and spec["tie_bodies"] is False
+    )
+
+    # tie_bodies=True is eligible in hierarchical mode (passes --tie-bodies).
+    spec_tb, _ = lvs_engine.route(
+        deck=None,
+        default_deck=default,
+        compare=True,
+        tie_bodies=True,
+        merge_fin_diffusion=True,
+        double_implant_is_tap=True,
+        blank_circuits=(),
+        allow_series_order=True,
+    )
+    assert (
+        spec_tb is not None
+        and spec_tb["mode"] == "sp"
+        and spec_tb["hier"] is True
+        and spec_tb["tie_bodies"] is True
+    )
+
+    # tie_bodies=True with flat mode routes cleanly to KLayout.
+    monkeypatch.setenv("CHIPFORGE_GDSBEND_HIER", "0")
+    assert lvs_engine.route(
+        deck=None,
+        default_deck=default,
+        compare=True,
+        tie_bodies=True,
+        merge_fin_diffusion=True,
+        double_implant_is_tap=True,
+        blank_circuits=(),
+    )[0] is None
+    monkeypatch.delenv("CHIPFORGE_GDSBEND_HIER")
+
+    # Each KLayout-only semantic routes cleanly to KLayout (spec=None).
+    assert lvs_engine.route(
+        deck=None,
+        default_deck=default,
+        compare=False,
+        tie_bodies=False,
+        merge_fin_diffusion=True,
+        double_implant_is_tap=True,
+        blank_circuits=(),
+    )[0] is None
+    assert lvs_engine.route(
+        deck=None,
+        default_deck=default,
+        compare=True,
+        tie_bodies=False,
+        merge_fin_diffusion=False,
+        double_implant_is_tap=True,
+        blank_circuits=(),
+    )[0] is None
+    assert lvs_engine.route(
+        deck=None,
+        default_deck=default,
+        compare=True,
+        tie_bodies=False,
+        merge_fin_diffusion=True,
+        double_implant_is_tap=False,
+        blank_circuits=(),
+    )[0] is None
+    assert lvs_engine.route(
+        deck=None,
+        default_deck=default,
+        compare=True,
+        tie_bodies=False,
+        merge_fin_diffusion=True,
+        double_implant_is_tap=True,
+        blank_circuits=("INV*",),
+    )[0] is None
+
+    custom = tmp_path / "custom.lvs"
+    custom.write_text("# custom\n")
+    assert lvs_engine.route(
+        deck=custom,
+        default_deck=default,
+        compare=True,
+        tie_bodies=False,
+        merge_fin_diffusion=True,
+        double_implant_is_tap=True,
+        blank_circuits=(),
+    )[0] is None
+
+
+def test_dispatch_fallback_and_shadow_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gds = tmp_path / "a.gds"
+    cdl = tmp_path / "a.cdl"
+    gds.write_bytes(b"gds")
+    cdl.write_text(".SUBCKT TOP\n.ENDS\n")
+    kl_calls = 0
+
+    def kl_fn() -> LVSResult:
+        nonlocal kl_calls
+        kl_calls += 1
+        return _fake_klayout(tmp_path, matched=True)
+
+    # Unsupported gdsbend answer falls back to KLayout by default.
+    monkeypatch.setenv("CHIPFORGE_LVS_ENGINE", "gdsbend")
+    monkeypatch.setenv("CHIPFORGE_LVS_FALLBACK", "klayout")
+    monkeypatch.setattr(
+        lvs_engine,
+        "run_gdsbend",
+        lambda *a, **kw: ("unsupported", {"reason": "test_unsup", "seconds": 0.01}, tmp_path / "r.json", tmp_path / "l.log", ()),
+    )
+    res = lvs_engine.dispatch_lvs(
+        kl_fn,
+        gds=gds,
+        schematic=cdl,
+        output_dir=tmp_path / "out1",
+        cell_name="TOP",
+        deck=None,
+        default_deck=lvs_deck_path(),
+        compare=True,
+        tie_bodies=False,
+        merge_fin_diffusion=True,
+        double_implant_is_tap=True,
+        blank_circuits=(),
+        timeout=60,
+    )
+    assert res.matched and kl_calls == 1
+
+    # With CHIPFORGE_LVS_FALLBACK=fail, unsupported raises LvsEngineError.
+    monkeypatch.setenv("CHIPFORGE_LVS_FALLBACK", "fail")
+    with pytest.raises(LvsEngineError, match="test_unsup"):
+        lvs_engine.dispatch_lvs(
+            kl_fn,
+            gds=gds,
+            schematic=cdl,
+            output_dir=tmp_path / "out2",
+            cell_name="TOP",
+            deck=None,
+            default_deck=lvs_deck_path(),
+            compare=True,
+            tie_bodies=False,
+            merge_fin_diffusion=True,
+            double_implant_is_tap=True,
+            blank_circuits=(),
+            timeout=60,
+        )
+
+    # Shadow mode returns KLayout verdict and appends JSONL row with agreement.
+    log_path = tmp_path / "shadow.jsonl"
+    monkeypatch.setenv("CHIPFORGE_LVS_ENGINE", "shadow")
+    monkeypatch.setenv("CHIPFORGE_LVS_SHADOW_LOG", str(log_path))
+    monkeypatch.setattr(
+        lvs_engine,
+        "run_gdsbend",
+        lambda *a, **kw: ("match", {"seconds": 0.02, "counts": {"leaves": 3}}, tmp_path / "r.json", tmp_path / "l.log", ()),
+    )
+    res_s = lvs_engine.dispatch_lvs(
+        kl_fn,
+        gds=gds,
+        schematic=cdl,
+        output_dir=tmp_path / "out3",
+        cell_name="TOP",
+        deck=None,
+        default_deck=lvs_deck_path(),
+        compare=True,
+        tie_bodies=False,
+        merge_fin_diffusion=True,
+        double_implant_is_tap=True,
+        blank_circuits=(),
+        timeout=60,
+    )
+    assert res_s.matched and kl_calls == 2
+    rows = [json.loads(line) for line in log_path.read_text().splitlines()]
+    assert len(rows) == 1
+    assert rows[0]["gdsbend_status"] == "match" and rows[0]["agree"] is True
+
+
+def test_gdsbend_end_to_end_on_brom_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = lvs_engine.gdsbend_root()
+    if root is None:
+        pytest.skip("gdsbend checkout not available")
+
+    from chipforge_asap7.brom import BromSpec, macro_circuit
+    from chipforge_asap7.brom.dense_macro import dense_macro_layout
+    from chipforge_asap7.layout.layers import require_gdspy
+
+    spec = BromSpec(depth=16, bits=4, ways=2, fins=2, vt="rvt")
+    words = [0b1010, 0b0101, 0b1100, 0b0011] * 4
+    circuit = macro_circuit(spec, words)
+    top, _plan = dense_macro_layout(circuit)
+    gdspy = require_gdspy()
+    lib = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
+    lib.add(top)
+    gds = tmp_path / "brom.gds"
+    lib.write_gds(str(gds))
+    ref = tmp_path / "brom.lvs.spice"
+    ref.write_text(circuit.lvs_reference())
+
+    monkeypatch.setenv("CHIPFORGE_LVS_ENGINE", "gdsbend")
+    monkeypatch.setenv("CHIPFORGE_LVS_FALLBACK", "fail")
+    res = run_lvs(
+        gds,
+        ref,
+        tmp_path / "lvs_ok",
+        cell_name=top.name,
+        merge_fin_diffusion=True,
+        flat=True,
+    )
+    assert res.matched, res.log.read_text()
+    assert res.report.name == "layout.gdsbend.json"
+    summary = summarize_lvsdb(res.report)
+    assert summary["matched"] is True and summary["engine"] == "gdsbend"
+    assert not any(c["renamed_pins"] for c in summary["circuits"])
+    assert set(circuit.pins) == extracted_pins(res)
+
+    # Dropped transistor must fail with mismatch (not fallback).
+    lines = ref.read_text().splitlines()
+    for i, ln in enumerate(lines):
+        if ln.startswith("M"):
+            del lines[i]
+            break
+    bad_ref = tmp_path / "brom_bad.lvs.spice"
+    bad_ref.write_text("\n".join(lines) + "\n")
+    res_bad = run_lvs(
+        gds,
+        bad_ref,
+        tmp_path / "lvs_bad",
+        cell_name=top.name,
+        merge_fin_diffusion=True,
+        flat=True,
+    )
+    assert not res_bad.matched and res_bad.report.name == "layout.gdsbend.json"
+    bad_summary = summarize_lvsdb(res_bad.report)
+    assert bad_summary["matched"] is False and bad_summary["diagnostics"] is not None
+    assert bad_summary["circuits"][0]["counts"]["devices"]
+    assert bad_summary["circuits"][0]["examples"]["devices"]
+
+
+def test_gdsbend_end_to_end_tie_bodies_tapless_cell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = lvs_engine.gdsbend_root()
+    if root is None:
+        pytest.skip("gdsbend checkout not available")
+
+    from chipforge_asap7.devices import NandSpec, build_nand
+    from chipforge_asap7.layout.layers import require_gdspy
+    from chipforge_asap7.verification import run_hierarchical_lvs
+
+    gdspy = require_gdspy()
+    lib = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
+    gdspy.current_library = lib
+    build_nand(NandSpec(rows=((3, 3),), fingers=1, abut=False), name="ND2", lib=lib)
+    gds = tmp_path / "nd2.gds"
+    lib.write_gds(str(gds))
+
+    cdl_a = tmp_path / "nd2_a.cdl"
+    cdl_a.write_text(
+        ".SUBCKT ND2 A B Y VDD VSS\n"
+        "MN0 Y A mid VSS nmos_rvt w=81n l=20n nfin=3\n"
+        "MN1 mid B VSS VSS nmos_rvt w=81n l=20n nfin=3\n"
+        "MP0 Y A VDD VDD pmos_rvt w=81n l=20n nfin=3\n"
+        "MP1 Y B VDD VDD pmos_rvt w=81n l=20n nfin=3\n"
+        ".ENDS\n"
+    )
+    cdl_b = tmp_path / "nd2_b.cdl"
+    cdl_b.write_text(
+        ".SUBCKT ND2 A B Y VDD VSS\n"
+        "MN0 Y B mid VSS nmos_rvt w=81n l=20n nfin=3\n"
+        "MN1 mid A VSS VSS nmos_rvt w=81n l=20n nfin=3\n"
+        "MP0 Y A VDD VDD pmos_rvt w=81n l=20n nfin=3\n"
+        "MP1 Y B VDD VDD pmos_rvt w=81n l=20n nfin=3\n"
+        ".ENDS\n"
+    )
+    nor_cdl = tmp_path / "nor.cdl"
+    nor_cdl.write_text(
+        ".SUBCKT ND2 A B Y VDD VSS\n"
+        "MN0 Y A VSS VSS nmos_rvt w=81n l=20n nfin=3\n"
+        "MN1 Y B VSS VSS nmos_rvt w=81n l=20n nfin=3\n"
+        "MP0 Y A mid VDD pmos_rvt w=81n l=20n nfin=3\n"
+        "MP1 mid B VDD VDD pmos_rvt w=81n l=20n nfin=3\n"
+        ".ENDS\n"
+    )
+
+    monkeypatch.setenv("CHIPFORGE_LVS_ENGINE", "gdsbend")
+    monkeypatch.setenv("CHIPFORGE_LVS_FALLBACK", "fail")
+
+    # run_hierarchical_lvs uses --tie-bodies --mode sp: matches both series orders.
+    for tag, cdl in (("a", cdl_a), ("b", cdl_b)):
+        res = run_hierarchical_lvs(gds, cdl, tmp_path / f"hier_{tag}", cell_name="ND2")
+        assert res.matched and res.failing == ()
+        assert res.lvs.report.name == "layout.gdsbend.json"
+        assert extracted_pins(res.lvs) == {"A", "B", "Y", "VDD", "VSS"}
+
+    # Wrong gate topology still fails closed with mismatch under --tie-bodies.
+    res_nor = run_hierarchical_lvs(gds, nor_cdl, tmp_path / "hier_nor", cell_name="ND2")
+    assert not res_nor.matched and res_nor.failing == ("ND2",)
+    assert res_nor.lvs.report.name == "layout.gdsbend.json"
+    assert res_nor.summary["diagnostics"] is not None
+    desc = res_nor.describe()
+    assert "LVS MISMATCH: ND2" in desc
+    assert "layout " in desc and "reference " in desc
+
+    # run_lvs(..., asap7_standard_cell=True) passes --tie-bodies in strict parallel mode:
+    # exactly one series order matches (the drawn one), and the swapped one fails.
+    r_a = run_lvs(gds, cdl_a, tmp_path / "par_a", cell_name="ND2", asap7_standard_cell=True)
+    r_b = run_lvs(gds, cdl_b, tmp_path / "par_b", cell_name="ND2", asap7_standard_cell=True)
+    assert r_a.report.name == "layout.gdsbend.json" and r_b.report.name == "layout.gdsbend.json"
+    assert (r_a.matched, r_b.matched).count(True) == 1
+
+
+def test_summarize_gdsbend_report_diagnostics_and_describe(tmp_path: Path) -> None:
+    from chipforge_asap7.verification.lvs_report import HierarchicalLVSResult
+
+    report = tmp_path / "layout.gdsbend.json"
+    report.write_text(
+        json.dumps(
+            {
+                "format": lvs_engine.REPORT_FORMAT,
+                "status": "mismatch",
+                "matched": False,
+                "reason": "parent_count_mismatch",
+                "top": "TOP_TILE",
+                "subckt": "TOP_TILE",
+                "extracted_pins": ["A", "VDD", "VSS", "Y"],
+                "renamed_pins": [],
+                "counts": {"leaves": 4},
+                "diagnostics": {
+                    "stage": "parent",
+                    "cell": "TOP_TILE",
+                    "diff_kind": "parent_count_mismatch",
+                    "counts": {
+                        "gds_nets": 10,
+                        "cdl_nets": 11,
+                        "gds_devices": 0,
+                        "cdl_devices": 0,
+                        "gds_ports": 4,
+                        "cdl_ports": 4,
+                        "gds_insts": 7,
+                        "cdl_insts": 6,
+                    },
+                    "ports": {
+                        "only_gds": [],
+                        "only_cdl": [],
+                        "shorted_gds": [["VSS", "Y"]],
+                        "shorted_cdl": [],
+                        "split_ports": [],
+                    },
+                    "supply_shorts": [
+                        {"supply": "VSS", "kind": "port", "name": "Y", "count": 1},
+                        {"supply": "VDD", "kind": "inst_pin", "name": "INVX1.pin1", "count": 2},
+                    ],
+                    "device_diffs": [],
+                    "inst_diffs": [{"model": "DECAPX10_ASAP7_75T_R", "gds": 2, "cdl": 1}],
+                    "imbalance": {
+                        "kind": "net",
+                        "gds_count": 1,
+                        "cdl_count": 2,
+                        "gds_examples": [
+                            {
+                                "name": "n4",
+                                "degree": 3,
+                                "incident": ["u0(INVX1)"],
+                                "x_nm": 120.5,
+                                "y_nm": 54,
+                            }
+                        ],
+                        "cdl_examples": [
+                            {"name": "wl_0", "degree": 2, "incident": ["X0(INVX1)"]}
+                        ],
+                    },
+                },
+            }
+        )
+    )
+    summary = lvs_engine.summarize_gdsbend_report(report)
+    assert summary["matched"] is False
+    c = summary["circuits"][0]
+    assert c["counts"]["pins"]["shorted_layout"] == 1
+    assert c["counts"]["subcircuits"] == {"layout": 7, "reference": 6}
+    assert c["counts"]["nets"]["imbalanced_layout"] == 1
+    assert "@(120.5nm,54nm)" in c["examples"]["nets"][0][0]
+    assert len(c["supply_shorts"]) == 2
+    assert c["supply_shorts"][1] == {
+        "supply": "VDD",
+        "circuit": "INVX1",
+        "pin": "pin1",
+        "count": 2,
+    }
+
+    fake_lvs = LVSResult(False, 1, report, tmp_path / "pins", tmp_path / "log", ())
+    hr = HierarchicalLVSResult(
+        matched=False, lvs=fake_lvs, summary=summary, failing=("TOP_TILE",)
+    )
+    desc = hr.describe()
+    assert "LVS MISMATCH: TOP_TILE" in desc
+    assert "DECAPX10_ASAP7_75T_R x2" in desc
+    assert "@(120.5nm,54nm)" in desc
+    assert "VDD <- INVX1.pin1 x2" in desc
+    assert "VSS <- TOP_TILE.Y x1" in desc

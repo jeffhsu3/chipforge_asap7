@@ -554,7 +554,9 @@ def extract_brom_stack_capacitance_coupons(
         sch = out_root / f"{name}.sp"
         sch.write_text(f".SUBCKT {name}\n.ENDS {name}\n.END\n")
         cdir = out_root / name
-        lvs = run_lvs(gds, sch, cdir / "lvs", cell_name=name, compare=True, flat=True)
+        lvs = run_lvs(
+            gds, sch, cdir / "lvs", cell_name=name, compare=True, flat=True, engine="klayout"
+        )
         if not lvs.matched:
             raise RuntimeError(f"B-ROM coupon LVS failed for {name}: {lvs.log}")
         tech_path = write_kpex_technology(cdir / "asap7_open_tech.pb.json")
@@ -1259,6 +1261,7 @@ def extract_brom_parasitics(
         merge_fin_diffusion=True,
         flat=True,
         timeout=timeout,
+        engine="klayout",
     )
     if not lvs.matched:
         raise RuntimeError(f"B-ROM macro flat LVS failed for {top.name}; see {lvs.log}")

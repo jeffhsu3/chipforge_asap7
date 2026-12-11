@@ -37,8 +37,10 @@ views (`views.py`), and a chipforge provider (`chipforge_backend/sram6t.py`).
 
 The provider registers as `"asap7_sram6t"` behind chipforge's single-port
 `SRAMProvider` contract. One macro holds 32 to 2048 words (`MACRO_WORDS`),
-of up to 16 bits at 32 and 64 words, 32 at 128 and 64 from 256
-(`MAX_BITS_BY_WORDS`). Larger memories tile in width slices and depth banks.
+of up to 16 bits at 32 and 64 words, 32 at 128, 64 at 256 and 512, and 128
+at 1024 and 2048 (`MAX_BITS_BY_WORDS`). Larger memories tile in width slices
+and depth banks. A stack past 64 bits is built differently and is slower
+([Past 64 bits](#past-64-bits)).
 
 ## Interface and timing contract
 
@@ -108,7 +110,7 @@ At 8 word slots a side, 2 ns cycle, wordline 300 ps before sense:
 - **Controller.** The NOR ROM's edge controller. `CLK`'s rise with `CE`
   latches a request. `PRECHN` rises (precharge off), then `WLEN`. Once the
   replica bitline falls, `SAMPLE` rises, and `DONE`, `done_delay` inverters
-  later (9, or 13 past 32 bits), ends the request.
+  later (9, 13 past 32 bits, 21 past 64), ends the request.
 - **Mode gates.** `wrena = WLEN . WE` (and `wrenan`): a write drives its
   bitlines for the whole wordline pulse. `SAE = SAMPLE . !WE`.
 - **Literal inverters.** `CE`, `WE` and each `ALN<k>` are inverters on the
@@ -134,8 +136,18 @@ the other, and no wordline without `WLEN`.
 array, the left one mirrored to the right. The slices are the 1R1W macro's:
 NANDs at the bottom, drivers on top, each output straight up on M3. `B[j]`
 and `B_R[j]` join on M4 rails, pinned at the inner end. `SEL[k]` and
-`SEL_R[k]` are each slice's own M3. A strip is 0.756 um tall at 2 bits and
-1.188 um at 32 bits.
+`SEL_R[k]` are each slice's own M3. A strip is 0.756 um tall at 2 bits,
+1.404 um at 32, 2.700 um at 64 and 4.644 um at 128.
+
+The slice is sized for its half's wordline at a stage effort of 4
+(`MacroSpec.slice`). The driver's rows are cut at 12 fins, the tallest
+ACTIVE the public KLayout runset lists. The post-decode NAND is not cut: it
+is 12 fins at 64 bits and takes up to 18 (`SLICE_NAND_FINS`, the tallest
+device in the released collateral) past that. ACTIVE.W.2 asks only for a
+whole number of fins, which gdscheck checks; the public runset reports a NAND
+past 12 fins falsely, so such a slice is not `drc_verifiable` there. Where an
+effort of 4 would ask for more than 18 fins, from 86 bits, the effort rises:
+5.0 at 128 bits.
 
 Each strip has one tap, at its outer end. `build_strips` holds the reach
 from the tap to the far end of the last slice within 28 um
@@ -186,12 +198,15 @@ controller, the mode gates, the literal inverters and the select row.
   access latches into `RomAddressLatchRowSpec` rows, each no wider than the
   macro or 28 um (`ROW_TAP_REACH_NM`) and each ending in a 2 CPP tap.
   ACTIVE.LUP.1 wants every active within 30 um of it. The replica's `RB`
-  load is cut past 400 fingers (`MAX_LOAD_FINGERS`) into `RBX0`, `RBX1`, ...
-  to fit those rows.
+  load is cut past 400 fingers (`MAX_LOAD_FINGERS`), or past what a narrower
+  row holds (320 at 64 word slots a side), into `RBX0`, `RBX1`, ... to fit
+  those rows.
 - **Channels.** The rows stand in pairs facing a channel. Each net is an M4
   trunk on a track, given by the left-edge algorithm; where two nets' pins
   face each other on a column, the lower row's net sits at least two tracks
-  below.
+  below. The rows turn their N-wells to the channel, so it is at least
+  108 nm tall (`CHANNEL_MIN`, WELL.S.1): a channel of one track would
+  otherwise be 81 or 108 nm by its track's phase.
 - **M4 rules.** Trunk ends sit on one 54 nm grid, half a column past a pin
   column (M4.S.4, M4.S.5, M4.W.5). The track assignment keeps one track's
   end off a neighbour's start (M4.S.3).
@@ -258,7 +273,9 @@ spine over spine, 1.080 um apart. The wordlines and `YSEL`, `YSELN` and
 `PRECHN` run up every column on M3. `SAE`, `wrena`, `wrenan` and each
 `DL<i>` are M5 lines with M4 jogs into the columns' pins. Each `Q` rises on
 M5 to the stack's far edge as `DOUT<i>`. `OE` and `OEB` are tied to the
-spine's supply lines.
+spine's supply lines. `SAE` takes one riser to 32 bits, two to 64 and four
+past that (`MacroSpec.sae_m5_tracks`); past 64 bits the wordlines are drawn
+54 nm wide ([Past 64 bits](#past-64-bits)).
 
 The jogs go where the spine leaves M4 free: `WRENAN`, `WRENA` and `D`
 0.144–0.240 um up the column, and `SAE`, `Q`, `OE` and `OEB` 0.81–1.08 um
@@ -282,24 +299,26 @@ sides' `PRECHN`.
 
 | Words x bits | Word slots a side | Macro (um) | Area | um^2/bit | LVS |
 |---|---|---|---|---|---|
-| 32 x 2 | 4 | 4.698 x 14.040 | 66.0 um^2 | 1.031 | match (3.8 s) |
-| 64 x 2 | 8 | 5.562 x 14.040 | 78.1 um^2 | 0.610 | match (4.7 s) |
-| 64 x 3 | 8 | 5.562 x 15.120 | 84.1 um^2 | 0.438 | match (5.7 s) |
-| 128 x 8 | 16 | 7.290 x 20.952 | 152.7 um^2 | 0.149 | match (38 s) |
-| 256 x 2 | 32 | 10.746 x 14.472 | 155.5 um^2 | 0.304 | match (18 s) |
-| 512 x 2 | 64 | 17.658 x 14.472 | 255.5 um^2 | 0.250 | match |
-| 512 x 64 | 64 | 17.658 x 91.800 | 1621.0 um^2 | 0.0495 | DRC + MetalGraph clean |
-| 1024 x 3 | 128 | 31.482 x 16.848 | 530.4 um^2 | 0.173 | match |
-| 1024 x 64 | 128 | 31.482 x 91.800 | 2890.0 um^2 | 0.0441 | DRC + MetalGraph clean |
-| 2048 x 3 | 256 | 59.130 x 17.712 | 1047.3 um^2 | 0.170 | match (45 min) |
-| 2048 x 64 | 256 | 59.130 x 96.984 | 5734.7 um^2 | 0.0438 | DRC + MetalGraph clean |
-| 128 x 32 | 16 | 7.290 x 51.192 | 373.2 um^2 | 0.091 | match (426 s) |
+| 32 x 2 | 4 | 4.806 x 14.040 | 67.5 um^2 | 1.054 | match (3.8 s) |
+| 64 x 2 | 8 | 5.670 x 14.040 | 79.6 um^2 | 0.622 | match (4.7 s) |
+| 64 x 3 | 8 | 5.670 x 15.120 | 85.7 um^2 | 0.447 | match (5.7 s) |
+| 128 x 8 | 16 | 7.398 x 20.952 | 155.0 um^2 | 0.151 | match (38 s) |
+| 256 x 2 | 32 | 10.854 x 14.472 | 157.1 um^2 | 0.307 | match (18 s) |
+| 512 x 2 | 64 | 17.766 x 14.472 | 257.1 um^2 | 0.251 | match |
+| 512 x 64 | 64 | 17.766 x 91.368 | 1623.2 um^2 | 0.0495 | DRC + MetalGraph clean |
+| 1024 x 3 | 128 | 31.590 x 16.848 | 532.2 um^2 | 0.173 | match |
+| 1024 x 64 | 128 | 31.590 x 91.368 | 2886.3 um^2 | 0.0440 | DRC + MetalGraph clean |
+| 1024 x 128 | 128 | 31.590 x 171.720 | 5424.6 um^2 | 0.0414 | DRC + MetalGraph clean |
+| 2048 x 3 | 256 | 59.238 x 17.712 | 1049.2 um^2 | 0.171 | match (45 min) |
+| 2048 x 64 | 256 | 59.238 x 96.984 | 5745.1 um^2 | 0.0438 | DRC + MetalGraph clean |
+| 2048 x 128 | 256 | 59.238 x 179.496 | 10633.0 um^2 | 0.0406 | DRC + MetalGraph clean |
+| 128 x 32 | 16 | 7.398 x 51.192 | 378.7 um^2 | 0.0925 | match (426 s) |
 
-DRC on the whole macro finds only the columns' own tile findings, less
-M4.AUX. The band is the fixed cost: about 10.6 um of height at 2 bits,
-15.3 um at 32. The replica column adds 1.7 to 2.2 um to the band. Each
-further bit adds 0.54 um of height (one column on each side for every two
-bits).
+The sizes are the LEF's. DRC on the whole macro finds only the columns' own
+tile findings, less M4.AUX. The band is the fixed cost: about 10.6 um of
+height at 2 bits, 15.3 um at 32, 21.0 um at 64 and 32.2 um at 128 (1024
+words). The replica column adds 1.7 to 2.2 um to the band. Each further bit
+adds 0.54 um of height (one column on each side for every two bits).
 
 ## The simulated netlist
 
@@ -429,6 +448,98 @@ reduced netlist at 2 bits is 11, 11 and 30 ps slower than the full benches at
 64, 512 and 2048 words, typical) and extracted wires: the RC is a per-um
 estimate.
 
+### Past 64 bits
+
+At 1024 and 2048 words a macro goes to 128 bits. A 128-bit stack is 64
+columns a half: 69 um of wordline and of `SAE` riser. Built as a 64-bit
+stack is, it fails the reduced-RC run at typical. The far bit never reads,
+and a far write of 0 fails:
+
+- The bitcell's 18 nm wordline is 11.6 kOhm from end to end. A 340 ps
+  wordline pulse peaks at 0.55 V at the far column.
+- `SAE` is a pulse of about 70 ps on two M5 risers and reaches the far
+  column at 0.32 V.
+
+A longer sense delay alone, or more risers alone, does not recover the read:
+the far bitlines have split 53 to 93 mV when `SAE` fires, because the
+wordline is late. So a stack past 64 bits (`periphery.WIDE_WORDLINE_BITS`)
+changes three things together, and a macro of 64 bits or fewer is, cell for
+cell, what it was:
+
+| | To 64 bits | Past 64 bits |
+|---|---|---|
+| Wordline on M3 | the bitcell's 18 nm | 54 nm, drawn over it (`ColumnSpec.wordline_m3`) |
+| `done_delay` | 9, or 13 past 32 bits | 21 |
+| `SAE` risers on M5 | 1, or 2 past 32 bits | 4 |
+
+The wide wordline is three bitcell widths on the same track, in the rows and
+across the end rows, 54 nm from the next wordline. The deck does not check
+M3 under the SRAM marker, so a test measures it on a drawn macro: each
+wordline is one line the height of its half, and no other M3 comes within
+72 nm of it (the deck's M3 spaces are 18 to 31 nm).
+
+Its resistance is the layer's sheet resistance over its width, 56 Ohm/um
+against 168. Its capacitance is the 0.2 fF/um wire figure times 1.55
+(`WIDE_WORDLINE_CAP_RATIO`): the ratio of the two widths in a field solve
+(`scripts/sram6t_wordline_cap.py`, FasterCap) of one wordline among its
+neighbours, over the array's own M1 and M2 and under the columns' M4 ties,
+0.185 against 0.119 fF/um. The wordline driver is sized for the same wire:
+37.4 fF a half at 128 bits (see [Wordline strips](#wordline-strips) for its
+NAND).
+
+Every read and write of the reduced-RC run passes at every corner, far
+column:
+
+| Macro | CLK to DOUT, typical / fast / slow | Write margin, typical / fast / slow |
+|---|---|---|
+| 1024 x 66 | 520.2 / 389.4 / 741.6 ps | 239.6 / 162.0 / 363.9 ps |
+| 1024 x 96 | 611.8 / 463.5 / 866.0 ps | 213.3 / 123.0 / 349.4 ps |
+| 1024 x 128 | 713.8 / 548.6 / 1001.9 ps | 165.9 / 50.3 / 316.1 ps |
+| 2048 x 66 | 571.5 / 428.5 / 815.1 ps | 224.0 / 150.2 / 340.7 ps |
+| 2048 x 96 | 664.1 / 503.1 / 940.8 ps | 201.1 / 111.8 / 334.8 ps |
+| 2048 x 128 | 767.4 / 589.4 / 1077.8 ps | 153.2 / 44.5 / 302.4 ps |
+
+At 66 bits the delay is within a few ps of 64 bits': the later `SAE` takes
+what the faster wordline gives. The fast corner's write margin at 128 bits,
+45 to 50 ps, is the least of any macro (512 x 64 has 64.5 ps).
+
+`views._WIDE_WIDTH_ANCHORS` holds these runs less the 2-bit ones, as
+`_WIDTH_ANCHORS` does to 64 bits. It is a table of its own, because the
+delay does not carry on from the 64-bit column:
+
+| Word slots a side | Corner | At 2 bits | +66 bits | +96 bits | +128 bits |
+|---|---|---|---|---|---|
+| 128 | typical / fast / slow | 302.7 / 223.9 / 432.8 ps | 217.5 / 165.5 / 308.8 | 309.1 / 239.6 / 433.2 | 411.1 / 324.7 / 569.1 |
+| 256 | typical / fast / slow | 353.7 / 261.8 / 507.4 ps | 217.8 / 166.7 / 307.7 | 310.4 / 241.3 / 433.4 | 413.7 / 327.6 / 570.4 |
+
+The Liberty is 17 to 22% above these runs:
+
+| Macro | Liberty, typical | Reduced run | Liberty min period, typical / fast / slow |
+|---|---|---|---|
+| 1024 x 66 | 631.4 ps | 520.2 ps | 1064 / 798 / 1508 ps |
+| 1024 x 128 | 873.4 ps | 713.8 ps | 1438 / 1105 / 2006 ps |
+| 2048 x 66 | 677.4 ps | 571.5 ps | 1302 / 972 / 1851 ps |
+| 2048 x 128 | 922.2 ps | 767.4 ps | 1679 / 1282 / 2353 ps |
+
+The runs above are clocked at 2000 ps. Clocked at the Liberty's minimum
+period instead, the 66- and 128-bit macros pass at every corner with the
+same delays and margins (slow at 128 bits stays at 2000 ps, which is under
+its minimum), and the 96-bit ones pass at fast, the corner with the least
+write margin.
+
+One macro of 128 bits is smaller than two of 64 and slower. At 1024 words it
+is 5424.6 um^2 against 5772.6 (6% less), and its Liberty `CLK` to `DOUT` at
+typical is 873 ps against 635. The provider takes the one macro: a word of
+65 to 128 bits at 1024 or 2048 words is a single slice, and a wider word is
+cut evenly (148 bits is two slices of 74).
+
+What is checked at 128 bits, at 1024 and 2048 words: DRC (the columns' own
+findings only), one root a supply, each right-strip `B` rail on the control
+end's, and the M3 clearance above; the centre band's LVS at 1024 x 128; and
+the column's LVS with the wide wordline. The whole macro's LVS is not run
+past 3 bits at these depths. 512 x 128 does not route: its stacks have no M5
+tracks left for the data lines (512 x 96 does).
+
 ## Minimum-area proof for the bitcell
 
 `chipforge_asap7.verification.sram_6t_minimum` proves that the retained
@@ -480,6 +591,9 @@ outputs, `witness.gds` and the DRC reports. A successful report has status
 
 ## Next
 
+- A whole-macro LVS at 128 bits.
+- 512 x 128: M5 tracks for its data lines. 256 x 64 does not route either
+  (`no M5 track for G1[0]`), though `MAX_BITS_BY_WORDS` offers it.
 - Bench results on the macro's extraction (`6t-bench --extraction r|rc`).
 - Bitline RC in the 2-bit depth anchors (11–30 ps at typical, from the
   reduced netlist).

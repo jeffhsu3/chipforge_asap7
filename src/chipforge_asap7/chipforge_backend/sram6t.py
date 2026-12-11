@@ -4,10 +4,10 @@ as ``"asap7_sram6t"``.
 
 One drawn macro holds ``32``, ``64``, ``128``, ``256``, ``512``, ``1024``, or
 ``2048`` words (4 to 256 word slots per side of the split sense spine) with up
-to 64 bits at 256 to 2048 words (32 bits at 128 words, 16 bits at 32/64
-words).  Larger memories tile evenly in width slices and depth banks,
-matching ``sram1r1w``'s banking discipline with one-hot ``CEB`` bank gating
-and a 1-cycle synchronous read contract.
+to 128 bits at 1024 and 2048 words, 64 bits at 256 and 512 words, 32 bits at
+128 words and 16 bits at 32/64 words.  Larger memories tile evenly in width
+slices and depth banks, matching ``sram1r1w``'s banking discipline with
+one-hot ``CEB`` bank gating and a 1-cycle synchronous read contract.
 """
 
 from __future__ import annotations
@@ -41,8 +41,11 @@ __all__ = [
 ASAP7_SRAM6T_BACKEND = "asap7_sram6t"
 #: Drawn split-6T word depths (8 * wordlines for wordlines in 4, 8, ..., 256).
 MACRO_WORDS = (32, 64, 128, 256, 512, 1024, 2048)
-#: Maximum bits per drawn macro at each depth.
-MAX_BITS_BY_WORDS = {32: 16, 64: 16, 128: 32, 256: 64, 512: 64, 1024: 64, 2048: 64}
+#: Maximum bits per drawn macro at each depth.  Past 64 bits a macro draws
+#: its wordlines wide and senses later (`sram6t.periphery.WIDE_WORDLINE_BITS`),
+#: so a word of 65 to 128 bits is one slower macro where it was two.  512
+#: words stop at 64 bits: 512 x 128 has no M5 tracks left for its data lines.
+MAX_BITS_BY_WORDS = {32: 16, 64: 16, 128: 32, 256: 64, 512: 64, 1024: 128, 2048: 128}
 #: Narrowest valid split-6T macro: one bit per half word.
 MIN_BITS = 2
 

@@ -43,6 +43,7 @@ from chipforge_asap7.devices.rom_decoder import (
     _clear_tip_touches,
     build_rom,
 )
+from chipforge_asap7.devices.rom_lane import M5_PITCH, build_rom_lane
 from chipforge_asap7.devices.rom_netlist import rom_macro_cdl, rom_macro_ports
 from chipforge_asap7.devices.rom_package import sites_from_words, write_rom_package
 from chipforge_asap7.devices.rom_shift import SHIFT_STAGE_CPP, build_rom_shift_row
@@ -242,7 +243,11 @@ def test_sequential_timers_are_stacked_where_that_narrows_the_controller():
     plain = replace(spec, stacked_delay=False)
     assert "_sd" not in plain.cell_name
     assert stacked.stacked_done and stacked.stacked_shift
-    assert stacked.columns < plain.control_row.columns
+    assert stacked.columns <= plain.control_row.columns
+    # The shorter timer saves columns on two rows. On three it can fit
+    # within the width already required by another row.
+    two = replace(stacked, rows=2)
+    assert two.columns < replace(two, stacked_done=False, stacked_shift=False).columns
     # The default follows `sequential` through a replace, too.
     assert replace(nor_rom_spec(64, 32, column_mux=1), sequential=True).stacked_timers
     with pytest.raises(ValueError, match="stacked_delay needs a sequential"):
@@ -291,7 +296,8 @@ def test_automatic_done_outside_the_routed_table_uses_plain_inverters():
 
 
 def test_mux2_buffer_placement_uses_the_narrower_routable_order():
-    two = nor_rom_spec(64, 32, column_mux=2, sequential=True).control_row
+    selected = nor_rom_spec(64, 32, column_mux=2, sequential=True).control_row
+    two = replace(selected, rows=2)
     three = replace(two, rows=3, done_delay=15, stacked_done=True)
     selects = ("YSELB0", "YSEL<0>", "YSELB1", "YSEL<1>")
     for ctrl, buffers_first, max_columns in ((two, True, 115), (three, False, 84)):
@@ -300,6 +306,234 @@ def test_mux2_buffer_placement_uses_the_narrower_routable_order():
         assert ctrl.columns <= max_columns
         # Shared GDS libraries key controller masters, including their pins, by name.
         assert ("_ysel_first" in ctrl.cell_name) == buffers_first
+
+
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "rows"), [(64, 32, 2, 3), (256, 8, 1, 2)]
+)
+def test_sequential_fold_minimizes_macro_footprint(monkeypatch, words, bits, mux, rows):
+    def spec():
+        return nor_rom_spec(words, bits, column_mux=mux, sequential=True)
+
+    selected = spec()
+    areas = {}
+    for count in (2, 3):
+        with monkeypatch.context() as fixed:
+            fixed.setattr(RomDecoderSpec, "_sequential_control_rows", (count,))
+            trial = spec()
+            lib = gdspy.current_library = gdspy.GdsLibrary(unit=1e-9, precision=1e-12)
+            (x0, y0), (x1, y1) = build_rom(trial, (), lib=lib).get_bounding_box()
+            areas[count] = (x1 - x0) * (y1 - y0)
+            assert rom_search.rom_metrics(trial).height_nm == pytest.approx(y1 - y0)
+            if count == rows:
+                assert selected.control_row == trial.control_row
+    assert selected.control_row.rows == min(areas, key=areas.__getitem__) == rows
+
+
+@pytest.mark.parametrize(
+    ("words", "bits", "options"),
+    [
+        (64, 32, {"column_mux": 2}),
+        # A paced macro's CLK limit is its pulse widths; its read interval still counts.
+        (16, 104, {"fins": 1, "strap_every": 64, "ce_paced": True}),
+    ],
+)
+def test_smaller_sequential_fold_must_meet_the_previous_period(monkeypatch, words, bits, options):
+    assert nor_rom_spec(words, bits, sequential=True, **options).control_row.rows == 3
+    estimate = rom_search.estimate_timing
+
+    def slower_three_rows(spec, pins):
+        timing = estimate(spec, pins)
+        if spec.control_row.rows == 3:
+            timing = replace(timing, min_period=timing.min_period + 100)
+        return timing
+
+    monkeypatch.setattr(rom_search, "estimate_timing", slower_three_rows)
+    assert nor_rom_spec(words, bits, sequential=True, **options).control_row.rows == 2
+
+
+def test_sequential_fold_timing_with_local_output_pins():
+    pinned = nor_rom_spec(64, 32, column_mux=2, sequential=True)
+    local = replace(pinned, edge_pins=False)
+    assert local.control_row == pinned.control_row
+    edge_timing = estimate_timing(pinned, {"Q[0]": 5.0})
+    local_timing = estimate_timing(local, {"Q<0>": 5.0})
+    assert (local_timing.min_period, local_timing.clk_q, local_timing.slew) == pytest.approx(
+        (edge_timing.min_period, edge_timing.clk_q, edge_timing.slew)
+    )
+
+
+@pytest.mark.parametrize(("words", "bits", "mux", "offset"), [(64, 32, 2, 36), (1024, 192, 1, 50)])
+def test_inset_controller_fits_inside_the_decoder_and_shrinks_both_axes(words, bits, mux, offset):
+    ordinary = nor_rom_spec(words, bits, column_mux=mux, sequential=True)
+    inset = nor_rom_spec(words, bits, column_mux=mux, sequential=True, control_inset_cpp=offset)
+    assert inset.control_row == ordinary.control_row
+    assert inset.macro_name != ordinary.macro_name
+    assert inset.right_x < ordinary.right_x
+    assert inset.effective_gap < ordinary.effective_gap
+    assert inset.coarse_y < ordinary.coarse_y
+    left, right = inset.control_window
+    for row in range(6):
+        assert all(hi <= left or lo >= right for lo, hi in inset.fills(row))
+        assert right in inset.row_well_taps(row)
+    assert inset.control_terminal_y > max(inset.channel_track_y.values())
+    assert inset.interface_points["CLK"][1] > inset.control_terminal_y
+    if inset.sample_feedback:
+        leg = (inset.control_terminal_y - inset.channel_track_y["SAMPLE_ACKB"]) / 1000
+        assert inset.sample_return_segments[-1] == ("M3", leg)
+
+
+def test_inset_control_rejects_a_clock_riser_in_the_window():
+    with pytest.raises(ValueError, match="riser"):
+        nor_rom_spec(64, 32, column_mux=2, sequential=True, control_inset_cpp=24)
+    with pytest.raises(ValueError, match="requires a sequential ROM"):
+        nor_rom_spec(64, 32, control_inset_cpp=36)
+
+
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "banks", "selective", "paced"),
+    [
+        (16, 104, 1, 1, False, True),
+        (32, 52, 1, 1, False, False),
+        (256, 52, 1, 1, False, False),
+        (2048, 355, 2, 1, True, True),
+        (4096, 355, 4, 2, True, True),
+        (16384, 72, 8, 2, False, False),
+    ],
+)
+def test_auto_controller_inset_scales_to_weight_roms(words, bits, mux, banks, selective, paced):
+    ordinary = nor_rom_spec(
+        words, bits, column_mux=mux, banks=banks, fins=1, strap_every=64,
+        sequential=True, ce_paced=paced, selective_precharge=selective,
+    )
+    compact = replace(ordinary, control_inset_cpp="auto")
+    assert compact.inset_cpp is not None
+    manual = replace(ordinary, control_inset_cpp=compact.inset_cpp)
+    assert compact.macro_name == manual.macro_name
+    assert compact.channel_track_y == manual.channel_track_y
+    assert compact.control_row == ordinary.control_row
+    width, height = rom_search._macro_dimensions(ordinary)
+    w, h = rom_search._macro_dimensions(compact)
+    assert w <= width and h <= height and w * h < width * height
+    if banks == 2:
+        assert set(dict(compact.coarse_riser_segments)) == {"M3", "M5"}
+        assert all(
+            compact.bot_bridge_tracks[n] < compact.top_bridge_tracks[n]
+            for n in compact.lane_bridge_nets
+        )
+    for row in range(compact.interleave):
+        assert all(b - a <= 2 * WELL_TAP_REACH for a, b in pairwise(compact.row_well_taps(row)))
+
+
+def test_auto_controller_inset_is_searched_once_per_layout(monkeypatch):
+    searches = []
+    search = rom_search._search_control_inset
+
+    def counted(spec, ordinary):
+        searches.append(spec.array.words)
+        return search(spec, ordinary)
+
+    monkeypatch.setattr(rom_search, "_search_control_inset", counted)
+    monkeypatch.setattr(rom_search, "_CONTROL_INSETS", type(rom_search._CONTROL_INSETS)())
+    spec = nor_rom_spec(16, 104, fins=1, strap_every=64, sequential=True, control_inset_cpp="auto")
+    # The CLI rebuilds a spec for its timer setting before it builds the package.
+    again = replace(spec, done_delay=spec.done_delay)
+    assert again.inset_cpp == spec.inset_cpp is not None
+    assert searches == [16]
+    _ = replace(spec, gap=8100).inset_cpp
+    assert searches == [16, 16]
+
+
+@pytest.mark.parametrize("offset", [None, 36])
+def test_coarse_clock_channel_run_counts_in_both_floorplans(monkeypatch, offset):
+    # Both floorplans route CPHI1, CPHI2 and PTR_RSTN along the M4 channel from
+    # the controller to their risers, so both models must see that wire.
+    spec = nor_rom_spec(64, 32, column_mux=2, sequential=True, control_inset_cpp=offset)
+    assert spec.control_pin_x("CPHI1") != spec.coarse_clk_x("CPHI1")
+    wires = rom_timing.wire_estimates(spec)
+    period = estimate_timing(spec, {"Q[0]": 5.0}).min_period
+    riser_x = RomDecoderSpec.coarse_clk_x
+    clocks = ("CPHI1", "CPHI2", "PTR_RSTN")
+
+    def over_the_pin(self, net):
+        return self.control_pin_x(net) if net in clocks else riser_x(self, net)
+
+    monkeypatch.setattr(RomDecoderSpec, "coarse_clk_x", over_the_pin)
+    direct = rom_timing.wire_estimates(spec)
+    assert all(direct[net][0] < wires[net][0] for net in clocks)
+    assert estimate_timing(spec, {"Q[0]": 5.0}).min_period < period
+
+
+def test_auto_controller_keeps_ordinary_layout_when_the_envelope_is_tied():
+    ordinary = nor_rom_spec(32, 52, fins=1, strap_every=64, sequential=True)
+    compact = replace(ordinary, control_inset_cpp="auto")
+    assert compact.inset_cpp is not None
+    with_gap = replace(compact, gap=8100)
+    assert with_gap.inset_cpp is None
+    assert with_gap.macro_name == replace(ordinary, gap=8100).macro_name
+
+
+@pytest.mark.parametrize("offset", [None, "auto"])
+def test_wide_dual_bank_coarse_routes_clear_upper_bitline_landings(offset):
+    spec = RomDecoderSpec(
+        RomArraySpec(1024, 592, RomBitcellSpec(fins=1), strap_every=64),
+        banks=2, sequential=True, edge_pins=True, control_inset_cpp=offset,
+    )
+    lib = gdspy.current_library = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
+    lane = build_rom_lane(spec.top_sense_lane, top=spec.top_array_y, lib=lib)
+    m5 = LAYERS["M5"]
+    stubs = lane.get_polygons(by_spec=(m5["layer"], m5["datatype"]))
+    stub_xs = {(poly[:, 0].min() + poly[:, 0].max()) / 2 for poly in stubs}
+    clocks = [spec.bridge_m5_tracks[net][0] for net in spec.coarse_clk_bridge_nets]
+    assert stub_xs
+    assert all(
+        abs(x - stub) >= 2 * M5_PITCH
+        for x in (*clocks, *spec.coarse_m5_xs)
+        for stub in stub_xs
+    )
+
+
+@pytest.mark.parametrize(
+    ("words", "bits", "options", "width", "height"),
+    [
+        (64, 32, {"column_mux": 2, "control_inset_cpp": 34}, 11400, 11632),
+        (
+            128, 33,
+            {"column_mux": 4, "banks": 2, "fins": 1, "strap_every": 64,
+             "selective_precharge": True, "control_inset_cpp": "auto"},
+            19824, 14629,
+        ),
+    ],
+)
+def test_inset_controller_programmed_macro_drc_and_lvs(tmp_path, words, bits, options, width, height):
+    if not all(_has_tool(tool) for tool in ("gdscheck", "klayout")):
+        pytest.skip("gdscheck and KLayout are required")
+    spec = nor_rom_spec(words, bits, sequential=True, **options)
+    assert rom_timing.circuit_digest(spec) != rom_timing.circuit_digest(replace(spec, control_inset_cpp=None))
+    sites = sites_from_words([w * 131 + 17 for w in range(words)], spec)
+    assert not write_rom_package(spec, sites, tmp_path, drc=True, lvs=True)
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["spec"]["control_inset_cpp"] == spec.inset_cpp
+    result = manifest["artifacts"]["macro"]
+    assert result["drc"] == {} and result["lvs"] == "passed"
+    assert result["width_nm"] == width and result["height_nm"] == height
+
+
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "banks", "max_columns"), [(1024, 72, 4, 1, 89), (4096, 148, 8, 2, 93)]
+)
+def test_wide_mux_select_buffers_can_precede_the_done_timer(words, bits, mux, banks, max_columns):
+    # Selects last, the three-row controllers are 106 and 105 columns wide.
+    spec = nor_rom_spec(words, bits, column_mux=mux, fins=1, strap_every=64, banks=banks, sequential=True)
+    ctrl = spec.control_row
+    positions = {name: (g.row, g.column) for name, g in ctrl.placed_gates.items()}
+    timer = "DL0" if "DL0" in positions else "DONE"
+    selects = [n for n in positions if n.startswith("YSEL")]
+    assert len(selects) == 2 * mux
+    assert all(positions[n] < positions[timer] for n in selects)
+    assert ctrl.select_buffers_before_done and ctrl.select_buffers_before_phi1
+    assert ctrl.columns <= max_columns
+    assert "_ysel_early" in ctrl.cell_name and "_ysel_first" not in ctrl.cell_name
 
 
 @pytest.mark.parametrize(("words", "mux", "banks"), [(64, 1, 1), (1024, 1, 1), (4096, 2, 2)])
@@ -620,6 +854,62 @@ def test_extracted_switch_level_matches_verilog_full_walk(tmp_path, words, bits,
             )
 
 
+@pytest.mark.parametrize(("words", "mux"), [(16, 1), (32, 2)])
+def test_the_coarse_ring_turns_after_the_last_read_of_each_group(tmp_path, words, mux):
+    """Which read carries, for a reader that paces around it (`carry_gaps`):
+    read ``interleave * mux - 1`` counted from reset or ``REWIND``, and every
+    ``interleave * mux`` after it.  The extracted ring has turned by the time
+    that read's cycle settles, and not a read sooner."""
+    from chipforge_asap7.devices.rom_timing import carry_gaps
+
+    spec = RomDecoderSpec(
+        RomArraySpec(words, 4, RomBitcellSpec(fins=2), strap_every=8),
+        mux=mux,
+        banks=1,
+        sequential=True,
+        edge_pins=False,
+    )
+    group = spec.interleave * spec.mux
+    devices, labels, net = _extract_macro(tmp_path, spec, [])
+    clk, rstn, ce, rw = net["CLK"], net["RESETN"], net["CE"], net["REWIND"]
+    coarse = [net[f"COARSE<{g}>"] for g in range(spec.coarse_stages)]
+
+    def cycle(state, ce_v: int, rw_v: int):
+        for clk_v in (0, 1, 0):
+            state = _settle_macro(
+                devices, labels, {clk: clk_v, rstn: 1, ce: ce_v, rw: rw_v}, state
+            )
+        return state
+
+    def stage(state) -> int:
+        on = [g for g, n in enumerate(coarse) if state[n] == 1]
+        assert len(on) == 1
+        return on[0]
+
+    state = _settle_macro(devices, labels, {clk: 0, rstn: 0, ce: 0, rw: 0}, {})
+    state = _settle_macro(devices, labels, {clk: 0, rstn: 1, ce: 0, rw: 0}, state)
+    turned = []
+    for k in range(group + 3):
+        before = stage(state)
+        state = cycle(state, 1, 0)
+        if stage(state) != before:
+            turned.append(k)
+    assert turned == [group - 1]
+    slow = carry_gaps(spec, group + 3, 1, 2)
+    assert [k for k, gap in enumerate(slow) if gap == 2] == turned
+
+    # A rewind three words into the second group starts the count again.
+    state = cycle(state, 1, 1)
+    assert stage(state) == 0
+    turned = []
+    for k in range(group):
+        before = stage(state)
+        state = cycle(state, 1, 0)
+        if stage(state) != before:
+            turned.append(k)
+    assert turned == [group - 1]
+
+
 # ── Package invariance, OpenROAD LEF, and OpenSTA Liberty ─────────────────────
 
 
@@ -717,6 +1007,88 @@ def test_package_invariance_openroad_and_opensta(tmp_path):
 
 
 # ── BSIM-CMG 107 SPICE verification ──────────────────────────────────────────
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "corner", "period"),
+    [(64, 32, 2, "typical", 414.1), (1024, 192, 1, "slow", 3000)],
+)
+def test_selected_controller_fold_reads_through_carry(
+    tmp_path, words, bits, mux, corner, period
+):
+    if not _has_tool("ngspice"):
+        pytest.skip("ngspice not installed")
+    spec = nor_rom_spec(words, bits, column_mux=mux, sequential=True)
+    reads = tuple(range(spec.interleave * mux + 2))
+    expected = [int(word % 2 == 0) for word in reads]
+    expected[-2:] = [0, 1]  # Repeating the first group must be observable.
+    sites = [(word, 0) for word in reads if expected[word]]
+    path = rom_timing.read_path(spec, sites, reads, (0,))
+    stim = rom_timing.Stimulus(
+        reads, edge=True, low=period / 2, high=period / 2, max_step=1, tail=period / 2
+    )
+    wave = rom_timing.simulate(
+        spec,
+        path,
+        stim,
+        rom_timing.CORNERS[corner],
+        rom_timing.default_osdi(Path("/tmp/chipforge_osdi_cache")),
+        ("Q[0]",),
+        tmp_path,
+    )
+    assert rom_timing.read_errors(wave, stim, expected) == []
+
+
+@pytest.mark.slow
+def test_inset_llama_global_precharge_reads_through_carry_at_fast_corner(tmp_path):
+    if not _has_tool("ngspice"):
+        pytest.skip("ngspice not installed")
+    spec = nor_rom_spec(
+        2048, 355, column_mux=2, fins=1, strap_every=64, sequential=True,
+        ce_paced=True, selective_precharge=False, control_inset_cpp="auto",
+    )
+    group_words = spec.interleave * spec.mux
+    reads = tuple(range(group_words + 2))
+    # Invert the pattern at each coarse carry so a repeated group is observable.
+    data = [int((w + w // group_words) % 2 == 0) for w in range(spec.array.words)]
+    sites = [(w, 0) for w, bit in enumerate(data) if bit]
+    path = rom_timing.read_path(spec, sites, reads, (0,))
+    stimulus = replace(rom_timing.paced_stimulus(reads, reads, 2, 2000), max_step=1, tail=1000)
+    wave = rom_timing.simulate(
+        spec, path, stimulus, rom_timing.CORNERS["fast"],
+        rom_timing.default_osdi(Path("/tmp/chipforge_osdi_cache")), ("Q[0]",), tmp_path,
+    )
+    assert rom_timing.paced_read_errors(wave, stimulus, [data[w] for w in reads], 2) == []
+
+
+@pytest.mark.slow
+def test_a_reader_that_waits_after_the_carry_read_meets_a_faster_clock(tmp_path):
+    """A 128-stage coarse ring at the slow corner on an 800 ps clock.  Reads
+    two edges apart: the carry holds the next read back past its capture and
+    the one after is lost.  Four edges after the read that carries
+    (`rom_timing.carry_gaps`): every word is read, and that read is on time."""
+    if not _has_tool("ngspice"):
+        pytest.skip("ngspice not installed")
+    spec = nor_rom_spec(
+        1024, 16, column_mux=1, fins=1, strap_every=64, sequential=True,
+        ce_paced=True, selective_precharge=False,
+    )  # fmt: skip
+    assert spec.coarse_stages == 128
+    osdi = rom_timing.default_osdi(Path("/tmp/chipforge_osdi_cache"))
+
+    def walk(carry_every: int):
+        return rom_timing.check_carry_pacing(
+            spec, rom_timing.CORNERS["slow"], osdi, tmp_path / f"carry{carry_every}",
+            period=800.0, every=2, carry_every=carry_every,
+        )  # fmt: skip
+
+    paced = walk(4)
+    assert paced.passed, paced.errors
+    assert abs(paced.late_after_carry_ps) < 100.0
+    plain = walk(2)
+    assert not plain.passed and plain.samples == plain.reads - 1
+    assert [e[:7] for e in plain.errors] == ["read 8:", "read 9:"]
 
 
 @pytest.mark.slow

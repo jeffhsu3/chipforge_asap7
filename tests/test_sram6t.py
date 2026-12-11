@@ -165,13 +165,14 @@ def test_the_column_adds_no_drc_finding_beyond_the_tiles(
     assert {f.category for f in findings} <= KNOWN_TILE_FINDINGS
 
 
-@pytest.mark.parametrize(("bottom", "top"), [(False, False), (True, True)])
-def test_the_column_matches_its_netlist(cells, tmp_path: Path, require_klayout, bottom, top):
+@pytest.mark.parametrize(("bottom", "top", "wordline_m3"), [(False, False, 18), (True, True, 18), (True, True, 54)])
+def test_the_column_matches_its_netlist(cells, tmp_path: Path, require_klayout, bottom, top, wordline_m3):
     """Four word slots a side: KLayout's compare slows steeply with more identical cells.
-    With its end rows, the reference holds each end row's dummies (`end_row_netlist`)."""
+    With its end rows, the reference holds each end row's dummies (`end_row_netlist`).
+    A wide wordline (a stack past 64 bits) shorts none to the next."""
     from chipforge_asap7.verification import run_hierarchical_lvs
 
-    spec = ColumnSpec(4, bottom=bottom, top=top)
+    spec = ColumnSpec(4, bottom=bottom, top=top, wordline_m3=wordline_m3)
     column = build_column(cells, spec)
     gds = tmp_path / "column.gds"
     cells.library.write_gds(str(gds))
@@ -920,6 +921,106 @@ def _find_openroad_and_tech_lef() -> tuple[Path | None, Path | None]:
     return or_path, tech_lef
 
 
+def test_the_post_decode_nand_takes_up_to_18_fins_before_the_stage_effort_rises():
+    """To 64 bits a stage effort of 4 asks the post-decode NAND for 12 fins at
+    most and the slice is what it was.  Past that (a wide wordline's load) the
+    NAND is taller, to the 18 fins of the tallest device: ACTIVE.W.2 asks for
+    a whole number of fins, and only the public runset's list stops at 12.
+    Where 4 would ask for more than 18 (28 at 128 bits), the effort rises."""
+    from chipforge_asap7.devices.driver_slice import RUNSET_ACTIVE_FINS, DriverSliceSpec
+    from chipforge_asap7.devices.finfet import MAX_FINS
+    from chipforge_asap7.devices.sizing import size_decoder
+    from chipforge_asap7.sram6t.periphery import SLICE_NAND_FINS, MacroSpec
+
+    assert SLICE_NAND_FINS == MAX_FINS == 18
+    for wl, bits in ((8, 2), (64, 32), (128, 64), (256, 64)):
+        spec = MacroSpec(wl, bits)
+        assert spec.slice_stage_effort == 4.0 and spec.slice.drc_verifiable
+        sizing = size_decoder(spec.wordline_load_ff, wl)
+        assert spec.slice == DriverSliceSpec.from_sizing(sizing, max_active_fins=RUNSET_ACTIVE_FINS)
+    for wl, bits, effort, nand in (
+        (128, 66, 4.0, (14, 7)),
+        (128, 80, 4.0, (18, 9)),
+        (128, 96, 4.25, (18, 9)),
+        (128, 128, 5.0, (18, 9)),
+        (256, 128, 5.0, (18, 9)),
+    ):
+        spec = MacroSpec(wl, bits)
+        assert spec.slice_stage_effort == effort
+        assert spec.slice.nand.rows == (nand,) and not spec.slice.drc_verifiable
+        # The driver's own rows are still cut at 12 fins, and carry the load the effort asks.
+        assert max(n for row in spec.slice.inverter.rows for n in row) <= RUNSET_ACTIVE_FINS
+        n_fins = spec.slice.inverter.fingers * sum(n for n, _ in spec.slice.inverter.rows)
+        assert n_fins >= spec.wordline_load_ff / (effort * 2 * 0.0417) * 0.95
+
+
+@pytest.mark.parametrize(("wordlines", "bits"), [(64, 64), (128, 96), (128, 128)])
+def test_the_control_end_keeps_facing_wells_108_nm_apart(wordlines, bits):
+    """The rows on a channel's two sides turn their N-wells to it, and a
+    channel of one track came out 81 or 108 nm tall by its track's phase.
+    At 1024x128 two ``RB`` load rows share such a channel: WELL.S.1."""
+    from chipforge_asap7.sram6t.centre import build_centre_band
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+
+    spec = MacroSpec(wordlines, bits)
+    band = build_centre_band(spec, load_cells())
+    control = next(r.cell for r in band.cell.references if r.cell.name.startswith("sram6t_ctl_"))
+    flat = control.copy(f"{control.name}_flat_wells", deep_copy=True).flatten()
+    wells = gdstk.boolean([p for p in flat.polygons if (p.layer, p.datatype) == (1, 0)], [], "or", precision=1e-4)
+    boxes = sorted(
+        (tuple(round(v * 1000) for point in p.bounding_box() for v in point) for p in wells), key=lambda box: box[1]
+    )
+    gaps = [
+        y2 - y1
+        for k, (x0, _, x1, y1) in enumerate(boxes)
+        for a0, y2, a1, _ in boxes[k + 1 :]
+        if y2 >= y1 and a0 < x1 and a1 > x0
+    ]
+    assert len(boxes) > 4 and min(gaps) >= 108
+
+
+def test_the_replica_load_is_cut_to_gates_a_control_end_row_holds():
+    """One ``RB`` load gate is 400 fingers at most, and no more than its row
+    holds: at 64 word slots a side that is 320, which a taller NAND's load
+    passes from 66 bits."""
+    from chipforge_asap7.sram6t.periphery import GATE_PITCH_NM, MacroSpec, replica_row
+
+    def loads(spec):
+        return [g.fingers for g in replica_row(spec).gates if g.out.startswith("RBX")]
+
+    assert loads(MacroSpec(64, 64)) == [284] and loads(MacroSpec(128, 64)) == [286, 286]
+    assert loads(MacroSpec(64, 66)) == [166, 165] and loads(MacroSpec(128, 128)) == [286, 286, 285]
+    for wl, bits in ((8, 16), (32, 64), (64, 64), (64, 66), (64, 78), (128, 128), (256, 128)):
+        spec = MacroSpec(wl, bits)
+        assert (max(loads(spec)) + 6) * GATE_PITCH_NM <= spec.control_row_nm
+
+
+def test_the_centre_band_is_the_same_under_any_hash_seed(tmp_path: Path):
+    """The control end's channel router breaks ties by net name, not by the
+    order of a set, so a build does not depend on PYTHONHASHSEED."""
+    import os
+    import subprocess
+    import sys
+
+    script = tmp_path / "band_hash.py"
+    script.write_text(
+        "import hashlib\n"
+        "from chipforge_asap7.sram6t.cells import load_cells\n"
+        "from chipforge_asap7.sram6t.centre import build_centre_band\n"
+        "from chipforge_asap7.sram6t.periphery import MacroSpec\n"
+        "band = build_centre_band(MacroSpec(4, 2), load_cells())\n"
+        "polys = sorted((p.layer, p.datatype, tuple(round(v, 4) for pt in p.points for v in pt))\n"
+        "               for p in band.cell.get_polygons(apply_repetitions=True, include_paths=True, depth=None))\n"
+        "print(hashlib.sha256(repr((polys, band.netlist)).encode()).hexdigest())\n"
+    )
+    hashes = set()
+    for seed in ("1", "2"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        out = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, check=True)
+        hashes.add(out.stdout.strip())
+    assert len(hashes) == 1
+
+
 def test_macro_spec_auto_sizing_and_explicit_overrides():
     from chipforge_asap7.sram6t.periphery import (
         MacroSpec,
@@ -934,6 +1035,10 @@ def test_macro_spec_auto_sizing_and_explicit_overrides():
         (16, 32, 8, 9, 1),
         (32, 34, 12, 13, 2),
         (64, 64, 12, 13, 2),
+        (128, 64, 12, 13, 2),
+        (64, 66, 12, 21, 4),
+        (128, 128, 12, 21, 4),
+        (256, 128, 12, 21, 4),
     ):
         spec = MacroSpec(wl, bits)
         assert spec.control_fingers == cf == auto_control_fingers(wl, bits)
@@ -987,6 +1092,110 @@ def test_sram6t_512x64_has_dual_m5_sae_risers_joined_as_one_net():
             macro.band.top + macro.stacks["U"].height - 1.5,
             macro.band.bottom - macro.stacks["L"].height + 1.5,
         ):
+            found = graph.at(50, (x, y))
+            assert len(found) == 1, (x, y, found)
+            roots |= found
+    assert len(roots) == 1
+
+
+def test_a_stack_past_64_bits_takes_a_wide_wordline():
+    """To 64 bits the wordline is the bitcell's own 18 nm of M3 and the column
+    is the cell it was.  Past that it is 54 nm: a third of the resistance,
+    and the capacitance of the field-solved ratio, in the load the driver is
+    sized for as in the wire the characterizer draws."""
+    from chipforge_asap7.devices.rom_wire import OHM_PER_UM, WIRE_FF_PER_UM
+    from chipforge_asap7.sram6t.periphery import WIDE_WORDLINE_CAP_RATIO, WORDLINE_FF_PER_CELL, MacroSpec
+
+    for wl, bits in ((8, 2), (64, 64), (128, 64), (256, 64)):
+        spec = MacroSpec(wl, bits)
+        assert spec.wordline_m3_nm == 18 and spec.column == ColumnSpec(wl, bottom=False, top=False)
+        assert (spec.wordline_ohm_per_um, spec.wordline_wire_ff_per_um) == (OHM_PER_UM["M3"], WIRE_FF_PER_UM)
+        assert spec.wordline_load_ff == pytest.approx(WORDLINE_FF_PER_CELL * (bits // 2) * 4)
+    for wl, bits in ((64, 66), (128, 128), (256, 128)):
+        spec = MacroSpec(wl, bits)
+        assert spec.wordline_m3_nm == 54
+        assert spec.wordline_ohm_per_um == pytest.approx(OHM_PER_UM["M3"] / 3)
+        assert spec.wordline_wire_ff_per_um == pytest.approx(WIRE_FF_PER_UM * WIDE_WORDLINE_CAP_RATIO)
+        per_cell = WORDLINE_FF_PER_CELL + 0.270 * WIRE_FF_PER_UM * (WIDE_WORDLINE_CAP_RATIO - 1)
+        assert spec.wordline_load_ff == pytest.approx(per_cell * (bits // 2) * 4)
+        for column in (spec.column, spec.column_of(0), spec.column_of(bits - 1)):
+            assert column.wordline_m3 == 54 and column.name.endswith("_wl54")
+    assert ColumnSpec(4).name == "col6t_split_x4x4"
+    with pytest.raises(ValueError, match="wordline_m3"):
+        build_column(load_cells(), ColumnSpec(4, wordline_m3=17))
+
+
+def test_a_wide_wordline_column_adds_only_m3_over_its_wordlines(cells):
+    """The wide column is the narrow one with a 54 nm line over each wordline,
+    end rows included, from its foot to its top: nothing else differs, and
+    its netlist is the same but for its name."""
+    narrow_spec, wide_spec = ColumnSpec(4), ColumnSpec(4, wordline_m3=54)
+    narrow, wide = build_column(cells, narrow_spec), build_column(cells, wide_spec)
+    assert column_netlist(wide_spec).replace(wide_spec.name, narrow_spec.name) == column_netlist(narrow_spec)
+
+    def layers(cell):
+        flat, found = cell.copy(f"{cell.name}_flat_wl", deep_copy=True).flatten(), {}
+        for p in flat.polygons:
+            found.setdefault((p.layer, p.datatype), []).append(p)
+        return found
+
+    a, b = layers(narrow), layers(wide)
+    assert set(a) == set(b)
+    for key in set(a) - {(30, 0)}:
+        assert not gdstk.boolean(a[key], b[key], "xor", precision=1e-4), key
+    assert not gdstk.boolean(a[30, 0], b[30, 0], "not", precision=1e-4)
+    lines = gdstk.boolean(gdstk.boolean(b[30, 0], a[30, 0], "not", precision=1e-4), [], "or", precision=1e-4)
+    # Each wide line less the bitcells' 18 nm: two 18 nm strips a wordline, a side.
+    boxes = sorted(
+        (round(x0 * 1000), round(x1 * 1000), y0, y1) for (x0, y0), (x1, y1) in (p.bounding_box() for p in lines)
+    )
+    assert len(boxes) == 2 * 2 * 4 and {x1 - x0 for x0, x1, _, _ in boxes} == {18}
+    (_, cy0), (_, cy1) = narrow.bounding_box()
+    assert all(y1 - y0 > 0.9 * (cy1 - cy0) for _, _, y0, y1 in boxes)
+    lefts = [x0 for x0, _, _, _ in boxes]
+    # Pairs 54 nm wide, and 54 nm from one wordline's line to the next.
+    assert {b - a for a, b in zip(lefts[::2], lefts[1::2])} == {36}
+    assert min(b - a for a, b in zip(lefts[1::2], lefts[2::2])) == 72
+
+
+def test_the_wide_wordlines_of_a_macro_keep_clear_of_its_other_m3():
+    """The deck leaves M3 under the SRAM marker unchecked, so this checks it:
+    each wordline of a 66-bit macro is one line of M3 the height of its half,
+    54 nm wide, with no other M3 within 31 nm (the deck's widest M3 space).
+    ``SAE`` goes up each stack on four M5 risers, one net."""
+    from chipforge_asap7.sram6t.macro import build_macro
+    from chipforge_asap7.sram6t.periphery import COLUMN_UM, MacroSpec
+    from chipforge_asap7.verification.connectivity import MetalGraph
+
+    spec = MacroSpec(64, 66)
+    assert (spec.wordline_m3_nm, spec.done_delay, spec.sae_m5_tracks) == (54, 21, 4)
+    macro = build_macro(spec, load_cells())
+    flat = macro.cell.copy("flat_wide_wl_6t", deep_copy=True).flatten()
+    m3 = gdstk.boolean([p for p in flat.polygons if (p.layer, p.datatype) == (30, 0)], [], "or", precision=1e-4)
+    half_um = len(spec.halves["U"]) * COLUMN_UM
+
+    def is_wordline(p) -> bool:
+        (_, y0), (_, y1) = p.bounding_box()
+        return y1 - y0 > half_um and p.area() / (y1 - y0) > 0.050
+
+    wordlines = [p for p in m3 if is_wordline(p)]
+    others = [p for p in m3 if not is_wordline(p)]
+    assert len(wordlines) == 2 * 2 * spec.wordlines  # a half, a side
+    for p in wordlines:  # the line itself, and its 18 nm stub into the driver strip
+        (x0, y0), (x1, y1) = p.bounding_box()
+        assert round((x1 - x0) * 1000) == 54 and 0.0535 < p.area() / (y1 - y0) <= 0.054
+    halo = gdstk.offset(wordlines, 0.0305, precision=1e-4)
+    assert not gdstk.boolean(halo, others, "and", precision=1e-4)
+    # Wordline to wordline, 54 nm: two under 53 nm apart would merge here.
+    apart = gdstk.boolean(gdstk.offset(wordlines, 0.0265, precision=1e-4), [], "or", precision=1e-4)
+    assert len(apart) == len(wordlines)
+
+    sae_xs = sorted(x for t, x in macro.band.control.risers if t.net == "SAE")
+    assert len(sae_xs) == 4 and min(round((b - a) * 1000) for a, b in zip(sae_xs, sae_xs[1:])) >= 96
+    graph = MetalGraph(flat)
+    roots = set()
+    for x in sae_xs:
+        for y in (macro.band.top + macro.stacks["U"].height - 1.5, macro.band.bottom - macro.stacks["L"].height + 1.5):
             found = graph.at(50, (x, y))
             assert len(found) == 1, (x, y, found)
             roots |= found

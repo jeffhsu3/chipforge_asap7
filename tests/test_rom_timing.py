@@ -28,8 +28,12 @@ from chipforge_asap7.devices.rom_timing import (
     _edge,
     _ladders,
     _op_block_nw,
+    carry_gaps,
+    carry_walk,
     characterize_corner,
+    check_carry_pacing,
     circuit_digest,
+    held_back,
     load_report,
     measure_energy,
     measure_idle_energy,
@@ -42,6 +46,7 @@ from chipforge_asap7.devices.rom_timing import (
     read_words,
     render_deck,
     rising_edges,
+    sample_delays,
     search_limit,
     simulate,
     wire_estimates,
@@ -331,6 +336,201 @@ def test_rising_edges_counts_each_pulse_once():
     assert rising_edges(w, "SAMPLE") == 2
 
 
+# ── Pacing around a sequential macro's coarse carry ──────────────────────────
+def _sequential(words: int = 64, mux: int = 1, **kw) -> RomDecoderSpec:
+    return RomDecoderSpec(
+        RomArraySpec(words, 16, RomBitcellSpec(fins=1), strap_every=64),
+        mux=mux,
+        sequential=True,
+        edge_pins=True,
+        **kw,
+    )
+
+
+def test_a_paced_stimulus_takes_a_gap_for_each_read():
+    s = paced_stimulus((5, 6, 7), (1, 2, 3), 2, 300.0, gaps=(2, 4, 1))
+    assert s.reads == (5, 1, 6, 2, 2, 2, 7)
+    assert s.ce_reads == (1, 0, 1, 0, 0, 0, 1)
+    assert paced_stimulus((5, 6), (1, 2), 2, 300.0, gaps=(2, 2)) == paced_stimulus(
+        (5, 6), (1, 2), 2, 300.0
+    )
+    with pytest.raises(ValueError, match="gaps must be 2 edge counts"):
+        paced_stimulus((5, 6), (1, 2), 2, 300.0, gaps=(2, 4, 2))
+    with pytest.raises(ValueError, match="gaps must be 2 edge counts"):
+        paced_stimulus((5, 6), (1, 2), 2, 300.0, gaps=(2, 0))
+
+
+def test_the_read_that_carries_is_the_last_of_each_coarse_group():
+    """Word interleave * mux - 1, counted from reset, and each that many on."""
+    assert carry_gaps(_sequential(), 18, 2, 4) == (2,) * 7 + (4,) + (2,) * 7 + (4, 2, 2)
+    muxed = carry_gaps(_sequential(128, mux=4), 34, 2, 4)
+    assert [k for k, gap in enumerate(muxed) if gap == 4] == [31]
+    assert carry_gaps(_sequential(), 10, 2, 2) == (2,) * 10
+    with pytest.raises(ValueError, match="carry_every must be at least every"):
+        carry_gaps(_sequential(), 10, 2, 1)
+    with pytest.raises(ValueError, match="only a sequential macro"):
+        carry_gaps(_macro(), 10, 2, 4)
+
+
+def test_a_carry_walk_ends_on_words_the_first_group_reads_the_other_way():
+    """And each of its last three reads differs from the one before, so a
+    read the carry held back shows as the word before it."""
+    expected, path = carry_walk(_sequential())
+    assert expected == (1, 0, 1, 0, 1, 0, 0, 1, 0, 1)
+    assert expected[-2:] != expected[:2]
+    assert all(a != b for a, b in zip(expected[-4:], expected[-3:], strict=False))
+    assert isinstance(path, ReadPath)
+    assert len(carry_walk(_sequential(128, mux=4))[0]) == 34
+    with pytest.raises(ValueError, match="only a sequential macro"):
+        carry_walk(_macro())
+
+
+def test_a_long_gap_is_judged_at_the_capture_edge_too():
+    """Read 0 has four edges to the next read; its reader takes it after two."""
+    s = paced_stimulus((0, 1), (0, 1), 2, 300.0, gaps=(4, 2))
+    in_time = [
+        (0.0, 0.0),
+        (s.rise(2) - 50, 0.0),
+        (s.rise(2), 0.7),
+        (s.rise(4), 0.7),
+        (s.rise(4) + 40, 0.0),
+        (s.stop, 0.0),
+    ]
+    late = [
+        (0.0, 0.0),
+        (s.rise(3), 0.0),
+        (s.rise(3) + 40, 0.7),
+        (s.rise(4), 0.7),
+        (s.rise(4) + 40, 0.0),
+        (s.stop, 0.0),
+    ]
+
+    def judge(values, **kw):
+        return paced_read_errors(_waves(s, values), s, (1, 0), 2, gaps=(4, 2), **kw)
+
+    assert judge(in_time, capture=2) == []
+    assert judge(late) == []  # there by the next read's edge
+    assert [e[:6] for e in judge(late, capture=2)] == ["read 0"]
+
+
+def test_a_held_read_samples_later_than_the_reads_before_the_carry():
+    """Each read's SAMPLE is timed from its own edge; the carry kept the read
+    after it for what that read's is over the median of those before."""
+    time = np.arange(0.0, 4001.0, 1.0)
+    sample = np.zeros_like(time)
+    for rise in (100.0, 1105.0, 2100.0, 3460.0):  # reads at 0, 1000, 2000, 3000
+        sample[(time >= rise) & (time < rise + 30)] = 0.7
+    w = Waveforms(time, {"SAMPLE": sample}, 0.7)
+    # Read 3 sampled after read 4's edge: read 4's window holds that pulse.
+    delays = sample_delays(w, [0.0, 1000.0, 2000.0, 3000.0, 3400.0, 4000.0])
+    assert delays[3] is None
+    assert [delays[k] for k in (0, 1, 2, 4)] == pytest.approx(
+        [99.5, 104.5, 99.5, 59.5], abs=1.0
+    )
+    assert held_back((100.0, 104.0, 100.0, 460.0, 100.0)) == pytest.approx(360.0)
+    assert held_back((100.0, 104.0, 100.0, 96.0, 100.0)) == pytest.approx(-4.0)
+    assert held_back((100.0, 100.0, None, 100.0)) is None
+    assert held_back((None, None, 400.0, 100.0)) is None
+    assert held_back(()) is None
+
+
+def _carry_run(monkeypatch, spec: RomDecoderSpec, *, q, samples):
+    """`check_carry_pacing` over a transient that puts `q(stimulus)` on Q[0]
+    and pulses SAMPLE `samples(stimulus)` times."""
+    import chipforge_asap7.devices.rom_timing as rt
+
+    seen = {}
+
+    def fake(spec, path, stimulus, corner, osdi, watch, out, **kw):
+        seen.update(stimulus=stimulus, watch=tuple(watch), kw=kw)
+        time = np.arange(0.0, stimulus.stop + 1.0, 1.0)
+        return Waveforms(
+            time,
+            {"Q[0]": q(stimulus, time), "SAMPLE": samples(stimulus, time)},
+            0.7,
+        )
+
+    monkeypatch.setattr(rt, "simulate", fake)
+    result = check_carry_pacing(
+        spec, CORNERS["slow"], Path("x.osdi"), Path("unused"),
+        period=400.0, every=2, carry_every=4,
+    )  # fmt: skip
+    return result, seen
+
+
+def _walked(late_ps: float = 100.0, spurious: bool = False, held_ps: float = 0.0):
+    """Q[0] and SAMPLE of a carry walk whose words land `late_ps` after their
+    read's edge; with `spurious`, an edge with CE low starts a read too.  The
+    read after the carry, read 8, samples and lands `held_ps` later still."""
+
+    def reads(stimulus):
+        starts = [stimulus.rise(k) for k, on in enumerate(stimulus.ce_reads) if on]
+        return [start + held_ps * (k == 8) for k, start in enumerate(starts)]
+
+    def q(stimulus, time):
+        expected, _ = carry_walk(_sequential())
+        out = np.zeros_like(time)
+        for start, want in zip(reads(stimulus), expected, strict=True):
+            out[time >= start + late_ps] = 0.7 * want
+        return out
+
+    def samples(stimulus, time):
+        out = np.zeros_like(time)
+        starts = reads(stimulus) + ([stimulus.rise(1)] if spurious else [])
+        for start in starts:
+            out[(time >= start + 50) & (time < start + 80)] = 0.7
+        return out
+
+    return {"q": q, "samples": samples}
+
+
+def test_a_carry_walk_reads_with_the_long_gap_after_the_carry_read(monkeypatch):
+    spec = _sequential(ce_paced=True, flow_through=True)
+    result, seen = _carry_run(monkeypatch, spec, **_walked())
+    stimulus = seen["stimulus"]
+    assert result.passed and result.reads == result.samples == 10
+    assert (result.period_ps, result.every, result.carry_every) == (400.0, 2, 4)
+    # Ten reads, two edges each, and two more after read 7, which carries.
+    assert len(stimulus.reads) == 22 and sum(stimulus.ce_reads) == 10
+    assert stimulus.ce_reads[14:20] == (1, 0, 0, 0, 1, 0)
+    assert (stimulus.low, stimulus.high) == (200.0, 200.0)
+    assert seen["watch"] == ("Q[0]", "SAMPLE")
+    assert seen["kw"]["timeout_s"] == pytest.approx(3600 * 10 / 3)
+    assert result.sample_delays_ps == pytest.approx([50.0] * 10, abs=1.0)
+    assert result.late_after_carry_ps == pytest.approx(0.0, abs=1.0)
+    report = result.report()
+    assert report["passed"] is True and len(report["sample_delays_ps"]) == 10
+
+
+def test_a_read_the_carry_holds_back_shows_late_and_fails_past_its_capture(
+    monkeypatch,
+):
+    """A read whose edge comes during the carry is not lost: it samples when
+    the carry ends.  The reader still takes it two edges after its own."""
+    spec = _sequential(ce_paced=True, flow_through=True)
+    held, _ = _carry_run(monkeypatch, spec, **_walked(held_ps=300.0))
+    assert held.passed and held.late_after_carry_ps == pytest.approx(300.0, abs=1.0)
+    assert held.sample_delays_ps[8] == pytest.approx(350.0, abs=1.0)
+    late, _ = _carry_run(monkeypatch, spec, **_walked(held_ps=750.0))
+    assert late.samples == late.reads and not late.passed
+    assert [e[:7] for e in late.errors] == ["read 8:"]
+    assert late.late_after_carry_ps == pytest.approx(750.0, abs=1.0)
+
+
+def test_a_carry_walk_fails_on_a_late_word_or_a_read_ce_did_not_start(monkeypatch):
+    spec = _sequential(ce_paced=True, flow_through=True)
+    late, _ = _carry_run(monkeypatch, spec, **_walked(late_ps=900.0))
+    assert not late.passed and late.samples == late.reads
+    assert late.errors[0].startswith("read 0:")
+    extra, _ = _carry_run(monkeypatch, spec, **_walked(spurious=True))
+    assert extra.errors == () and extra.samples == 11 and not extra.passed
+    with pytest.raises(ValueError, match="sequential flow-through macro"):
+        check_carry_pacing(
+            _macro(), CORNERS["slow"], Path("x.osdi"), Path("unused"),
+            period=400.0, every=2, carry_every=4,
+        )  # fmt: skip
+
+
 # ── Searching for a limit ─────────────────────────────────────────────────────
 def test_search_finds_the_limit_within_its_resolution():
     tried = []
@@ -406,6 +606,25 @@ def test_mux2_report_from_before_the_select_buffers_moved_is_rejected(tmp_path: 
     with pytest.raises(ValueError, match="different circuit"):
         load_report(_report(tmp_path, spec, circuit_sha256=legacy), spec)
     assert load_report(_report(tmp_path, spec), spec)["typical"] == _measured()
+
+
+def test_sequential_fold_separates_layouts_with_the_same_gap(tmp_path, monkeypatch):
+    def macro():
+        return RomDecoderSpec(
+            RomArraySpec(64, 32), sequential=True, edge_pins=True, gap=5400
+        )
+
+    with monkeypatch.context() as fixed:
+        fixed.setattr(RomDecoderSpec, "_sequential_control_rows", (2,))
+        previous = macro()
+        report = _report(tmp_path, previous)
+    current = macro()
+    assert previous.effective_gap == current.effective_gap == 5400
+    assert (previous.control_row.rows, current.control_row.rows) == (2, 3)
+    assert previous.macro_name != current.macro_name
+    assert circuit_digest(previous) != circuit_digest(current)
+    with pytest.raises(ValueError, match="measured"):
+        load_report(report, current)
 
 
 def test_measured_liberty_carries_the_numbers_with_margin():
@@ -1451,6 +1670,26 @@ def test_chip_enable_wire_rc_stimulus_deck_and_invariance(tmp_path: Path):
     )
     rep_path = _report(tmp_path, ce_reg, corners={"typical": asdict(ce_measured)})
     assert load_report(rep_path, ce_reg)["typical"] == ce_measured
+
+
+def test_a_report_keeps_the_period_of_a_read_that_does_not_carry(tmp_path: Path):
+    """A report from before the field reads back without it."""
+    from dataclasses import asdict, replace
+
+    spec = _macro()
+    assert _measured().normal_min_period is None and _measured().carry_time is None
+    old = asdict(_measured())
+    del old["normal_min_period"], old["carry_time"]
+    assert (
+        load_report(_report(tmp_path, spec, corners={"typical": old}), spec)["typical"]
+        == _measured()
+    )
+    split = replace(
+        _measured(), min_period=900.0, normal_min_period=400.0, carry_time=1200.0
+    )
+    path = _report(tmp_path, spec, corners={"typical": asdict(split)})
+    loaded = load_report(path, spec)["typical"]
+    assert (loaded.normal_min_period, loaded.carry_time) == (400.0, 1200.0)
 
 
 def test_idle_clock_energy_leaves_the_leakage_out(tmp_path: Path, monkeypatch):

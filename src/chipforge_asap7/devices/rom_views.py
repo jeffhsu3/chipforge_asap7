@@ -143,6 +143,7 @@ CALIBRATED_DELAYS = {
     "min_low": "period",
     "min_high": "period",
     "min_period": "period",
+    "normal_min_period": "period",
 }
 #: The limits a `TimingCalibration` scales separately.
 CALIBRATED_LIMITS = ("clk_q", "period")
@@ -778,6 +779,10 @@ class RomTimingEstimate:
     calibration: str | None = None
     extrapolated: bool = False
     read_scales: tuple[tuple[str, float, float], ...] | None = None
+    #: Sequential non-carry read interval (31/32 reads at mux=4, interleave=8)
+    #: and physical reads between coarse-ring carries (``interleave * mux``).
+    normal_min_period: float | None = None
+    carry_period: int | None = None
 
     def at(self, corner: str) -> RomTimingEstimate:
         """The delays and power at `corner`; a capacitance doesn't scale."""
@@ -792,7 +797,14 @@ class RomTimingEstimate:
             val = getattr(self, f.name)
             if (
                 val is None
-                or f.name in ("power_source", "calibration", "extrapolated", "read_scales")
+                or f.name
+                in (
+                    "power_source",
+                    "calibration",
+                    "extrapolated",
+                    "read_scales",
+                    "carry_period",
+                )
                 or f.name.endswith("_cap")
             ):
                 values[f.name] = val
@@ -848,7 +860,10 @@ def estimate_timing(
     raises ``ValueError`` (`chipforge_asap7.devices.rom_timing.check_mux1_precharge`)
     rather than get timing it would not meet.
     """
-    _need(spec)
+    # The sequential layout also compares the internal carry period before
+    # adding optional edge-pin routes. Such a macro labels its outputs Q<i>.
+    if not spec.sequential:
+        _need(spec)
     from .rom_timing import check_mux1_precharge
 
     check_mux1_precharge(spec)
@@ -866,6 +881,7 @@ def estimate_timing(
     # analytically: no path below queries array bitline/floating drains or VSS,
     # avoiding constructing O(words * bits) bitcell Transistor objects.
     names = spec.port_names
+    q0 = names.get("Q<0>", "Q<0>")
     periphery = _decoder(spec)
     if spec.sense:
         periphery += _lane(spec)
@@ -914,15 +930,10 @@ def estimate_timing(
             else 0
         )
     ) / 1000
-    ready_um = (
-        (
-            abs(spec.latch_y - lane.ready_track)
-            + abs(spec.control_pin_x("READY") - lane.ready_x)
-        )
-        / 1000
-        if spec.control
-        else across_um
-    )
+    ready_um = across_um
+    if spec.control:
+        y = spec.latch_y if spec.inset_cpp is None else spec.control_terminal_y
+        ready_um = (abs(y - lane.ready_track) + abs(spec.control_pin_x("READY") - lane.ready_x)) / 1000
 
     def load(net: str, wire_um: float = 0.0, extra_fF: float = 0.0) -> float:
         cap = gates[net] * c_fin + DIFFUSION_RATIO * diffusion[net] * c_fin
@@ -969,7 +980,10 @@ def estimate_timing(
     )
     sample_col_rc = OHM_PER_UM["M3"] * column * sample_branch_cap / 2000
 
-    q_um = max((um for pin, um in columns.items() if pin.startswith("Q[")), default=0)
+    q_um = max(
+        (um for pin, um in columns.items() if pin.startswith(("Q[", "Q<"))),
+        default=0,
+    )
     request = stage("C_REQ")
     # CLK rises: REQ falls, SAMPLE falls down the M3 column, each row's SAMPLEB
     # rises and its copy of SAMPLE falls, the register latch opens, and its two
@@ -983,9 +997,9 @@ def estimate_timing(
         + stage(f"S_SAMPLEL_R{worst_row}", lane_row_um)
         + stage("S_RX0")
         + stage("S_RY0")
-        + stage("Q[0]", q_um, OUTPUT_LOAD_FF)
+        + stage(q0, q_um, OUTPUT_LOAD_FF)
     )
-    slew = 2 * stage("Q[0]", q_um, OUTPUT_LOAD_FF)
+    slew = 2 * stage(q0, q_um, OUTPUT_LOAD_FF)
     # CLK falls: REQ rises, PRECHN rises, the latches' clock closes.
     if spec.sequential:
         prechn_um = sample_um if spec.selective_precharge else across_um
@@ -1093,6 +1107,8 @@ def estimate_timing(
         return load(net, columns.get(port, 0.0))
 
     min_low, min_high, min_period = read, precharge, read + precharge
+    normal_min_period: float | None = None
+    carry_period: int | None = None
     if spec.flow_through:
         # CLK rises: CLKB falls, SET rises, REQB falls and REQ rises; then the
         # read as above.  The sample latch opens with SAMPLE and its two
@@ -1106,7 +1122,7 @@ def estimate_timing(
             + stage(f"S_SAMPLEL_R{worst_row}", lane_row_um)
             + stage("S_LX0")
             + stage("S_LY0")
-            + stage("Q[0]", q_um, OUTPUT_LOAD_FF)
+            + stage(q0, q_um, OUTPUT_LOAD_FF)
         )
         if spec.sequential:
             hold = edge + stage("C_EN")
@@ -1119,21 +1135,28 @@ def estimate_timing(
         assert spec.done_delay is not None
         done = timer("DONE", "C_DL0", spec.done_delay) + request
         if spec.sequential:
-            shift_pulse = (
+            shift_pulse_normal = (
                 stage("C_P2_RAW")
                 + stage("C_PHI2B")
                 + stage("PHI2", lane_row_um)
                 + timer("P2DONE", "C_SD0", spec.shift_delay or 8)
             )
             shift_pulse = max(
-                shift_pulse, _carry_tail(spec, model, stage, load, timer, done)
+                shift_pulse_normal, _carry_tail(spec, model, stage, load, timer, done)
+            )
+            drain_tail_normal = (
+                precharge + shift_pulse_normal
+                if spec.selective_precharge
+                else max(precharge, shift_pulse_normal)
             )
             drain_tail = (
                 precharge + shift_pulse
                 if spec.selective_precharge
                 else max(precharge, shift_pulse)
             )
+            normal_min_period = ft_read + done + drain_tail_normal
             min_period = ft_read + done + drain_tail
+            carry_period = spec.interleave * spec.mux
         else:
             min_period = ft_read + done + precharge
         if spec.sample_feedback:
@@ -1146,7 +1169,10 @@ def estimate_timing(
             ohms, ff = wire_rc(segments, model.wire_cap_fF_per_um)
             return_rc = ohms * ff / 2000
             receiver = stage(lane.feedback_net, lane_row_um + length)
-            min_period += sample_col_rc + 2 * (receiver + return_rc) + done
+            fb_extra = sample_col_rc + 2 * (receiver + return_rc) + done
+            min_period += fb_extra
+            if normal_min_period is not None:
+                normal_min_period += fb_extra
         # CLK low arms the latch (CLKB, ARMB, ARMED); CLK high sets it.
         min_low = stage("C_CLKB") + stage("C_ARMB") + stage("C_ARMED")
         min_high = edge
@@ -1167,7 +1193,7 @@ def estimate_timing(
         + load("S_LY0")
         + (load("S_LQ0") + load("S_RX0") + load("S_RY0") if spec.register else 0.0)
     )
-    q_int_fF = load("Q[0]", q_um, 0.0)
+    q_int_fF = load(q0, q_um, 0.0)
     q_load_fF = q_int_fF + OUTPUT_LOAD_FF
     bl_ways = 1.0 if spec.selective_precharge else float(spec.mux)
     bit_energy_fj = (
@@ -1352,6 +1378,12 @@ def estimate_timing(
         rewind_cap=rewind_cap,
         rewind_setup=rewind_setup,
         rewind_hold=rewind_hold,
+        normal_min_period=(
+            period_margin * normal_min_period
+            if normal_min_period is not None
+            else None
+        ),
+        carry_period=carry_period,
         **calibrated,
     )
 
@@ -1462,6 +1494,8 @@ class LibertyTiming:
     calibration: str | None = None
     extrapolated: bool = False
     paced: bool = False
+    normal_read_interval: float | None = None
+    carry_period: int | None = None
 
     @property
     def edge_period(self) -> float:
@@ -1483,9 +1517,20 @@ class LibertyTiming:
             return self.edge_period
         return max(self.min_period, self.edge_period)
 
-    def period_for(self, read_interval_cycles: int = 1) -> float:
+    def period_for(
+        self,
+        read_interval_cycles: int = 1,
+        *,
+        carry_spacing_cycles: int | None = None,
+    ) -> float:
         """The shortest clock period at which reads `read_interval_cycles`
-        edges apart meet every limit; only a paced macro takes more than one."""
+        edges apart meet every limit; only a paced macro takes more than one.
+
+        When `carry_spacing_cycles` is given for a sequential paced macro,
+        normal reads (`carry_period - 1` of every `carry_period` fetches) are
+        held to `normal_read_interval / read_interval_cycles` and the rare
+        coarse-ring carry read to `read_interval / carry_spacing_cycles`.
+        """
         if (
             isinstance(read_interval_cycles, bool)
             or not isinstance(read_interval_cycles, int)
@@ -1496,11 +1541,31 @@ class LibertyTiming:
                 f"{read_interval_cycles!r}"
             )
         if not self.paced:
-            if read_interval_cycles != 1:
+            if read_interval_cycles != 1 or carry_spacing_cycles is not None:
                 raise ValueError(
                     "only a paced (ce_paced) macro reads on every n-th edge"
                 )
             return self.required_period
+        if carry_spacing_cycles is not None:
+            if (
+                isinstance(carry_spacing_cycles, bool)
+                or not isinstance(carry_spacing_cycles, int)
+                or carry_spacing_cycles < read_interval_cycles
+            ):
+                raise ValueError(
+                    f"carry_spacing_cycles must be an int >= read_interval_cycles "
+                    f"({read_interval_cycles}), got {carry_spacing_cycles!r}"
+                )
+            normal_ri = (
+                self.normal_read_interval
+                if self.normal_read_interval is not None
+                else self.read_interval
+            )
+            return max(
+                self.edge_period,
+                normal_ri / read_interval_cycles,
+                self.read_interval / carry_spacing_cycles,
+            )
         return max(self.edge_period, self.read_interval / read_interval_cycles)
 
     def report(self) -> dict[str, Any]:
@@ -1516,6 +1581,17 @@ class LibertyTiming:
                     "paced": True,
                     "edge_period_ps": round(self.edge_period, 2),
                     "read_interval_ps": round(self.read_interval, 2),
+                    **(
+                        {
+                            "normal_read_interval_ps": round(
+                                self.normal_read_interval, 2
+                            ),
+                            "carry_period": self.carry_period,
+                        }
+                        if self.normal_read_interval is not None
+                        and self.carry_period is not None
+                        else {}
+                    ),
                 }
                 if self.paced
                 else {}
@@ -1553,6 +1629,8 @@ def liberty_timing(
             t.calibration,
             t.extrapolated,
             spec.ce_paced,
+            normal_read_interval=t.normal_min_period,
+            carry_period=t.carry_period,
         )
     load = LIBERTY_LOADS_FF.index(OUTPUT_LOAD_FF)
     period = (
@@ -1563,6 +1641,22 @@ def liberty_timing(
     paced = getattr(measured, "read_interval", None)
     if spec.ce_paced and paced is not None:
         period = max(period, paced)
+    # A carry keeps a sequential macro for `carry_time`: a read sooner than
+    # that after the one that carries is held back.  The walk behind
+    # `min_period` passes while the held read still lands by the edge after
+    # its own, which a paced reader on a faster clock does not wait for.
+    carry_time = getattr(measured, "carry_time", None)
+    if spec.sequential and spec.ce_paced and carry_time is not None:
+        period = max(period, carry_time)
+    # A sequential macro's read that does not carry: its period before the
+    # carry walk lengthened it, or the paced reads' interval if that is longer.
+    normal = getattr(measured, "normal_min_period", None)
+    if spec.sequential and normal is not None:
+        if spec.ce_paced and paced is not None:
+            normal = max(normal, paced)
+        normal *= MEASURED_MARGIN
+    else:
+        normal = None
     return LibertyTiming(
         corner,
         MEASURED_MARGIN * max(measured.clk_q_rise[load], measured.clk_q_fall[load]),
@@ -1571,6 +1665,8 @@ def liberty_timing(
         MEASURED_MARGIN * measured.min_high,
         "spice",
         paced=spec.ce_paced,
+        normal_read_interval=normal,
+        carry_period=(spec.interleave * spec.mux) if spec.sequential else None,
     )
 
 
@@ -1605,13 +1701,12 @@ def _carry_tail(
     """
     cr = spec.coarse_row
     cap = model.wire_cap_fF_per_um
-    rise_um = (spec.coarse_y - spec.latch_y) / 1000
-    riser = "M5" if spec.banks == 2 else "M3"
+    risers = spec.coarse_riser_segments
+    rise_um = spec.coarse_riser_um
     arm_um = (cr.return_tap_xs["P1B"] - cr.p1_x) / 1000
     chan_um = abs(spec.coarse_clk_x("CRB1") - spec.control_pin_x("CRB1")) / 1000
-    rise = wire_rc(((riser, rise_um),), cap)
     track = clock_track_rc(arm_um, cr.clk_straps, cap)
-    back = wire_rc(((riser, rise_um), ("M4", arm_um + chan_um)), cap)
+    back = wire_rc((*risers, ("M4", arm_um + chan_um)), cap)
 
     def rc(*parts: tuple[float, float], gates_fF: float = 0.0) -> float:
         ohms = sum(p[0] for p in parts)
@@ -1619,9 +1714,12 @@ def _carry_tail(
         return ohms * (ff + gates_fF) / 2000
 
     def trip(nand: str, clk: str, ret: str, sense: str) -> float:
+        # The clock crosses the M4 channel from the controller to its riser.
+        out_um = abs(spec.coarse_clk_x(clk) - spec.control_pin_x(clk)) / 1000
+        rise = wire_rc((("M4", out_um), *risers), cap)
         return (
             stage(nand)
-            + stage(clk, rise_um, track[1])
+            + stage(clk, out_um + rise_um, track[1])
             + rc(rise, track, gates_fF=load(clk))
             + stage(ret, rise_um + arm_um + chan_um, track[1])
             + rc(track, gates_fF=load(ret))
@@ -1796,6 +1894,26 @@ def rom_macro_liberty(
         period_line = ""
         paced_define = "  define (rom_read_interval, cell, float);\n"
         paced_attr = f"    rom_read_interval : {limits.read_interval:.2f};\n"
+        if (
+            spec.sequential
+            and limits.normal_read_interval is not None
+            and limits.carry_period is not None
+        ):
+            status += (
+                f"\n * CARRY-AWARE: non-carry reads ({limits.carry_period - 1}/"
+                f"{limits.carry_period}) need rom_normal_read_interval = "
+                f"{limits.normal_read_interval:.2f} ps; 1/{limits.carry_period} "
+                f"coarse-carry reads need rom_read_interval = "
+                f"{limits.read_interval:.2f} ps."
+            )
+            paced_define += (
+                "  define (rom_normal_read_interval, cell, float);\n"
+                "  define (rom_carry_period, cell, float);\n"
+            )
+            paced_attr += (
+                f"    rom_normal_read_interval : {limits.normal_read_interval:.2f};\n"
+                f"    rom_carry_period : {float(limits.carry_period):.2f};\n"
+            )
     edge = "rising" if spec.flow_through else "falling"
     ce_pin = ""
     if spec.chip_enable:
