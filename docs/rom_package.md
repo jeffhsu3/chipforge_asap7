@@ -64,10 +64,11 @@ Both together take about 10 s at 532 bits and 30 s at 1064.
 | 2048 × 444 | 1 | nearest column, 40 passes | not run | not run |
 | 2048 × 532 | 1 | bottom row | clean | matches |
 | 2048 × 532 | 2 | bottom row | clean | matches |
-| 2048 × 1064 | 2 | bottom row | clean | not run |
+| 2048 × 1064 | 2 | bottom row | clean | matches |
 
 LVS of a 532-bit macro compares 1.67 million transistors and takes about half
-an hour. None of these has been simulated. Their timing is an extrapolated
+an hour. The 1064-bit macro has 3.32 million; its LVS took 68 minutes and
+21 GB of memory, on another machine. None of these has been simulated. Their timing is an extrapolated
 estimate, and its output wire is the M5 column alone: it leaves out the M6 or
 M4 run from the lane to the column.
 
