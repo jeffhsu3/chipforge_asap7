@@ -43,7 +43,15 @@ from ..sram1r1w.macro_bench import _crossings, _node, _osdi_netlist, _pwl
 from .column import MUX
 from .column_bench import bitline_ff
 from .extraction import bench_netlist, extract_macro, extracted
-from .periphery import COLUMN_UM, SIDES, MacroSpec, macro_cdl, macro_pins, wordline_net
+from .periphery import (
+    COLUMN_UM,
+    SIDES,
+    MacroSpec,
+    macro_cdl,
+    macro_pins,
+    prechn_chain_idle,
+    wordline_net,
+)
 
 __all__ = ["Cycle", "MacroResult", "default_cycles", "run_macro_bench"]
 
@@ -136,6 +144,7 @@ def idle_state(spec: MacroSpec) -> dict[str, int]:
              "ERN": 1, "EV0": 0, "SN": 1, "DONE": 0, "EVB": 1, "READY": 0}  # fmt: skip
     local |= {f"DL{i}": i % 2 for i in range(spec.done_delay - 1)}
     state = {f"xm.c_{n.lower()}": v for n, v in local.items()}
+    state |= {f"xm.{n.lower()}": v for n, v in prechn_chain_idle(spec).items()}
     state |= {"xm.prechn": 0, "xm.wlen": 0, "xm.sample": 0, "xm.sae": 0, "xm.wrena": 0, "xm.wrenan": 1}
     for b in range(spec.bits):
         state[f"xm.xbit{b}.xspine.ol_y2"] = 0

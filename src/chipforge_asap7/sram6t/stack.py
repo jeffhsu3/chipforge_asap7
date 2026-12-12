@@ -54,7 +54,14 @@ from ..layout.transform import edge_boundary, rect, require_gdstk
 from ..sram1r1w.strips import _via_cells
 from .array import END_ROW_HEIGHT, END_ROW_MARGIN, half_geometry
 from .cells import CellLibrary
-from .column import ColumnSpec, build_column, column_netlist, column_pins, io_spec
+from .column import (
+    M3_SPACE,
+    ColumnSpec,
+    build_column,
+    column_netlist,
+    column_pins,
+    io_spec,
+)
 from .jogs import TRACK_OFFSET, Shape, pack_on_tracks, span
 from .periphery import MacroSpec, wordline_net
 from .supply import column_ties, draw_ties
@@ -260,6 +267,10 @@ def build_stack(
     for pin in THROUGH_PINS:
         x = pin_x(pin)
         rect(cell, (um(x - 9), 0, um(x + 9), um(END + 30)), M3)
+        if spec.prechn_strap_nm and pin.startswith("PRECHN"):
+            # Its strap too, joined all the way: the line has no via here.
+            far = x + (1 if pin.endswith("_R") else -1) * (9 + M3_SPACE + spec.prechn_strap_nm)
+            rect(cell, (um(min(x, far)), 0, um(max(x, far)), um(END + 30)), M3)
 
     # ── Labels: each net once, where the band or the macro's edge meets it ──
     labels: list[tuple[str, float, float, int]] = []

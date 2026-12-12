@@ -24,10 +24,13 @@ The band holds:
 * **mode gates** (`mode_row`): ``wrena = WLEN . WE`` (and ``wrenan``, its
   NAND), ``SAE = SAMPLE . !WE``.  A write holds its driver for the whole
   wordline pulse; a read samples once the replica says the bitlines have split.
-* **address latches** (`RomAddressLatchRowSpec` on ``PRECHN``): the address,
-  ``WEB`` and ``DIN``, held through the access.  They are cut into the rows
-  the control end's width holds (`MacroSpec.access_latches`), each row with
-  its own clock inverter, as they are drawn.
+* **address latches** (`access_latch_row` on ``LCK``): the address, ``WEB``
+  and ``DIN``, held through the access.  ``LCK = NAND(CLKB, PN)`` is the
+  controller's: it rises two gates after CLK and falls once CLK is low and
+  the precharge is back, so the latches close three and four gates after the
+  edge, and their hold does not wait for ``PRECHN``.  They are cut into the
+  rows the control end's width holds (`MacroSpec.access_latches`), each row
+  with its own two clock inverters at its middle, as they are drawn.
 * **literal row** (`literal_row`): the complements of the latched bits,
   ``CE``, ``WE`` and ``ALN<k>``, each an inverter on its latch's ``Q``.  The
   latch row's layout has no pin on its own complement node.
@@ -64,13 +67,14 @@ flattened, device for device.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 
 from ..devices.driver_slice import RUNSET_ACTIVE_FINS, DriverSliceSpec
 from ..devices.finfet import MAX_FINS
 from ..devices.gate_row import Gate, GateRowSpec
-from ..devices.rom_latch import RomAddressLatchRowSpec
+from ..devices.rom_latch import LATCH_COLUMNS, RomAddressLatchRowSpec
 from ..devices.rom_netlist import Transistor
 from ..devices.rom_wire import OHM_PER_UM, WIRE_FF_PER_UM
 from ..devices.sizing import LogicalEffortModel, size_decoder
@@ -95,12 +99,15 @@ __all__ = [
     "auto_control_fingers",
     "auto_done_delay",
     "control_row",
+    "controller_nets",
     "decode_devices",
     "literal_row",
     "macro_cdl",
     "macro_devices",
     "macro_pins",
     "mode_row",
+    "prechn_chain_idle",
+    "prechn_row",
     "rank_row",
     "replica_row",
     "select_row",
@@ -151,6 +158,33 @@ def wordline_ohm_per_um(m3_nm: int = WORDLINE_M3_NM) -> float:
 
 
 WORDLINE_FF_PER_CELL = wordline_ff_per_cell()
+#: The spine's ``PRECHN`` track on M3, nm: the leaf's own, one a spine side.
+PRECHN_M3_NM = 18
+#: Bits past which ``PRECHN`` takes its strap, its tapered chain, its driver
+#: rows and its second risers (`PRECHN_STRAP_NM`, `PRECHN_ROWS`), and the
+#: timing model draws the spine's lines (`MacroSpec.spine_lines_rc`).  The
+#: line's RC goes with the square of the width: at 64 bits a stack's two
+#: tracks are 2.9 kOhm and the band's wiring from one driver 1.1 to 2.5 kOhm
+#: under 3,700 fins (the access latches' 600 were then on it too), and with
+#: those in the netlist 512x64 and 1024x64 do not read their far column at
+#: the fast corner; at 32 bits it is a quarter.
+PRECHN_ROWS_BITS = 32
+#: The strap beside each ``PRECHN`` track past `PRECHN_ROWS_BITS`, nm
+#: (`ColumnSpec.prechn_strap`).  At 64 columns a track alone is 11.6 kOhm
+#: under 1536 fins of precharge gates: its far end is still below the
+#: precharge pFETs' threshold when the amplifiers fire.  With the strap the
+#: line is 8 times the metal, and its far end follows within some 100 ps.
+PRECHN_STRAP_NM = 126
+
+
+def m3_line_ff_per_um(m3_nm: int) -> float:
+    """An M3 line's capacitance by its drawn width: the nominal wire figure
+    at 18 nm, growing with the width at the rate the wide wordline's solve
+    gives (`WIDE_WORDLINE_CAP_RATIO` at `WIDE_WORDLINE_M3_NM`)."""
+    slope = (WIDE_WORDLINE_CAP_RATIO - 1) / (WIDE_WORDLINE_M3_NM - WORDLINE_M3_NM)
+    return WIRE_FF_PER_UM * (1 + (m3_nm - WORDLINE_M3_NM) * slope)
+
+
 #: Fins each select line drives per bit: two 3-fin mux pass gates (one leaf).
 SELECT_FINS_PER_BIT = 6
 #: Fins ``SAE`` drives per bit: the amplifier's two 3-fin tails and four
@@ -160,6 +194,58 @@ SAE_FINS_PER_BIT = 18
 #: ``wrenan`` also its two pull-down gates).
 WRENA_FINS_PER_BIT = 6
 WRENAN_FINS_PER_BIT = 12
+#: Fins ``PRECHN`` drives per bit: each side's four leaves precharge both
+#: bitlines through 3-fin pFETs.
+PRECHN_FINS_PER_BIT = 48
+#: Past `PRECHN_ROWS_BITS`, the rows the last `PRECHN_ROW_STAGES` stages of
+#: the ``PRECHN`` chain are drawn as: one at the control end's foot and one at
+#: its top, each under the spine and beside the stack it drives.  From one
+#: driver among the controller's gates the line crosses the control end on
+#: 18 nm M3 and 24 nm M4 and M5, some 2 kOhm at 128 bits under 300 fF: the
+#: stacks' precharge would still be on when their wordlines rise.
+PRECHN_ROWS = 2
+#: Stages of the chain in each driver row.  The net that reaches the rows
+#: crosses the control end (some 20 um of 24 nm M4 and M5), so it is the
+#: lightest one a stage of the controller's own row can still drive: with
+#: three stages a row it carries 20 fingers of gate at 128 bits, not 50.
+PRECHN_ROW_STAGES = 3
+#: The gate load a finger of the chain's last stage takes, in fingers.  The
+#: stage's own load is mostly wire (a stack's line is some 400 ohm to its
+#: middle), so it is sized past `FANOUT`: more fingers only lengthen the row
+#: and the strip of local interconnect that feeds their gates.
+PRECHN_FANOUT = 6
+#: Fingers between gate contacts, and between output columns, of the driver
+#: rows' inverters (`Gate.taps`).
+PRECHN_TAPS = 8
+#: ``PRECHN``'s band wiring from a driver row's output bars to its stack's two
+#: lines at the band's edge, ohm: the upper stack's, the lower stack's.  It
+#: is a part every macro has (for each line two M5 risers, about 4 um to the
+#: upper edge's jog, past the replica column and a rank row, and 2.2 um to
+#: the lower; a V4 and a V3 each; 4.6 um of strapped M3 under the strips),
+#: `PRECHN_FEED_OHM`, and the row's own bars and output columns in parallel,
+#: `PRECHN_TAP_OHM` over the last stage's output columns.  Both bound what
+#: ``scripts/sram6t_band_feed.py`` solves from drawn bands, as resistor
+#: networks, over 256x34 to 2048x128: with 3 columns (34 bits) 160 to 216
+#: ohm up and 122 to 152 down, with 5 (64 bits) 146 to 178 and 107 to 126,
+#: with 10 (128 bits) 138 to 162 and 101 to 111.
+PRECHN_FEED_OHM = (137.0, 90.0)
+PRECHN_TAP_OHM = (250.0, 190.0)
+#: Half the control end's height, um: the M5 from the controller's row to a
+#: driver row, of the net that reaches both.
+PRECHN_LINK_M5_UM = 10.0
+#: From the spine's centre left to the driver rows' input pin, um: half the
+#: last stage and the stages before it.
+PRECHN_ROW_REACH_UM = 4.5
+#: The controller's last ``PRECHN`` stage of its own row, from the control
+#: end's left, um.
+PRECHN_HEAD_UM = 2.0
+#: Fins an access latch puts on each of its row's two clock nets.
+LATCH_CLOCK_FINS = 8
+#: Fanout of a latch row's two clock inverters (`access_latch_row`).
+LATCH_CLOCK_FANOUT = 5
+#: ``LCK``'s M5 between the controller's row and the latch rows' channel,
+#: um: a gate row and the latch row under it.
+LCK_RISER_UM = 1.5
 SIDES = ("L", "R")
 #: The widths (nm) that set the band's: a half array's outer end (edge filler
 #: and cap) and each of its bitcells (`array.half_geometry` measures them),
@@ -284,13 +370,27 @@ class MacroSpec:
         return wordline_ohm_per_um(self.wordline_m3_nm)
 
     @property
+    def prechn_strap_nm(self) -> int:
+        """The strap beside each ``PRECHN`` track up a stack: `PRECHN_STRAP_NM`
+        past `PRECHN_ROWS_BITS`, none to there."""
+        return PRECHN_STRAP_NM if self.bits > PRECHN_ROWS_BITS else 0
+
+    @property
+    def prechn_m3_nm(self) -> int:
+        """Each ``PRECHN`` line's metal on M3 up a stack: its track and its strap."""
+        return PRECHN_M3_NM + self.prechn_strap_nm
+
+    @property
     def wordline_wire_ff_per_um(self) -> float:
         return WORDLINE_M3_FF_PER_UM[self.wordline_m3_nm]
 
     @property
     def column(self) -> ColumnSpec:
         """A column inside a stack: without its dummy end rows."""
-        return ColumnSpec(self.wordlines, bottom=False, top=False, wordline_m3=self.wordline_m3_nm)
+        return ColumnSpec(
+            self.wordlines, bottom=False, top=False,
+            wordline_m3=self.wordline_m3_nm, prechn_strap=self.prechn_strap_nm,
+        )  # fmt: skip
 
     def column_of(self, bit: int) -> ColumnSpec:
         """Bit `bit`'s column: the dummy end row closes its half's stack below
@@ -352,6 +452,98 @@ class MacroSpec:
         return _taper(_fingers(SAE_FINS_PER_BIT * self.bits))
 
     @property
+    def prechn_load_fins(self) -> int:
+        """Gate fins on ``PRECHN``: every column's precharge and the replica
+        column's, and the controller's own ``PN`` inverter."""
+        return PRECHN_FINS_PER_BIT * (self.bits + 1) + FINGER_FINS * self.pn_fingers
+
+    @property
+    def prechn_rows(self) -> int:
+        """Rows the ``PRECHN`` chain's last stages are drawn as, an equal
+        share in each (`PRECHN_ROWS`); 0 to `PRECHN_ROWS_BITS`, where the
+        chain is the controller's one inverter."""
+        return PRECHN_ROWS if self.bits > PRECHN_ROWS_BITS else 0
+
+    @property
+    def spine_lines_rc(self) -> bool:
+        """Whether the timing model draws ``PRECHN``, ``YSEL`` and ``YSELN`` up
+        each stack as RC ladders: past `PRECHN_ROWS_BITS`.  To there they
+        are one node each, as the anchors to 32 bits were taken."""
+        return self.bits > PRECHN_ROWS_BITS
+
+    @property
+    def prechn_m5_tracks(self) -> int:
+        """M5 risers that take ``PRECHN`` from the control end to each of the
+        spine's two lines: one, and two with `prechn_rows`.  A driver row is
+        some 4 um of M5 from the upper stack's line (the replica column and a
+        rank row stand between), 360 ohm on one 24 nm track."""
+        return 2 if self.prechn_rows else 1
+
+    @property
+    def prechn_fingers(self) -> tuple[int, ...] | None:
+        """The inverters from ``EN`` to ``PRECHN``, or None for the
+        controller's one inverter of `control_fingers`.
+
+        To `PRECHN_ROWS_BITS` it is that one inverter.  Past that the one
+        inverter (48 fins a side) would face a fanout near 45 at 64 bits and
+        90 at 128, so the chain is tapered for the load.  Its last
+        `prechn_row_stages` stages are whole multiples of `prechn_rows`,
+        which draws them (`control_end.control_items`).
+        """
+        rows = self.prechn_rows
+        if not rows:
+            return None
+        last = rows * math.ceil(self.prechn_load_fins / (PRECHN_FANOUT * FINGER_FINS * rows))
+        chain = _taper(last)
+        head = len(chain) - min(PRECHN_ROW_STAGES, len(chain) - 1)
+        return (*chain[:head], *(rows * math.ceil(f / rows) for f in chain[head:]))
+
+    @property
+    def prechn_feed_ohm(self) -> tuple[float, float] | None:
+        """``PRECHN``'s resistance from its driver rows to the upper stack's
+        lines and to the lower stack's (`PRECHN_FEED_OHM`, and
+        `PRECHN_TAP_OHM` over the output columns of a row's last stage); None
+        without `prechn_rows`, where the timing model takes the band's
+        wiring as a capacitance alone."""
+        if not self.prechn_rows:
+            return None
+        columns = len(self.prechn_row.gates[-1].out_columns)
+        up, down = (base + tap / columns for base, tap in zip(PRECHN_FEED_OHM, PRECHN_TAP_OHM, strict=True))
+        return up, down
+
+    @property
+    def prechn_row_wiring(self) -> dict[str, tuple[str, float, float]] | None:
+        """The driver rows' own wires the timing model keeps, by the macro's
+        net: ``{net: (the gates behind it, ohm, fF)}``.
+
+        The net that reaches the rows runs an M4 trunk from the controller's
+        gates to the rows' input column, then M5 down to one row and up to
+        the other (the two in parallel).  In each row the net on the last
+        stage's gates crosses that stage on an 18 nm M2 track: half its
+        resistance in front of the gates.
+        """
+        rows, chain = self.prechn_rows, self.prechn_fingers
+        if not rows:
+            return None
+        trunk = max(0.0, self.control_width_nm / 2000 - PRECHN_ROW_REACH_UM - PRECHN_HEAD_UM)
+        m5 = PRECHN_LINK_M5_UM / 2
+        track = chain[-1] / rows * GATE_PITCH_NM / 1000
+        wiring = {
+            f"C_{self.prechn_link}": ("rows", OHM_PER_UM["M4"] * trunk + OHM_PER_UM["M5"] * m5,
+                                      WIRE_FF_PER_UM * (trunk + 2 * PRECHN_LINK_M5_UM)),
+        }  # fmt: skip
+        for r in range(rows):
+            wiring[f"P{r}_PRECHN_T{len(chain) - 2}"] = ("gates", OHM_PER_UM["M2"] * track / 2, WIRE_FF_PER_UM * track)
+        return wiring
+
+    @property
+    def prechn_row_stages(self) -> int:
+        """Stages of the ``PRECHN`` chain each driver row holds, its last:
+        `PRECHN_ROW_STAGES`, the controller's row keeping at least the first."""
+        chain = self.prechn_fingers
+        return min(PRECHN_ROW_STAGES, len(chain) - 1) if chain else 0
+
+    @property
     def sae_m5_tracks(self) -> int:
         """Parallel M5 risers carrying ``SAE`` up each column stack.
 
@@ -366,7 +558,20 @@ class MacroSpec:
     # ── Rows ──────────────────────────────────────────────────────────────────
     @property
     def controller(self) -> GateRowSpec:
-        return control_row(self.done_delay, self.control_fingers)
+        return control_row(self.done_delay, self.control_fingers, self.prechn_fingers, self.prechn_row_stages,
+                           self.latch_clock_fingers)  # fmt: skip
+
+    @property
+    def prechn_link(self) -> str | None:
+        """The controller's net that reaches the ``PRECHN`` driver rows, by its
+        own name; None without rows."""
+        if not self.prechn_rows:
+            return None
+        return f"PRECHN_T{len(self.prechn_fingers) - self.prechn_row_stages - 1}"
+
+    @property
+    def prechn_row(self) -> GateRowSpec | None:
+        return prechn_row(self)
 
     @property
     def mode(self) -> GateRowSpec:
@@ -389,17 +594,65 @@ class MacroSpec:
     @property
     def access_latches(self) -> tuple[tuple[tuple[str, str], ...], ...]:
         """The access latches' ``(D, Q)`` nets (the address, ``WEB``, each
-        ``DIN``), cut into the rows the control end holds: as many to a row as
-        fit, with its tap, in `control_row_nm`.  Each row has its own clock
-        inverter."""
+        ``DIN``), cut into the rows the control end holds: the fewest whose
+        latches fit, with their clock inverters and tap, in `control_row_nm`,
+        and an equal share in each (a short row's clock tracks are short)."""
         a = self.address_bits
         access = [(f"ADDR<{k}>", f"AL<{k}>") for k in range(a)] + [("WEB", "RE")]
         access += [(f"DIN<{i}>", f"DL<{i}>") for i in range(self.bits)]
         room = self.control_row_nm - LATCH_TAP_NM
         fit = 1
-        while fit < len(access) and RomAddressLatchRowSpec(latches=fit + 1).width <= room:
+        while fit < len(access) and access_latch_row(fit + 1).width <= room:
             fit += 1
-        return tuple(tuple(access[k : k + fit]) for k in range(0, len(access), fit))
+        share = -(-len(access) // -(-len(access) // fit))
+        return tuple(tuple(access[k : k + share]) for k in range(0, len(access), share))
+
+    @property
+    def latch_rows(self) -> tuple[RomAddressLatchRowSpec, ...]:
+        """The row cell of each of `access_latches`' rows, centred on the
+        spine where its tap's reach lets it (`RomAddressLatchRowSpec.offset`).
+
+        Each latched ``DIN`` leaves its row for a riser at the spine, and
+        each input comes in from the right edge, all on one channel's M4
+        tracks.  A row that straddles the spine takes about a track a latch;
+        one to its left takes two, as every one of its nets crosses the
+        spine's edge (as at 2048 words, where the spine is past a row's
+        reach).  Every second row stands a column further right, so two
+        rows facing each other across a channel put no ``D`` or ``Q`` on
+        one column."""
+        rows = []
+        for c, chunk in enumerate(self.access_latches):
+            row = access_latch_row(len(chunk))
+            room = (self.control_row_nm - LATCH_TAP_NM - row.width) // GATE_PITCH_NM
+            centre = (self.control_width_nm - row.width) // (2 * GATE_PITCH_NM)
+            offset = (centre if centre <= room else 0) + c % 2
+            rows.append(replace(row, offset=max(0, min(room, offset))))
+        return tuple(rows)
+
+    @property
+    def latch_clock_fingers(self) -> int:
+        """Fingers of the controller's ``LCK`` NAND, which drives the first
+        clock inverter of every latch row."""
+        return _fingers(FINGER_FINS * sum(row.clock_fingers[0] for row in self.latch_rows))
+
+    @property
+    def lck_wire(self) -> tuple[float, float]:
+        """``LCK``'s wire from the controller's NAND to the latch rows'
+        leads, ``(ohm, fF)``: an M4 trunk from the NAND's place in its row to
+        the lead of the widest latch row, and `LCK_RISER_UM` of M5 between
+        the two rows."""
+        row = self.controller
+        nand = next(g for g in row.gates if g.out == "LCK")
+        lead = max(self.latch_rows, key=lambda r: r.width)
+        trunk_um = abs(lead.prechn_x - row.out_x(nand)) / 1000
+        ohm = OHM_PER_UM["M4"] * trunk_um + OHM_PER_UM["M5"] * LCK_RISER_UM
+        return ohm, WIRE_FF_PER_UM * (trunk_um + LCK_RISER_UM)
+
+    @property
+    def pn_fingers(self) -> int:
+        """Fingers of the controller's ``PN`` inverter: for ``LCK``'s NAND
+        and the NOR2 on the way to ``WLEN``."""
+        return _fingers(FINGER_FINS * (1 + self.latch_clock_fingers))
 
     @property
     def literals(self) -> GateRowSpec:
@@ -432,10 +685,107 @@ def macro_pins(spec: MacroSpec) -> tuple[str, ...]:
 
 
 # ── Rows ──────────────────────────────────────────────────────────────────────
-def control_row(delay: int, fingers: int) -> GateRowSpec:
-    """The NOR ROM's edge controller, sampling once the replica bitline ``RBL`` falls."""
-    row = _edge_controller("R", delay, fingers)
-    return replace(row, name=f"sram6t_control_d{delay}_f{fingers}")
+def access_latch_row(latches: int) -> RomAddressLatchRowSpec:
+    """A row of `latches` access latches on ``LCK``, with its own clock
+    buffer at its middle: ``CK = NOT(LCK)`` and ``CKP = NOT(CK)``, each at
+    `LATCH_CLOCK_FANOUT` for the row's `LATCH_CLOCK_FINS` a latch.
+
+    One 4-fin inverter to a row, as the NOR ROM's few address latches have,
+    is a fanout of two per latch: 146 on a row of 73, which shut 130 ps
+    after its clock at the slow corner.  From the middle each clock track
+    (18 nm M2) is a quarter of the RC it is from one end: 8 ps a side on a
+    128-bit macro's rows of 47 (`latch_track_rc`)."""
+    load = LATCH_CLOCK_FINS * latches
+    drive = LATCH_CLOCK_FANOUT * FINGER_FINS
+    second = max(1, math.ceil(load / drive))
+    first = max(2, math.ceil((load + FINGER_FINS * second) / drive))
+    return RomAddressLatchRowSpec(latches=latches, clock_fingers=(first + first % 2, second), lead_slot=latches // 2)
+
+
+def latch_track_rc(row: RomAddressLatchRowSpec) -> dict[str, tuple[float, float]]:
+    """Each side of one of `row`'s two clock tracks (18 nm M2), from its
+    lead to the row's end: ``{"l" or "r": (ohm, fF)}``.  The resistance is
+    half the side's, which with the side's whole load behind it is the delay
+    of the side's last latch on a line loaded evenly; the capacitance is the
+    wire's.  A side without latches is left out."""
+    pitch_um = LATCH_COLUMNS * GATE_PITCH_NM / 1000
+    lead_um = row.lead_columns * GATE_PITCH_NM / 1000
+    sides = {}
+    for side, latches in (("l", row.lead_slot), ("r", row.latches - row.lead_slot)):
+        if latches:
+            length = lead_um / 2 + latches * pitch_um
+            sides[side] = (OHM_PER_UM["M2"] * length / 2, WIRE_FF_PER_UM * length)
+    return sides
+
+
+def control_row(
+    delay: int,
+    fingers: int,
+    prechn_fingers: tuple[int, ...] | None = None,
+    row_stages: int = 0,
+    latch_fingers: int = 1,
+) -> GateRowSpec:
+    """The NOR ROM's edge controller, sampling once the replica bitline ``RBL`` falls.
+
+    `latch_fingers` sizes ``LCK``, the access latches' clock
+    (`MacroSpec.latch_clock_fingers`), and with it ``CLKB`` and ``PN``.
+    `prechn_fingers` tapers ``EN -> PRECHN`` (`MacroSpec.prechn_fingers`).
+    With `row_stages` the chain's last that many stages are not the
+    controller's (`prechn_row` draws them): its last net of the chain is an
+    output, and ``PRECHN`` an input."""
+    row = _edge_controller("R", delay, fingers, latch_fingers, prechn_fingers=prechn_fingers,
+                           pn_fingers=_fingers(FINGER_FINS * (1 + latch_fingers)))  # fmt: skip
+    tag = "" if prechn_fingers is None else f"_p{'x'.join(map(str, prechn_fingers))}"
+    row = replace(row, name=f"sram6t_control_d{delay}_f{fingers}_l{latch_fingers}{tag}")
+    if not row_stages:
+        return row
+    tail = {g.out for g in _prechn_tail(row, row_stages)}
+    link = f"PRECHN_T{len(prechn_fingers) - row_stages - 1}"
+    return replace(
+        row,
+        gates=tuple(g for g in row.gates if g.out not in tail),
+        inputs=(*row.inputs, "PRECHN"),
+        outputs=(*(o for o in row.outputs if o != "PRECHN"), link),
+        name=f"{row.name}_r{row_stages}",
+    )
+
+
+def _prechn_tail(row: GateRowSpec, stages: int) -> list[Gate]:
+    """The last `stages` inverters of `row`'s ``EN -> PRECHN`` chain, in order."""
+    by_out = {g.out: g for g in row.gates}
+    tail = [by_out["PRECHN"]]
+    while len(tail) < stages:
+        tail.insert(0, by_out[tail[0].ins[0]])
+    return tail
+
+
+def prechn_row(spec: MacroSpec) -> GateRowSpec | None:
+    """One of the `MacroSpec.prechn_rows` driver rows: its share of the
+    ``PRECHN`` chain's last `MacroSpec.prechn_row_stages` stages, each gate
+    contacted and tapped every `PRECHN_TAPS` fingers.  None without rows."""
+    rows = spec.prechn_rows
+    if not rows:
+        return None
+    chain = spec.prechn_fingers
+    whole = _edge_controller("R", spec.done_delay, spec.control_fingers, prechn_fingers=chain)
+    gates = tuple(
+        replace(g, fingers=g.fingers // rows, taps=PRECHN_TAPS if g.fingers // rows > PRECHN_TAPS else 0)
+        for g in _prechn_tail(whole, spec.prechn_row_stages)
+    )
+    sizes = "x".join(str(g.fingers) for g in gates)
+    return GateRowSpec(gates, inputs=gates[0].ins, outputs=("PRECHN",), tap=True, name=f"sram6t_prechn_row_{sizes}")
+
+
+def prechn_chain_idle(spec: MacroSpec) -> dict[str, int]:
+    """Between cycles, the level of each net inside the ``PRECHN`` driver's
+    chain (``EN`` idles high and ``PRECHN`` low), by the macro's name: the
+    controller's stages ``C_PRECHN_T<k>``, each driver row's ``P<r>_PRECHN_T<k>``."""
+    chain = spec.prechn_fingers or ()
+    head = len(chain) - spec.prechn_row_stages
+    levels = {f"C_PRECHN_T{k}": k % 2 for k in range(min(head, len(chain) - 1))}
+    for r in range(spec.prechn_rows):
+        levels |= {f"P{r}_PRECHN_T{k}": k % 2 for k in range(head, len(chain) - 1)}
+    return levels
 
 
 def mode_row(spec: MacroSpec) -> GateRowSpec:
@@ -611,17 +961,27 @@ def replica_row(spec: MacroSpec) -> GateRowSpec:
     return GateRowSpec(gates, inputs=("RB",), outputs=("RWLR",), name=f"sram6t_replica_{spec.words}x{spec.bits}")
 
 
+def controller_nets(spec: MacroSpec) -> dict[str, str]:
+    """The macro's net on each of the controller row's pins that is not its
+    own ``C_`` net of the same name."""
+    nets = {"CLK": "CLK", "EB": "CE", "RBL": "RBLR", "PRECHN": "PRECHN", "EVAL": "WLEN", "SAMPLE": "SAMPLE"}
+    if spec.prechn_link:  # an output of the row, yet the controller's own net
+        nets[spec.prechn_link] = f"C_{spec.prechn_link}"
+    return nets
+
+
 def macro_devices(spec: MacroSpec) -> list[Transistor]:
     """Every transistor outside the columns."""
     out = _latch_row(RomAddressLatchRowSpec(latches=1), "CLK", {"D<0>": "CEB", "Q<0>": "CEBL"}, "E_")
-    out += _gate_row(spec.controller, "C_", {
-        "CLK": "CLK", "EB": "CE", "RBL": "RBLR", "PRECHN": "PRECHN", "EVAL": "WLEN", "SAMPLE": "SAMPLE"})  # fmt: skip
+    out += _gate_row(spec.controller, "C_", controller_nets(spec))
+    for r in range(spec.prechn_rows):
+        out += _gate_row(spec.prechn_row, f"P{r}_", {"PRECHN": "PRECHN", spec.prechn_link: f"C_{spec.prechn_link}"})
     out += _gate_row(spec.mode, "W_")
-    for c, chunk in enumerate(spec.access_latches):
+    for c, (chunk, row) in enumerate(zip(spec.access_latches, spec.latch_rows, strict=True)):
         nets = {}
         for k, (d, q) in enumerate(chunk):
             nets |= {f"D<{k}>": d, f"Q<{k}>": q}
-        out += _latch_row(RomAddressLatchRowSpec(latches=len(chunk)), "PRECHN", nets, f"A{c}_")
+        out += _latch_row(row, "LCK", nets, f"A{c}_")
     out += _gate_row(spec.literals, "N_")
     return out + decode_devices(spec) + _gate_row(spec.replica, "R_")
 

@@ -83,14 +83,19 @@ from .periphery import (
     BITCELL_NM,
     COLUMN_UM,
     HALF_END_NM,
+    PRECHN_FINS_PER_BIT,
     SAE_FINS_PER_BIT,
     SELECT_FINS_PER_BIT,
     SIDES,
     STRIP_OVERHANG_NM,
     WRENA_FINS_PER_BIT,
     MacroSpec,
+    latch_track_rc,
+    m3_line_ff_per_um,
     macro_devices,
+    prechn_chain_idle,
     wordline_net,
+    wordline_ohm_per_um,
 )
 from .replica import REPLICA_CELL, REPLICA_CELL_NETLIST, replica_nets, replica_slots
 from .views import macro_liberty
@@ -137,6 +142,12 @@ CAP_M3_FF_PER_UM = WIRE_FF_PER_UM  # 0.200
 CAP_M4_FF_PER_UM = 0.159
 CAP_M5_FF_PER_UM = 0.135
 
+#: ``PRECHN`` at half the supply to ``PN`` low, ps: what CLK's high pulse
+#: has to outlast ``CLK -> PRECHN`` by so that ``LCK = NAND(CLKB, PN)`` stays
+#: high.  ``PN`` reaches 0.2 V 10 to 23 ps after (reduced netlist, slow
+#: corner, 64 x 2 to 1024 x 128).
+LATCH_REOPEN_GUARD_PS = 30.0
+
 #: Map short Liberty corner key -> ``devices.rom_timing.CORNERS`` key.
 _SHORT_TO_ROM_CORNER: dict[str, str] = {
     "tt": "typical",
@@ -152,6 +163,8 @@ _OP_FAILED_RE = re.compile(
 )
 _SLICE_DEV_RE = re.compile(r"^MW[SD]([UL])([LR])(\d+)_")
 _LATCH_DEV_RE = re.compile(r"^MA(\d+)_M([PN][IFOT])(\d+)$")
+#: A latch row's first clock inverter, ``CK = NOT(LCK)``.
+_LATCH_CLOCK_DEV_RE = re.compile(r"^MA(\d+)_M[PN]C$")
 _LATCH_CK_RE = re.compile(r"^MA(\d+)_M[PN]C$")
 
 #: Logic-level tolerance (fraction of VDD) for pass/fail functional checks.
@@ -331,6 +344,39 @@ def _resolve_wire_model(
             )
         return wire_model
     return "rc" if wire_rc else "bench"
+
+
+def _latch_tap(row: RomAddressLatchRowSpec, latch: int) -> str:
+    """The suffix of `latch`'s node on its row's clock tracks: its side of
+    the row's lead."""
+    return "_r" if latch >= row.lead_slot else "_l"
+
+
+def _latch_clock_nodes(red: ReducedMacroNetlist) -> tuple[str, ...]:
+    """The far nodes of every latch row's ``CKP``, the later of a latch's two
+    clocks: both ends of its track, or the net where that is one node."""
+    nodes = []
+    for c, row in enumerate(red.spec.latch_rows):
+        ends = [f"_{side}" for side in latch_track_rc(row)] if red.wire_model == "rc" else [""]
+        nodes += [f"xm.a{c}_ckp{end}" for end in ends]
+    return tuple(nodes)
+
+
+def _latch_track_lines(row: RomAddressLatchRowSpec, root: str) -> list[str]:
+    """One of `row`'s two clock tracks from `root`, the net at its lead, out
+    to each end (`latch_track_rc`): one node a side, with the side's wire
+    and every latch of it (`_latch_tap`).
+
+    A node to every few latches was drawn first and is no better a model of
+    the last latch; with some fifty such nodes ngspice (KLU) stopped on a
+    time step too small in the first cycles of a 1024x128 at the slow corner,
+    and with these it runs."""
+    lines = []
+    for side, (ohm, ff) in latch_track_rc(row).items():
+        node = f"{root}_{side}"
+        lines.append(f"R_{node} {root} {node} {ohm:.4f}")
+        lines.append(f"C_{node} {node} vss {ff:.5f}f")
+    return lines
 
 
 def _emit_pi_ladder(
@@ -869,7 +915,10 @@ def reduced_macro_netlist(
     # Map access-latch chunks so we know which (chunk_idx, latch_idx) belong to kept vs omitted DIN.
     din_re = re.compile(r"^DIN<(\d+)>$")
     kept_din_chunk_slots: set[tuple[int, int]] = set()
-    omitted_din_by_chunk: Counter[int] = Counter()
+    # Omitted DIN latches by row and by their node on the row's clock tracks
+    # ("" for the tracks as one node, where the wires are not drawn as RC).
+    latch_rows = spec.latch_rows
+    omitted_din_by_tap: Counter[tuple[int, str]] = Counter()
     for c_idx, chunk in enumerate(spec.access_latches):
         for k_idx, (d_net, _q_net) in enumerate(chunk):
             m = din_re.match(d_net)
@@ -878,7 +927,14 @@ def reduced_macro_netlist(
                 if b in watched_set:
                     kept_din_chunk_slots.add((c_idx, k_idx))
                 else:
-                    omitted_din_by_chunk[c_idx] += 1
+                    tap = _latch_tap(latch_rows[c_idx], k_idx) if wm == "rc" else ""
+                    omitted_din_by_tap[c_idx, tap] += 1
+
+    # Past 32 bits the spine's lines up the stacks, and the PRECHN driver rows'
+    # own wires, are drawn as RC: each net's far node, where its gates are.
+    lines_rc = wm == "rc" and spec.spine_lines_rc
+    row_wiring = (spec.prechn_row_wiring or {}) if lines_rc else {}
+    row_wires = {net.lower(): f"{net.lower()}_{tag}" for net, (tag, _, _) in row_wiring.items()}
 
     # Partition periphery transistors into kept (vdd_p vs vdd_c) and removed -> passive gate loads.
     all_periph = macro_devices(spec)
@@ -923,6 +979,15 @@ def reduced_macro_netlist(
             _map_rail(d.source),
             _map_rail(d.bulk),
         )
+        # The PRECHN driver rows' gates stand behind their wires (rc mode).
+        gn = row_wires.get(gn, gn)
+        if wm == "rc":
+            # A latch's clock gates are on its row's tracks where it stands,
+            # and each row's first clock inverter at the far end of LCK's wire.
+            if lm is not None and gn in (f"a{c_idx}_ck", f"a{c_idx}_ckp"):
+                gn += _latch_tap(latch_rows[c_idx], k_idx)
+            elif gn == "lck" and _LATCH_CLOCK_DEV_RE.match(d.name):
+                gn = "lck_w"
         # Drop any shorted 4-terminal device.
         if len({dn, gn, sn, bn}) == 1:
             continue
@@ -1007,56 +1072,33 @@ def reduced_macro_netlist(
             length=f"{length}n",
         )
 
-    # Emit merged passive gate loads for omitted DIN latches on PRECHN and A{c}_CK.
-    total_omitted_din = sum(omitted_din_by_chunk.values())
-    if total_omitted_din > 0:
-        latch_spec = RomAddressLatchRowSpec(latches=1)
-        n_top_trans += _emit_gate_load(
-            top_body,
-            models,
-            "din_prechn_p",
-            "prechn",
-            "pmos_rvt",
-            total_omitted_din * latch_spec.p_fins,
-            bias="hi",
-            vdd_node="vdd_p",
-            gnd_node="vss",
-        )
-        n_top_trans += _emit_gate_load(
-            top_body,
-            models,
-            "din_prechn_n",
-            "prechn",
-            "nmos_rvt",
-            total_omitted_din * latch_spec.n_fins,
-            bias="lo",
-            vdd_node="vdd_p",
-            gnd_node="vss",
-        )
-        for c_idx, n_om in sorted(omitted_din_by_chunk.items()):
-            ck_net = f"a{c_idx}_ck"
-            n_top_trans += _emit_gate_load(
-                top_body,
-                models,
-                f"din_ck{c_idx}_p",
-                ck_net,
-                "pmos_rvt",
-                n_om * latch_spec.p_fins,
-                bias="hi",
-                vdd_node="vdd_p",
-                gnd_node="vss",
-            )
-            n_top_trans += _emit_gate_load(
-                top_body,
-                models,
-                f"din_ck{c_idx}_n",
-                ck_net,
-                "nmos_rvt",
-                n_om * latch_spec.n_fins,
-                bias="lo",
-                vdd_node="vdd_p",
-                gnd_node="vss",
-            )
+    # Emit merged passive gate loads for omitted DIN latches on their rows'
+    # two clock nets, A{c}_CK and A{c}_CKP, where they stand on the tracks.
+    latch_spec = RomAddressLatchRowSpec(latches=1)
+    for (c_idx, tap), n_om in sorted(omitted_din_by_tap.items()):
+        for clock in ("ck", "ckp"):
+            for flavor, fins, bias in (("p", latch_spec.p_fins, "hi"), ("n", latch_spec.n_fins, "lo")):
+                n_top_trans += _emit_gate_load(
+                    top_body,
+                    models,
+                    f"din_{clock}{c_idx}{tap}_{flavor}",
+                    f"a{c_idx}_{clock}{tap}",
+                    f"{flavor}mos_rvt",
+                    n_om * fins,
+                    bias=bias,
+                    vdd_node="vdd_p",
+                    gnd_node="vss",
+                )
+    if wm == "rc":
+        # Each latch row's two clock tracks, from the lead out to both ends,
+        # and LCK's wire from the controller's NAND to the rows' leads.
+        for c_idx, row in enumerate(latch_rows):
+            for clock in ("ck", "ckp"):
+                top_body += _latch_track_lines(row, f"a{c_idx}_{clock}")
+        lck_ohm, lck_ff = spec.lck_wire
+        top_body.append(f"R_lck_wire lck lck_w {lck_ohm:.4f}")
+        top_body.append(f"C_lck_wire_a lck vss {lck_ff / 2:.5f}f")
+        top_body.append(f"C_lck_wire_b lck_w vss {lck_ff / 2:.5f}f")
 
     # ── Stack interconnect & passive omitted-column loads ────────────────────
     # Maps of pin -> net seen by Xbit0 (near) and Xbit_far (far).
@@ -1157,6 +1199,10 @@ def reduced_macro_netlist(
                         vdd_node="vdd_p",
                         gnd_node="vss",
                     )
+
+    #: Each watched column's node on a through-line, where it is not the line's root.
+    near_line: dict[str, str] = {}
+    far_line: dict[str, str] = {}
 
     # M5 vertical risers (SAE, wrena, wrenan) + lumped passive column gate loads.
     if wm == "rc":
@@ -1329,8 +1375,61 @@ def reduced_macro_netlist(
         top_body.extend(rc_rbl)
         rblr_rep_net = t_rbl[2]
 
-        # Lumped M3/M4 wire caps on PRECHN, YSEL/YSELN, RWLR, and control-end input pins.
-        stack_total_um = (h_u + h_l) * COLUMN_UM
+        # The spine's through-lines.  PRECHN, YSEL and YSELN run up each
+        # stack on the leaves' own M3 tracks, one a spine side, with a
+        # column's gates on them every COLUMN_UM: a pi ladder up each stack,
+        # as a wordline is one across it.  Both sides' PRECHN tracks are one
+        # net, so a stack's two are one ladder of half the resistance.
+        # Drawn so past 32 bits (`lines_rc`); to there they are lumped, as
+        # the anchors to 32 bits were taken.
+        def _through_line(net: str, model: str, fins_col: int, ohm_um: float, ff_um: float,
+                          feed: tuple[float, float] | None = None) -> None:  # fmt: skip
+            nonlocal n_top_trans
+            foot_u = foot_l = net
+            if feed is not None:  # the band's wiring to each stack's foot
+                foot_u, foot_l = f"{net}_fu", f"{net}_fl"
+                top_body.append(f"R_feed_u_{net} {net} {foot_u} {feed[0]:.4f}")
+                top_body.append(f"R_feed_l_{net} {net} {foot_l} {feed[1]:.4f}")
+            u_lines, u_taps = _emit_pi_ladder(
+                f"m3u_{net}", foot_u, ohm_um * u_riser_um, ff_um * u_riser_um, segments=seg_u, gnd="vss"
+            )
+            l_lines, l_taps = _emit_pi_ladder(
+                f"m3l_{net}", foot_l, ohm_um * l_riser_um, ff_um * l_riser_um, segments=seg_l, gnd="vss"
+            )
+            top_body.extend(u_lines + l_lines)
+            for tag, taps, shares in (
+                ("u", u_taps, _distribute_int(omitted_u, seg_u - 1)),
+                ("l", l_taps, _distribute_int(omitted_l, seg_l)),
+            ):
+                for idx, cols_here in enumerate(shares, start=1):
+                    n_top_trans += _emit_gate_load(
+                        top_body, models, f"{net}_{tag}{idx}", taps[idx], model, cols_here * fins_col,
+                        bias="hi", vdd_node="vdd_p", gnd_node="vss",
+                    )
+            near_line[net] = u_taps[0] if spec.bits >= 3 else u_taps[seg_u]
+            far_line[net] = u_taps[seg_u] if far_half == "U" else l_taps[seg_l]
+
+        m3_ohm = OHM_PER_UM["M3"]
+        if lines_rc:
+            _through_line(
+                "prechn", "pmos_rvt", PRECHN_FINS_PER_BIT,
+                wordline_ohm_per_um(spec.prechn_m3_nm) / 2, 2 * m3_line_ff_per_um(spec.prechn_m3_nm),
+                feed=spec.prechn_feed_ohm,
+            )  # fmt: skip
+        for net, (tag, ohms, ff) in row_wiring.items():
+            near = net.lower()
+            top_body.append(f"R_{near}_{tag} {near} {row_wires[near]} {ohms:.4f}")
+            top_body.append(f"C_{near}_{tag}_a {near} vss {ff / 2:.5f}f")
+            top_body.append(f"C_{near}_{tag}_b {row_wires[near]} vss {ff / 2:.5f}f")
+        for side_sfx in ("", "_r") if lines_rc else ():
+            for r in range(MUX):
+                _through_line(f"ysel{side_sfx}_{r}", "nmos_rvt", SELECT_FINS_PER_BIT, m3_ohm, CAP_M3_FF_PER_UM)
+                _through_line(f"yseln{side_sfx}_{r}", "pmos_rvt", SELECT_FINS_PER_BIT, m3_ohm, CAP_M3_FF_PER_UM)
+
+        # Lumped wire caps on PRECHN, YSEL/YSELN (their run in the band on
+        # M4, and up the stacks on M3 where that is not a ladder), RWLR, and
+        # control-end input pins.
+        stack_total_um = 0.0 if lines_rc else (h_u + h_l) * COLUMN_UM
         c_prechn_wire = (
             2.0 * stack_total_um * CAP_M3_FF_PER_UM + (ctrl_w_um + 2.0) * CAP_M4_FF_PER_UM
         )
@@ -1384,10 +1483,11 @@ def reduced_macro_netlist(
                 bias="hi", vdd_node="vdd_p", gnd_node="vss",
             )
 
-    # Lumped passive column gate loads on PRECHN and YSEL/YSELN (both rc and bench modes).
-    if omitted_total > 0:
+    # Lumped passive column gate loads on PRECHN and YSEL/YSELN, where the
+    # lines are not ladders.
+    if omitted_total > 0 and not lines_rc:
         n_top_trans += _emit_gate_load(
-            top_body, models, "prechn_col", "prechn", "pmos_rvt", omitted_total * 48,
+            top_body, models, "prechn_col", "prechn", "pmos_rvt", omitted_total * PRECHN_FINS_PER_BIT,
             bias="hi", vdd_node="vdd_p", gnd_node="vss",
         )
         for side_sfx in ("", "_r"):
@@ -1406,19 +1506,23 @@ def reduced_macro_netlist(
     # Instantiate Xbit0 (near), Xbit_far (far), and Xreplica.
     def _col_conn(
         wl_map: Mapping[tuple[str, int], str],
+        line: Mapping[str, str],
         sae_n: str,
         d_n: str,
         wrena_n: str,
         wrenan_n: str,
         q_n: str,
     ) -> str:
+        def at(net: str) -> str:  # the column's own node on a through-line
+            return line.get(net, net)
+
         conns = [
             *(wl_map["L", k] for k in slots),
             *(wl_map["R", k] for k in slots),
-            *(f"{net}_{r}" for net in ("ysel", "yseln") for r in range(MUX)),
-            "prechn",
-            *(f"{net}_r_{r}" for net in ("ysel", "yseln") for r in range(MUX)),
-            "prechn",
+            *(at(f"{net}_{r}") for net in ("ysel", "yseln") for r in range(MUX)),
+            at("prechn"),
+            *(at(f"{net}_r_{r}") for net in ("ysel", "yseln") for r in range(MUX)),
+            at("prechn"),
             sae_n,
             d_n,
             wrena_n,
@@ -1432,11 +1536,11 @@ def reduced_macro_netlist(
         return " ".join(conns)
 
     top_body.append(
-        f"Xbit0 {_col_conn(near_wl, near_sae, near_dl, near_wrena, near_wrenan, near_q)} "
+        f"Xbit0 {_col_conn(near_wl, near_line, near_sae, near_dl, near_wrena, near_wrenan, near_q)} "
         f"{col_near_name}"
     )
     top_body.append(
-        f"Xbit_far {_col_conn(far_wl, far_sae, far_dl, far_wrena, far_wrenan, far_q)} "
+        f"Xbit_far {_col_conn(far_wl, far_line, far_sae, far_dl, far_wrena, far_wrenan, far_q)} "
         f"{col_far_name}"
     )
     top_body.append(f"Xreplica rwlr prechn {rblr_rep_net} rpq vdd_p vss {rep_subckt_name}")
@@ -1458,11 +1562,15 @@ def reduced_macro_netlist(
     }
     local |= {f"DL{i}": i % 2 for i in range(spec.done_delay - 1)}
     idle_nodes = {f"xm.c_{k.lower()}": v for k, v in local.items()}
+    idle_nodes |= {f"xm.{k.lower()}": v for k, v in prechn_chain_idle(spec).items()}
+    idle_nodes |= {f"xm.{far}": idle_nodes[f"xm.{near}"] for near, far in row_wires.items()}
     idle_nodes |= {
         "xm.e_ck": 1,
         "xm.cebl": 1,
         "xm.ce": 0,
         **{f"xm.a{c_idx}_ck": 1 for c_idx in range(len(spec.access_latches))},
+        **{f"xm.a{c_idx}_ckp": 0 for c_idx in range(len(spec.access_latches))},
+        "xm.lck": 0,
         "xm.prechn": 0,
         "xm.wlen": 0,
         "xm.sample": 0,
@@ -1600,14 +1708,26 @@ def _run_transient(
     klu_ok = _supports_klu(simulator)
     init_step = max_step_ps
     if corner.temperature_c < 0:
+        # The second attempt keeps the step and loosens the current tolerance:
+        # past 32 bits a macro's operating point at -40C (its PRECHN chain and lines)
+        # does not converge at 1e-12, and at 1 ps steps a run takes hours.  The
+        # third, a shunt of 1e8 ohm a node, is for 1024x128, which finds none at
+        # 1e9 in ngspice 45; it moves CLK to DOUT by 0.6 ps at the sizes that run both.
         attempts: list[tuple[float, str, str, bool]] = [
             (init_step, "1e9", "1e-12", klu_ok),
+            (init_step, "1e9", "1e-11", klu_ok),
+            (init_step, "1e8", "1e-10", klu_ok),
             (min(init_step, 1.0), "1e9", "1e-12", klu_ok),
             (min(init_step, 1.0), "1e9", "1e-11", klu_ok),
         ]
     else:
+        # At 1e-12 a 512x64 or 1024x64 can stop on a time step too small at a
+        # node of the controller.  At 1e-10 it runs, 16 times faster than the
+        # 1 ps steps without KLU that also pass; where both tolerances run
+        # (2048x64) CLK to DOUT is the same to 0.001 ps.
         attempts = [
             (init_step, "1e10", "1e-12", klu_ok),
+            (init_step, "1e10", "1e-10", klu_ok),
             (min(init_step, 1.0), "1e9", "1e-11", klu_ok),
         ]
     if klu_ok:
@@ -2148,11 +2268,14 @@ def _idle_periph_levels(spec: MacroSpec, devs: Sequence[Transistor]) -> dict[str
     }
     local |= {f"DL{i}": i % 2 for i in range(spec.done_delay - 1)}
     values |= {f"C_{k}": v for k, v in local.items()}
+    values |= prechn_chain_idle(spec)
     values |= {
         "E_CK": 1,
         "CEBL": 1,
         "CE": 0,
         **{f"A{c_idx}_CK": 1 for c_idx in range(len(spec.access_latches))},
+        **{f"A{c_idx}_CKP": 0 for c_idx in range(len(spec.access_latches))},
+        "LCK": 0,
         "PRECHN": 0,
         "WLEN": 0,
         "SAMPLE": 0,
@@ -2727,12 +2850,20 @@ def _characterize_setup_hold(
     out: Path,
     *,
     t_prechn_ps: float,
+    t_latch_ps: float,
     slew_ps: float = 25.0,
     jobs: int = 4,
     resolution: float = 4.5,
     timeout_s: float = 300.0,
 ) -> tuple[dict[str, float], dict[str, float], dict[str, float], dict[str, float]]:
     """Measure setup & hold per input class (``CEB``, ``WEB``, ``ADDR``, ``DIN``).
+
+    The access latches shut on their rows' buffered ``LCK``, `t_latch_ps`
+    after ``CLK`` (`_characterize_clk_q_2d`), not on ``PRECHN``: their
+    brackets are about that time.  ``CKP`` is within 0.2 V of the supply, and
+    the latch's last pass gate off, 4 to 8 ps after it (64 x 2 to 1024 x 128
+    at all three corners), so the hold bracket's top, which `_search_limit`
+    returns untested if nothing under it passes, is past a shut latch.
 
     Checks functional latch capture (``CEBL``, ``RE``, ``AL<k>``, ``DL<k>``)
     across both rising (``0->1``) and falling (``1->0``) directions, reporting
@@ -2893,12 +3024,12 @@ def _characterize_setup_hold(
         )
         return ok_addr, ok_din
 
-    # Tight 70-75 ps brackets centered on CLK (CEB) and PRECHN (WEB/ADDR/DIN):
-    # strictly 2 rounds of 4 points -> <=3.0 ps resolution!
+    # Tight 70-75 ps brackets centered on CLK (CEB) and the latch rows' clock
+    # (WEB/ADDR/DIN): strictly 2 rounds of 4 points -> <=3.0 ps resolution!
     ceb_su_br = (-15.0, 55.0)
     ceb_ho_br = (-25.0, 45.0)
-    acc_su_br = (-t_prechn_ps - 30.0, -t_prechn_ps + 45.0)
-    acc_ho_br = (t_prechn_ps - 20.0, t_prechn_ps + 55.0)
+    acc_su_br = (-t_latch_ps, -t_latch_ps + 75.0)
+    acc_ho_br = (t_latch_ps - 55.0, t_latch_ps + 20.0)
 
     raw_setup: dict[str, float] = {}
     raw_hold: dict[str, float] = {}
@@ -3269,15 +3400,19 @@ def _characterize_clk_q_2d(
     tuple[tuple[float, ...], ...],
     tuple[tuple[float, ...], ...],
     float,
+    float,
 ]:
     """Characterize 2D ``(slews x loads)`` ``CLK -> DOUT`` rise/fall delay & 20-80% slew on ``Xbit_far``.
 
-    Also returns the measured nominal ``CLK -> PRECHN`` 50%-to-50% delay (ps).
+    Also returns the measured nominal ``CLK -> PRECHN`` 50%-to-50% delay (ps)
+    and, after it, ``CLK`` to the access latches' clock: the last of their
+    rows' ``CKP`` (`_latch_clock_nodes`) rising through half the supply.
     """
     spec = red.spec
     vdd = corner.vdd
     a = spec.address_bits
     addr_0, addr_1 = 0, 1
+    latch_clocks = _latch_clock_nodes(red)
     cell_init = {
         (addr_0, red.bit_near): 0,
         (addr_0, red.bit_far): 0,
@@ -3322,7 +3457,7 @@ def _characterize_clk_q_2d(
             out / f"s{si}_l{li}",
             stim_pwl=stim_pwl,
             stop_ps=stop_ps,
-            watch=("clk", f"dout_{red.bit_far}", "xm.prechn"),
+            watch=("clk", f"dout_{red.bit_far}", "xm.prechn", *latch_clocks),
             load_ff=load,
             cell_init=cell_init,
             ol_init={red.bit_near: 0, red.bit_far: 0},
@@ -3333,6 +3468,7 @@ def _characterize_clk_q_2d(
 
         t_clk0 = sim.crossing("clk", e0 - 5.0, e0 + ramp_ps + 5.0, rising=True, level=0.5)
         t_pre0 = sim.crossing("xm.prechn", e0, e1, rising=True, level=0.5)
+        t_lat0 = [sim.crossing(node, e0, e1, rising=True, level=0.5) for node in latch_clocks]
         t_r50 = sim.crossing(f"dout_{red.bit_far}", e0, e1, rising=True, level=0.5)
         t_r20 = sim.crossing(f"dout_{red.bit_far}", e0, e1, rising=True, level=0.2)
         t_r80 = sim.crossing(f"dout_{red.bit_far}", e0, e1, rising=True, level=0.8)
@@ -3342,7 +3478,7 @@ def _characterize_clk_q_2d(
         t_f80 = sim.crossing(f"dout_{red.bit_far}", e1, stop_ps, rising=False, level=0.8)
         t_f20 = sim.crossing(f"dout_{red.bit_far}", e1, stop_ps, rising=False, level=0.2)
 
-        if None in (t_clk0, t_pre0, t_r50, t_r20, t_r80, t_clk1, t_f50, t_f80, t_f20):
+        if None in (t_clk0, t_pre0, t_r50, t_r20, t_r80, t_clk1, t_f50, t_f80, t_f20, *t_lat0):
             raise RuntimeError(
                 f"2D CLK->DOUT transition missing at slew={slew}ps load={load}fF ({corner.name})"
             )
@@ -3351,7 +3487,8 @@ def _characterize_clk_q_2d(
         sl_r = round(abs(float(t_r80 - t_r20)), 2)  # type: ignore[operator]
         sl_f = round(abs(float(t_f20 - t_f80)), 2)  # type: ignore[operator]
         t_pre = float(t_pre0 - t_clk0)  # type: ignore[operator]
-        return si, li, cq_r, cq_f, sl_r, sl_f, t_pre
+        t_lat = float(max(t_lat0) - t_clk0)  # type: ignore[operator, type-var]
+        return si, li, cq_r, cq_f, sl_r, sl_f, t_pre, t_lat
 
     ns, nl = len(slews_ps), len(loads_ff)
     grid_items = [
@@ -3364,17 +3501,19 @@ def _characterize_clk_q_2d(
     sl_r_g = [[0.0] * nl for _ in range(ns)]
     sl_f_g = [[0.0] * nl for _ in range(ns)]
     prechn_nom = 80.0
+    latch_nom = 55.0
     nom_si = min(1, ns - 1)
     nom_li = min(1, nl - 1)
 
     with ThreadPoolExecutor(max_workers=min(jobs, len(grid_items))) as pool:
-        for si, li, cq_r, cq_f, sl_r, sl_f, t_pre in pool.map(_run_point, grid_items):
+        for si, li, cq_r, cq_f, sl_r, sl_f, t_pre, t_lat in pool.map(_run_point, grid_items):
             cq_r_g[si][li] = cq_r
             cq_f_g[si][li] = cq_f
             sl_r_g[si][li] = sl_r
             sl_f_g[si][li] = sl_f
             if si == nom_si and li == nom_li:
                 prechn_nom = t_pre
+                latch_nom = t_lat
 
     return (
         tuple(tuple(r) for r in cq_r_g),
@@ -3382,6 +3521,7 @@ def _characterize_clk_q_2d(
         tuple(tuple(r) for r in sl_r_g),
         tuple(tuple(r) for r in sl_f_g),
         prechn_nom,
+        latch_nom,
     )
 
 
@@ -3419,7 +3559,7 @@ def characterize_corner(
 
     try:
         # 1. 2D (slew x load) CLK -> DOUT rise/fall delay & 20-80% transition.
-        clk_q_rise, clk_q_fall, slew_rise, slew_fall, t_prechn_ps = _characterize_clk_q_2d(
+        clk_q_rise, clk_q_fall, slew_rise, slew_fall, t_prechn_ps, t_latch_ps = _characterize_clk_q_2d(
             red,
             c_obj,
             osdi_path,
@@ -3479,6 +3619,7 @@ def characterize_corner(
             osdi_path,
             work_dir / "setup_hold",
             t_prechn_ps=t_prechn_ps,
+            t_latch_ps=t_latch_ps,
             slew_ps=nom_slew,
             jobs=jobs,
             timeout_s=timeout_s,
@@ -3496,6 +3637,11 @@ def characterize_corner(
             jobs=jobs,
             timeout_s=timeout_s,
         )
+
+        # ``LCK = NAND(CLKB, PN)``: CLK has to stay high until ``PN`` is low, or
+        # the access latches open again inside the access.  The search holds
+        # its inputs through the pulse and does not see that.
+        mpw_hi = max(mpw_hi, round(t_prechn_ps + LATCH_REOPEN_GUARD_PS, 2))
 
         max_slew = max(slew_rise[-1][-1], slew_fall[-1][-1])
         max_cap_ff = round(max(64.0, 2.0 * float(loads_ff[-1])), 3)
@@ -3521,6 +3667,7 @@ def characterize_corner(
             },
             "reduction_stats": dict(red.reduction_stats),
             "clk_to_prechn_ps": round(t_prechn_ps, 2),
+            "clk_to_latch_clock_ps": round(t_latch_ps, 2),
             "raw_setup_ps": raw_setup_ps,
             "raw_hold_ps": raw_hold_ps,
             "leakage_breakdown_nw": {

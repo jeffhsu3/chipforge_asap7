@@ -219,10 +219,13 @@ def test_sram6t_width_follows_the_reduced_netlist_anchors():
     from itertools import pairwise
 
     from chipforge_asap7.sram6t import views
+    from chipforge_asap7.sram6t.periphery import PRECHN_ROWS_BITS, WIDE_WORDLINE_BITS
 
-    # To 64 bits, and the wide-wordline stacks past them (66, 96 and 128 bits).
+    # To 32 bits, the strapped ``PRECHN`` from 34 to 64, and the wide-wordline
+    # stacks past them (66, 96 and 128 bits).
     tables = (
         (views._WIDTH_COLUMNS, views._WIDTH_ANCHORS),
+        (views._STRAPPED_WIDTH_COLUMNS, views._STRAPPED_WIDTH_ANCHORS),
         (views._WIDE_WIDTH_COLUMNS, views._WIDE_WIDTH_ANCHORS),
     )
     for xs, anchors in tables:
@@ -242,20 +245,57 @@ def test_sram6t_width_follows_the_reduced_netlist_anchors():
                     nominal.append(q)
                 assert all(a < b for a, b in pairwise(nominal)), (c_key, wl, nominal)
     assert [wl for wl, _ in views._WIDE_WIDTH_ANCHORS["tt"]] == [128, 256]
-    # Between anchors, odd widths and depths interpolate monotonically.  From 64
-    # to 66 bits the stack changes (a wide wordline, a later ``SAE``) and the
-    # delay barely moves.
+    # The tables meet where the precharge rows start and where the stack goes wide.
+    assert 2 * views._WIDTH_COLUMNS[-1] == PRECHN_ROWS_BITS
+    assert 2 * views._STRAPPED_WIDTH_COLUMNS[-1] == WIDE_WORDLINE_BITS
+    # Between anchors, odd widths and depths interpolate monotonically.  From 32
+    # to 34 bits ``PRECHN`` gets its strap and rows, and from 64 to 66 the stack
+    # changes (a wide wordline, a later ``SAE``): the delay barely moves.
     for c_key in ("tt", "ff", "ss"):
         for wl in (16, 32, 128):
             widths = (2, 3, 6, 12, 24, 48, 64)
             qs = [estimate_6t(Sram6tSpec(wl, b), c_key).clk_q_rise[1][1] for b in widths]
             assert all(a < b for a, b in pairwise(qs)), (c_key, wl, qs)
+            at_32, at_34 = (estimate_6t(Sram6tSpec(wl, b), c_key).clk_q_rise[1][1] for b in (32, 34))
+            assert at_34 == pytest.approx(at_32, rel=0.05), (c_key, wl)
         for wl in (128, 256):
             widths = (66, 74, 96, 100, 128)
             qs = [estimate_6t(Sram6tSpec(wl, b), c_key).clk_q_rise[1][1] for b in widths]
             assert all(a < b for a, b in pairwise(qs)), (c_key, wl, qs)
             at_64 = estimate_6t(Sram6tSpec(wl, 64), c_key).clk_q_rise[1][1]
-            assert qs[0] == pytest.approx(at_64, rel=0.02) and qs[-1] > 1.3 * at_64
+            assert qs[0] == pytest.approx(at_64, rel=0.02) and qs[-1] > 1.25 * at_64
+
+
+#: Reduced-netlist SPICE at a 2 ns period, ps after CLK's half: the last access
+#: latch's ``CKP`` within 0.2 V of the supply (shut), and ``PN`` down to 0.2 V.
+SRAM6T_LATCH_RUNS = {
+    "tt": {(8, 2): (39.9, 68.2), (64, 16): (51.2, 114.9), (64, 32): (50.1, 118.3), (32, 34): (45.7, 87.6),
+           (64, 64): (54.3, 89.0), (128, 64): (62.1, 95.7), (128, 128): (71.5, 106.4)},
+    "ff": {(8, 2): (30.2, 50.8), (64, 16): (40.2, 85.6), (64, 32): (41.3, 88.3), (32, 34): (35.8, 63.0),
+           (64, 64): (45.0, 67.5), (128, 64): (53.1, 74.3), (128, 128): (64.8, 86.8)},
+    "ss": {(8, 2): (55.3, 97.0), (64, 16): (69.9, 164.4), (64, 32): (66.5, 169.2), (32, 34): (62.3, 130.2),
+           (64, 64): (71.6, 126.8), (128, 64): (79.6, 133.5), (128, 128): (87.4, 141.0),
+           (256, 32): (67.8, 174.2), (256, 128): (77.5, 159.1)},
+}  # fmt: skip
+
+
+def test_sram6t_hold_and_clock_high_bound_the_latch_clock_in_spice():
+    """ADDR, WEB and DIN hold until the access latches have shut on ``LCK``,
+    and CLK stays high until ``PN`` keeps them shut without it: with CLK low
+    sooner, ``LCK = NAND(CLKB, PN)`` falls and they open inside the access."""
+    from chipforge_asap7.sram6t import views
+
+    for c_key, runs in SRAM6T_LATCH_RUNS.items():
+        for (wl, bits), (shut, pn_low) in runs.items():
+            spec = Sram6tSpec(wl, bits)
+            t = estimate_6t(spec, c_key)
+            assert t.hold_ps["ADDR"] == t.hold_ps["WEB"] == t.hold_ps["DIN"]
+            # The Liberty margin is over a model that bounds the run by itself.
+            assert views.MARGIN * shut <= t.hold_ps["DIN"] <= views.MARGIN * (shut + 20.0), (c_key, wl, bits)
+            assert views.MARGIN * pn_low <= t.min_pulse_width_high_ps, (c_key, wl, bits)
+            assert pn_low <= views.clk_to_pn_ps(spec, c_key) <= pn_low + 30.0, (c_key, wl, bits)
+    # On PRECHN the latches of 512 x 64 shut 277 ps after CLK at the slow corner.
+    assert estimate_6t(Sram6tSpec(64, 64), "ss").hold_ps["WEB"] < 110.0
 
 
 def test_wordlines_and_bits_scaling_is_monotonic():
