@@ -463,6 +463,158 @@ def test_reduced_macro_netlist_structure_and_reduction(
         assert c_sae == pytest.approx(c_wrena * 2.0, rel=1e-3)
 
 
+@pytest.mark.parametrize(("wordlines", "bits"), [(8, 2), (64, 16), (64, 64), (128, 128)])
+def test_reduced_netlist_draws_the_latch_rows_clock_tracks(wordlines, bits):
+    """The access latches' clock in the reduced netlist: ``LCK`` through its
+    wire to each row's first inverter, and each row's two tracks from the
+    lead out to both ends, a side's latches (kept, or a DIN latch left out as a
+    load) on one node behind half the side's resistance.  Without the wires
+    the tracks are one node each."""
+    import re
+
+    spec = MacroSpec(wordlines, bits)
+    red = reduced_macro_netlist(spec, wire_model="rc")
+    text = red.netlist
+    wire = re.findall(r"^R_lck_wire lck lck_w ([0-9.]+)$", text, re.MULTILINE)
+    assert len(wire) == 1 and 100 < float(wire[0]) < 1500
+    assert "prechn" not in " ".join(re.findall(r"^Nma\d+_\S+ .*$", text, re.MULTILINE))
+    assert red.idle_nodes["xm.lck"] == 0
+    for c, (chunk, row) in enumerate(zip(spec.access_latches, spec.latch_rows, strict=True)):
+        assert red.idle_nodes[f"xm.a{c}_ck"] == 1 and red.idle_nodes[f"xm.a{c}_ckp"] == 0
+        # The row's two inverters: LCK's wire, then CK, at the lead.
+        first, second = row.clock_fingers
+        assert re.findall(rf"^Nma{c}_mpc (\S+) (\S+) vdd_p vdd_p pmos_rvt L=20n NFIN=(\d+)", text, re.MULTILINE) == [
+            (f"a{c}_ck", "lck_w", str(4 * first))
+        ]
+        assert re.findall(rf"^Nma{c}_mpb (\S+) (\S+) vdd_p vdd_p pmos_rvt L=20n NFIN=(\d+)", text, re.MULTILINE) == [
+            (f"a{c}_ckp", f"a{c}_ck", str(4 * second))
+        ]
+        sides = {"l": row.lead_slot, "r": row.latches - row.lead_slot}
+        for clock in ("ck", "ckp"):
+            root = f"a{c}_{clock}"
+            ladder = dict(re.findall(rf"^R_{root}_([lr]) {root} {root}_[lr] ([0-9.]+)$", text, re.MULTILINE))
+            assert set(ladder) == {"l", "r"}
+            for side, latches in sides.items():
+                um = row.lead_columns * 0.054 / 2 + latches * 0.378
+                assert float(ladder[side]) == pytest.approx(168.415 * um / 2, abs=1e-3)
+                assert re.search(rf"^C_{root}_{side} {root}_{side} vss {0.2 * um:.5f}f$", text, re.MULTILINE)
+                # Every latch's two gates on this clock, kept or a load, on its side's node.
+                kept = len(re.findall(rf"^Nma{c}_m[pn][ft]\d+ \S+ {root}_{side} ", text, re.MULTILINE))
+                loads = sum(int(n) for n in re.findall(rf"^Nld_din_{clock}{c}_{side}_[pn] \S+ {root}_{side} .* NFIN=(\d+)", text, re.MULTILINE))
+                assert 4 * kept + loads == 8 * latches, (root, side, kept, loads)
+            assert not re.search(rf"^Nma{c}_m[pn][ft]\d+ \S+ {root} ", text, re.MULTILINE)
+    # ADDR<0> is at the first row's left end; both kept DIN latches are on a side's node.
+    assert re.search(r"^Nma0_mnt0 addr_0 a0_ck_l a0_x0 ", text, re.MULTILINE)
+    assert re.search(r"^Nma0_mpt0 a0_x0 a0_ckp_l addr_0 ", text, re.MULTILINE)
+    for bit in (red.bit_near, red.bit_far):
+        assert re.search(rf"^Nma\d+_mnt\d+ din_{bit} a\d+_ck_[lr] ", text, re.MULTILINE)
+    # As lumped capacitance the tracks and LCK are one node each.
+    bench = reduced_macro_netlist(spec, wire_model="bench").netlist
+    assert "lck_w" not in bench and not re.search(r"a\d+_ckp?_[lr]\b", bench)
+    assert re.search(r"^Nma0_mnt0 addr_0 a0_ck a0_x0 ", bench, re.MULTILINE)
+    assert re.search(r"^Nma0_mpc a0_ck lck ", bench, re.MULTILINE)
+    # The characterizer times the last latch by every row's CKP at its far ends.
+    rows = range(len(spec.latch_rows))
+    assert char_mod._latch_clock_nodes(red) == tuple(f"xm.a{c}_ckp_{side}" for c in rows for side in "lr")
+    flat = char_mod._latch_clock_nodes(reduced_macro_netlist(spec, wire_model="bench"))
+    assert flat == tuple(f"xm.a{c}_ckp" for c in rows)
+
+
+@pytest.mark.parametrize("shut", [-12.0, 0.0, 8.0])
+@pytest.mark.parametrize("t_latch", [30.0, 80.0])
+def test_access_setup_and_hold_are_bracketed_about_the_latch_clock(monkeypatch, tmp_path, shut, t_latch):
+    """With latches that shut `shut` ps from the last row's ``CKP`` crossing
+    half the supply (in SPICE they are fully shut 4 to 8 ps after it), the
+    search ends on that time, not on an end of its bracket it never ran."""
+    import re
+
+    closes = t_latch + shut
+    moves = []
+
+    def latch(red, corner, osdi, out, *, stim_pwl, stop_ps, watch, **_):
+        def first_move(pin):
+            pts = [(float(t), float(v)) for t, v in re.findall(r"([\d.]+)p ([\d.]+)", stim_pwl[pin])]
+            level = float(re.match(r"PWL\(0 ([\d.]+)", stim_pwl[pin]).group(1))
+            return level, (pts[0][0] + pts[1][0]) / 2 if pts else None, pts[1][1] if pts else level
+
+        edge = first_move("clk")[1]
+        pins = {"xm.re": "web", "xm.cebl": "ceb", "xm.al_0": "addr_0", f"xm.al_{red.spec.side_bit}": f"addr_{red.spec.side_bit}"}
+        pins |= {f"xm.dl_{b}": f"din_{b}" for b in red.watched_bits}
+        times, traces = np.array([0.0, stop_ps]), {}
+        for name in watch:
+            if name in pins:
+                old, moved, new = first_move(pins[name])
+                gate = 10.0 if name == "xm.cebl" else closes
+                value = new if moved is not None and moved - edge < gate else old
+                if name == "xm.re" and moved is not None:
+                    moves.append(moved - edge)
+            else:
+                value = 0.0
+            traces[name] = np.array([value, value])
+        if "xm.cebl" in traces:
+            traces["xm.prechn"] = corner.vdd - traces["xm.cebl"]
+        return char_mod._SimResult(times, traces, corner.vdd)
+
+    monkeypatch.setattr(char_mod, "_run_transient", latch)
+    _, corner = char_mod._rom_corner("tt")
+    red = reduced_macro_netlist(MacroSpec(8, 2), wire_model="rc")
+    setup, hold, raw_setup, raw_hold = char_mod._characterize_setup_hold(
+        red, corner, Path("none.osdi"), tmp_path, t_prechn_ps=t_latch + 60.0, t_latch_ps=t_latch, jobs=1
+    )
+    for pin in ("WEB", "ADDR", "DIN"):
+        assert closes <= raw_hold[pin] <= closes + 4.5, pin
+        # A setup limit under its bracket reads as the bracket's end: late, never early.
+        limit = max(-closes, -t_latch)
+        assert limit <= raw_setup[pin] <= limit + 4.5, pin
+        assert hold[pin] == max(0.0, raw_hold[pin]) and setup[pin] == 0.0
+    assert any(abs(m - raw_hold["WEB"]) < 0.02 for m in moves)  # the limit is a point that was run
+
+
+@pytest.mark.parametrize(("wordlines", "bits", "chain"), [(64, 34, 3), (64, 64, 5), (128, 128, 5)])
+def test_reduced_netlist_draws_the_spine_lines_and_precharge_wiring_past_32_bits(wordlines, bits, chain):
+    """Past 32 bits, in rc mode, PRECHN, YSEL and YSELN run up each stack as
+    ladders with the omitted columns' gates on their taps, and the driver
+    rows' wiring is kept: the band's feed to each stack's foot, the net that
+    reaches the rows, and each row's track onto its last stage's gates.  To
+    32 bits the lines are one node each, as the anchors there were taken."""
+    import re
+
+    from chipforge_asap7.sram6t.periphery import prechn_chain_idle
+
+    lines = ("prechn", *(f"{n}{s}_{r}" for n in ("ysel", "yseln") for s in ("", "_r") for r in range(4)))
+    narrow = reduced_macro_netlist(MacroSpec(wordlines, 32), wire_model="rc").netlist
+    assert "R_m3u_" not in narrow and "R_feed_" not in narrow and "_rows " not in narrow and "_gates " not in narrow
+    assert re.search(r"^Nld_prechn_col\S* .* NFIN=", narrow, re.MULTILINE)
+
+    spec = MacroSpec(wordlines, bits)
+    assert len(spec.prechn_fingers) == chain
+    red = reduced_macro_netlist(spec, wire_model="rc")
+    text = red.netlist
+    bench = reduced_macro_netlist(spec, wire_model="bench").netlist
+    assert "R_m3u_" not in bench and "R_feed_" not in bench and "_gates " not in bench
+    for line in lines:
+        assert f"R_m3u_{line}_0 " in text and f"R_m3l_{line}_0 " in text, line
+    assert "Nld_prechn_col" not in text
+    # Every omitted column's precharge gates are on the line's taps.
+    loads = sum(int(m[1]) for m in re.finditer(r"^Nld_prechn_[ul]\d+\S* .* NFIN=(\d+)", text, re.MULTILINE))
+    assert loads == 48 * (spec.bits - 2), loads
+    feeds = re.findall(r"^R_feed_([ul])_prechn prechn (\S+) ([0-9.]+)$", text, re.MULTILINE)
+    up, down = spec.prechn_feed_ohm
+    assert feeds == [("u", "prechn_fu", f"{up:.4f}"), ("l", "prechn_fl", f"{down:.4f}")]
+    # A wider row has more output columns onto the band's wiring: less in the feed.
+    assert MacroSpec(128, 128).prechn_feed_ohm == pytest.approx((164.78, 111.11), abs=0.01)
+    assert MacroSpec(64, 64).prechn_feed_ohm == (187.0, 128.0)
+    assert spec.prechn_feed_ohm <= MacroSpec(wordlines, 34).prechn_feed_ohm
+    assert "R_m3u_prechn_0 prechn_fu " in text and "R_m3l_prechn_0 prechn_fl " in text
+    idle = prechn_chain_idle(spec)
+    assert set(idle.values()) == {0, 1}
+    for net, (tag, ohms, _) in spec.prechn_row_wiring.items():
+        near = net.lower()
+        assert f"R_{near}_{tag} {near} {near}_{tag} {ohms:.4f}" in text
+        assert red.idle_nodes[f"xm.{near}_{tag}"] == red.idle_nodes[f"xm.{near}"] == idle[net]
+        assert re.search(rf"^N\S+ \S+ {near}_{tag} ", text, re.MULTILINE) and not re.search(rf"^N\S+ \S+ {near} ", text, re.MULTILINE)
+
+
 def test_estimate_area_scales_monotonically():
     a_small = estimate_area_um2(MacroSpec(8, 8))
     a_mid = estimate_area_um2(MacroSpec(32, 32))

@@ -44,6 +44,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
+from ..devices.bitline_mux_270 import M2_Y
 from ..devices.io_column import io_column_pins
 from ..devices.io_column_270 import sideways_block_netlist
 from ..devices.io_column_270_split import SplitIoColumnSpec, build_split_io_column
@@ -53,6 +54,7 @@ from .cells import BITCELL, CellLibrary
 
 __all__ = [
     "BITCELL_NETLIST",
+    "M3_SPACE",
     "ColumnSpec",
     "build_column",
     "column_netlist",
@@ -64,6 +66,15 @@ __all__ = [
 BOUNDARY, M1, M2, M3, M4 = 100, 19, 20, 30, 40
 PIN_TEXTTYPE = 251
 MUX = 4
+#: The wide ``PRECHN`` line (`ColumnSpec.prechn_strap`).  Each of the spine's
+#: two ``PRECHN`` tracks is the leaves' own 18 nm of M3, with a V2 in every
+#: leaf; M3 is free from it to the array's last line.  The strap stands there,
+#: `M3_SPACE` from the track, and is joined to it everywhere but beside a via:
+#: a V2 has to be flush with its M3 on both sides (V2.M3.AUX.2), so the join
+#: stops `STRAP_SLOT` short of each, above and below, and the track there
+#: keeps its own edges.
+M3_SPACE = 18
+STRAP_SLOT = 18
 
 
 @dataclass(frozen=True)
@@ -82,6 +93,10 @@ class ColumnSpec:
         wordline_m3: the wordlines' width on M3 (nm): the bitcell's 18, or
             wider for a tall stack, whose wordline resistance it divides.
             The netlist is the same.
+        prechn_strap: the width (nm) of an M3 strap beside each ``PRECHN``
+            track (`M3_SPACE`), or 0 for the track alone.  A tall stack's
+            precharge line is as long as its wordlines are wide.  The
+            netlist is the same.
     """
 
     wordlines: int = 16
@@ -89,12 +104,15 @@ class ColumnSpec:
     top: bool = True
     m4_track: int | None = None
     wordline_m3: int = WORDLINE_M3_NM
+    prechn_strap: int = 0
 
     def __post_init__(self) -> None:
         if self.wordlines < 2 or self.wordlines % 2:
             raise ValueError(
                 f"wordlines must be even and at least 2, got {self.wordlines}"
             )
+        if self.prechn_strap < 0 or self.prechn_strap % 2:
+            raise ValueError(f"prechn_strap must be even and not negative, got {self.prechn_strap}")
 
     @property
     def words(self) -> int:
@@ -110,6 +128,7 @@ class ColumnSpec:
         }
         track = "" if self.m4_track is None else f"_t{self.m4_track % 48}"
         wide = "" if self.wordline_m3 == WORDLINE_M3_NM else f"_wl{self.wordline_m3}"
+        wide += f"_pc{self.prechn_strap}" if self.prechn_strap else ""
         return f"col6t_split_x{self.wordlines}x{MUX}{ends[(self.bottom, self.top)]}{track}{wide}"
 
     def location(self, address: int) -> dict[str, Any]:
@@ -220,6 +239,28 @@ def _join_edge_rails(cell: Any, block: Any, spec: SplitIoColumnSpec) -> None:
                 rect(cell, (x0, b0, x1, d0), M1)
 
 
+def prechn_strap_boxes(io: SplitIoColumnSpec, strap: int) -> list[tuple[float, float, float, float]]:
+    """The M3 of both sides' ``PRECHN`` straps, nm in the spine's frame: each
+    strap, and its joins to the track between the leaves' vias (`M3_SPACE`)."""
+    half = WORDLINE_M3_NM / 2
+    leaf = io.height / MUX
+    boxes = []
+    for pin, out in (("PRECHN", -1), ("PRECHN_R", 1)):  # the array's side of the track
+        _, (tx, via_y) = io.pin_positions[pin]
+        y0 = via_y - M2_Y["PRECHN"]  # the track's foot: the bottom leaf's
+        y1 = y0 + io.height
+        edge = tx + out * half
+        near, far = edge + out * M3_SPACE, edge + out * (M3_SPACE + strap)
+        boxes.append((min(near, far), y0, max(near, far), y1))
+        y = y0
+        for k in range(MUX):
+            slot = via_y + k * leaf
+            boxes.append((min(edge, near), y, max(edge, near), slot - half - STRAP_SLOT))
+            y = slot + half + STRAP_SLOT
+        boxes.append((min(edge, near), y, max(edge, near), y1))
+    return boxes
+
+
 def build_column(cells: CellLibrary, spec: ColumnSpec | None = None) -> Any:
     """Assemble one bit's split column into `cells.library`; returns the gdstk cell."""
     gdstk = require_gdstk()
@@ -245,6 +286,8 @@ def build_column(cells: CellLibrary, spec: ColumnSpec | None = None) -> Any:
     column = library.new_cell(spec.name)
     column.add(gdstk.Reference(half))
     column.add(gdstk.Reference(spine, origin=(io_x, 0.0)))
+    for x0, y0, x1, y1 in prechn_strap_boxes(io, spec.prechn_strap) if spec.prechn_strap else ():
+        rect(column, (io_x + x0 / 1000, y0 / 1000, io_x + x1 / 1000, y1 / 1000), M3)
     # A reflection in y then a half turn is a mirror in x.
     column.add(
         gdstk.Reference(half, origin=(width, 0.0), rotation=math.pi, x_reflection=True)

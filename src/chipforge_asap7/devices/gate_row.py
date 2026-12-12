@@ -100,13 +100,22 @@ def _series(fingers: int) -> tuple[str | None, ...]:
 @dataclass(frozen=True)
 class Gate:
     """``out = kind(*ins)``, with `fingers` copies side by side; `mirrored`
-    draws it right to left."""
+    draws it right to left.
+
+    `taps` repeats an inverter's gate contact and its output column every
+    that many fingers (an even number; 0 for one of each, at its first
+    finger).  A long inverter needs them: its gates share one strip of local
+    interconnect (some 20 ohm a finger) and its drains one M2 bar a band
+    (9 ohm a finger), so a hundred fingers fed and tapped at one end sit
+    behind 2 kOhm of strip and 0.9 kOhm of bar.
+    """
 
     out: str
     kind: Kind
     ins: tuple[str, ...]
     fingers: int = 1
     mirrored: bool = False
+    taps: int = 0
 
     def __post_init__(self) -> None:
         arity = {"inv": 1, "nand2": 2, "nor2": 2, "nand3": 3, "nor3": 3}[self.kind]
@@ -114,6 +123,8 @@ class Gate:
             raise ValueError(f"{self.out}: a {self.kind} takes {arity} inputs")
         if self.fingers < 1 or (arity == 3 and self.fingers != 1):
             raise ValueError(f"{self.out}: {self.fingers} fingers of a {self.kind}")
+        if self.taps < 0 or self.taps % 2 or (self.taps and self.kind != "inv"):
+            raise ValueError(f"{self.out}: taps every {self.taps} fingers of a {self.kind}")
 
     @property
     def stripes(self) -> tuple[str, ...]:
@@ -160,6 +171,19 @@ class Gate:
         }
         common = ys["p"] & ys["n"]
         return min(common) if common else max(ys["p"] | ys["n"])
+
+    @property
+    def out_columns(self) -> tuple[int, ...]:
+        """The columns of the output's M3: `out_column`, and with `taps` every
+        output column that many fingers on."""
+        first = self.out_column
+        if not self.taps:
+            return (first,)
+        return tuple(
+            i
+            for i, n in enumerate(self.bands["p"])
+            if n == "Y" and (i - first) % self.taps == 0
+        )
 
 
 @dataclass(frozen=True)
@@ -353,6 +377,12 @@ class GateRowSpec:
                 runs.append((net, [x]))
         return runs
 
+    @staticmethod
+    def contact_xs(gate: Gate, run: list[int]) -> list[int]:
+        """The stripes of `run` that take a gate contact: its first, and with
+        `Gate.taps` every that many on."""
+        return run[:: gate.taps] if gate.taps else run[:1]
+
     # ── Nets ──────────────────────────────────────────────────────────────────
     @cached_property
     def terminals(self) -> dict[str, dict[str, list[int]]]:
@@ -364,7 +394,9 @@ class GateRowSpec:
                 self.out_x(gate)
             )
             for net, run in self.contacts(gate):
-                nets.setdefault(net, {"v1": [], "v2": []})["v1"].append(run[0])
+                nets.setdefault(net, {"v1": [], "v2": []})["v1"].extend(
+                    self.contact_xs(gate, run)
+                )
         for pin in self.inputs:
             terminal = nets.setdefault(pin, {"v1": [], "v2": []})
             if pin not in self.edge_nets:
@@ -421,6 +453,17 @@ class GateRowSpec:
         pins["VDD"] = ("M1", (self.width / 2, self.rails[1][0]))
         pins["VSS"] = ("M1", (self.width / 2, self.rails[0][0]))
         return pins
+
+    @property
+    def tap_positions(self) -> dict[str, tuple[tuple[float, float], ...]]:
+        """The further M3 columns of each output pin whose gate has `Gate.taps`:
+        ``{pin: ((x, y), ...)}``, each the pin's own net at the row's top."""
+        top = self.height - M3_EDGE - 9
+        return {
+            g.out: tuple((self.gate_column_x(g, c), top) for c in g.out_columns[1:])
+            for g in self.gates
+            if g.out in self.outputs and len(g.out_columns) > 1
+        }
 
     @property
     def pins(self) -> tuple[str, ...]:
@@ -503,6 +546,7 @@ def _draw_gate(cell: Any, spec: GateRowSpec, gate: Gate) -> None:
     seam = spec.stack.seam_y(0)
     xs = [spec.gate_column_x(gate, i) for i in range(gate.columns)]
     x_out = spec.out_x(gate)
+    outs = [spec.gate_column_x(gate, i) for i in gate.out_columns]
     for name, cols in gate.bands.items():
         band = bands[name]
         island(
@@ -527,18 +571,24 @@ def _draw_gate(cell: Any, spec: GateRowSpec, gate: Gate) -> None:
                 stack_to_m3(cell, x_out, y)
         else:
             m2_track(cell, y, cover[0] - PAD, cover[-1] + PAD, vias=ys)
-            box(cell, "V2", x_out - 9, y - 9, x_out + 9, y + 9)
+            for x in outs:
+                box(cell, "V2", x - 9, y - 9, x + 9, y + 9)
     tracked = gate.out in spec.net_levels
     top = spec.height - M3_EDGE if gate.out in spec.outputs else lv["p"] + PAD
-    m3_column(
-        cell,
-        x_out,
-        lv["n"] - PAD,
-        top,
-        vias=[lv[spec.net_levels[gate.out]]] if tracked else [],
-    )
+    for x in outs:
+        m3_column(
+            cell,
+            x,
+            lv["n"] - PAD,
+            top,
+            vias=[lv[spec.net_levels[gate.out]]] if tracked and x == x_out else [],
+        )
     for net, run in spec.contacts(gate):
-        gate_contact(cell, seam, run, run[0], _reach(lv[spec.net_levels[net]], seam))
+        reach = _reach(lv[spec.net_levels[net]], seam)
+        first, *more = spec.contact_xs(gate, run)
+        gate_contact(cell, seam, run, first, reach)
+        for x in more:  # the same strip, contacted again
+            gate_contact(cell, seam, [x], x, reach)
 
 
 def build_gate_row(spec: GateRowSpec, *, name: str | None = None, lib: Any = None,

@@ -58,7 +58,13 @@ from ..layout.layers import LAYERS
 from ..layout.transform import rect, require_gdstk
 from ..sram1r1w.band import _row_cdl
 from ..sram1r1w.strips import _via_cells
-from .periphery import GATE_PITCH_NM, LATCH_TAP_NM, ROW_TAP_REACH_NM, MacroSpec
+from .periphery import (
+    GATE_PITCH_NM,
+    LATCH_TAP_NM,
+    ROW_TAP_REACH_NM,
+    MacroSpec,
+    controller_nets,
+)
 
 __all__ = ["ControlEnd", "Item", "Target", "build_control_end", "control_gates", "control_items", "route_control_end"]
 
@@ -143,6 +149,15 @@ class Item:
             out[self.nets[pin]] = (round(x), round(y))
         return out
 
+    def taps(self) -> list[tuple[str, tuple[int, int]]]:
+        """``(block net, (x, y))`` of each further M3 column of an output pin
+        (`GateRowSpec.tap_positions`): the same net, to the same trunk."""
+        if self.latch:
+            return []
+        return [(self.nets[pin], (round(x), round(y)))
+                for pin, places in self.spec.tap_positions.items() if pin in self.nets
+                for x, y in places]  # fmt: skip
+
 
 # ── The rows ──────────────────────────────────────────────────────────────────
 def _renamed(row: GateRowSpec, tag: str, rename: dict[str, str]) -> list[Gate]:
@@ -160,8 +175,7 @@ def control_gates(spec: MacroSpec) -> list[Gate]:
     """Every band gate outside the rank, on the macro's nets: the controller (its
     own nets ``C_``), the mode gates (``W_``), the literals, the select row
     (``S_``) and the replica wordline's driver (``R_``)."""
-    gates = _renamed(spec.controller, "C_", {"CLK": "CLK", "EB": "CE", "RBL": "RBLR", "PRECHN": "PRECHN",
-                                             "EVAL": "WLEN", "SAMPLE": "SAMPLE"})  # fmt: skip
+    gates = _renamed(spec.controller, "C_", controller_nets(spec))
     gates += _renamed(spec.mode, "W_", {})
     gates += _renamed(spec.literals, "N_", {})
     gates += _renamed(spec.select, "S_", {})
@@ -210,31 +224,69 @@ def _pack(gates: list[Gate], exported: set[str], max_width: int, name: str) -> l
 
 
 def _latch_items(spec: MacroSpec, max_width: int, name: str) -> list[Item]:
-    """The enable latch on ``CLK``, then the access latches on ``PRECHN``, in
-    the rows `MacroSpec.access_latches` cuts them into."""
+    """The enable latch on ``CLK``, then the access latches on ``LCK``, in
+    the rows `MacroSpec.access_latches` cuts them into (`MacroSpec.latch_rows`)."""
     items = [Item(f"{name}_le", RomAddressLatchRowSpec(latches=1), {"PRECHN": "CLK", "D<0>": "CEB", "Q<0>": "CEBL"})]
-    for c, chunk in enumerate(spec.access_latches):
-        nets = {"PRECHN": "PRECHN"}
+    for c, (chunk, row) in enumerate(zip(spec.access_latches, spec.latch_rows, strict=True)):
+        nets = {"PRECHN": "LCK"}
         for k, (d, q) in enumerate(chunk):
             nets |= {f"D<{k}>": d, f"Q<{k}>": q}
-        items.append(Item(f"{name}_la{c}", RomAddressLatchRowSpec(latches=len(chunk)), nets))
+        items.append(Item(f"{name}_la{c}", row, nets))
     for it in items:
         if it.width > max_width:
             raise ValueError(f"{it.name}: {it.width} nm of latches in a control end {max_width} nm wide")
     return items
 
 
-def control_items(spec: MacroSpec, max_width: int, exported: set[str]) -> list[Item]:
-    """The control end's row cells, bottom to top: latch rows, then gate rows."""
+def _precharge_row(spec: MacroSpec, max_width: int, spine: int | None, name: str) -> Item | None:
+    """One of the ``PRECHN`` driver rows (`MacroSpec.prechn_row`), its last
+    stage centred on `spine` (nm from the control end's left; where it falls
+    after the others if None).  None for a macro without such rows.
+
+    The row may be wider than `max_width`, the other rows' reach from their
+    taps, as its gates are not: they stand together at its end, by its tap."""
+    row = spec.prechn_row
+    if row is None:
+        return None
+    if spine is not None:
+        first = [spine // GATE_PITCH - 1 - row.gates[-1].columns // 2]
+        for g in reversed(row.gates[:-1]):
+            first.insert(0, first[0] - g.columns - 1)
+        if first[0] < 1:
+            raise ValueError(f"{name}: no room left of the spine for the PRECHN rows' first stages")
+        row = replace(row, at=tuple(first))
+    row = replace(row, name=f"{name}_pd")
+    start = row.placement[0][row.gates[0].out]
+    if (row.columns - start) * GATE_PITCH > max_width:
+        raise ValueError(f"{name}: the PRECHN row's gates span {row.columns - start} columns, "
+                         f"past a tap's reach of {max_width} nm")  # fmt: skip
+    return Item(row.name, row, {spec.prechn_link: f"C_{spec.prechn_link}", "PRECHN": "PRECHN"})
+
+
+def control_items(spec: MacroSpec, max_width: int, exported: set[str], spine: int | None = None) -> list[Item]:
+    """The control end's row cells, bottom to top: latch rows, then gate rows.
+
+    With `MacroSpec.prechn_rows`, a ``PRECHN`` driver row (`_precharge_row`)
+    stands over the enable latch's row and another above the gate rows, each
+    beside the stack it drives; `spine` is the spine's centre, nm from the
+    control end's left.  The enable latch stays at the foot: its row's clock
+    column (``CLK``) reaches the row's far edge, where only a row on the
+    same clock could stand back to back with it.  The access latches' rows
+    (`access_latch_row`) take ``LCK`` on a column at their middle that stops
+    at their own track."""
     name = f"sram6t_ctl_{spec.words}x{spec.bits}"
     latches = _latch_items(spec, max_width, name)
     latch_ins = {n for item in latches for pin, n in item.nets.items() if pin == "PRECHN" or pin.startswith("D<")}
-    rows = _pack(control_gates(spec), exported | latch_ins, max_width, name)
+    driver = _precharge_row(spec, max_width, spine, name)
+    driver_ins = set(driver.nets.values()) if driver else set()
+    rows = _pack(control_gates(spec), exported | latch_ins | driver_ins, max_width, name)
     gates = []
     for row in rows:
         nets = {p: p for p in [*row.inputs, *row.outputs]}
         gates.append(Item(row.name, row, nets))
-    return latches + gates
+    if driver is None:
+        return latches + gates
+    return [latches[0], driver, *latches[1:], *gates, driver]
 
 
 # ── Routing ───────────────────────────────────────────────────────────────────
@@ -338,7 +390,11 @@ def build_control_end(
     width_nm = round((x1 - x0) * 1000)
     exported = {t.net for t in targets} | edge
     # Every row within its one tap's reach (ACTIVE.LUP.1), however wide the end.
-    items = control_items(spec, min(width_nm - GATE_PITCH, ROW_TAP_REACH_NM), exported)
+    spine = [t.x for t in targets if t.net == "PRECHN"]
+    items = control_items(spec, min(width_nm - GATE_PITCH, ROW_TAP_REACH_NM), exported,
+                          spine=round((sum(spine) / len(spine) - x0) * 1000) if spine else None)  # fmt: skip
+    if wide := [it.name for it in items if it.width > width_nm]:
+        raise ValueError(f"rows wider than the control end's {width_nm} nm: {wide}")
     name = f"sram6t_ctl_{spec.words}x{spec.bits}"
     return route_control_end(items, name, library, x0, x1, targets, edge, blocked, y_track)
 
@@ -369,7 +425,7 @@ def route_control_end(
     cells = {it.name: _to_um(it, library) for it in items}
     channels = [_Channel() for _ in range((len(items) + 1) // 2)]
     for s, it in enumerate(items):
-        for net, (x, _) in it.pins().items():
+        for net, (x, _) in [*it.pins().items(), *it.taps()]:
             channels[s // 2].pins[net].append((round(x0 * 1000) + x, "lo" if s % 2 == 0 else "hi"))
     # Each net's channels; the nets every row cell shares.
     where: dict[str, list[int]] = defaultdict(list)

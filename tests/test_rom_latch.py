@@ -31,6 +31,12 @@ SPECS = [
     RomAddressLatchRowSpec(latches=9, rows=2),
     RomAddressLatchRowSpec(latches=10, rows=2),
     RomAddressLatchRowSpec(latches=6, rows=2, vt="lvt"),
+    # The row's own clock buffer, at its start, its middle and its end.
+    RomAddressLatchRowSpec(latches=4, clock_fingers=(2, 1)),
+    RomAddressLatchRowSpec(latches=9, clock_fingers=(4, 3), lead_slot=4),
+    RomAddressLatchRowSpec(latches=3, clock_fingers=(2, 2), lead_slot=3),
+    RomAddressLatchRowSpec(latches=5, clock_fingers=(2, 2), lead_slot=2, offset=3),
+    RomAddressLatchRowSpec(latches=2, offset=2),
 ]
 
 
@@ -119,6 +125,41 @@ def test_folding_shrinks_latch_width_and_preserves_netlist():
     assert len({two.q_x(k) for k in range(10)}) == 10
     assert len({two.d_pin(k) for k in range(10)}) == 10
     assert two.cell_name.endswith("_r2")
+
+
+def test_a_buffered_row_clocks_its_latches_from_its_own_two_inverters():
+    """With `clock_fingers` the pin drives the first inverter alone: the n
+    gates are on ``CK`` and the p gates on ``CKP``, its complement, and the
+    lead of ``f1 + f2 + 3`` columns stands after `lead_slot` latches."""
+    plain = RomAddressLatchRowSpec(latches=6)
+    spec = RomAddressLatchRowSpec(latches=6, clock_fingers=(4, 3), lead_slot=3)
+    on = {}
+    for name, _drain, gate, _source, _flavor, fins in spec.devices:
+        on.setdefault(gate, []).append((name, fins))
+    assert on["PRECHN"] == [("MPC", 16), ("MNC", 16)]
+    assert on["CK"][:2] == [("MPB", 12), ("MNB", 12)]
+    assert {n[:3] for n, _ in on["CK"][2:]} == {"MPF", "MNT"} and {n[:3] for n, _ in on["CKP"]} == {"MPT", "MNF"}
+    assert len(on["CK"]) - 2 == len(on["CKP"]) == 2 * spec.latches
+    assert [d for d in spec.devices if d[0][:3] not in ("MPC", "MNC", "MPB", "MNB")] == [
+        (n, d, "CKP" if g == "PRECHN" else g, s, f, k) for n, d, g, s, f, k in plain.devices[2:]
+    ]
+    assert spec.lead_columns == 4 + 3 + 3 and plain.lead_columns == 4
+    assert spec.columns == plain.columns + (spec.lead_columns - plain.lead_columns) + 1
+    # The pin's column: after the third latch, and to the row's top edge.
+    assert spec.prechn_x == spec.column_x[1 + 7 * 3] and spec.latch_x(3, 0) == spec.column_x[1 + 7 * 3 + 10]
+    assert spec.pin_positions["PRECHN"][1][1] == spec.pin_positions["Q<0>"][1][1]
+    assert spec.cell_name == plain.cell_name + "_c4x3_l3"
+    # `offset` moves the whole row right by so many empty columns, and no device.
+    moved = RomAddressLatchRowSpec(latches=6, clock_fingers=(4, 3), lead_slot=3, offset=5)
+    assert moved.devices == spec.devices and moved.columns == spec.columns + 5
+    assert moved.prechn_x == spec.prechn_x + 5 * 54
+    assert [moved.d_pin(k)[0] - spec.d_pin(k)[0] for k in range(6)] == [5 * 54] * 6
+    assert [moved.q_x(k) - spec.q_x(k) for k in range(6)] == [5 * 54] * 6
+    assert moved.cell_name == spec.cell_name + "_o5"
+    for bad in ({"clock_fingers": (3, 2)}, {"clock_fingers": (2, 0)}, {"lead_slot": 7}, {"rows": 2, "lead_slot": 1},
+                {"rows": 2, "clock_fingers": (2, 1)}, {"offset": -1}, {"rows": 2, "offset": 1}):  # fmt: skip
+        with pytest.raises(ValueError):
+            RomAddressLatchRowSpec(latches=6, **bad)
 
 
 def test_invalid_latch_rows_are_refused():

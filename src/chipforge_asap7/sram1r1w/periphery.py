@@ -472,6 +472,8 @@ def control_row(
     fingers: int,
     latch_fingers: int = 1,
     sample_fingers: tuple[int, ...] | None = None,
+    prechn_fingers: tuple[int, ...] | None = None,
+    pn_fingers: int = 1,
 ) -> GateRowSpec:
     """A port's controller: the NOR ROM's edge controller, fused for this macro.
 
@@ -480,11 +482,16 @@ def control_row(
     ``LCK = NAND(CLKB, PN)``, of `latch_fingers`, clocks the port's access
     latches; ``CLKB`` is sized for it and the two NOR2s it also drives.
     `sample_fingers`, when given, tapers ``SN -> SAMPLE`` with an odd inverter
-    chain (defaulting to a single `fingers`-finger inverter)."""
+    chain (defaulting to a single `fingers`-finger inverter); `prechn_fingers`
+    does the same for ``EN -> PRECHN``.  `pn_fingers` sizes ``PN``, which a
+    wide ``LCK`` loads on the way to ``EVAL``."""
     read = port == "R"
     sample_chain = (fingers,) if sample_fingers is None else tuple(sample_fingers)
-    if not sample_chain or len(sample_chain) % 2 == 0 or any(f < 1 for f in sample_chain):
-        raise ValueError(f"sample_fingers must be a non-empty odd sequence of positive ints, got {sample_fingers!r}")
+    prechn_chain = (fingers,) if prechn_fingers is None else tuple(prechn_fingers)
+    for label, given, stages in (("sample_fingers", sample_fingers, sample_chain),
+                                 ("prechn_fingers", prechn_fingers, prechn_chain)):  # fmt: skip
+        if not stages or len(stages) % 2 == 0 or any(f < 1 for f in stages):
+            raise ValueError(f"{label} must be a non-empty odd sequence of positive ints, got {given!r}")
     chain = [f"DL{i}" for i in range(delay - 1)] + ["DONE"]
     clkb = _fingers((2 + latch_fingers) * FINGER_FINS)
     gates = [
@@ -495,8 +502,8 @@ def control_row(
         Gate("REQB", "nor2", ("SET", "REQ")),
         Gate("REQ", "nor2", ("DONE", "REQB")),
         Gate("EN", "nor2", ("REQ", "EVAL")),
-        Gate("PRECHN", "inv", ("EN",), fingers),
-        Gate("PN", "inv", ("PRECHN",)),
+        *_chain("EN", "PRECHN", prechn_chain),
+        Gate("PN", "inv", ("PRECHN",), pn_fingers),
         Gate("LCK", "nand2", ("CLKB", "PN"), latch_fingers),
         Gate("ERN", "nor2", ("REQ", "SAMPLE")),
         Gate("EV0", "nor2", ("ERN", "PN")),
@@ -516,6 +523,8 @@ def control_row(
         for src, out in zip(["SN", *chain], chain, strict=False)
     ]
     s_tag = "" if sample_chain == (fingers,) else f"_s{'x'.join(map(str, sample_chain))}"
+    s_tag += "" if prechn_chain == (fingers,) else f"_p{'x'.join(map(str, prechn_chain))}"
+    s_tag += "" if pn_fingers == 1 else f"_n{pn_fingers}"
     return GateRowSpec(
         tuple(gates),
         inputs=("CLK", "EB", "RBL") if read else ("CLK", "EB"),
@@ -644,7 +653,7 @@ def _latch_row(
     row: RomAddressLatchRowSpec, clock: str, rename: dict[str, str], tag: str
 ) -> list[Transistor]:
     nets = {n for d in row.devices for n in d[1:4]}
-    local = {n for n in nets if n == "CK" or n[0] in "XY" and n[1:].isdigit()} - set(
+    local = {n for n in nets if n in ("CK", "CKP") or n[0] in "XY" and n[1:].isdigit()} - set(
         rename
     )
     return _rows(row.devices, row.bands, tag, {"PRECHN": clock, **rename}, local, set())

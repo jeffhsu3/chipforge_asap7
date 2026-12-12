@@ -65,7 +65,7 @@ from ..sram1r1w.strips import _via_cells
 from .array import half_geometry
 from .band import SIDES, _labels, _strip_net, rank_band_height, rank_layout_row
 from .cells import CellLibrary
-from .column import ColumnSpec, build_column, column_pins, io_spec
+from .column import M3_SPACE, ColumnSpec, build_column, column_pins, io_spec
 from .control_end import ControlEnd, Target, _snap_track, build_control_end
 from .jogs import Shape, pack_jogs, span
 from .periphery import SUPPLY_MARGIN_NM, MacroSpec, wordline_net
@@ -154,6 +154,11 @@ def centre_targets(
     targets = [Target(net, io_x + pins[pin][1][0] / 1000) for pin, net in SPINE_NETS.items()]
     for _ in range(spec.sae_m5_tracks - 1):
         targets.append(Target("SAE", io_x + pins["SAE"][1][0] / 1000))
+    # PRECHN's further risers, on the array's side of each line's first.
+    for pin in ("PRECHN", "PRECHN_R"):
+        x = io_x + pins[pin][1][0] / 1000
+        for _ in range(spec.prechn_m5_tracks - 1):
+            targets.append(Target("PRECHN", x, direction=1 if x > centre else -1))
     for i in range(spec.bits):
         edge = "top" if spec.half_of(i) == "U" else "bottom"
         # Right of D only: each column's D jog then stays clear of its WRENA's.
@@ -371,15 +376,20 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
         for t, x in items:
             jog = placed[f"{t.net}@{x}"]
             px = t.x
+            # PRECHN's M3 with its strap (`ColumnSpec.prechn_strap`), on the
+            # array's side of its track: nothing else stands there.
+            m3 = [px - 0.009, px + 0.009]
+            if spec.prechn_strap_nm and t.net == "PRECHN":
+                m3.append(px + (1 if px > centre else -1) * um(9 + M3_SPACE + spec.prechn_strap_nm))
             rect(cell, (um(jog.lo), um(jog.y - 12), um(jog.hi), um(jog.y + 12)), M4)
             cell.add(gdstk.Reference(via34, (px, um(jog.y))), gdstk.Reference(via45, (x, um(jog.y))))
             if upper:
                 rect(cell, (x - 0.012, um(block_top), x + 0.012, um(jog.y + END_ABOVE)), M5)
-                rect(cell, (px - 0.009, um(jog.y - 17), px + 0.009, um(top)), M3)
+                rect(cell, (min(m3), um(jog.y - 17), max(m3), um(top)), M3)
                 labels.append((t.net, px, um(top - 5), M3))
             else:
                 rect(cell, (x - 0.012, um(jog.y - END_BELOW), x + 0.012, um(block_y)), M5)
-                rect(cell, (px - 0.009, um(bottom), px + 0.009, um(jog.y + 17)), M3)
+                rect(cell, (min(m3), um(bottom), max(m3), um(jog.y + 17)), M3)
                 labels.append((t.net, px, um(bottom + 5), M3))
     for side, found in literal_x.items():
         found.sort()
@@ -388,7 +398,7 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
     for lb in control.cell.labels:
         if lb.layer == M4:
             labels.append((lb.text, float(lb.origin[0]), float(lb.origin[1]) + um(block_y), M4))
-    for net, x, y, layer in labels:
+    for net, x, y, layer in dict.fromkeys(labels):  # one for a pin several risers reach
         cell.add(gdstk.Label(net, (x, y), layer=layer, texttype=PIN_TEXTTYPE))
     for half, flipped in (("U", False), ("L", True)):
         for lb in strips.labels:

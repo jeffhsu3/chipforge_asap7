@@ -46,11 +46,16 @@ from ..sram_liberty import (
 )
 from .periphery import (
     COLUMN_UM,
+    FINGER_FINS,
+    LATCH_CLOCK_FINS,
+    PRECHN_M3_NM,
     SAE_FINS_PER_BIT,
     SELECT_FINS_PER_BIT,
     WRENA_FINS_PER_BIT,
     WRENAN_FINS_PER_BIT,
     MacroSpec,
+    latch_track_rc,
+    m3_line_ff_per_um,
     macro_devices,
     macro_pins,
 )
@@ -290,35 +295,34 @@ class CornerTiming:
     library: str
     clk_dout: float  # CLK rising to DOUT, drawn-replica bench
     period: float  # min period estimate, ps (strictly monotonic ff < tt < ss)
-    hold: float  # access latches' hold to CLK rising, ps
     slew: float = 30.0
 
 
 #: From the drawn-replica bench table in ``docs/sram_6t.md`` (64 words x 2 bits).
 CORNERS: dict[str, CornerTiming] = {
-    "tt": CornerTiming("tt_0p70v_25c", 230.0, 500.0, 15.0, 30.0),
-    "ff": CornerTiming("ff_0p77v_m40c", 172.0, 380.0, 10.0, 22.0),
-    "ss": CornerTiming("ss_0p63v_125c", 324.0, 720.0, 25.0, 45.0),
+    "tt": CornerTiming("tt_0p70v_25c", 230.0, 500.0, 30.0),
+    "ff": CornerTiming("ff_0p77v_m40c", 172.0, 380.0, 22.0),
+    "ss": CornerTiming("ss_0p63v_125c", 324.0, 720.0, 45.0),
 }
 #: From the drawn-replica ``macro_bench`` at 512 words x 2 bits (WL=64).
 CORNERS_WL64: dict[str, CornerTiming] = {
-    "tt": CornerTiming("tt_0p70v_25c", 262.5, 620.0, 15.0, 30.0),
-    "ff": CornerTiming("ff_0p77v_m40c", 195.3, 460.0, 10.0, 22.0),
-    "ss": CornerTiming("ss_0p63v_125c", 373.0, 900.0, 25.0, 45.0),
+    "tt": CornerTiming("tt_0p70v_25c", 262.5, 620.0, 30.0),
+    "ff": CornerTiming("ff_0p77v_m40c", 195.3, 460.0, 22.0),
+    "ss": CornerTiming("ss_0p63v_125c", 373.0, 900.0, 45.0),
 }
 #: From the drawn-replica ``macro_bench`` at 1024 words x 2 bits (WL=128); the
 #: periods are the 512x2 ones scaled by CLK to DOUT.
 CORNERS_WL128: dict[str, CornerTiming] = {
-    "tt": CornerTiming("tt_0p70v_25c", 287.6, 680.0, 15.0, 30.0),
-    "ff": CornerTiming("ff_0p77v_m40c", 212.4, 500.0, 10.0, 22.0),
-    "ss": CornerTiming("ss_0p63v_125c", 411.1, 990.0, 25.0, 45.0),
+    "tt": CornerTiming("tt_0p70v_25c", 287.6, 680.0, 30.0),
+    "ff": CornerTiming("ff_0p77v_m40c", 212.4, 500.0, 22.0),
+    "ss": CornerTiming("ss_0p63v_125c", 411.1, 990.0, 45.0),
 }
 #: From the drawn-replica ``macro_bench`` at 2048 words x 2 bits (WL=256); the
 #: periods are the 512x2 ones scaled by CLK to DOUT.
 CORNERS_WL256: dict[str, CornerTiming] = {
-    "tt": CornerTiming("tt_0p70v_25c", 324.1, 770.0, 15.0, 30.0),
-    "ff": CornerTiming("ff_0p77v_m40c", 235.9, 560.0, 10.0, 22.0),
-    "ss": CornerTiming("ss_0p63v_125c", 469.3, 1130.0, 25.0, 45.0),
+    "tt": CornerTiming("tt_0p70v_25c", 324.1, 770.0, 30.0),
+    "ff": CornerTiming("ff_0p77v_m40c", 235.9, 560.0, 22.0),
+    "ss": CornerTiming("ss_0p63v_125c", 469.3, 1130.0, 45.0),
 }
 #: Conservative safety multiplier on unextracted analytical timing estimates.
 MARGIN = 1.25
@@ -357,6 +361,57 @@ _CAP_M4_FF_PER_UM = 0.159
 _CAP_M5_FF_PER_UM = 0.135
 #: Diffusion capacitance ratio relative to fin gate capacitance.
 _DIFFUSION_RATIO = 0.59
+#: ``CLK`` rising to an access latch shut, ps, less the wires
+#: (`latch_clock_wire_ps`): ``CLKB``, the ``LCK`` NAND and a latch row's two
+#: inverters, to the row's ``CKP`` within 0.2 V of the supply, the later of a
+#: latch's two clocks.  With `_LATCH_WIRE_FACTOR` these bound reduced-netlist
+#: SPICE of seven shapes from 64 x 2 to 1024 x 128 at each corner, and of
+#: 2048 x 32 and 2048 x 128 at the slow one.
+_LATCH_CLOSE_PS: dict[str, float] = {"tt": 45.0, "ff": 34.0, "ss": 64.0}
+#: What of the wires' RC the close time moves by, in the same runs.
+_LATCH_WIRE_FACTOR = 1.3
+#: ``CLK`` rising to ``PN`` low (0.2 V), ps at typical: the controller's
+#: gates to ``EN``, and a ps for each unit of fanout along the ``PRECHN``
+#: chain and ``PN`` (`clk_to_pn_ps`).  A bound on the same runs.
+_PN_BASE_PS = 67.0
+_PN_EFFORT_PS = 2.3
+#: A latch row's two clock nets in `macro_devices`.
+_LATCH_CLOCK_NET_RE = re.compile(r"A\d+_CKP?")
+
+
+def latch_clock_wire_ps(spec: MacroSpec) -> float:
+    """The RC of the access latches' clock wires, ps: ``LCK``'s wire into the
+    latch rows' first inverters (`MacroSpec.lck_wire`), and the longest side
+    of a row's clock track into its latches (`latch_track_rc`)."""
+    c_fin = spec.model.c_fin_fF
+    ohm, ff = spec.lck_wire
+    first = sum(row.clock_fingers[0] for row in spec.latch_rows)
+    lck = ohm * (ff / 2 + FINGER_FINS * first * c_fin)
+    track = 0.0
+    for row in spec.latch_rows:
+        latches = {"l": row.lead_slot, "r": row.latches - row.lead_slot}
+        for side, (side_ohm, side_ff) in latch_track_rc(row).items():
+            track = max(track, side_ohm * (side_ff + LATCH_CLOCK_FINS * latches[side] * c_fin))
+    return (lck + track) / 1000
+
+
+def clk_to_pn_ps(spec: MacroSpec, corner: str = "tt") -> float:
+    """``CLK`` rising to ``PN`` low, ps: until then ``CLK`` has to stay high,
+    or ``LCK = NAND(CLKB, PN)`` falls and the access latches open again
+    inside the access.  The gates' part is `_PN_BASE_PS` and `_PN_EFFORT_PS`
+    a unit of fanout along the ``PRECHN`` chain; the wire's is the net that
+    reaches the driver rows (`MacroSpec.prechn_row_wiring`) into their gates."""
+    c_key = normalize_corner(corner)
+    chain = spec.prechn_fingers or (spec.control_fingers,)
+    loads = [FINGER_FINS * f for f in chain[1:]] + [spec.prechn_load_fins]
+    effort = sum(load / (FINGER_FINS * f) for f, load in zip(chain, loads, strict=True))
+    wire = 0.0
+    wiring = spec.prechn_row_wiring
+    if wiring:
+        _, ohm, ff = wiring[f"C_{spec.prechn_link}"]
+        first = chain[len(chain) - spec.prechn_row_stages]
+        wire = ohm * (ff / 2 + FINGER_FINS * first * spec.model.c_fin_fF) / 1000
+    return (_PN_BASE_PS + _PN_EFFORT_PS * effort) * _CORNER_DELAY_SCALE[c_key] + wire * _CORNER_RC_SCALE[c_key]
 
 
 def _bitline_cap_ff(wordlines: int, c_fin: float) -> tuple[float, float]:
@@ -396,69 +451,92 @@ def _anchored_clk_dout(wordlines: int, c_key: str, c_fin: float) -> float:
     return d0 + (d1 - d0) * (m - m0) / (m1 - m0)
 
 
-#: Columns a half, ``ceil(bits / 2)``, of the width anchors: 2, 8, 16, 32 and 64 bits.
-_WIDTH_COLUMNS = (1, 4, 8, 16, 32)
+#: Width anchors: by corner, for each depth (word slots a side), ps at a table's columns.
+_WidthAnchors = dict[str, tuple[tuple[int, tuple[float, ...]], ...]]
+#: Columns a half, ``ceil(bits / 2)``, of the width anchors to 32 bits: 2, 8, 16 and 32 bits.
+_WIDTH_COLUMNS = (1, 4, 8, 16)
 #: CLK to DOUT, ps, that word width adds to a 2-bit macro, by corner and word
 #: slots a side, at `_WIDTH_COLUMNS`. Each is the far column of `characterize`'s
 #: reduced netlist with distributed wordline and M5 riser RC (``wire_model="rc"``),
 #: at 20 ps slew and 2 fF, less the same netlist at 2 bits (``docs/sram_6t.md``,
-#: "Word width"). At 8 slots a side, 32 and 64 bits are simulated only to
+#: "Word width"). At 8 slots a side, 32 bits and over are simulated only to
 #: interpolate between depths: no such macro routes.
-_WIDTH_ANCHORS: dict[str, tuple[tuple[int, tuple[float, ...]], ...]] = {
+_WIDTH_ANCHORS: _WidthAnchors = {
     "tt": (
-        (8, (0.0, 35.0, 73.8, 115.7, 199.1)),
-        (64, (0.0, 34.1, 73.4, 119.6, 221.2)),
-        (256, (0.0, 33.9, 72.7, 117.1, 219.1)),
+        (8, (0.0, 33.2, 73.8, 113.2)),
+        (64, (0.0, 36.5, 73.6, 119.8)),
+        (256, (0.0, 36.2, 72.9, 117.3)),
     ),
     "ff": (
-        (8, (0.0, 26.2, 55.4, 89.8, 156.3)),
-        (64, (0.0, 25.7, 55.1, 93.0, 172.1)),
-        (256, (0.0, 25.4, 54.5, 91.6, 171.7)),
+        (8, (0.0, 24.7, 55.5, 87.8)),
+        (64, (0.0, 27.4, 55.5, 92.9)),
+        (256, (0.0, 27.2, 55.1, 91.6)),
     ),
     "ss": (
-        (8, (0.0, 52.0, 109.6, 164.5, 277.1)),
-        (64, (0.0, 51.3, 108.8, 169.3, 309.5)),
-        (256, (0.0, 50.1, 107.4, 163.8, 304.2)),
+        (8, (0.0, 49.0, 109.2, 161.1)),
+        (64, (0.0, 53.5, 108.6, 170.4)),
+        (256, (0.0, 53.3, 107.9, 165.7)),
     ),
 }
-
-
-#: Columns a half of the anchors past 64 bits: 66, 96 and 128 bits.  From 33
-#: columns a stack draws its wordlines wide, waits 21 inverters for ``SAE``
-#: and carries it on four risers (`periphery.WIDE_WORDLINE_BITS`), so the
-#: delay does not carry on from `_WIDTH_ANCHORS`' last column: at 66 bits it
-#: is within a few ps of 64 bits', the later ``SAE`` taking what the faster
-#: wordline gives.  These are a table of their own.
-_WIDE_WIDTH_COLUMNS = (33, 48, 64)
-#: As `_WIDTH_ANCHORS`, at `_WIDE_WIDTH_COLUMNS` and at 128 and 256 word
-#: slots a side, the depths the provider offers past 64 bits; a shallower
-#: macro takes the 128-slot row, which the 256-slot one is within 3 ps of.
-#: The 2-bit runs they are taken from are 302.7, 223.9 and 432.8 ps (typical,
-#: fast, slow) at 128 slots and `_WIDTH_ANCHORS`' own at 256.
-_WIDE_WIDTH_ANCHORS: dict[str, tuple[tuple[int, tuple[float, ...]], ...]] = {
+#: Columns a half of the anchors from 34 to 64 bits.  Past 32 bits ``PRECHN``
+#: has its strap, its tapered chain and its driver rows
+#: (`periphery.PRECHN_ROWS_BITS`) and the netlist draws the spine's lines, so
+#: the delay does not carry on from `_WIDTH_ANCHORS`' last column.
+_STRAPPED_WIDTH_COLUMNS = (17, 32)
+_STRAPPED_WIDTH_ANCHORS: _WidthAnchors = {
     "tt": (
-        (128, (217.5, 309.1, 411.1)),
-        (256, (217.8, 310.4, 413.7)),
+        (8, (98.5, 148.6)),
+        (64, (106.8, 171.1)),
+        (256, (124.5, 189.8)),
     ),
     "ff": (
-        (128, (165.5, 239.6, 324.7)),
-        (256, (166.7, 241.3, 327.6)),
+        (8, (73.9, 118.4)),
+        (64, (80.6, 135.2)),
+        (256, (99.5, 156.3)),
     ),
     "ss": (
-        (128, (308.8, 433.2, 569.1)),
-        (256, (307.7, 433.4, 570.4)),
+        (8, (146.1, 206.3)),
+        (64, (156.8, 238.8)),
+        (256, (173.1, 253.3)),
+    ),
+}
+#: Columns a half of the anchors past 64 bits: 66, 96 and 128 bits.  From 33
+#: columns a stack draws its wordlines wide, waits 21 inverters for ``SAE``
+#: and carries it on four risers (`periphery.WIDE_WORDLINE_BITS`): a table of
+#: their own again.
+_WIDE_WIDTH_COLUMNS = (33, 48, 64)
+#: At 128 and 256 word slots a side, the depths the provider offers past 64
+#: bits; a shallower macro takes the 128-slot row.  The 2-bit runs they are
+#: taken from are 299.1, 221.2 and 427.0 ps (typical, fast, slow) at 128 slots
+#: and `_WIDTH_ANCHORS`' own at 256.
+_WIDE_WIDTH_ANCHORS: _WidthAnchors = {
+    "tt": (
+        (128, (172.4, 238.7, 315.9)),
+        (256, (187.9, 256.2, 336.2)),
+    ),
+    "ff": (
+        (128, (135.0, 191.5, 259.8)),
+        (256, (151.7, 210.1, 282.1)),
+    ),
+    "ss": (
+        (128, (241.4, 326.2, 422.3)),
+        (256, (254.7, 341.7, 440.0)),
     ),
 }
 
 
 def _width_delay(wordlines: int, columns: int, c_key: str, c_fin: float) -> float:
-    """CLK to DOUT that `columns` a half add over one: linear in columns between
-    `_WIDTH_COLUMNS` (the last two past them), and in `_depth_metric` between the
-    `_WIDTH_ANCHORS` depths (held at the end ones outside them).  Past 32
-    columns, the same over `_WIDE_WIDTH_COLUMNS` and `_WIDE_WIDTH_ANCHORS`."""
-    wide = columns > _WIDTH_COLUMNS[-1]
-    xs = _WIDE_WIDTH_COLUMNS if wide else _WIDTH_COLUMNS
-    anchors = (_WIDE_WIDTH_ANCHORS if wide else _WIDTH_ANCHORS)[c_key]
+    """CLK to DOUT that `columns` a half add over one: linear in columns
+    within the table of the stack's kind (`_WIDTH_ANCHORS` to 16 columns,
+    `_STRAPPED_WIDTH_ANCHORS` to 32, `_WIDE_WIDTH_ANCHORS` past them, its last
+    two carried on), and in `_depth_metric` between the table's depths (held
+    at the end ones outside them)."""
+    if columns <= _WIDTH_COLUMNS[-1]:
+        xs, anchors = _WIDTH_COLUMNS, _WIDTH_ANCHORS[c_key]
+    elif columns <= _STRAPPED_WIDTH_COLUMNS[-1]:
+        xs, anchors = _STRAPPED_WIDTH_COLUMNS, _STRAPPED_WIDTH_ANCHORS[c_key]
+    else:
+        xs, anchors = _WIDE_WIDTH_COLUMNS, _WIDE_WIDTH_ANCHORS[c_key]
     i = next((k for k in range(1, len(xs) - 1) if columns <= xs[k]), len(xs) - 1)
 
     def along(row: tuple[float, ...]) -> float:
@@ -579,12 +657,21 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     )
     min_period_ps = round(MARGIN * min_period_raw, 2)
     # Edge-triggered controller: CLK high sets REQ; CLK low arms ARMED & opens CEB latch.
-    min_pulse_width_high_ps = round(min(0.35 * min_period_ps, max(65.0 * d_scale * MARGIN, 0.20 * min_period_ps)), 2)
+    # CLK also stays high until PN is low, which keeps the access latches shut.
+    min_pulse_width_high_ps = round(
+        max(
+            min(0.35 * min_period_ps, max(65.0 * d_scale * MARGIN, 0.20 * min_period_ps)),
+            MARGIN * clk_to_pn_ps(spec, c_key),
+        ),
+        2,
+    )
     min_pulse_width_low_ps = round(min(0.35 * min_period_ps, max(72.0 * d_scale * MARGIN, 0.22 * min_period_ps)), 2)
 
-    # Setup & hold per pin class.
-    base_hold = CORNERS[c_key].hold
-    prechn_delay_extra = (0.12 * spec.bits + 0.06 * spec.wordlines) * d_scale
+    # Setup & hold per pin class.  The access latches (ADDR, WEB, DIN) shut
+    # on the row's buffered ``LCK``: an input has to hold until the last of
+    # them has.  The runs' wires are the typical ones at every corner, so the
+    # fast corner's get no credit for being quicker.
+    latch_close_ps = _LATCH_CLOSE_PS[c_key] + _LATCH_WIRE_FACTOR * latch_clock_wire_ps(spec) * max(1.0, rc_scale)
     addr_decode_extra = 2.0 * max(0, spec.upper_bits - 2) * d_scale
     setup_ps = {
         "CEB": round(MARGIN * 28.0 * d_scale, 2),
@@ -594,9 +681,9 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     }
     hold_ps = {
         "CEB": round(MARGIN * ENABLE_HOLD * d_scale, 2),
-        "WEB": round(MARGIN * (base_hold + 3.0 * d_scale + 0.5 * prechn_delay_extra), 2),
-        "ADDR": round(MARGIN * (base_hold + prechn_delay_extra), 2),
-        "DIN": round(MARGIN * (base_hold + prechn_delay_extra), 2),
+        "WEB": round(MARGIN * latch_close_ps, 2),
+        "ADDR": round(MARGIN * latch_close_ps, 2),
+        "DIN": round(MARGIN * latch_close_ps, 2),
     }
 
     # ── 5. Pin capacitances (fF): transistor gates + control-end M4/M5 wire ──
@@ -635,7 +722,24 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     # Shared periphery switching per active access (controller, PRECHN, decode, WLs, replica).
     prechn_fins = sum(d.fins for d in devs if d.gate == "PRECHN")
     c_prechn_ff = prechn_fins * c_fin + (spec.bits + 1) * 1.2 * c_fin + (ctrl_w_um + 2.0 * dout_um) * _CAP_M5_FF_PER_UM
-    c_ctrl_ff = 22.0 * 8.0 * c_fin + 1.5 * ctrl_w_um * _CAP_M4_FF_PER_UM
+    if spec.prechn_fingers:
+        # The chain past the controller's one inverter, gates and
+        # drains, and the strap beside each of the four lines up the stacks.
+        chain_fins = (sum(spec.prechn_fingers) - spec.control_fingers) * FINGER_FINS
+        strap_ff_per_um = m3_line_ff_per_um(spec.prechn_m3_nm) - m3_line_ff_per_um(PRECHN_M3_NM)
+        c_prechn_ff += chain_fins * (1.0 + _DIFFUSION_RATIO) * c_fin + 4.0 * dout_um * strap_ff_per_um
+    # The access latches' clock, once an access (``CLKB`` is gated by the
+    # enable, so not when idle): ``LCK`` and each row's ``CK`` and ``CKP``,
+    # their gates, their drivers' drains and their wires.
+    latch_clock_fins = sum(
+        d.fins * (1.0 if net == d.gate else _DIFFUSION_RATIO)
+        for d in devs
+        for net in (d.gate, d.drain, d.source)
+        if net == "LCK" or _LATCH_CLOCK_NET_RE.fullmatch(net)
+    )
+    latch_clock_wire_ff = spec.lck_wire[1] + 2.0 * sum(ff for row in spec.latch_rows for _, ff in latch_track_rc(row).values())
+    c_latch_clock_ff = latch_clock_fins * c_fin + latch_clock_wire_ff
+    c_ctrl_ff = 22.0 * 8.0 * c_fin + 1.5 * ctrl_w_um * _CAP_M4_FF_PER_UM + c_latch_clock_ff
     c_decode_ff = (
         0.5 * spec.address_bits * (input_caps_ff["ADDR"] + 12.0 * c_fin)
         + 4.0 * spec.slices * 8.0 * c_fin
