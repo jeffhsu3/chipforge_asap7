@@ -88,7 +88,7 @@ rows, which a stack needs only at its two ends.
 - **DRC (gdscheck)** finds only OpenFinRAM's one-sided 6T tile's own
   findings, once for each half: FIN.S.1 at the leaves standing alone; M4.AUX
   with no M4 grid given; M2.S.4 at the leaves' supply gap; SRAM.LISD.S.4 at
-  the cap; one M1.S.4 and one V0.M1.AUX.3 in the logic.
+  the cap.
 - **LVS (KLayout)** matches at 4 and 16 word slots a side, with both end
   rows. The reference includes the released cells' own tied devices and one
   `end_row_6t_x{w}` per half and end (`column.end_row_netlist`).
@@ -158,8 +158,9 @@ inside that time changed the access under way.
 - **Position.** A row stands centred under the spine, where its latched
   `DIN` nets rise, if its tap still reaches (`RomAddressLatchRowSpec.offset`).
   A row to the spine's left takes two channel tracks a latch instead of one:
-  at 1024 x 64 that was 141 tracks against 85. At 2048 words the spine is out
-  of a row's reach and the rows stand at the left.
+  at 1024 x 64 that was 141 tracks against 85. From 1024 words the control
+  end is wider than a row may be, and its rows stand in its middle, under the
+  spine (`MacroSpec.row_x_nm`).
 
 Reduced-netlist SPICE, ps after `CLK`'s rise, as typical / fast / slow. A
 latch is shut when `CKP` is within 0.2 V of the supply, the later of its two
@@ -167,26 +168,29 @@ clocks:
 
 | Macro | Latches shut | Liberty hold | `PN` low | Liberty min `CLK` high |
 |---|---|---|---|---|
-| 64 x 2 | 40 / 30 / 55 | 57 / 43 / 81 | 68 / 51 / 97 | 97 / 73 / 137 |
-| 512 x 16 | 51 / 40 / 70 | 64 / 51 / 90 | 115 / 86 / 164 | 158 / 118 / 222 |
-| 512 x 32 | 50 / 41 / 67 | 72 / 58 / 99 | 118 / 88 / 169 | 155 / 116 / 219 |
-| 256 x 34 | 46 / 36 / 62 | 62 / 48 / 87 | 88 / 63 / 130 | 140 / 106 / 199 |
-| 512 x 64 | 54 / 45 / 72 | 72 / 59 / 100 | 89 / 68 / 127 | 188 / 142 / 264 |
-| 1024 x 64 | 62 / 53 / 80 | 82 / 68 / 112 | 96 / 74 / 134 | 213 / 161 / 301 |
-| 1024 x 128 | 72 / 65 / 87 | 97 / 83 / 131 | 106 / 87 / 141 | 288 / 221 / 401 |
+| 64 x 2 | 42 / 31 / 57 | 61 / 46 / 85 | 70 / 50 / 100 | 97 / 73 / 137 |
+| 512 x 16 | 52 / 41 / 71 | 70 / 54 / 97 | 76 / 52 / 127 | 130 / 97 / 183 |
+| 1024 x 16 | 57 / 45 / 78 | 76 / 59 / 107 | 71 / 51 / 112 | 151 / 115 / 214 |
+| 256 x 18 | 50 / 38 / 69 | 64 / 49 / 89 | 94 / 68 / 135 | 129 / 98 / 179 |
+| 256 x 34 | 47 / 36 / 63 | 65 / 50 / 90 | 91 / 66 / 135 | 146 / 114 / 200 |
+| 512 x 34 | 50 / 39 / 68 | 69 / 54 / 95 | 94 / 68 / 139 | 150 / 114 / 211 |
+| 1024 x 34 | 57 / 49 / 76 | 83 / 67 / 114 | 100 / 74 / 144 | 178 / 135 / 250 |
+| 1024 x 66 | 61 / 52 / 79 | 83 / 68 / 113 | 96 / 75 / 134 | 203 / 158 / 279 |
+| 2048 x 98 | 68 / 60 / 82 | 95 / 80 / 127 | 100 / 79 / 135 | 313 / 256 / 414 |
 
 - **Hold.** `WEB`, `ADDR` and `DIN` hold is 1.25 times a model that is at or
-  above every run in the table (`views._LATCH_CLOSE_PS` and
-  `latch_clock_wire_ps`). At 1024 x 128 and the slow corner an input that
-  moves 55 ps after `CLK` still corrupts the access.
+  above every run, 40 shapes from 32 x 2 to 2048 x 128
+  (`views._LATCH_CLOSE_PS`, `_LATCH_DRIVE_PS` and `latch_clock_wire_ps`).
+  On the layout before this one, at 1024 x 128 and the slow corner, an input
+  that moved 55 ps after `CLK` still corrupted the access.
 - **`CLK` high.** `CLK` has to stay high until `PN` is low. If it falls
   sooner `LCK` falls with it, and the latches can open inside the access. The
   Liberty `min_pulse_width_high` covers this (`views.clk_to_pn_ps`); half of
-  the minimum period is above it at every size and corner. At 512 x 64 and
-  the slow corner, with `WEB` or `ADDR` moving at the Liberty hold time, the
-  accesses fail with `CLK` high for 45 or 60 ps and pass at 80 ps (`WEB`) and
-  145 ps (all three pins); Liberty asks for 264 ps. With no input moving
-  45 ps passes too.
+  the minimum period is above it at every size and corner. On the layout
+  before this one, at 512 x 64 and the slow corner, with `WEB` or `ADDR`
+  moving at the Liberty hold time, the accesses failed with `CLK` high for 45
+  or 60 ps and passed at 80 ps (`WEB`) and 145 ps (all three pins); with no
+  input moving 45 ps passed too. Liberty now asks for 239 ps there.
 - **Characterizer.** `characterize` brackets the access pins' setup and hold
   about the last latch row's `CKP` (`clk_to_latch_clock_ps` in its report):
   the hold bracket ends past a latch that is fully shut. It floors
@@ -261,10 +265,11 @@ controller, the mode gates, the literal inverters and the select row.
 - **Rows.** The gates are packed in order into `GateRowSpec` rows, and the
   access latches into `RomAddressLatchRowSpec` rows, each no wider than the
   macro or 28 um (`ROW_TAP_REACH_NM`) and each ending in a 2 CPP tap.
-  ACTIVE.LUP.1 wants every active within 30 um of it. The replica's `RB`
-  load is cut past 400 fingers (`MAX_LOAD_FINGERS`), or past what a narrower
-  row holds (320 at 64 word slots a side), into `RBX0`, `RBX1`, ... to fit
-  those rows.
+  ACTIVE.LUP.1 wants every active within 30 um of it.
+- **Long gates.** One strip of local interconnect feeds an inverter's gate,
+  about 20 Ohm a finger, and its output is one M2 bar a band, 9 Ohm a finger.
+  An inverter or NAND2 past 16 fingers (`LONG_GATE_FINGERS`) takes a gate
+  contact and an output column on M3 every 8 (`Gate.taps`, `GATE_TAPS`).
 - **Channels.** The rows stand in pairs facing a channel. Each net is an M4
   trunk on a track, given by the left-edge algorithm; where two nets' pins
   face each other on a column, the lower row's net sits at least two tracks
@@ -279,13 +284,53 @@ controller, the mode gates, the literal inverters and the select row.
   tracks.
 - **Edges.** The inputs are M4 trunks to the right edge. `RWLR` and `RBLR`
   rise from the top edge to the replica column.
-- **Precharge rows.** Past 32 bits two more rows drive `PRECHN`
-  (`MacroSpec.prechn_row`): one over the enable latch at the foot and one at
-  the top, each with its last stage centred under the spine
-  ([Precharge](#precharge)). The enable latch stays at the foot because
-  its row's clock column reaches the row's outer edge: only a row on the
-  same clock could stand back to back with it, and the other latches' clock
-  is `LCK`.
+- **Driver rows.** Past 16 bits two more rows drive `PRECHN` and `SAE`
+  (`MacroSpec.driver_row`): one over the enable latch at the foot and one at
+  the top, the gap between the two lines' last stages under the spine
+  ([Precharge](#precharge), [The sense pulse](#the-sense-pulse)). The enable
+  latch stays at the foot because its row's clock column reaches the row's
+  outer edge: only a row on the same clock could stand back to back with it,
+  and the other latches' clock is `LCK`.
+- **`B` drivers.** Past 64 fingers the `B` lines' last stages are rows by the
+  strips ([B drivers](#b-drivers)).
+
+### B drivers
+
+A `B` line is an M4 rail along each of the four strips, 1.3 kOhm at 128 word
+slots a side, and the trunk and risers to them, 0.3 to 3 kOhm more. From one
+driver in the gate rows the rails of 1024 words wait up to 300 ps on that
+wire, whatever the driver's size. So where a line's last stage is past 64
+fingers, or past 32 in a macro wider than 26 bits (`MacroSpec.b_split`: from
+28 bits at 512 and 1024 words, at every width at 2048), its last two stages
+are four units, one by each strip (`periphery.b_driver_rows`):
+
+```
+[ B/8 ][ T3/4 ][ B/8 ]      one unit: an arm each side of the stage before
+```
+
+Each unit drives its own rail. The line's earlier stages stay in the select
+row, and `B[j]_T2` reaches the units on an M5 riser and an M4 trunk in each
+half's driver row. A half's units stand in one row where a side's four fit
+over its strip, else in two (past 66 bits at 1024 words, from about 80 at 2048).
+
+The replica times the same wire. `RB` drives one rail's slice inputs, not all
+four (`periphery.split_replica_row`), through a copy of one unit:
+
+```
+[RWLR][RPWN][RBX0][ RB ][RB_T3][RBX1]
+```
+
+The two loads hang on `RB`'s M2 track every 8 fingers, as far in RC from the
+driver as the slices are on half a rail, and `RWLR`'s NAND stands at the far
+end, as a strip's last slice does.
+
+With one driver, `RB` drives a load as heavy as the rest of a whole `B` line,
+up to 190 fingers, from whichever gate row it was packed into. At 512 words
+that put it 11 to 14 um from its load at 28 to 38 and at 60 bits, and `RWLR`
+rose 45 to 60 ps after the wordlines. The split took 57 ps off `CLK` to
+`DOUT` at 512 x 32 and 73 ps at 512 x 60 (typical), for 1 to 3% more area. At
+256 words that wire still costs some widths up to 20 ps. Narrow macros read
+8 to 9 ps faster with one driver.
 
 ### Assembly
 
@@ -343,15 +388,17 @@ Not yet matched: `RWLR`'s wire is shorter than a real wordline's, and past
 spine over spine, 1.080 um apart. The wordlines and `YSEL`, `YSELN` and
 `PRECHN` run up every column on M3. `SAE`, `wrena`, `wrenan` and each
 `DL<i>` are M5 lines with M4 jogs into the columns' pins. Each `Q` rises on
-M5 to the stack's far edge as `DOUT<i>`. `OE` and `OEB` are tied to the
-spine's supply lines. `SAE` takes one riser to 32 bits, two to 64 and four
-past that (`MacroSpec.sae_m5_tracks`). Past 32 bits each `PRECHN` track
+M5 to the stack's far edge as `DOUT<i>`. The output latch always drives its
+`DOUT`, through a two-finger inverter (`OutputLatch270Spec(output="inverter")`)
+where the block's default, a tristate, would have its enables tied.
+`SAE` takes one riser to 16 bits, two to 64 and four
+past that (`MacroSpec.sae_m5_tracks`). Past 16 bits each `PRECHN` track
 takes a 126 nm strap ([Precharge](#precharge)); past 64 bits the wordlines
 are drawn 54 nm wide ([Past 64 bits](#past-64-bits)).
 
 The jogs go where the spine leaves M4 free: `WRENAN`, `WRENA` and `D`
-0.144–0.240 um up the column, and `SAE`, `Q`, `OE` and `OEB` 0.81–1.08 um
-up. `jogs.pack_on_tracks` packs them on the M4 tracks, ends on the 54 nm
+0.144–0.240 um up the column, and `SAE` and `Q` 0.81–1.08 um up.
+`jogs.pack_on_tracks` packs them on the M4 tracks, ends on the 54 nm
 trunk-end grid, checked against M4.S.1 to M4.S.5.
 
 ## The macro
@@ -371,25 +418,25 @@ sides' `PRECHN`.
 
 | Words x bits | Word slots a side | Macro (um) | Area | um^2/bit | LVS |
 |---|---|---|---|---|---|
-| 32 x 2 | 4 | 4.806 x 14.040 | 67.5 um^2 | 1.054 | match (4 s) |
-| 64 x 2 | 8 | 5.670 x 14.040 | 79.6 um^2 | 0.622 | match (5 s) |
-| 64 x 3 | 8 | 5.670 x 15.120 | 85.7 um^2 | 0.447 | match (5.7 s) |
-| 128 x 8 | 16 | 7.398 x 20.952 | 155.0 um^2 | 0.151 | match (31 s) |
-| 256 x 2 | 32 | 10.854 x 14.040 | 152.4 um^2 | 0.298 | match (15 s) |
-| 512 x 2 | 64 | 17.766 x 14.472 | 257.1 um^2 | 0.251 | match (51 s) |
-| 512 x 64 | 64 | 17.766 x 91.800 | 1630.9 um^2 | 0.0498 | DRC + MetalGraph clean |
-| 1024 x 3 | 128 | 31.590 x 16.416 | 518.6 um^2 | 0.169 | match |
-| 1024 x 64 | 128 | 31.590 x 93.096 | 2940.9 um^2 | 0.0449 | DRC + MetalGraph clean |
-| 1024 x 128 | 128 | 31.590 x 173.016 | 5465.6 um^2 | 0.0417 | DRC + MetalGraph clean |
-| 2048 x 3 | 256 | 59.238 x 17.712 | 1049.2 um^2 | 0.171 | match (72 min) |
-| 2048 x 64 | 256 | 59.238 x 98.280 | 5821.9 um^2 | 0.0444 | DRC + MetalGraph clean |
-| 2048 x 128 | 256 | 59.238 x 182.088 | 10786.5 um^2 | 0.0411 | DRC + MetalGraph clean |
-| 128 x 32 | 16 | 7.398 x 50.760 | 375.5 um^2 | 0.0917 | match (500 s) |
+| 32 x 2 | 4 | 4.806 x 14.040 | 67.5 um^2 | 1.054 | match (9 s) |
+| 64 x 2 | 8 | 5.670 x 14.040 | 79.6 um^2 | 0.622 | match (11 s) |
+| 64 x 3 | 8 | 5.670 x 15.120 | 85.7 um^2 | 0.447 | match (12 s) |
+| 128 x 8 | 16 | 7.398 x 20.952 | 155.0 um^2 | 0.151 | match (65 s) |
+| 256 x 2 | 32 | 10.854 x 14.040 | 152.4 um^2 | 0.298 | match (29 s) |
+| 512 x 2 | 64 | 17.766 x 14.040 | 249.4 um^2 | 0.244 | match (84 s) |
+| 512 x 64 | 64 | 17.766 x 92.664 | 1646.3 um^2 | 0.0502 | DRC + MetalGraph clean |
+| 1024 x 3 | 128 | 31.590 x 16.416 | 518.6 um^2 | 0.169 | match (17 min) |
+| 1024 x 64 | 128 | 31.590 x 92.664 | 2927.3 um^2 | 0.0447 | DRC + MetalGraph clean |
+| 1024 x 128 | 128 | 31.590 x 172.152 | 5438.3 um^2 | 0.0415 | DRC + MetalGraph clean |
+| 2048 x 3 | 256 | 59.238 x 17.712 | 1049.2 um^2 | 0.171 | match (64 min) |
+| 2048 x 64 | 256 | 59.238 x 93.096 | 5514.8 um^2 | 0.0421 | DRC + MetalGraph clean |
+| 2048 x 128 | 256 | 59.238 x 173.016 | 10249.1 um^2 | 0.0391 | DRC + MetalGraph clean |
+| 128 x 32 | 16 | 7.398 x 51.624 | 381.9 um^2 | 0.0932 | match (17 min) |
 
 The sizes are the LEF's. DRC on the whole macro finds only the columns' own
 tile findings, less M4.AUX. The band is the fixed cost. Its height is
-10.6 um at 64 x 2, and at 1024 words 11.9 um at 3 bits, 22.7 um at 64 and
-33.5 um at 128. The replica column adds 1.7 to 2.2 um to the band. Each
+10.6 um at 64 x 2, and at 1024 words 11.9 um at 3 bits, 22.3 um at 64 and
+32.6 um at 128. The replica column adds 1.7 to 2.2 um to the band. Each
 further bit adds 1.08 um of height, one column in one of the two stacks.
 
 ## The simulated netlist
@@ -431,10 +478,12 @@ wire (0.2 fF/um). Only the macro's inputs are driven, changing half a period
 before each rise. The cycles write and read both sides, read a word after a
 write to its twin on the other side, and read the last word and the first.
 The bench checks every read's `DOUT`, every written word, and every cell at
-the end. These runs are `estimate_timing`'s depth anchors (`views.CORNERS`,
-`CORNERS_WL64`, `CORNERS_WL128`, `CORNERS_WL256`).
+the end.
 
-With the drawn replica column, every check passes with zero cell errors:
+With the drawn replica column, every check passes with zero cell errors. These
+runs predate the [`B` drivers](#b-drivers) and the output inverter; the
+Liberty is taken from the reduced netlist instead ([Word
+width](#word-width)):
 
 | Words x bits | Period | CLK to DOUT, typical / slow / fast | Write margin, typical / slow / fast |
 |---|---|---|---|
@@ -466,70 +515,129 @@ bench lumps each wordline on one node, so every column sees it at once.
 
 `characterize.run_reduced_cycles` with `wire_model="rc"` keeps the whole
 periphery and two real columns: bit 0 next to the band, and bit
-`ceil(bits/2) - 1` at the far end of the upper stack. The wordline and the
-M5 risers for `SAE`, `WRENA`, `DL` and `DOUT` are distributed RC. With
-lumped wires (`wire_model="bench"`) it matches the full bench:
+`ceil(bits/2) - 1` at the far end of the upper stack. The wordlines, the
+bitlines and the M5 risers for `SAE`, `WRENA`, `DL` and `DOUT` are
+distributed RC. So are the centre band's own wires (`sram6t/band_wires.py`):
+each `B` line's trunks, risers and four rails, the replica's, the spine
+lines' trunks, the driver rows' feeds and the long gates' strips. They are
+computed without a layout, and a test holds them to drawn bands.
+
+The band's wires matter. With the band's wires and long gates taken as ideal,
+the first layout read at every size; with them in the netlist, neither of the
+two layouts before this one does.
+
+- **One driver a `B` line, its gates contacted at one end.** With the `B`
+  lines' band wiring alone in the netlist, 1024 x 64 fails at typical and
+  fast, 1024 x 128 at every corner, and 2048 x 128 at typical, the only corner
+  it was run at. 256 x 32 (typical and fast) and 512 x 64 pass. The gates
+  alone, without the wires, fail 1024 x 128 and 2048 x 128 at fast. The
+  [`B` drivers](#b-drivers) are split, and [long gates](#control-end)
+  contacted every 8 fingers, for this.
+- **Split drivers, `SAE` driven from the mode row.** With every line's wiring,
+  1024 x 128 and 2048 x 128 fail at typical and fast, and 256 x 32, 512 x 32,
+  512 x 64, 1024 x 32, 1024 x 64 and 2048 x 32 at fast. [The sense
+  pulse](#the-sense-pulse) is the answer to that.
+
+With lumped wires (`wire_model="bench"`) the reduced netlist matches the full
+bench, here before those changes; `tests/test_sram6t_characterize.py` holds
+the two within 5% at 64 x 2 and 128 x 8:
 
 | Typical | Reduced, CLK to DOUT | Full bench | Reduced, write margin | Full bench |
 |---|---|---|---|---|
 | 512 x 2 | 262.2 ps | 262.5 ps | 157.7 ps | 157.8 ps |
 | 2048 x 2 | 323.7 ps | 324.1 ps | 142.2 ps | 142.5 ps |
 
-At 64 bits, with the RC, every read and write passes at every corner. The
-far column's wordline arrives 42–45 ps late, and `SAE` 24–28 ps late. The
-bitline split is `|BL - BLN|` when each column's `SAE` crosses half VDD:
+With the RC, every read and write passes at every corner, at every size in the
+tables below. `CLK` to `DOUT` at the far column, typical / fast / slow, in ps,
+at a 2 ns period, 20 ps slew and 2 fF:
+
+| Words | 2 bits | 8 bits | 16 bits | 18 bits | 32 bits | 34 bits | 64 bits |
+|---|---|---|---|---|---|---|---|
+| 64 | 236 / 175 / 335 | 258 / 189 / 370 | 289 / 211 / 419 | 301 / 225 / 427 | 313 / 238 / 440 |  |  |
+| 128 | 242 / 179 / 345 | 264 / 194 / 379 | 290 / 213 / 423 | 309 / 231 / 439 | 324 / 246 / 458 |  |  |
+| 256 | 247 / 181 / 354 | 289 / 219 / 410 | 292 / 216 / 429 | 341 / 262 / 474 | 370 / 289 / 507 | 391 / 308 / 534 | 410 / 323 / 562 |
+| 512 | 259 / 190 / 372 | 278 / 205 / 405 | 295 / 220 / 433 | 332 / 247 / 473 | 356 / 270 / 501 | 375 / 286 / 526 | 438 / 348 / 597 |
+| 1024 | 287 / 215 / 411 | 306 / 230 / 438 | 325 / 248 / 463 | 366 / 274 / 518 | 391 / 296 / 549 | 408 / 312 / 572 | 473 / 376 / 642 |
+| 2048 | 354 / 266 / 502 | 373 / 284 / 529 | 392 / 302 / 554 | 434 / 330 / 610 | 460 / 357 / 639 | 478 / 372 / 662 | 570 / 467 / 757 |
+
+The steps in width are the generator's: the driver rows and a second `SAE`
+riser at 18 bits, and a longer `SAE` pulse at 34, 66 and 98. 64 words past 16
+bits are simulated only to interpolate; 256 x 64 does not route
+([Next](#next)).
+
+Inside some of the widest macros the wordlines, bitlines and `SAE` meet like
+this, in ps after `CLK`. The bitline split is `|BL - BLN|` when each column's
+`SAE` crosses half VDD:
 
 | Macro | Corner | CLK to DOUT, near / far | Wordline at half VDD, near / far | Bitline split at SAE, near / far | Write margin |
 |---|---|---|---|---|---|
-| 512 x 64 | typical | 370 / 441 ps | 180 / 223 ps | 687–690 / 497–501 mV | 157.9 ps |
-| 512 x 64 | fast | 275 / 335 ps | 138 / 183 ps | 759–761 / 451–455 mV | 64.8 ps |
-| 512 x 64 | slow | 530 / 622 ps | 251 / 293 ps | 609–611 / 513–517 mV | 281.1 ps |
-| 2048 x 64 | typical | 469 / 540 ps | 210 / 253 ps | 471–473 / 296–297 mV | 164.8 ps |
-| 2048 x 64 | fast | 355 / 415 ps | 167 / 212 ps | 551–554 / 280–282 mV | 79.1 ps |
-| 2048 x 64 | slow | 662 / 754 ps | 285 / 327 ps | 391–393 / 298–300 mV | 283.0 ps |
+| 512 x 64 | typical | 383 / 438 ps | 206–207 / 249–250 ps | 684–687 / 510–517 mV | 183 ps |
+| 512 x 64 | fast | 290 / 348 ps | 166–168 / 210–212 ps | 752–753 / 453–470 mV | 89 ps |
+| 512 x 64 | slow | 540 / 597 ps | 277–278 / 319–320 ps | 610–612 / 527–531 mV | 310 ps |
+| 2048 x 64 | typical | 514 / 570 ps | 285–312 / 328–354 ps | 371–431 / 210–268 mV | 307 ps |
+| 2048 x 64 | fast | 409 / 467 ps | 251–282 / 296–327 ps | 365–479 / 134–229 mV | 215 ps |
+| 2048 x 64 | slow | 700 / 757 ps | 353–377 / 395–419 ps | 345–377 / 258–289 mV | 430 ps |
+| 1024 x 128 | typical | 506 / 633 ps | 254–292 / 322–359 ps | 631–666 / 417–532 mV | 247 ps |
+| 1024 x 128 | fast | 402 / 532 ps | 215–258 / 285–329 ps | 682–741 / 382–587 mV | 136 ps |
+| 1024 x 128 | slow | 687 / 818 ps | 325–358 / 392–425 ps | 561–584 / 445–501 mV | 405 ps |
+| 2048 x 128 | typical | 610 / 737 ps | 360–368 / 427–436 ps | 454–468 / 272–289 mV | 350 ps |
+| 2048 x 128 | fast | 500 / 631 ps | 331–344 / 401–415 ps | 467–508 / 229–268 mV | 231 ps |
+| 2048 x 128 | slow | 807 / 938 ps | 425–430 / 491–496 ps | 408–413 / 306–312 mV | 508 ps |
 
+The smallest far split of any macro is 2048 x 64's at the fast corner, 134 mV.
 The write margin is measured from the wordline's fall at the band, so for
-the far column it is approximate. Wire RC is not most of the cost of width.
-Before the precharge rows, 512 x 64 at typical was 155 ps slower than 512 x 2
-with lumped wires, and the RC added another 76 ps.
+the far column it is approximate.
 
-`views._WIDTH_ANCHORS` (to 32 bits) and `views._STRAPPED_WIDTH_ANCHORS` (34
-to 64, with the [precharge rows](#precharge)) hold a sweep of these runs at
-every corner. Each anchor is the far column's `CLK` to `DOUT` less the same
-netlist's at 2 bits (at 8 slots, 32 bits and over are simulated only to
-interpolate):
+### The Liberty model
 
-| Word slots a side | Corner | At 2 bits | +8 bits | +16 bits | +32 bits | +34 bits | +64 bits |
-|---|---|---|---|---|---|---|---|
-| 8 | typical / fast / slow | 237.9 / 177.7 / 336.9 ps | 33.2 / 24.7 / 49.0 | 73.8 / 55.5 / 109.2 | 113.2 / 87.8 / 161.1 | 98.5 / 73.9 / 146.1 | 148.6 / 118.4 / 206.3 |
-| 64 | typical / fast / slow | 269.4 / 199.8 / 383.3 ps | 36.5 / 27.4 / 53.5 | 73.6 / 55.5 / 108.6 | 119.8 / 92.9 / 170.4 | 106.8 / 80.6 / 156.8 | 171.1 / 135.2 / 238.8 |
-| 256 | typical / fast / slow | 349.8 / 259.1 / 501.0 ps | 36.2 / 27.2 / 53.3 | 72.9 / 55.1 / 107.9 | 117.3 / 91.6 / 165.7 | 124.5 / 99.5 / 173.1 | 189.8 / 156.3 / 253.3 |
+`estimate_timing` takes `CLK` to `DOUT` and the read and write energies from
+these runs (`views._RUNS`), interpolated in columns within one kind of stack
+and in depth, with a margin of 1.25 (`MARGIN`) on the delay. At shapes it is
+not given it is within 3% below and 5% above the run before the margin
+(`SRAM6T_CHECK_RUNS` in `tests/test_sram_liberty.py`). Some values, at 20 ps
+slew and 2 fF:
 
-From 34 to 64 bits the delay is a straight line in width: 512 x 48, 56 and 62
-at typical are within 1.5 ps of it.
-
-`estimate_timing` adds the anchor for its width, interpolated in columns and
-depth, to the 2-bit depth anchor, with a margin of 1.25 (`MARGIN`). Its
-Liberty is 14–23% above the reduced runs at every width, depth and corner.
-Some values, at 20 ps slew and 2 fF:
-
-| Macro | Liberty, typical | Reduced run | Liberty min period, slow |
+| Macro | Liberty, typical | Reduced run | Liberty min period, typical / fast / slow |
 |---|---|---|---|
-| 64 x 16 | 379.8 ps | 311.7 ps | 786 ps |
-| 512 x 16 | 420.1 ps | 343.0 ps | 971 ps |
-| 512 x 64 | 542.0 ps | 440.5 ps | 1216 ps |
-| 2048 x 64 | 642.4 ps | 539.6 ps | 1768 ps |
+| 64 x 16 | 361 ps | 289 ps | 530 / 389 / 766 ps |
+| 512 x 16 | 368 ps | 295 ps | 620 / 462 / 899 ps |
+| 512 x 32 | 445 ps | 356 ps | 721 / 545 / 1014 ps |
+| 512 x 64 | 548 ps | 438 ps | 871 / 683 / 1194 ps |
+| 1024 x 64 | 591 ps | 473 ps | 1014 / 794 / 1390 ps |
+| 2048 x 64 | 712 ps | 570 ps | 1341 / 1065 / 1819 ps |
+| 1024 x 128 | 791 ps | 633 ps | 1341 / 1098 / 1767 ps |
+| 2048 x 128 | 921 ps | 737 ps | 1677 / 1381 / 2202 ps |
 
-The estimate still leaves out bitline RC in the 2-bit anchors (with it, the
-reduced netlist at 2 bits is 8, 7, 12 and 26 ps slower than the full benches
-at 64, 512, 1024 and 2048 words, typical) and extracted wires: the RC is a
-per-um estimate. The full benches behind those anchors predate the access
-latches' move to `LCK`, which made the reduced 2-bit runs 2 to 6 ps faster.
+Load costs 2.0 / 1.3 / 3.3 ps a fF at the column's foot, and up to 4 ps more
+at the far end of a 64-column stack, whose `DOUT` riser is 6.5 kOhm. Against
+runs at 0.5 to 32 fF (512 x 16) and at 8 and 32 fF (1024 x 128) the tables are
+25 to 32% above in delay and 7% or more above in transition time.
+
+Energy, read / write, in pJ, with no `DOUT` moving (the Liberty adds that per
+pin). A read costs a little more than a write: it swings the bitline pairs of
+all four mux columns of each bit.
+
+| Macro | Typical | Fast | Slow |
+|---|---|---|---|
+| 64 x 16 | 0.15 / 0.13 | 0.20 / 0.18 | 0.11 / 0.10 |
+| 512 x 32 | 0.52 / 0.48 | 0.70 / 0.65 | 0.40 / 0.37 |
+| 512 x 64 | 1.07 / 0.99 | 1.54 / 1.43 | 0.79 / 0.73 |
+| 1024 x 64 | 1.63 / 1.55 | 2.38 / 2.27 | 1.18 / 1.13 |
+| 1024 x 128 | 3.28 / 3.03 | 4.95 / 4.57 | 2.34 / 2.17 |
+| 2048 x 128 | 6.22 / 6.00 | 9.92 / 9.60 | 4.17 / 4.04 |
+
+The estimate still leaves out extracted wires: the RC is a per-um estimate.
+
+The minimum period is a formula over `CLK` to `DOUT`, not a measured limit.
+Eleven macros from 64 x 16 to 2048 x 128 read and write correctly when clocked
+at it, at all three corners, in the same reduced netlist and with the same
+`CLK` to `DOUT` as at 2 ns to within 1.1 ps. How much shorter they would run was
+not searched.
 
 ### Precharge
 
 `PRECHN` drives 48 fins a bit and the controller's interlock: 3,136 fins at
-64 bits, 6,216 at 128. To 32 bits it is one inverter among the controller's
+64 bits, 6,216 at 128. To 16 bits it is one inverter among the controller's
 gates. Past that, three things are in the way:
 
 - **The line up a stack.** The leaves' 18 nm M3 track is 11.6 kOhm at 64
@@ -543,8 +651,10 @@ With the line and the band's wiring in the reduced netlist, a 128-bit macro
 built that way does not read its far column at typical: `PRECHN` at the
 upper stack's foot crosses half VDD 399 ps after `CLK`, the far bitlines
 never fall below 0.54 V and have split 100 mV when `SAE` fires. Built
-that way, 512 x 64 and 1024 x 64 do not read theirs at the fast corner. So
-past 32 bits (`MacroSpec.prechn_rows`):
+that way, 512 x 64 and 1024 x 64 do not read theirs at the fast corner. At 32
+bits they read, but the far column's precharge turns off 50 to 110 ps after
+its wordline rises, at 1024 words after `SAE`. So past 16 bits
+(`PRECHN_ROWS_BITS`, `MacroSpec.prechn_rows`):
 
 - **Strap.** A 126 nm M3 strap stands 18 nm from each `PRECHN` track, on the
   array's side, in the columns, the end rows and the band's stub. It is
@@ -552,32 +662,21 @@ past 32 bits (`MacroSpec.prechn_rows`):
   flush with its M3 on a pair of sides, so the join stops 18 nm short of
   each via. A stack's two lines are about 0.7 kOhm at 64 columns.
 - **Chain.** `EN` to `PRECHN` is three or five inverters, tapered to a last
-  stage at a fanout of 6 (`PRECHN_FANOUT`): 3, 12 and 36 fingers at 34 bits,
-  2, 5, 12, 30 and 66 at 64, and 3, 7, 20, 50 and 130 at 128.
-- **Rows.** The last three stages of five, or two of three, are drawn in two
-  rows, half in each (6, 15 and 33 fingers at 64 bits, 10, 25 and 65 at
-  128), one at the control end's foot and one at its top, the last stage
-  centred under the spine. A long inverter's gate is one strip of local
-  interconnect, about 20 Ohm a finger, and its output one M2 bar a band,
-  9 Ohm a finger, so these gates take a gate contact and an output column on
-  M3 every 8 fingers (`Gate.taps`).
+  stage at a fanout of 6 (`PRECHN_FANOUT`): 3, 8 and 20 fingers at 18 bits,
+  3, 12 and 36 at 34, 2, 5, 12, 30 and 66 at 64, and 3, 7, 20, 50 and 130 at
+  128.
+- **Rows.** The last three stages of five, or two of three, are drawn in the
+  two [driver rows](#control-end), half in each (6, 15 and 33 fingers at 64
+  bits, 10, 25 and 65 at 128), one at the control end's foot and one at its
+  top, the last stage beside the spine's middle.
 - **Risers.** Each of the spine's two lines takes two M5 risers.
 
-From a row's output bars to its stack's lines, the drawn band is under the
-figures the timing model uses (`MacroSpec.prechn_feed_ohm`), in ohm from
-`scripts/sram6t_band_feed.py`, a resistor network of the net's M2 to M5 in a
-built macro's band:
+From a row's output bars to its stack's lines the timing model takes 220 ohm
+up and 165 down (`PRECHN_FEED_OHM`). `scripts/sram6t_band_feed.py`, a resistor
+network of the net's M2 to M5 in a built macro's band, gives 161 to 217 and 121
+to 167 over 23 sizes from 64 x 18 to 2048 x 128.
 
-| Macro | Upper stack, drawn / model | Lower stack, drawn / model |
-|---|---|---|
-| 256 x 34 | 181–200 / 220 | 123–141 / 153 |
-| 512 x 34 | 160–179 / 220 | 127–146 / 153 |
-| 512 x 64 | 146–157 / 187 | 108–119 / 128 |
-| 1024 x 64 | 148–160 / 187 | 114–125 / 128 |
-| 2048 x 64 | 164–175 / 187 | 114–126 / 128 |
-| 1024 x 128 | 154–160 / 165 | 102–108 / 111 |
-
-Past 32 bits the reduced netlist keeps this wiring: `PRECHN`, `YSEL` and
+Past 16 bits the reduced netlist keeps this wiring: `PRECHN`, `YSEL` and
 `YSELN` up each stack as ladders with the columns' gates on their taps, the
 band's feed to each stack's foot (`MacroSpec.prechn_feed_ohm`), the
 net that reaches the rows and each row's track onto its last stage's gates
@@ -585,12 +684,41 @@ net that reaches the rows and each row's track onto its last stage's gates
 
 | Corner | `PRECHN` off at the driver / the stack's foot / the far column | Wordline, near / far | Far bitline split at `SAE` |
 |---|---|---|---|
-| typical | 109 / 119 / 214 ps | 209 / 277 ps | 442 mV |
-| fast | 92 / 101 / 211 ps | 167 / 237 ps | 428 mV |
-| slow | 140 / 151 / 239 ps | 282 / 349 ps | 454 mV |
+| typical | 106 / 121 / 221 ps | 254–292 / 322–359 ps | 417–532 mV |
+| fast | 88 / 103 / 220 ps | 215–258 / 285–329 ps | 382–587 mV |
+| slow | 138 / 154 / 245 ps | 325–358 / 392–425 ps | 445–501 mV |
 
-To 32 bits the netlist takes these wires as capacitance, as its anchors are
-taken; see [Next](#next).
+### The sense pulse
+
+`SAE` is a pulse: it rises at `SAMPLE` and falls `done_delay` inverters later,
+at `DONE`. It thins on its way up a stack, a line of 24 nm M5 with a sense
+amplifier's 18 fins on it every um, and an amplifier needs about 20 ps of it
+over half the supply to latch: at the fast corner every run whose far pulse
+had 11 ps or less failed, and every one with 18 ps or more read. Its peak does
+not tell them apart. Driven from the mode row through the band's
+trunk and risers, the pulse did not reach the far column of several macros at
+the fast corner. Two things fix it:
+
+- **Driver rows.** Past 16 bits `SAE`'s last two stages stand beside
+  `PRECHN`'s in the two driver rows, one by each stack
+  (`SAE_ROW_STAGES`). Only the stage before crosses the control end. A row's
+  feed to its stack is 400 ohm up and 300 down on two risers, 290 and 240 on
+  four (`SAE_FEED_OHM`).
+- **Length.** `auto_done_delay` grows with the stack.
+
+| Bits | `done_delay` | `SAE` risers a stack | At the driver, fast corner | At the far column, fast corner |
+|---|---|---|---|---|
+| to 16 | 11 | 1, from the mode row | 38 ps | 25 to 37 ps |
+| 18 to 32 | 11 | 2 | 43 ps | 38 to 42 ps |
+| 34 to 64 | 17 | 2 | 61 ps | 43 to 58 ps |
+| 66 to 96 | 27 | 4 | 82 ps | 59 to 76 ps |
+| 98 to 128 | 35 | 4 | 100 ps | 54 to 81 ps |
+
+The fast corner is the hardest, because the delay chain is at its quickest
+there. Shorter pulses fail it: 13 inverters at 256 x 32 from the mode row, and
+25 at 1024 x 128. 15 pass at 512 x 64 and 29 at 1024 x 128. At
+1024 x 16 and 2048 x 16, where the far pulse is the shortest (25 ps), 9
+inverters read and 7 do not.
 
 ### Past 64 bits
 
@@ -601,8 +729,8 @@ and a far write of 0 fails:
 
 - The bitcell's 18 nm wordline is 11.6 kOhm from end to end. A 340 ps
   wordline pulse peaks at 0.55 V at the far column.
-- `SAE` is a pulse of about 70 ps on two M5 risers and reaches the far
-  column at 0.32 V.
+- `SAE`, then a pulse of about 70 ps on two M5 risers, reaches the far column
+  at 0.32 V.
 
 A longer sense delay alone, or more risers alone, does not recover the read:
 the far bitlines have split 53 to 93 mV when `SAE` fires, because the
@@ -612,8 +740,8 @@ changes these together:
 | | To 64 bits | Past 64 bits |
 |---|---|---|
 | Wordline on M3 | the bitcell's 18 nm | 54 nm, drawn over it (`ColumnSpec.wordline_m3`) |
-| `done_delay` | 9, or 13 past 32 bits | 21 |
-| `SAE` risers on M5 | 1, or 2 past 32 bits | 4 |
+| `done_delay` | 11, or 17 past 32 bits | 27, or 35 past 96 |
+| `SAE` risers on M5 | 1, or 2 past 16 bits | 4 |
 
 The wide wordline is three bitcell widths on the same track, in the rows and
 across the end rows, 54 nm from the next wordline. The deck does not check
@@ -635,52 +763,27 @@ column:
 
 | Macro | CLK to DOUT, typical / fast / slow | Write margin, typical / fast / slow |
 |---|---|---|
-| 1024 x 66 | 471.5 / 356.1 / 668.4 ps | 239.6 / 162.0 / 364.2 ps |
-| 1024 x 96 | 537.8 / 412.6 / 753.3 ps | 213.4 / 122.9 / 349.8 ps |
-| 1024 x 128 | 615.0 / 481.0 / 849.3 ps | 166.0 / 50.1 / 316.5 ps |
-| 2048 x 66 | 537.7 / 410.8 / 755.8 ps | 224.0 / 150.2 / 340.8 ps |
-| 2048 x 96 | 606.1 / 469.2 / 842.7 ps | 201.1 / 111.5 / 334.9 ps |
-| 2048 x 128 | 686.1 / 541.2 / 941.0 ps | 153.1 / 43.2 / 302.4 ps |
-
-At 66 bits the delay is within a few ps of 64 bits': the later `SAE` takes
-what the faster wordline gives. The fast corner's write margin at 128 bits,
-43 to 50 ps, is the least of any macro (512 x 64 has 64.8 ps).
-
-`views._WIDE_WIDTH_ANCHORS` holds these runs less the 2-bit ones. It is a
-table of its own, because the delay does not carry on from the 64-bit column:
-
-| Word slots a side | Corner | At 2 bits | +66 bits | +96 bits | +128 bits |
-|---|---|---|---|---|---|
-| 128 | typical / fast / slow | 299.1 / 221.2 / 427.0 ps | 172.4 / 135.0 / 241.4 | 238.7 / 191.5 / 326.2 | 315.9 / 259.8 / 422.3 |
-| 256 | typical / fast / slow | 349.8 / 259.1 / 501.0 ps | 187.9 / 151.7 / 254.7 | 256.2 / 210.1 / 341.7 | 336.2 / 282.1 / 440.0 |
-
-The Liberty is 18 to 23% above these runs:
-
-| Macro | Liberty, typical | Reduced run | Liberty min period, typical / fast / slow |
-|---|---|---|---|
-| 1024 x 66 | 575.0 ps | 471.5 ps | 998 / 753 / 1408 ps |
-| 1024 x 128 | 754.4 ps | 615.0 ps | 1297 / 1009 / 1790 ps |
-| 2048 x 66 | 640.0 ps | 537.7 ps | 1258 / 950 / 1773 ps |
-| 2048 x 128 | 825.4 ps | 686.1 ps | 1565 / 1214 / 2161 ps |
-
-The runs above are clocked at 2000 ps. Clocked at the Liberty's minimum
-period instead, these macros pass at every corner, their delays within
-1.5 ps and their write margins within 1 ps of the runs above. So do
-512 x 2, 512 x 32, 256 x 34 and the 64-bit macros at 512, 1024 and 2048
-words.
+| 1024 x 66 | 472 / 372 / 644 ps | 301 / 222 / 429 ps |
+| 1024 x 96 | 542 / 440 / 721 ps | 282 / 192 / 420 ps |
+| 1024 x 98 | 550 / 448 / 730 ps | 310 / 212 / 458 ps |
+| 1024 x 128 | 633 / 532 / 818 ps | 247 / 136 / 405 ps |
+| 2048 x 66 | 580 / 475 / 769 ps | 403 / 327 / 524 ps |
+| 2048 x 96 | 677 / 573 / 872 ps | 405 / 319 / 540 ps |
+| 2048 x 98 | 693 / 589 / 889 ps | 469 / 371 / 618 ps |
+| 2048 x 128 | 737 / 631 / 938 ps | 350 / 231 / 507 ps |
 
 One macro of 128 bits is smaller than two of 64 and slower. At 1024 words it
-is 5465.6 um^2 against 5881.8 (7% less), and its Liberty `CLK` to `DOUT` at
-typical is 754 ps against 579. The provider takes the one macro: a word of
+is 5438.3 um^2 against 5854.5 (7% less), and its Liberty `CLK` to `DOUT` at
+typical is 791 ps against 591. The provider takes the one macro: a word of
 65 to 128 bits at 1024 or 2048 words is a single slice, and a wider word is
 cut evenly (148 bits is two slices of 74).
 
 What is checked at 128 bits, at 1024 and 2048 words: DRC (the columns' own
 findings only), one root a supply, each right-strip `B` rail on the control
-end's, and the M3 clearance above; the centre band's LVS at 1024 x 128; and
-the column's LVS with the wide wordline. The whole macro's LVS is not run
-past 3 bits at these depths. 512 x 128 does not route: its stacks have no M5
-tracks left for the data lines (512 x 96 does).
+end's, and the M3 clearance above; the centre band's LVS; and the column's LVS
+with the wide wordline. The whole macro's LVS is not run past 3 bits at these
+depths. 512 x 128 does not route: its stacks have no M5 tracks left for the
+data lines (512 x 96 does).
 
 ## Minimum-area proof for the bitcell
 
@@ -733,16 +836,21 @@ outputs, `witness.gds` and the DRC reports. A successful report has status
 
 ## Next
 
-- Long gates. `B[j]` and `RB` are inverters of 72 to 432 fingers on one gate
-  contact and one output column, about 20 Ohm of gate strip and 9 Ohm of
-  output bar a finger, and the netlist takes them as ideal. `Gate.taps`
-  contacts and taps a gate every few fingers.
+- `B` drivers at 256 words. Split there too, 256 x 32 reads 32 ps faster at
+  typical and 256 x 60 28 ps, and 256 x 64 7 ps slower. Where one driver
+  stays, packing `RB` beside its load would take up to 20 ps off some widths,
+  256 x 8 among them.
+- Thin margins, both at the fast corner: 2048 x 64's far bitlines have split
+  134 mV when `SAE` fires, and to 16 bits at 1024 and 2048 words the far
+  column's pulse is 25 ps, one step of `done_delay` above the shortest that
+  reads.
+- The shortest period a macro runs at: the Liberty's is a formula over `CLK`
+  to `DOUT`, and has only been shown to pass.
 - A whole-macro LVS at 128 bits.
-- 512 x 128: M5 tracks for its data lines. 256 x 64 does not route either
-  (`no M5 track for G1[0]`), though `MAX_BITS_BY_WORDS` offers it.
+- 512 x 128: M5 tracks for its data lines. 256 x 60, 62 and 64 do not route
+  either (`no M5 track for G1[0]`), though `MAX_BITS_BY_WORDS` offers them.
 - Bench results on the macro's extraction (`6t-bench --extraction r|rc`).
-- Bitline RC in the 2-bit depth anchors (7–26 ps at typical, from the
-  reduced netlist), and the benches behind them on the present latch clock.
+- Full benches on the present layout.
 - Past 256 word slots a side (4096 words): a rank on more M2 levels or other
   layers, and a second strip tap.
 - A dashboard row.

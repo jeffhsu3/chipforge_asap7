@@ -7,6 +7,7 @@ bench also need gdscheck, KLayout and ngspice.
 
 from __future__ import annotations
 
+import itertools
 import shutil
 from pathlib import Path
 
@@ -48,8 +49,6 @@ KNOWN_TILE_FINDINGS = {
     "M4.AUX.2",
     "M2.S.4",
     "SRAM.LISD.S.4",
-    "M1.S.4",
-    "V0.M1.AUX.3",
 }
 FLATTEN = ("sram_cell_*", "tapcell_*", "FILLER_*", "dummy_*", "sramcol_*", "array_*", "half_*", "end_row_*",
            "io6t_*", "iocol270_*", "bitline_mux270_*", "sarow*", "wrdrv*", "outlatch*", "*__row", "*__leaf*",
@@ -481,37 +480,41 @@ def test_the_control_end_packs_every_gate_into_rows_no_wider_than_the_macro():
     from chipforge_asap7.sram6t.control_end import control_gates, control_items
     from chipforge_asap7.sram6t.periphery import GATE_PITCH_NM, MacroSpec
 
-    spec = MacroSpec(16, 32)
-    max_width = spec.control_width_nm - GATE_PITCH_NM
-    items = control_items(spec, max_width, {"SAE"})
-    assert all(it.width <= max_width for it in items)
-    gates = [g for it in items if not it.latch for g in it.spec.gates]
-    assert sorted(g.out for g in gates) == sorted(g.out for g in control_gates(spec))
-    latches = [it for it in items if it.latch]
-    assert sum(it.spec.latches for it in latches) == 1 + spec.address_bits + 1 + spec.bits
-    for it in items:
-        _ = None if it.latch else it.spec.net_levels  # every row's nets fit its M2 levels
+    for spec in (MacroSpec(16, 16), MacroSpec(16, 32)):
+        max_width = spec.control_width_nm - GATE_PITCH_NM
+        items = control_items(spec, max_width, {"SAE"})
+        assert all(it.width <= max_width for it in items)
+        gates = [g for it in items if not it.latch for g in it.spec.gates]
+        rows = list(spec.driver_row.gates) * spec.prechn_rows if spec.driver_row else []
+        assert sorted(g.out for g in gates) == sorted(g.out for g in [*control_gates(spec), *rows])
+        latches = [it for it in items if it.latch]
+        assert sum(it.spec.latches for it in latches) == 1 + spec.address_bits + 1 + spec.bits
+        for it in items:
+            _ = None if it.latch else it.spec.net_levels  # every row's nets fit its M2 levels
 
 
 def test_each_control_end_row_stays_within_its_tap_s_reach():
     """ACTIVE.LUP.1: a row's one tap, at its end, serves 30 um.  Past 128 word
     slots a side the control end is wider than that, so its rows stop at
-    `ROW_TAP_REACH_NM`, and the replica's ``RB`` load is cut into gates that
-    fit them."""
+    `ROW_TAP_REACH_NM`, and the latch and gate rows stand in its middle,
+    under the spine their lines go up.  The replica's row and the ``B``
+    units' are cut into cells with a tap each where they are longer."""
     from chipforge_asap7.sram6t.control_end import control_items
-    from chipforge_asap7.sram6t.periphery import (
-        MAX_LOAD_FINGERS,
-        ROW_TAP_REACH_NM,
-        MacroSpec,
-    )
+    from chipforge_asap7.sram6t.periphery import ROW_TAP_REACH_NM, MacroSpec, split_replica_row
 
-    spec = MacroSpec(256, 64)
-    assert spec.control_width_nm > ROW_TAP_REACH_NM == spec.control_row_nm
-    items = control_items(spec, spec.control_row_nm, {"SAE"})
-    assert all(it.width <= ROW_TAP_REACH_NM for it in items)
-    loads = [g for g in spec.replica.gates if g.out.startswith("RBX")]
-    assert len(loads) == 3 and max(g.fingers for g in loads) <= MAX_LOAD_FINGERS
-    assert max(g.fingers for g in loads) - min(g.fingers for g in loads) <= 1
+    for wordlines, bits, replicas in ((256, 64, 1), (256, 128, 2)):
+        spec = MacroSpec(wordlines, bits)
+        assert spec.control_width_nm > ROW_TAP_REACH_NM == spec.control_row_nm
+        items = control_items(spec, spec.control_row_nm, {"SAE"})
+        for it in items:  # from a row's first gate to its tap
+            first = 0 if it.latch else min(it.spec.placement[0].values()) * 54
+            assert it.width - first <= ROW_TAP_REACH_NM, it.name
+        assert all(it.x + it.width <= spec.control_width_nm for it in items)
+        assert len(split_replica_row(spec)) == replicas == sum("_r0" in it.name or "_r1" in it.name for it in items)
+        inner = [it for it in items if it.latch or it.name.rsplit("_", 1)[1].startswith("g")]
+        assert {it.x for it in inner} == {spec.row_x_nm}
+        assert abs(2 * spec.row_x_nm + spec.control_row_nm - spec.control_width_nm) <= 2 * 216 + 54
+    assert MacroSpec(64, 128).row_x_nm == 0
 
 
 def test_a_cut_replica_load_matches_its_netlist(tmp_path: Path, require_klayout, monkeypatch):
@@ -749,7 +752,7 @@ def test_jogs_keep_the_m4_rules_between_neighbouring_tracks():
 
 @pytest.mark.parametrize(
     ("wordlines", "bits"),
-    [(8, 3), (64, 3), (128, 3), pytest.param(256, 3, marks=pytest.mark.slow)],  # 128: 9 min; 256: 45 min
+    [(8, 3), (64, 3), (128, 3), pytest.param(256, 3, marks=pytest.mark.slow)],  # 128: 9 min; 256: over an hour
 )
 def test_the_macro_matches_its_netlist(tmp_path: Path, require_klayout, wordlines, bits):
     """The band and both stacks, the lower one bit shorter."""
@@ -764,7 +767,7 @@ def test_the_macro_matches_its_netlist(tmp_path: Path, require_klayout, wordline
     cells.library.write_gds(str(gds))
     cdl.write_text(macro.netlist)
     result = run_hierarchical_lvs(gds, cdl, tmp_path / "lvs", cell_name=macro.cell.name,
-                                  flatten_circuits=MACRO_FLATTEN)  # fmt: skip
+                                  flatten_circuits=MACRO_FLATTEN, timeout=4 * 3600)  # fmt: skip
     assert result.matched, result.failing
 
 
@@ -980,20 +983,154 @@ def test_the_control_end_keeps_facing_wells_108_nm_apart(wordlines, bits):
     assert len(boxes) > 4 and min(gaps) >= 108
 
 
-def test_the_replica_load_is_cut_to_gates_a_control_end_row_holds():
+def test_the_replica_load_is_cut_to_gates_a_control_end_row_holds(monkeypatch):
     """One ``RB`` load gate is 400 fingers at most, and no more than its row
-    holds: at 64 word slots a side that is 320, which a taller NAND's load
-    passes from 66 bits."""
+    holds: at 32 word slots a side that is 192.  No macro with one driver a
+    ``B`` line passes it (the wider ones have their drivers split), so a lower
+    limit shows the cut."""
+    from chipforge_asap7.sram6t import periphery
     from chipforge_asap7.sram6t.periphery import GATE_PITCH_NM, MacroSpec, replica_row
 
     def loads(spec):
         return [g.fingers for g in replica_row(spec).gates if g.out.startswith("RBX")]
 
-    assert loads(MacroSpec(64, 64)) == [284] and loads(MacroSpec(128, 64)) == [286, 286]
-    assert loads(MacroSpec(64, 66)) == [166, 165] and loads(MacroSpec(128, 128)) == [286, 286, 285]
-    for wl, bits in ((8, 16), (32, 64), (64, 64), (64, 66), (64, 78), (128, 128), (256, 128)):
+    assert loads(MacroSpec(64, 26)) == [94]
+    for wl, bits in ((8, 16), (32, 60), (64, 26), (128, 26)):
         spec = MacroSpec(wl, bits)
-        assert (max(loads(spec)) + 6) * GATE_PITCH_NM <= spec.control_row_nm
+        assert not spec.b_split and (max(loads(spec)) + 6) * GATE_PITCH_NM <= spec.control_row_nm
+    monkeypatch.setattr(periphery, "MAX_LOAD_FINGERS", 40)
+    assert loads(MacroSpec(64, 26)) == [32, 31, 31]
+
+
+SPLIT_SHAPES = ((64, 28), (64, 40), (64, 60), (64, 64), (64, 128), (128, 32), (128, 64), (128, 128), (256, 2), (256, 32), (256, 64), (256, 128))
+
+
+def test_a_long_b_line_has_a_driver_unit_by_each_strip():
+    """Past `B_SPLIT_FINGERS`, or past `B_SPLIT_WIDE_FINGERS` in a macro wider
+    than `B_SPLIT_WIDE_BITS`, a ``B`` line's last two stages are four units,
+    ``[B/8][T3/4][B/8]``, one over each half's strip on each side, at least
+    the fins they replace; the stages before stay in the select row.  The
+    replica's ``RB`` is one such unit, on one rail's slice inputs, with
+    ``RWLR``'s NAND at their end."""
+    from chipforge_asap7.sram6t.periphery import (
+        B_SPLIT_FINGERS,
+        B_SPLIT_WIDE_BITS,
+        B_SPLIT_WIDE_FINGERS,
+        FINGER_FINS,
+        MacroSpec,
+        b_driver_rows,
+        macro_devices,
+        split_replica_row,
+    )
+
+    for wl, bits in ((8, 16), (32, 32), (64, 26), (128, 16), (128, 26)):
+        spec = MacroSpec(wl, bits)
+        assert spec.b_fingers[-1] <= B_SPLIT_FINGERS and not spec.b_split and b_driver_rows(spec) == ()
+    assert MacroSpec(128, 26).b_fingers[-1] > MacroSpec(64, 28).b_fingers[-1]  # the narrower one keeps one driver
+    for wl, bits in SPLIT_SHAPES:
+        spec = MacroSpec(wl, bits)
+        chain, (arm, pre) = spec.b_fingers, spec.b_unit
+        assert spec.b_split and 8 * arm >= chain[-1] and 4 * pre >= chain[-2]
+        assert chain[-1] > (B_SPLIT_WIDE_FINGERS if bits > B_SPLIT_WIDE_BITS else B_SPLIT_FINGERS)
+        head = [g.out for g in spec.select.gates if g.out.startswith("B[0]")]
+        assert head == [f"B[0]_T{k}" for k in range(len(chain) - 2)]
+        devs = macro_devices(spec)
+        for j in range(4):
+            drives = [d for d in devs if f"B[{j}]" in (d.drain, d.source)]
+            assert {d.name[1:4] for d in drives} == {"DUL", "DUR", "DLL", "DLR"}
+            assert sum(d.fins for d in drives if d.model.startswith("n")) == 8 * arm * FINGER_FINS // 2
+            takes = [d for d in devs if d.gate == f"B[{j}]_T{len(chain) - 3}"]
+            assert sum(d.fins for d in takes if d.model.startswith("n")) == 4 * pre * FINGER_FINS // 2
+        # Each unit stands over its own strip, and within a riser's reach of its middle.
+        reach = spec.wordlines * 108 / 2 + 108
+        for xs in spec.b_riser_nm.values():
+            assert all(abs(x - middle) <= reach for x, middle in zip(xs, spec.strip_middles_nm, strict=True)), (wl, bits)
+        # The replica: the unit's two arms as one gate, and a rail's inputs in two.
+        gates = {g.out: g.fingers for _, row in split_replica_row(spec) for g in row.gates}
+        assert (gates["RB"], gates["RB_T3"], gates["RBX0"]) == (2 * arm, pre, gates["RBX1"])
+        a_rail = sum(d.fins for d in devs if d.gate == "B[0]" and d.name.startswith("MWSUL"))
+        on_rb = sum(d.fins for d in devs if d.gate == "RB")
+        assert on_rb == pytest.approx(a_rail, rel=0.05, abs=2 * FINGER_FINS), (wl, bits)  # whole fingers, in two halves
+
+
+def test_a_macro_with_split_b_drivers_matches_its_netlist(tmp_path: Path, asap7_drc, require_klayout, monkeypatch):
+    """The units by the strips, their risers and the one-rail replica, drawn
+    and in the netlist alike, on a macro small enough for a whole LVS."""
+    from chipforge_asap7.sram6t import periphery
+    from chipforge_asap7.sram6t.macro import build_macro
+    from chipforge_asap7.verification import run_hierarchical_lvs
+
+    monkeypatch.setattr(periphery, "B_SPLIT_FINGERS", 0)
+    monkeypatch.setattr(periphery.MacroSpec, "b_fingers", property(lambda self: (1, 3, 8)))
+    spec = periphery.MacroSpec(16, 3)
+    assert spec.b_split and spec.b_unit == (1, 1)
+    cells = load_cells()
+    macro = build_macro(spec, cells)
+    gds, cdl = tmp_path / "macro.gds", tmp_path / "macro.cdl"
+    cells.library.write_gds(str(gds))
+    cdl.write_text(macro.netlist)
+    assert all(f".SUBCKT sram6t_ctl_128x3_{row} " in macro.netlist for row in ("b0l", "b0r", "r0"))
+    findings = set(asap7_drc(cells.library, macro.cell))
+    assert findings <= KNOWN_TILE_FINDINGS, findings
+    result = run_hierarchical_lvs(gds, cdl, tmp_path / "lvs", cell_name=macro.cell.name,
+                                  flatten_circuits=MACRO_FLATTEN)  # fmt: skip
+    assert result.matched, result.failing
+
+
+@pytest.mark.parametrize(("wordlines", "bits"), [(8, 16), (32, 32), (64, 26), (128, 16), (64, 32), (64, 64), (128, 32), (128, 128), (256, 64)])
+def test_the_timing_model_s_band_wires_hold_to_the_drawn_band(wordlines, bits):
+    """`band_wires` works without a layout: the band's height, each ``B``
+    line's trunks and risers, and the third stage's, against the drawn
+    control end's (`ControlEnd.trunks`, `ControlEnd.riser_xs`)."""
+    from chipforge_asap7.sram6t.band_wires import _driver_xs, b_wires, band_height_um, replica_trunk_um, sae_link_um, spine_wires
+    from chipforge_asap7.sram6t.centre import build_centre_band
+    from chipforge_asap7.sram6t.periphery import MacroSpec
+
+    spec = MacroSpec(wordlines, bits)
+    band = build_centre_band(spec, load_cells())
+    control, height = band.control, band.top - band.bottom
+    assert -0.1 <= band_height_um(spec) / height - 1 <= 0.15
+    # The rows are the drawn ones: the same drivers in the same places.
+    places = {it.nets.get(g.out, g.out): (it.x + it.spec.out_x(g)) / 1000
+              for it in control.items if not it.latch for g in it.spec.gates}  # fmt: skip
+    assert _driver_xs(spec) == places
+    foot = next(r.origin[1] for r in band.cell.references if r.cell is control.cell)
+    strips = [r for r in band.cell.references if r.cell.name.startswith("wl6t_strips")]
+    rail = {lb.text: lb.origin[1] for lb in strips[0].cell.labels if lb.text.startswith("B")}
+    low_strip, high_strip = (f(r.origin[1] for r in strips) for f in (min, max))
+    for j in range(4):
+        net, wires = f"B[{j}]", b_wires(spec, j)
+        ys = [foot + y for y, _, _ in control.trunks[net]]
+        up, down = high_strip + rail[net] - max(ys), min(ys) - (low_strip - rail[net])
+        assert up <= wires.feeds[0] + 0.7 and down <= wires.feeds[1] + 0.7, (net, up, down, wires.feeds)
+        left, right = sorted(control.riser_xs[net])
+        if not spec.b_split:
+            assert sum(wires.sides) >= right - left - 1.0
+            continue
+        assert wires.across == pytest.approx(right - left, abs=0.3)
+        assert max(ys) - min(ys) <= wires.between + 0.5
+        stage = f"{net}_T{len(spec.b_fingers) - 3}"
+        trunks = sorted(control.trunks[stage])
+        riser = control.riser_xs[stage][0]
+        driver = min(trunks[1:-1], key=lambda t: abs((t[1] + t[2]) / 2 - riser))
+        assert trunks[-1][0] - driver[0] <= wires.links[0] + 0.5
+        assert driver[0] - trunks[0][0] <= wires.links[1] + 0.5
+        # From the stage's columns along both trunks to the farther unit.
+        far = max(abs(x - riser) for x in trunks[0][1:]) + max(abs(x - riser) for x in driver[1:])
+        assert far <= wires.head + max(wires.sides) + 3.5, (net, far, wires)
+    if spec.b_split:
+        assert replica_trunk_um(spec) >= 0
+    if spec.sae_link:  # from the mode row to the two driver rows
+        trunk, riser = sae_link_um(spec)
+        low, *driver, high = sorted(control.trunks[spec.sae_link])
+        at = control.riser_xs[spec.sae_link][0]
+        assert high[0] - low[0] <= 2 * riser + 0.5
+        drawn = [max(abs(x - at) for x in ends) for _, *ends in (low, *driver)]
+        assert sum(drawn) == pytest.approx(trunk, abs=1.0)
+    for net in ("SAE", "wrena", "wrenan") if not spec.sae_link else ("wrena", "wrenan"):
+        wires = spine_wires(spec, net)
+        assert 0 <= wires.trunk_um < spec.control_width_nm / 2000
+        assert wires.up_um + wires.down_um >= height
 
 
 def test_the_centre_band_is_the_same_under_any_hash_seed(tmp_path: Path):
@@ -1030,16 +1167,17 @@ def test_macro_spec_auto_sizing_and_explicit_overrides():
     )
 
     for wl, bits, cf, dd, tracks in (
-        (4, 2, 4, 9, 1),
-        (8, 16, 4, 9, 1),
-        (16, 20, 8, 9, 1),
-        (16, 32, 8, 9, 1),
-        (32, 34, 12, 13, 2),
-        (64, 64, 12, 13, 2),
-        (128, 64, 12, 13, 2),
-        (64, 66, 12, 21, 4),
-        (128, 128, 12, 21, 4),
-        (256, 128, 12, 21, 4),
+        (4, 2, 4, 11, 1),
+        (8, 16, 4, 11, 1),
+        (16, 20, 8, 11, 2),
+        (16, 32, 8, 11, 2),
+        (32, 34, 12, 17, 2),
+        (64, 64, 12, 17, 2),
+        (128, 64, 12, 17, 2),
+        (64, 66, 12, 27, 4),
+        (128, 96, 12, 27, 4),
+        (128, 128, 12, 35, 4),
+        (256, 128, 12, 35, 4),
     ):
         spec = MacroSpec(wl, bits)
         assert spec.control_fingers == cf == auto_control_fingers(wl, bits)
@@ -1048,8 +1186,8 @@ def test_macro_spec_auto_sizing_and_explicit_overrides():
 
     custom_wide = MacroSpec(64, 64, done_delay=15, control_fingers=6)
     assert custom_wide.done_delay == 15 and custom_wide.control_fingers == 6
-    custom_small = MacroSpec(8, 2, done_delay=11, control_fingers=8)
-    assert custom_small.done_delay == 11 and custom_small.control_fingers == 8
+    custom_small = MacroSpec(8, 2, done_delay=9, control_fingers=8)
+    assert custom_small.done_delay == 9 and custom_small.control_fingers == 8
 
     with pytest.raises(ValueError, match="done_delay"):
         MacroSpec(8, 2, done_delay=10)
@@ -1065,7 +1203,7 @@ def test_sram6t_512x64_has_dual_m5_sae_risers_joined_as_one_net():
     from chipforge_asap7.verification.connectivity import MetalGraph
 
     spec = MacroSpec(64, 64)
-    assert (spec.control_fingers, spec.done_delay, spec.sae_m5_tracks) == (12, 13, 2)
+    assert (spec.control_fingers, spec.done_delay, spec.sae_m5_tracks) == (12, 17, 2)
     macro = build_macro(spec, load_cells())
     sae_xs = sorted(x for t, x in macro.band.control.risers if t.net == "SAE")
     assert len(sae_xs) == 2
@@ -1100,7 +1238,7 @@ def test_sram6t_512x64_has_dual_m5_sae_risers_joined_as_one_net():
 
 
 def test_a_stack_past_64_bits_takes_a_wide_wordline():
-    """To 64 bits the wordline is the bitcell's own 18 nm of M3 (and to 32
+    """To 64 bits the wordline is the bitcell's own 18 nm of M3 (and to 16
     the column is the cell it was; past that it straps its precharge).  Past
     64 it is 54 nm: a third of the resistance, and the capacitance of the
     field-solved ratio, in the load the driver is sized for as in the wire
@@ -1108,9 +1246,9 @@ def test_a_stack_past_64_bits_takes_a_wide_wordline():
     from chipforge_asap7.devices.rom_wire import OHM_PER_UM, WIRE_FF_PER_UM
     from chipforge_asap7.sram6t.periphery import WIDE_WORDLINE_CAP_RATIO, WORDLINE_FF_PER_CELL, MacroSpec
 
-    for wl, bits in ((8, 2), (64, 32), (64, 64), (128, 64), (256, 64)):
+    for wl, bits in ((8, 2), (64, 16), (64, 32), (64, 64), (128, 64), (256, 64)):
         spec = MacroSpec(wl, bits)
-        strap = 126 if bits > 32 else 0
+        strap = 126 if bits > 16 else 0
         assert spec.wordline_m3_nm == 18
         assert spec.column == ColumnSpec(wl, bottom=False, top=False, prechn_strap=strap)
         assert spec.column.name.endswith("_pc126") == bool(strap) and "_wl54" not in spec.column.name
@@ -1173,7 +1311,7 @@ def test_the_wide_wordlines_of_a_macro_keep_clear_of_its_other_m3():
     from chipforge_asap7.verification.connectivity import MetalGraph
 
     spec = MacroSpec(64, 66)
-    assert (spec.wordline_m3_nm, spec.done_delay, spec.sae_m5_tracks) == (54, 21, 4)
+    assert (spec.wordline_m3_nm, spec.done_delay, spec.sae_m5_tracks) == (54, 27, 4)
     macro = build_macro(spec, load_cells())
     flat = macro.cell.copy("flat_wide_wl_6t", deep_copy=True).flatten()
     m3 = gdstk.boolean([p for p in flat.polygons if (p.layer, p.datatype) == (30, 0)], [], "or", precision=1e-4)
@@ -1207,9 +1345,25 @@ def test_the_wide_wordlines_of_a_macro_keep_clear_of_its_other_m3():
     assert len(roots) == 1
 
 
-def test_a_long_inverter_is_contacted_and_tapped_every_few_fingers(tmp_path: Path, asap7_drc, require_klayout):
-    """`Gate.taps`: a gate contact on the inverter's strip and an output
-    column on its two bars every that many fingers, the same transistors.
+def test_every_long_gate_of_the_control_end_is_tapped():
+    """Past `LONG_GATE_FINGERS` a gate has a contact and an output column
+    every `GATE_TAPS` fingers, in the rows the control end draws too."""
+    from chipforge_asap7.sram6t.control_end import control_items
+    from chipforge_asap7.sram6t.periphery import GATE_TAPS, LONG_GATE_FINGERS, MacroSpec
+
+    for wordlines, bits in ((8, 16), (32, 32), (64, 64), (128, 128), (256, 128)):
+        spec = MacroSpec(wordlines, bits)
+        items = control_items(spec, spec.control_row_nm, set())
+        long = [g for it in items if not it.latch for g in it.spec.gates if g.fingers > LONG_GATE_FINGERS]
+        assert all(g.taps == GATE_TAPS for g in long), (wordlines, bits)
+        wide = {32: {"RB"}, 64: {"RB", "PRECHN", "SAE"}, 128: {"RB", "PRECHN", "SAE", "B[0]_T2"}}
+        assert wide.get(bits, set()) <= {g.out for g in long}, (wordlines, bits)
+
+
+def test_a_long_gate_is_contacted_and_tapped_every_few_fingers(tmp_path: Path, asap7_drc, require_klayout):
+    """`Gate.taps`: a gate contact on an inverter's strip and an output
+    column on its two bars every that many fingers, the same transistors; on
+    a NAND2, whose inputs each have their contacts, the output columns alone.
     The row stays clean and matches its reference, placed as a control end
     places a ``PRECHN`` driver row."""
     from dataclasses import replace
@@ -1226,8 +1380,13 @@ def test_a_long_inverter_is_contacted_and_tapped_every_few_fingers(tmp_path: Pat
         Gate("Y", "nand2", ("A", "B"), 4, taps=2)
     assert Gate("Y", "inv", ("A",), 20).out_columns == (1,)
     assert Gate("Y", "inv", ("A",), 20, taps=8).out_columns == (1, 9, 17)
-    gates = (Gate("MID", "inv", ("IN",), 12, taps=8), Gate("OUT", "inv", ("MID",), 40, taps=8))
-    row = GateRowSpec(gates, inputs=("IN",), outputs=("OUT",), at=(20, 40), tap=True, name="tapped_row")
+    nand = Gate("NAND", "nand2", ("A", "B"), 24, taps=8)
+    assert all(b - a == 8 for a, b in itertools.pairwise(nand.out_columns)) and len(nand.out_columns) >= 5
+    assert all(nand.bands["n"][i] == nand.bands["p"][i] == "Y" for i in nand.out_columns)
+    gates = (Gate("MID", "inv", ("IN",), 12, taps=8), Gate("OUT", "inv", ("MID",), 40, taps=8), nand)
+    row = GateRowSpec(
+        gates, inputs=("IN", "A", "B"), outputs=("OUT", "NAND"), at=(20, 40, 84), tap=True, name="tapped_row"
+    )
     plain = replace(row, gates=tuple(replace(g, taps=0) for g in gates))
     assert row.devices == plain.devices and row.pins == plain.pins and row.width == plain.width
     assert plain.tap_positions == {} and len(row.tap_positions["OUT"]) == 4  # MID is not a pin
@@ -1288,10 +1447,8 @@ def test_the_access_latches_close_on_the_early_latch_clock_from_their_rows_middl
         assert tuple(replace(row, offset=0) for row in spec.latch_rows) == tuple(access_latch_row(len(chunk)) for chunk in chunks)
         for c, row in enumerate(spec.latch_rows):
             spine = spec.control_width_nm // 2
-            if wl == 256:  # past the reach of a row's tap: the rows stay at the left
-                assert row.offset == c % 2 and row.width < spine
-            else:
-                assert row.offset * 54 < spine < row.width and abs(row.offset * 54 + row.width - 2 * spine) <= 2 * 54
+            left, right = spec.row_x_nm + row.offset * 54, spec.row_x_nm + row.width
+            assert left < spine < right and abs(left + right - 2 * spine) <= 2 * 54
             first, second = row.clock_fingers
             load = LATCH_CLOCK_FINS * row.latches
             assert load <= LATCH_CLOCK_FANOUT * 8 * second < load + LATCH_CLOCK_FANOUT * 8
@@ -1325,50 +1482,57 @@ def test_the_access_latches_close_on_the_early_latch_clock_from_their_rows_middl
     assert (MacroSpec(8, 2).latch_clock_fingers, MacroSpec(64, 64).latch_clock_fingers, MacroSpec(128, 128).latch_clock_fingers) == (1, 5, 9)
 
 
-def test_a_stack_past_32_bits_straps_its_precharge_and_drives_it_from_two_rows():
-    """To 32 bits ``PRECHN`` is the controller's one inverter on the leaves'
+def test_a_stack_past_16_bits_straps_its_precharge_and_drives_it_from_two_rows():
+    """To 16 bits ``PRECHN`` is the controller's one inverter on the leaves'
     own tracks, and the macro is the cell it was.  Past that each line takes
     a strap, and the chain's last stages stand in two rows, half in each,
     contacted and tapped every few fingers: two stages of three to 48 bits,
-    three of five from there."""
+    three of five from there.  ``SAE``'s last two stand beside them, its own
+    gate next to ``PRECHN``'s, and the mode row keeps the stages before."""
     from chipforge_asap7.sram6t.periphery import (
         PRECHN_FINS_PER_BIT,
         PRECHN_ROWS_BITS,
         PRECHN_STRAP_NM,
-        PRECHN_TAPS,
+        GATE_TAPS,
         MacroSpec,
         macro_devices,
         prechn_chain_idle,
     )
 
-    assert PRECHN_ROWS_BITS == 32
-    for wl, bits in ((8, 2), (16, 32), (64, 32), (128, 32), (256, 16)):
+    assert PRECHN_ROWS_BITS == 16
+    for wl, bits in ((8, 2), (16, 16), (64, 16), (128, 2), (256, 16)):
         spec = MacroSpec(wl, bits)
         assert (spec.prechn_strap_nm, spec.prechn_rows, spec.prechn_row_stages, spec.prechn_m5_tracks) == (0, 0, 0, 1)
-        assert spec.prechn_fingers is spec.prechn_row is spec.prechn_link is None
+        assert spec.prechn_fingers is spec.driver_row is spec.prechn_link is None
+        assert spec.sae_row_stages == 0 and spec.sae_link is spec.sae_feed_ohm is None and "SAE" in spec.mode.outputs
         assert spec.prechn_feed_ohm is spec.prechn_row_wiring is None and prechn_chain_idle(spec) == {}
-        assert not spec.spine_lines_rc
         driver = next(g for g in spec.controller.gates if g.out == "PRECHN")
         assert (driver.fingers, driver.taps) == (spec.control_fingers, 0)
         assert "PRECHN" in spec.controller.outputs and "_p" not in spec.controller.name
         assert spec.column == ColumnSpec(wl, bottom=False, top=False)
     shapes = (
-        ((32, 34), 3), ((64, 48), 3), ((256, 34), 3), ((64, 56), 3), ((64, 62), 3), ((64, 64), 5), ((128, 64), 5), ((256, 64), 5),
+        ((8, 18), 3), ((128, 32), 3), ((32, 34), 3), ((64, 48), 3), ((256, 34), 3), ((64, 56), 3), ((64, 62), 3), ((64, 64), 5), ((128, 64), 5), ((256, 64), 5),
         ((64, 66), 5), ((128, 128), 5), ((256, 128), 5),
     )  # fmt: skip
     for (wl, bits), stages in shapes:
         spec = MacroSpec(wl, bits)
-        chain, row = spec.prechn_fingers, spec.prechn_row
+        chain, row = spec.prechn_fingers, spec.driver_row
         in_rows = min(3, stages - 1)
+        pre, sae = row.gates[:in_rows], row.gates[in_rows:]
         head = stages - in_rows
-        assert spec.prechn_strap_nm == spec.column.prechn_strap == PRECHN_STRAP_NM and spec.spine_lines_rc
+        assert spec.prechn_strap_nm == spec.column.prechn_strap == PRECHN_STRAP_NM
         assert spec.column.name.endswith(f"_pc{PRECHN_STRAP_NM}") and spec.prechn_m3_nm == 18 + PRECHN_STRAP_NM
         assert (spec.prechn_rows, spec.prechn_row_stages, spec.prechn_m5_tracks) == (2, in_rows, 2)
-        assert len(chain) == stages and [g.fingers for g in row.gates] == [f // 2 for f in chain[-in_rows:]]
+        assert len(chain) == stages and [g.fingers for g in pre] == [f // 2 for f in chain[-in_rows:]]
         assert all(f % 2 == 0 for f in chain[-in_rows:])
-        assert all(g.taps == (PRECHN_TAPS if g.fingers > PRECHN_TAPS else 0) for g in row.gates)
+        assert all(g.taps == (GATE_TAPS if g.fingers > GATE_TAPS else 0) for g in row.gates)
         link = f"PRECHN_T{head - 1}"
-        assert (row.inputs, row.outputs) == ((link,), ("PRECHN",)) and spec.prechn_link == link
+        assert (row.inputs, row.outputs) == ((link, spec.sae_link), ("PRECHN", "SAE")) and spec.prechn_link == link
+        pulse = spec.sae_fingers
+        assert [g.out for g in sae] == ["SAE", f"SAE_T{len(pulse) - 2}"] and spec.sae_row_stages == 2
+        assert [2 * g.fingers for g in sae] == list(pulse[:-3:-1]) and pre[-1].out == "PRECHN"
+        assert sae[1].ins == (spec.sae_link,) == (f"SAE_T{len(pulse) - 3}",) and spec.sae_link in spec.mode.outputs
+        assert [g.fingers for g in spec.mode.gates if g.out.startswith("SAE_")] == list(pulse[:-2])
         control = spec.controller
         assert "PRECHN" in control.inputs and spec.prechn_link in control.outputs
         assert [g.fingers for g in control.gates if g.out.startswith("PRECHN")] == list(chain[:head])
@@ -1377,21 +1541,24 @@ def test_a_stack_past_32_bits_straps_its_precharge_and_drives_it_from_two_rows()
         drivers = [d for d in devs if "PRECHN" in (d.drain, d.source)]
         assert {d.name[1:3] for d in drivers} == {"P0", "P1"}
         assert sum(d.fins for d in drivers) == 2 * 4 * chain[-1]  # both bands, four fins a finger
+        drivers = [d for d in devs if "SAE" in (d.drain, d.source)]
+        assert {d.name[1:3] for d in drivers} == {"P0", "P1"} and sum(d.fins for d in drivers) == 2 * 4 * pulse[-1]
         # ``EN`` idles high and ``PRECHN`` low: the nets between alternate from 0.
         assert prechn_chain_idle(spec) == {
             **{f"C_PRECHN_T{k}": k % 2 for k in range(head)},
             **{f"P{r}_PRECHN_T{k}": k % 2 for r in range(2) for k in range(head, stages - 1)},
         }
         assert set(spec.prechn_row_wiring) == {f"C_{link}", f"P0_PRECHN_T{stages - 2}", f"P1_PRECHN_T{stages - 2}"}
-        up, down = spec.prechn_feed_ohm
-        assert 137 < up <= 221 and 90 < down <= 154 and down < up
+        for up, down in (spec.prechn_feed_ohm, spec.sae_feed_ohm):
+            assert 150 <= down < up <= 400
 
 
 def test_the_precharge_rows_of_a_wide_macro_stand_under_the_spine_by_their_stacks():
     """A 66-bit macro's control end: the enable latch at its foot, a
-    ``PRECHN`` driver row over it and another at its top, each one's last
-    stage centred under the spine.  Two M5 risers a side take the line to
-    each stack's strapped M3: all of it one net."""
+    driver row over it and another at its top, the gap between each one's
+    ``PRECHN`` gate and its ``SAE`` gate under the spine's middle.  Two M5
+    risers a side take ``PRECHN`` to each stack's strapped M3: all of it one
+    net."""
     from chipforge_asap7.sram6t.macro import build_macro
     from chipforge_asap7.sram6t.periphery import MacroSpec
     from chipforge_asap7.verification.connectivity import MetalGraph
@@ -1403,17 +1570,19 @@ def test_the_precharge_rows_of_a_wide_macro_stand_under_the_spine_by_their_stack
     assert items[0].latch and not items[1].latch and items[1].name == items[-1].name == f"sram6t_ctl_{spec.words}x{spec.bits}_pd"
     assert sum(it.name.endswith("_pd") for it in items) == 2
     row = items[1].spec
-    assert [g.fingers for g in row.gates] == [g.fingers for g in spec.prechn_row.gates]
-    assert items[1].nets == {"PRECHN_T1": "C_PRECHN_T1", "PRECHN": "PRECHN"}
-    assert len(items[1].taps()) == len(row.tap_positions["PRECHN"]) >= 2
+    assert [g.fingers for g in row.gates] == [g.fingers for g in spec.driver_row.gates]
+    assert items[1].nets == {"PRECHN_T1": "C_PRECHN_T1", "PRECHN": "PRECHN", "SAE_T0": "SAE_T0", "SAE": "SAE"}
+    taps = [net for net, _ in items[1].taps()]
+    assert all(taps.count(net) == len(row.tap_positions[net]) >= 2 for net in ("PRECHN", "SAE"))
 
     risers = sorted(x for t, x in control.risers if t.net == "PRECHN")
     assert len(risers) == 4
     assert round((risers[1] - risers[0]) * 1000) >= 96 and round((risers[3] - risers[2]) * 1000) >= 96
-    last = row.gates[-1]
+    gates = {g.out: g for g in row.gates}
     left = control.cell.bounding_box()[0][0]
-    middle = left + (row.gate_column_x(last, 0) + row.gate_column_x(last, last.columns - 1)) / 2000
-    assert abs(middle - (risers[1] + risers[2]) / 2) < 0.060
+    ends = row.gate_column_x(gates["PRECHN"], gates["PRECHN"].columns - 1), row.gate_column_x(gates["SAE"], 0)
+    assert ends[1] - ends[0] == 2 * 54
+    assert abs(left + sum(ends) / 2000 - (risers[1] + risers[2]) / 2) < 0.060
 
     flat = macro.cell.copy("flat_prechn_rows_6t", deep_copy=True).flatten()
     graph = MetalGraph(flat)
@@ -1440,7 +1609,7 @@ def _with_precharge_rows(monkeypatch):
     monkeypatch.setattr(MacroSpec, "prechn_strap_nm", property(lambda self: PRECHN_STRAP_NM))
     monkeypatch.setattr(MacroSpec, "prechn_fingers", property(lambda self: (1, 2, 4, 8, 20)))
     spec = MacroSpec(8, 2)
-    assert [(g.fingers, g.taps) for g in spec.prechn_row.gates] == [(2, 0), (4, 0), (10, 8)]
+    assert [(g.fingers, g.taps) for g in spec.driver_row.gates] == [(2, 0), (4, 0), (10, 8)]
     return spec
 
 

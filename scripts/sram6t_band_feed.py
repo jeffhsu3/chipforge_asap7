@@ -12,7 +12,7 @@ each side, the current shared equally among the pins.
 
 The drivers are the net's M2 bars at least 1 um long that M3 columns tap in
 three places or more: the output bars of a ``PRECHN`` driver row
-(`sram6t.periphery.prechn_row`; `MacroSpec.prechn_feed_ohm`,
+(`sram6t.periphery.driver_row`; `MacroSpec.prechn_feed_ohm`,
 `PRECHN_FEED_OHM`).  A macro without such rows has one driver among the
 controller's gates, found as the net's M2 bars over three V1 or more, a
 gate's drain bar; ``--source`` names an M3 column instead, um in the band's

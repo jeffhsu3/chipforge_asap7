@@ -70,6 +70,15 @@ from ..sram_liberty import (
     normalize_corner,
     save_sram_timing_report,
 )
+from .band_wires import (
+    b_wires,
+    band_height_um,
+    replica_trunk_um,
+    sae_link_um,
+    spine_wires,
+    tapped_gate_ohm,
+    track_ohm,
+)
 from .column import (
     BITCELL_NETLIST,
     CAP_NETLIST,
@@ -82,6 +91,7 @@ from .macro_bench import Cycle, _drop_shorted, initial_bit
 from .periphery import (
     BITCELL_NM,
     COLUMN_UM,
+    GATE_PITCH_NM,
     HALF_END_NM,
     PRECHN_FINS_PER_BIT,
     SAE_FINS_PER_BIT,
@@ -90,10 +100,12 @@ from .periphery import (
     STRIP_OVERHANG_NM,
     WRENA_FINS_PER_BIT,
     MacroSpec,
+    b_driver_rows,
     latch_track_rc,
     m3_line_ff_per_um,
     macro_devices,
     prechn_chain_idle,
+    split_replica_row,
     wordline_net,
     wordline_ohm_per_um,
 )
@@ -166,6 +178,16 @@ _LATCH_DEV_RE = re.compile(r"^MA(\d+)_M([PN][IFOT])(\d+)$")
 #: A latch row's first clock inverter, ``CK = NOT(LCK)``.
 _LATCH_CLOCK_DEV_RE = re.compile(r"^MA(\d+)_M[PN]C$")
 _LATCH_CK_RE = re.compile(r"^MA(\d+)_M[PN]C$")
+
+#: A gate row's transistor, by its gate's output: ``M<row><M[PN]>_<out>_<finger>``.
+_GATE_DEV_RE = re.compile(r"^M([A-Z]+\d*)_M[PN]_(.+)_(\d+)$")
+#: Fingers from which a gate of a row stands behind half its input's track.
+LONG_GATE_FINGERS = 16
+#: M4 of a spine line's trunk past the span between its driver's column and
+#: its riser, um: the jogs at both.
+TRUNK_JOG_UM = 2.0
+#: Nodes a half of ``RB``'s load, or of a rail's way from its riser to an end.
+RAIL_SEGMENTS = 4
 
 #: Logic-level tolerance (fraction of VDD) for pass/fail functional checks.
 _LEVEL_TOL = 0.20
@@ -362,6 +384,12 @@ def _latch_clock_nodes(red: ReducedMacroNetlist) -> tuple[str, ...]:
     return tuple(nodes)
 
 
+def _spine_nets() -> list[str]:
+    """The macro's nets on the spine lines."""
+    return ["SAE", "wrena", "wrenan", "PRECHN",
+            *(f"{n}[{r}]" for n in ("YSEL", "YSELN", "YSEL_R", "YSELN_R") for r in range(MUX))]  # fmt: skip
+
+
 def _latch_track_lines(row: RomAddressLatchRowSpec, root: str) -> list[str]:
     """One of `row`'s two clock tracks from `root`, the net at its lead, out
     to each end (`latch_track_rc`): one node a side, with the side's wire
@@ -409,6 +437,140 @@ def _emit_pi_ladder(
             lines.append(f"C_{prefix}_{s}a {a} {gnd} {0.5 * c_seg:.5f}f")
             lines.append(f"C_{prefix}_{s}b {b} {gnd} {0.5 * c_seg:.5f}f")
     return lines, taps
+
+
+def _emit_wire(tag: str, a: str, b: str, *, m4: float = 0.0, m5: float = 0.0, tracks: int = 1) -> list[str]:
+    """`m4` and `m5` um of wire from `a` to `b` as one pi section (the M5 on
+    `tracks` parallel tracks)."""
+    ohm = OHM_PER_UM["M4"] * m4 + OHM_PER_UM["M5"] * m5 / tracks
+    ff = CAP_M4_FF_PER_UM * m4 + CAP_M5_FF_PER_UM * m5 * tracks
+    return [f"R_{tag} {a} {b} {max(ohm, 1.0):.4f}",
+            f"C_{tag}_a {a} vss {ff / 2:.5f}f",
+            f"C_{tag}_b {b} vss {ff / 2:.5f}f"]  # fmt: skip
+
+
+class _BandWires:
+    """The centre band's ``B`` lines, ``RB`` and long gates in the reduced
+    netlist: where each transistor's terminals are on their wires
+    (`node`), and the wires (`lines`).  Lengths are `band_wires`'.
+
+    A ``B`` line's four rails are ladders from where their risers land to
+    each end, with every word slot's slice at its place on them; with
+    `MacroSpec.b_split` each of the line's four driver units is on its own
+    nodes.  ``RB``'s two loads are ladders along its M2 track, with
+    ``RWLR``'s NAND at the far end of the first."""
+
+    def __init__(self, spec: MacroSpec) -> None:
+        self.spec = spec
+        self.halves = [h for h, bits in spec.halves.items() if bits]
+        self.b = [b_wires(spec, j) for j in range(4)]
+        self.stage = len(spec.b_fingers) - 3  # the split lines' last shared one
+        self.fingers = {("C", g.out): g.fingers for g in spec.controller.gates}
+        for tag, row in (("W", spec.mode), ("N", spec.literals), ("S", spec.select)):
+            self.fingers |= {(tag, g.out): g.fingers for g in row.gates}
+        for r in range(spec.prechn_rows):  # PRECHN's own gates have `prechn_row_wiring`
+            self.fingers |= {(f"P{r}", g.out): g.fingers for g in spec.driver_row.gates if g.out.startswith("SAE")}
+        rows = [(0, spec.replica)] if not spec.b_split else split_replica_row(spec)
+        for k, (_, row) in enumerate(rows):
+            self.fingers |= {(f"R{k or ''}", g.out): g.fingers for g in row.gates}
+        for cells in b_driver_rows(spec):
+            for side, (_, row, _) in zip(SIDES, cells, strict=True):
+                self.fingers |= {(f"D{h}{side}", g.out): g.fingers for h in spec.halves for g in row.gates}
+        self.long: dict[str, tuple[str, int]] = {}  # a long gate's node -> its net, its fingers
+
+    def rail_node(self, half: str, side: str, slot: int) -> str:
+        """The node of ``B[slot % 4]``'s rail by which `slot`'s slice hangs."""
+        j = slot % 4
+        at, riser = (slot + 0.5) * SLOT_UM, self.b[j].outer[side]
+        way, k = ("o", riser) if at < riser else ("i", self.b[j].inner[side])
+        tap = round(abs(at - riser) / k * RAIL_SEGMENTS) if k > 0 else 0
+        root = f"b_{j}_f{half}{side}".lower()
+        return f"{root}_{way}{tap}" if tap else root
+
+    def node(self, device: str, terminal: str, net: str) -> str:
+        """`net`'s node at a `device`'s ``gate`` or its drain and source."""
+        m = _GATE_DEV_RE.match(device)
+        if m is None:
+            return net
+        row, out, finger = m[1], m[2], int(m[3])
+        unit = row[1:].lower() if self.spec.b_split and re.fullmatch("D[UL][LR]", row) else ""
+        if terminal != "gate":
+            return f"{net}_o{unit}" if unit and re.fullmatch(r"b_\d", net) else net
+        if unit and net.startswith("b_"):
+            net = f"{net}_i{unit}"
+        elif self.spec.b_split and row.startswith("R"):
+            if net == "rb":
+                if out == "RPWN":
+                    return "rb_end"
+                tap = min(finger * RAIL_SEGMENTS // self.fingers[row, out], RAIL_SEGMENTS - 1)
+                return f"rb_x0_{RAIL_SEGMENTS - 1 - tap}" if out == "RBX0" else f"rb_x1_{tap}"
+            if out != "RWLR" and net == f"rb_t{self.stage}":
+                net = f"{net}_w"
+        elif row == "R" and net == "rb":
+            net = "rb_w"
+        elif row.startswith("P") and net == _node(self.spec.sae_link or ""):
+            net = f"{net}_w"
+        fingers = self.fingers.get((row, out), 0)
+        if fingers < LONG_GATE_FINGERS:
+            return net
+        gate = f"{net}_g{_node(out)}"
+        self.long[gate] = (net, fingers)
+        return gate
+
+    def lines(self) -> list[str]:
+        """Every wire, once `node` has been asked for all the transistors."""
+        spec, out = self.spec, []
+        for gate, (net, fingers) in self.long.items():
+            out.append(f"R_{gate} {net} {gate} {tapped_gate_ohm(fingers) / 2:.4f}")
+            out.append(f"C_{gate} {gate} vss {CAP_M2_FF_PER_UM * fingers * GATE_PITCH_NM / 1000:.5f}f")
+        for j, w in enumerate(self.b):
+            b = f"b_{j}"
+            source = f"{b}_t{self.stage}" if spec.b_split else b
+            out += _emit_wire(f"{b}_hd", source, f"{b}_hd", m4=w.head)
+            for side, um in zip("lr", w.sides, strict=True):
+                if not spec.b_split:
+                    out += _emit_wire(f"{b}_s{side}", f"{b}_hd", f"{b}_o{side}", m4=um)
+                    continue
+                for h, link in zip("ul", w.links, strict=True):
+                    if h.upper() not in self.halves:
+                        continue
+                    if side == "l":
+                        out += _emit_wire(f"{b}_k{h}", f"{b}_hd", f"{b}_k{h}", m5=link)
+                    out += _emit_wire(f"{b}_i{h}{side}", f"{b}_k{h}", f"{source}_i{h}{side}", m4=um)
+                if len(self.halves) == 2:
+                    out += _emit_wire(f"{b}_v{side}", f"{b}_ou{side}", f"{b}_ol{side}", m5=w.between)
+            for h, feed in zip("ul", w.feeds, strict=True):
+                if h.upper() not in self.halves:
+                    continue
+                if spec.b_split:
+                    out += _emit_wire(f"{b}_x{h}", f"{b}_o{h}l", f"{b}_o{h}r", m4=w.across)
+                for side in "lr":
+                    drive, root = f"{b}_o{h if spec.b_split else ''}{side}", f"{b}_f{h}{side}"
+                    out += _emit_wire(root, drive, root, m5=feed)
+                    for way, um in (("o", w.outer[side.upper()]), ("i", w.inner[side.upper()])):
+                        prev = root
+                        for k in range(1, RAIL_SEGMENTS + 1) if um > 0 else ():
+                            out += _emit_wire(f"{root}_{way}{k}", prev, f"{root}_{way}{k}", m4=um / RAIL_SEGMENTS)
+                            prev = f"{root}_{way}{k}"
+        if spec.sae_link:
+            net = _node(spec.sae_link)
+            trunk, riser = sae_link_um(spec)
+            out += _emit_wire(f"{net}_w", net, f"{net}_w", m4=trunk, m5=riser, tracks=2)  # one riser to each row
+        trunk = replica_trunk_um(spec)
+        if not spec.b_split:
+            return out + _emit_wire("rb_w", "rb", "rb_w", m4=trunk)
+        out += _emit_wire("rb_t_w", f"rb_t{self.stage}", f"rb_t{self.stage}_w", m4=trunk)
+        arm, pre = spec.b_unit
+        for load, skip in (("x0", 0.0), ("x1", track_ohm(pre + 2))):
+            fingers = next(n for (_, g), n in self.fingers.items() if g == f"RB{load.upper()}")
+            step, prev = tapped_gate_ohm(fingers) / RAIL_SEGMENTS, "rb"
+            for k in range(RAIL_SEGMENTS):
+                out.append(f"R_rb_{load}_{k} {prev} rb_{load}_{k} {skip + step * (1 if k else 0.5):.4f}")
+                out.append(f"C_rb_{load}_{k} rb_{load}_{k} vss "
+                           f"{CAP_M2_FF_PER_UM * fingers * GATE_PITCH_NM / 1000 / RAIL_SEGMENTS:.5f}f")  # fmt: skip
+                prev, skip = f"rb_{load}_{k}", 0.0
+        out.append(f"R_rb_end rb_x0_{RAIL_SEGMENTS - 1} rb_end {tapped_gate_ohm(fingers) / RAIL_SEGMENTS / 2:.4f}")
+        return out
 
 
 def _emit_gate_load(
@@ -509,8 +671,6 @@ def _reduced_column_subckt(
         "d",
         "wrena",
         "wrenan",
-        "oe",
-        "oeb",
         "q",
         "vdd",
         "vss",
@@ -630,8 +790,6 @@ def _reduced_column_subckt(
         "d",
         "wrena",
         "wrenan",
-        "oe",
-        "oeb",
         "q",
         "vdd",
         "vss",
@@ -790,7 +948,7 @@ def _reduced_replica_subckt(
         body.append(f"Nend_rwlr vss rwlr vss vss nmos_rvt L=20n NFIN={rwlr_end_fins} NF=1")
         n_trans += 1
 
-    # Spine of replica column (row 0 left selected, SAE/WRENA/D/OEB=0, WRENAN/OE=VDD).
+    # Spine of replica column (row 0 left selected, SAE/WRENA/D=0, WRENAN=VDD).
     r_nets = replica_nets(spec)
 
     def _rpin(p: str) -> str:
@@ -832,8 +990,6 @@ def _reduced_replica_subckt(
         "vss",
         "vss",
         "vdd",
-        "vdd",
-        "vss",
         "rpq",
         "vdd",
         "vss",
@@ -930,10 +1086,10 @@ def reduced_macro_netlist(
                     tap = _latch_tap(latch_rows[c_idx], k_idx) if wm == "rc" else ""
                     omitted_din_by_tap[c_idx, tap] += 1
 
-    # Past 32 bits the spine's lines up the stacks, and the PRECHN driver rows'
-    # own wires, are drawn as RC: each net's far node, where its gates are.
-    lines_rc = wm == "rc" and spec.spine_lines_rc
-    row_wiring = (spec.prechn_row_wiring or {}) if lines_rc else {}
+    # The PRECHN driver rows' own wires: each net's far node, where its gates
+    # are; and the rest of the band's.
+    row_wiring = (spec.prechn_row_wiring or {}) if wm == "rc" else {}
+    band = _BandWires(spec) if wm == "rc" else None
     row_wires = {net.lower(): f"{net.lower()}_{tag}" for net, (tag, _, _) in row_wiring.items()}
 
     # Partition periphery transistors into kept (vdd_p vs vdd_c) and removed -> passive gate loads.
@@ -951,7 +1107,10 @@ def reduced_macro_netlist(
                 # Only NAND inputs (PS[*] and B[*]) touch live nets.
                 if d.gate.startswith(("PS[", "B[")):
                     bias: Literal["lo", "hi"] = "lo" if d.model.startswith("n") else "hi"
-                    slice_gate_loads[d.model, d.length, _node(d.gate), bias] += d.fins
+                    net = _node(d.gate)
+                    if band and d.gate.startswith("B["):
+                        net = band.rail_node(sm[1], sm[2], slot)
+                    slice_gate_loads[d.model, d.length, net, bias] += d.fins
                 continue
 
         # 2. Access latches: keep ADDR, WEB, all rows' CK inverters, and watched DIN latches (on vdd_c).
@@ -988,6 +1147,9 @@ def reduced_macro_netlist(
                 gn += _latch_tap(latch_rows[c_idx], k_idx)
             elif gn == "lck" and _LATCH_CLOCK_DEV_RE.match(d.name):
                 gn = "lck_w"
+            if sm is not None and d.gate.startswith("B["):
+                gn = band.rail_node(sm[1], sm[2], int(sm[3]))
+            dn, gn, sn = (band.node(d.name, t, n) for t, n in (("drain", dn), ("gate", gn), ("source", sn)))
         # Drop any shorted 4-terminal device.
         if len({dn, gn, sn, bn}) == 1:
             continue
@@ -1095,6 +1257,7 @@ def reduced_macro_netlist(
         for c_idx, row in enumerate(latch_rows):
             for clock in ("ck", "ckp"):
                 top_body += _latch_track_lines(row, f"a{c_idx}_{clock}")
+        top_body += band.lines()
         lck_ohm, lck_ff = spec.lck_wire
         top_body.append(f"R_lck_wire lck lck_w {lck_ohm:.4f}")
         top_body.append(f"C_lck_wire_a lck vss {lck_ff / 2:.5f}f")
@@ -1204,6 +1367,25 @@ def reduced_macro_netlist(
     near_line: dict[str, str] = {}
     far_line: dict[str, str] = {}
 
+    def _feet(net: str) -> tuple[str, str]:
+        """A spine line's wires from its driver to each stack's foot
+        (`band_wires.spine_wires`), or from its driver rows
+        (`MacroSpec.prechn_feed_ohm`, `sae_feed_ohm`): the feet's nodes."""
+        feed = {"prechn": spec.prechn_feed_ohm, "sae": spec.sae_feed_ohm}.get(net)
+        if feed is not None:
+            # The risers run on between the two rows, which drive them both.
+            tracks = spec.sae_m5_tracks if net == "sae" else 2 * spec.prechn_m5_tracks
+            for half, ohm in zip("ul", feed, strict=True):
+                top_body.append(f"R_feed_{half}_{net} {net} {net}_f{half} {ohm:.4f}")
+            top_body.append(f"C_feed_{net} {net} vss {tracks * band_height_um(spec) * CAP_M5_FF_PER_UM:.4f}f")
+            return f"{net}_fu", f"{net}_fl"
+        at = {_node(n): n for n in _spine_nets()}[net]
+        w = spine_wires(spec, at)
+        top_body.extend(_emit_wire(f"trunk_{net}", net, f"{net}_t", m4=w.trunk_um + TRUNK_JOG_UM))
+        for half, um in (("u", w.up_um), ("l", w.down_um)):
+            top_body.extend(_emit_wire(f"riser_{half}_{net}", f"{net}_t", f"{net}_f{half}", m5=um, tracks=w.tracks))
+        return f"{net}_fu", f"{net}_fl"
+
     # M5 vertical risers (SAE, wrena, wrenan) + lumped passive column gate loads.
     if wm == "rc":
         u_riser_um = max(0.5, h_u - 1) * COLUMN_UM
@@ -1216,11 +1398,12 @@ def reduced_macro_netlist(
         ):
             n_tracks = spec.sae_m5_tracks if net == "sae" else 1
             r_m5_eff = OHM_PER_UM["M5"] / n_tracks
+            foot_u, foot_l = _feet(net)
             c_m5_eff = CAP_M5_FF_PER_UM * n_tracks
             # Upper branch
             u_lines, u_taps = _emit_pi_ladder(
                 f"m5u_{net}",
-                net,
+                foot_u,
                 r_m5_eff * u_riser_um,
                 c_m5_eff * u_riser_um,
                 segments=seg_u,
@@ -1272,7 +1455,7 @@ def reduced_macro_netlist(
             # Lower branch
             l_lines, l_taps = _emit_pi_ladder(
                 f"m5l_{net}",
-                net,
+                foot_l,
                 r_m5_eff * l_riser_um,
                 c_m5_eff * l_riser_um,
                 segments=seg_l,
@@ -1380,16 +1563,9 @@ def reduced_macro_netlist(
         # column's gates on them every COLUMN_UM: a pi ladder up each stack,
         # as a wordline is one across it.  Both sides' PRECHN tracks are one
         # net, so a stack's two are one ladder of half the resistance.
-        # Drawn so past 32 bits (`lines_rc`); to there they are lumped, as
-        # the anchors to 32 bits were taken.
-        def _through_line(net: str, model: str, fins_col: int, ohm_um: float, ff_um: float,
-                          feed: tuple[float, float] | None = None) -> None:  # fmt: skip
+        def _through_line(net: str, model: str, fins_col: int, ohm_um: float, ff_um: float) -> None:
             nonlocal n_top_trans
-            foot_u = foot_l = net
-            if feed is not None:  # the band's wiring to each stack's foot
-                foot_u, foot_l = f"{net}_fu", f"{net}_fl"
-                top_body.append(f"R_feed_u_{net} {net} {foot_u} {feed[0]:.4f}")
-                top_body.append(f"R_feed_l_{net} {net} {foot_l} {feed[1]:.4f}")
+            foot_u, foot_l = _feet(net)
             u_lines, u_taps = _emit_pi_ladder(
                 f"m3u_{net}", foot_u, ohm_um * u_riser_um, ff_um * u_riser_um, segments=seg_u, gnd="vss"
             )
@@ -1410,37 +1586,21 @@ def reduced_macro_netlist(
             far_line[net] = u_taps[seg_u] if far_half == "U" else l_taps[seg_l]
 
         m3_ohm = OHM_PER_UM["M3"]
-        if lines_rc:
-            _through_line(
-                "prechn", "pmos_rvt", PRECHN_FINS_PER_BIT,
-                wordline_ohm_per_um(spec.prechn_m3_nm) / 2, 2 * m3_line_ff_per_um(spec.prechn_m3_nm),
-                feed=spec.prechn_feed_ohm,
-            )  # fmt: skip
+        _through_line(
+            "prechn", "pmos_rvt", PRECHN_FINS_PER_BIT,
+            wordline_ohm_per_um(spec.prechn_m3_nm) / 2, 2 * m3_line_ff_per_um(spec.prechn_m3_nm),
+        )  # fmt: skip
         for net, (tag, ohms, ff) in row_wiring.items():
             near = net.lower()
             top_body.append(f"R_{near}_{tag} {near} {row_wires[near]} {ohms:.4f}")
             top_body.append(f"C_{near}_{tag}_a {near} vss {ff / 2:.5f}f")
             top_body.append(f"C_{near}_{tag}_b {row_wires[near]} vss {ff / 2:.5f}f")
-        for side_sfx in ("", "_r") if lines_rc else ():
+        for side_sfx in ("", "_r"):
             for r in range(MUX):
                 _through_line(f"ysel{side_sfx}_{r}", "nmos_rvt", SELECT_FINS_PER_BIT, m3_ohm, CAP_M3_FF_PER_UM)
                 _through_line(f"yseln{side_sfx}_{r}", "pmos_rvt", SELECT_FINS_PER_BIT, m3_ohm, CAP_M3_FF_PER_UM)
 
-        # Lumped wire caps on PRECHN, YSEL/YSELN (their run in the band on
-        # M4, and up the stacks on M3 where that is not a ladder), RWLR, and
-        # control-end input pins.
-        stack_total_um = 0.0 if lines_rc else (h_u + h_l) * COLUMN_UM
-        c_prechn_wire = (
-            2.0 * stack_total_um * CAP_M3_FF_PER_UM + (ctrl_w_um + 2.0) * CAP_M4_FF_PER_UM
-        )
-        top_body.append(f"C_prechn_wire prechn vss {c_prechn_wire:.4f}f")
-        c_ysel_wire = stack_total_um * CAP_M3_FF_PER_UM + 0.5 * ctrl_w_um * CAP_M4_FF_PER_UM
-        for side_sfx in ("", "_r"):
-            for r in range(MUX):
-                top_body.append(f"C_ysel{side_sfx}_{r}_w ysel{side_sfx}_{r} vss {c_ysel_wire:.4f}f")
-                top_body.append(
-                    f"C_yseln{side_sfx}_{r}_w yseln{side_sfx}_{r} vss {c_ysel_wire:.4f}f"
-                )
+        # Lumped wire caps on RWLR and control-end input pins.
         n_rep_l, n_rep_r = replica_slots(spec)
         c_rwlr_wire = ((len(n_rep_l) + len(n_rep_r)) * SLOT_UM + 2.0) * CAP_M4_FF_PER_UM
         top_body.append(f"C_rwlr_wire rwlr vss {c_rwlr_wire:.4f}f")
@@ -1485,7 +1645,7 @@ def reduced_macro_netlist(
 
     # Lumped passive column gate loads on PRECHN and YSEL/YSELN, where the
     # lines are not ladders.
-    if omitted_total > 0 and not lines_rc:
+    if omitted_total > 0 and wm != "rc":
         n_top_trans += _emit_gate_load(
             top_body, models, "prechn_col", "prechn", "pmos_rvt", omitted_total * PRECHN_FINS_PER_BIT,
             bias="hi", vdd_node="vdd_p", gnd_node="vss",
@@ -1527,8 +1687,6 @@ def reduced_macro_netlist(
             d_n,
             wrena_n,
             wrenan_n,
-            "vdd_c",
-            "vss",
             q_n,
             "vdd_c",
             "vss",
@@ -1709,7 +1867,7 @@ def _run_transient(
     init_step = max_step_ps
     if corner.temperature_c < 0:
         # The second attempt keeps the step and loosens the current tolerance:
-        # past 32 bits a macro's operating point at -40C (its PRECHN chain and lines)
+        # past 16 bits a macro's operating point at -40C (its PRECHN chain and lines)
         # does not converge at 1e-12, and at 1 ps steps a run takes hours.  The
         # third, a shunt of 1e8 ohm a node, is for 1024x128, which finds none at
         # 1e9 in ngspice 45; it moves CLK to DOUT by 0.6 ps at the sizes that run both.
@@ -2469,7 +2627,7 @@ def measure_leakage(
             for r in range(MUX):
                 lines.append(f"Xcap{sfx}_{r} bln{sfx}_{r} vdd 0 col_cap_6t")
                 lines.append(f"Xdum{sfx}_{r} bln{sfx}_{r} vdd 0 dummy_6t")
-        # Row 0 left selected (ADDR=0 idle), PRECHN=0, SAE=0, WRENA=0, WRENAN=VDD, OE=VDD, OEB=0, D=0.
+        # Row 0 left selected (ADDR=0 idle), PRECHN=0, SAE=0, WRENA=0, WRENAN=VDD, D=0.
         sp_pins = [
             "bl_0", "bln_0", "vdd", "0",
             "bl_1", "bln_1", "0", "vdd",
@@ -2481,7 +2639,7 @@ def measure_leakage(
             "bl_r_2", "bln_r_2", "0", "vdd",
             "bl_r_3", "bln_r_3", "0", "vdd",
             "0",
-            "0", "0", "0", "vdd", "vdd", "0", "qout", "vdd", "0",
+            "0", "0", "0", "vdd", "qout", "vdd", "0",
         ]
         lines.append(f"Xsp {' '.join(sp_pins)} io6t_spine_block")
         lines.append(

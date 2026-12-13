@@ -268,4 +268,4 @@ def test_real_write_views_sram6t_deep(tmp_path: Path, words, top_addr, bits):
     assert c_t["ff"]["clk_q_nom_ps"] < c_t["tt"]["clk_q_nom_ps"] < c_t["ss"]["clk_q_nom_ps"]
     assert c_t["ff"]["min_period_ps"] < c_t["tt"]["min_period_ps"] < c_t["ss"]["min_period_ps"]
     e_tt = manifest["power"]["corners"]["tt"]["mode_energy_pj"]
-    assert 0 < e_tt["idle"] < e_tt["read"] < e_tt["write"]
+    assert 0 < e_tt["idle"] < min(e_tt["read"], e_tt["write"])

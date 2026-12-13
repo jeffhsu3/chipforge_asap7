@@ -391,7 +391,7 @@ class SidewaysIoColumnSpec:
                 f"iocol270_x{self.selects}_in{y_bl}x{y_bln}_sa{sa.n_fingers}t{sa.tail_fingers}_c270"
                 f"{'' if self.one_sense_phase is False else '_1ph'}"
                 f"{'_pd' if self.predecode else '_ly' if self.local_ysel else ''}"
-                f"{unbuf}"
+                f"{unbuf}{'' if getattr(ol, 'tristates', True) else '_oi'}"
                 f"{'' if self.m4_grid is None else '_g' + 'x'.join(f'{v:g}'.replace('.', 'p') for v in self.m4_grid)}"
             )
         return (

@@ -10,7 +10,7 @@ Coverage:
   -> JSON report round-trip -> ``macro_liberty(..., timing=...)`` -> OpenSTA ``read_liberty``
   + ``report_checks`` + ``report_check_types`` + ``report_power`` (0 warnings, 0 errors).
 - Honest ``sram6t_512x64`` RC physics check: default ``MacroSpec(64, 64)``
-  (auto-sized ``done_delay=13, control_fingers=12``, 2-track parallel M5 ``SAE``,
+  (auto-sized ``done_delay=17, control_fingers=12``, 2-track parallel M5 ``SAE``,
   14T ``buffered_d=True`` write driver) passes full ``wire_model="rc"`` reads and
   writes (including ``FF -40C``), while an explicit degraded single-track/short-pulse
   override still triggers honest M5 ``SAE`` collapse at ``Xbit_far``.
@@ -257,7 +257,6 @@ def _run_full_unreduced_subblock_leakage_nw(
         "yseln_r_2",
         "yseln_r_3",
         "wrenan",
-        "oe",
     }
     c_conns = [
         "vdd"
@@ -570,21 +569,22 @@ def test_access_setup_and_hold_are_bracketed_about_the_latch_clock(monkeypatch, 
     assert any(abs(m - raw_hold["WEB"]) < 0.02 for m in moves)  # the limit is a point that was run
 
 
-@pytest.mark.parametrize(("wordlines", "bits", "chain"), [(64, 34, 3), (64, 64, 5), (128, 128, 5)])
-def test_reduced_netlist_draws_the_spine_lines_and_precharge_wiring_past_32_bits(wordlines, bits, chain):
-    """Past 32 bits, in rc mode, PRECHN, YSEL and YSELN run up each stack as
-    ladders with the omitted columns' gates on their taps, and the driver
-    rows' wiring is kept: the band's feed to each stack's foot, the net that
-    reaches the rows, and each row's track onto its last stage's gates.  To
-    32 bits the lines are one node each, as the anchors there were taken."""
+@pytest.mark.parametrize(("wordlines", "bits", "chain"), [(64, 18, 3), (64, 34, 3), (64, 64, 5), (128, 128, 5)])
+def test_reduced_netlist_draws_the_spine_lines_and_the_precharge_rows_wiring(wordlines, bits, chain):
+    """In rc mode PRECHN, YSEL and YSELN run up each stack as ladders with the
+    omitted columns' gates on their taps, behind the band's trunk and risers.
+    Past 16 bits ``PRECHN``'s feed is its driver rows', whose own wiring is
+    kept: the net that reaches the rows, and each row's track onto its last
+    stage's gates."""
     import re
 
     from chipforge_asap7.sram6t.periphery import prechn_chain_idle
 
     lines = ("prechn", *(f"{n}{s}_{r}" for n in ("ysel", "yseln") for s in ("", "_r") for r in range(4)))
-    narrow = reduced_macro_netlist(MacroSpec(wordlines, 32), wire_model="rc").netlist
-    assert "R_m3u_" not in narrow and "R_feed_" not in narrow and "_rows " not in narrow and "_gates " not in narrow
-    assert re.search(r"^Nld_prechn_col\S* .* NFIN=", narrow, re.MULTILINE)
+    narrow = reduced_macro_netlist(MacroSpec(wordlines, 16), wire_model="rc").netlist
+    assert "R_feed_" not in narrow and "_rows " not in narrow and "_gates " not in narrow
+    for line in lines:
+        assert f"R_trunk_{line} {line} " in narrow and f"R_riser_u_{line} " in narrow and f"R_m3u_{line}_0 {line}_fu " in narrow
 
     spec = MacroSpec(wordlines, bits)
     assert len(spec.prechn_fingers) == chain
@@ -601,10 +601,13 @@ def test_reduced_netlist_draws_the_spine_lines_and_precharge_wiring_past_32_bits
     feeds = re.findall(r"^R_feed_([ul])_prechn prechn (\S+) ([0-9.]+)$", text, re.MULTILINE)
     up, down = spec.prechn_feed_ohm
     assert feeds == [("u", "prechn_fu", f"{up:.4f}"), ("l", "prechn_fl", f"{down:.4f}")]
-    # A wider row has more output columns onto the band's wiring: less in the feed.
-    assert MacroSpec(128, 128).prechn_feed_ohm == pytest.approx((164.78, 111.11), abs=0.01)
-    assert MacroSpec(64, 64).prechn_feed_ohm == (187.0, 128.0)
-    assert spec.prechn_feed_ohm <= MacroSpec(wordlines, 34).prechn_feed_ohm
+    # ``SAE``'s last stages are in those rows too, and the net to them has its trunk and risers.
+    feeds = re.findall(r"^R_feed_([ul])_sae sae (\S+) ([0-9.]+)$", text, re.MULTILINE)
+    up, down = spec.sae_feed_ohm
+    assert feeds == [("u", "sae_fu", f"{up:.4f}"), ("l", "sae_fl", f"{down:.4f}")] and "R_trunk_sae" not in text
+    link = spec.sae_link.lower()
+    assert re.search(rf"^R_{link}_w {link} {link}_w ", text, re.MULTILINE)
+    assert {m[1] for m in re.finditer(rf"^Nm(p\d)_\S+ \S+ {link}_w(?:_g\w+)? ", text, re.MULTILINE)} == {"p0", "p1"}
     assert "R_m3u_prechn_0 prechn_fu " in text and "R_m3l_prechn_0 prechn_fl " in text
     idle = prechn_chain_idle(spec)
     assert set(idle.values()) == {0, 1}
@@ -613,6 +616,63 @@ def test_reduced_netlist_draws_the_spine_lines_and_precharge_wiring_past_32_bits
         assert f"R_{near}_{tag} {near} {near}_{tag} {ohms:.4f}" in text
         assert red.idle_nodes[f"xm.{near}_{tag}"] == red.idle_nodes[f"xm.{near}"] == idle[net]
         assert re.search(rf"^N\S+ \S+ {near}_{tag} ", text, re.MULTILINE) and not re.search(rf"^N\S+ \S+ {near} ", text, re.MULTILINE)
+
+
+@pytest.mark.parametrize(("wordlines", "bits"), [(8, 2), (64, 32), (64, 64), (128, 128), (256, 16), (256, 128)])
+def test_reduced_netlist_draws_the_b_lines_and_the_replica_s(wordlines, bits):
+    """In rc mode every slice hangs on its strip's rail at its own place: the
+    rails' resistance is the drawn M4's, the omitted slices' gates are all
+    on them, and with `MacroSpec.b_split` each of the four driver units and
+    the two halves of ``RB``'s load are on nodes of their own.  Every node
+    is wired to a driver."""
+    import re
+    from collections import defaultdict
+
+    from chipforge_asap7.devices.rom_wire import OHM_PER_UM
+    from chipforge_asap7.sram6t.periphery import macro_devices
+
+    spec = MacroSpec(wordlines, bits)
+    text = reduced_macro_netlist(spec, wire_model="rc").netlist
+    top = text[text.rindex(".SUBCKT"):]
+    ohms = {m[1]: (m[2], m[3], float(m[4])) for m in re.finditer(r"^R_(\S+) (\S+) (\S+) (\S+)$", top, re.M)}
+    rail = wordlines * 0.108 * OHM_PER_UM["M4"]
+    for half in "ul":
+        for side in "lr":
+            pieces = [r for name, (_, _, r) in ohms.items() if re.fullmatch(rf"b_0_f{half}{side}_[oi]\d", name)]
+            assert sum(pieces) == pytest.approx(rail, rel=0.01)
+    on_b = sum(d.fins for d in macro_devices(spec) if re.fullmatch(r"B\[\d\]", d.gate))
+    hung = sum(int(m[1]) for m in re.finditer(r"^N\S+ \S+ b_\d_f[ul][lr]\S* .* NFIN=(\d+) ", top, re.M))
+    assert hung == on_b
+    drivers = {m[1] for m in re.finditer(r"^N\S*_b[lr]?(?:_0_|0_)\S* \S+ \S+ (b_0(?:_o[ul][lr])?) ", top, re.M)}
+    gates = defaultdict(int)
+    for m in re.finditer(r"^N\S+ \S+ (rb\S*) .* NFIN=(\d+) ", top, re.M):
+        gates[m[1]] += int(m[2])
+    if spec.b_split:
+        assert drivers <= {f"b_0_o{h}{s}" for h in "ul" for s in "lr"}
+        halves = [sum(f for n, f in gates.items() if n.startswith(f"rb_x{k}_")) for k in (0, 1)]
+        assert halves[0] == halves[1] > 0 and gates["rb_end"] > 0 and gates["rb"] == 0
+    bench = reduced_macro_netlist(spec, wire_model="bench").netlist
+    assert "b_0_f" not in bench and "rb_x0" not in bench and "R_trunk" not in bench
+
+    # Every gate is joined to a transistor's drain or a pin by the wires.
+    wires, driven, gated = defaultdict(set), set(), set()
+    for a, b, _ in ohms.values():
+        wires[a].add(b)
+        wires[b].add(a)
+    for line in top.splitlines()[1:]:
+        f = line.split()
+        if f and f[0].startswith("N"):
+            driven |= {f[1], f[3]} - {"vss", "vdd_p", "vdd_c"}
+            gated.add(f[2])
+        elif f and f[0].startswith("X"):
+            driven |= set(f[1:-1])
+    reached, queue = set(), list(driven | {m for m in top.splitlines()[0].split()[2:]})
+    while queue:
+        node = queue.pop()
+        if node not in reached:
+            reached.add(node)
+            queue += wires[node]
+    assert gated <= reached, sorted(gated - reached)[:5]
 
 
 def test_estimate_area_scales_monotonically():
@@ -935,7 +995,9 @@ def test_512x64_rc_default_passes_and_degraded_override_catches_sae_collapse(
 
     def _probe(
         spec: MacroSpec, corner_obj: RomCorner, tag: str
-    ) -> tuple[float, float, float | None, float | None]:
+    ) -> tuple[float, float, float, float | None, float | None]:
+        """``SAE``'s peak at the driver and the far column (V), the far one's
+        time over half the supply (ps), and CLK to DOUT near and far (ps)."""
         vdd = corner_obj.vdd
         red = reduced_macro_netlist(spec, wire_model="rc")
         pts = {
@@ -958,7 +1020,7 @@ def test_512x64_rc_default_passes_and_degraded_override_catches_sae_collapse(
             watch=(
                 "clk",
                 "xm.sae",
-                "xm.sae_rm5u_sae_4",
+                "xm.sae_fu_rm5u_sae_4",
                 f"dout_{red.bit_near}",
                 f"dout_{red.bit_far}",
             ),
@@ -972,27 +1034,33 @@ def test_512x64_rc_default_passes_and_degraded_override_catches_sae_collapse(
         t_n = sim.crossing(f"dout_{red.bit_near}", 120.0, 1400.0, rising=True, level=0.5)
         t_f = sim.crossing(f"dout_{red.bit_far}", 120.0, 1400.0, rising=True, level=0.5)
         sae_drv = float(sim.traces["xm.sae"].max())
-        sae_far = float(sim.traces["xm.sae_rm5u_sae_4"].max())
+        far = "xm.sae_fu_rm5u_sae_4"
+        sae_far = float(sim.traces[far].max())
+        up = sim.crossing(far, 120.0, 1400.0, rising=True, level=0.5)
+        down = sim.crossing(far, up, 1400.0, rising=False, level=0.5) if up else None
         return (
             sae_drv,
             sae_far,
+            (down - up) if (up and down) else 0.0,
             (t_n - t_clk) if (t_n and t_clk) else None,
             (t_f - t_clk) if (t_f and t_clk) else None,
         )
 
-    # 1. Default MacroSpec(64, 64) (auto done_delay=13, cf=12, 2-track SAE, 14T buffered write driver):
-    #    clean read on near & far at BOTH TT and FF (-40C), with sae_far >= 75% VDD!
+    # 1. Default MacroSpec(64, 64) (auto done_delay=17, cf=12, 2-track SAE, 14T buffered write driver):
+    #    clean read on near & far at BOTH TT and FF (-40C).  The far pulse is held to its time
+    #    over half the supply, not its peak: at FF every run with 11 ps or less fails and every one
+    #    with 18 ps or more reads, while peaks of 55 to 57% of VDD do both (docs, "The sense pulse").
     default_spec = MacroSpec(64, 64)
     assert (default_spec.done_delay, default_spec.control_fingers, default_spec.sae_m5_tracks) == (
-        13,
+        17,
         12,
         2,
     )
     for cname, rom_key in (("tt", "typical"), ("ff", "fast")):
         c_obj = CORNERS[rom_key]
-        sae_drv, sae_far, t_near, t_far = _probe(default_spec, c_obj, f"default_512x64_rc_{cname}")
+        sae_drv, _, far_ps, t_near, t_far = _probe(default_spec, c_obj, f"default_512x64_rc_{cname}")
         assert sae_drv > 0.90 * c_obj.vdd, (cname, sae_drv)
-        assert sae_far >= 0.75 * c_obj.vdd, (cname, sae_far, c_obj.vdd)
+        assert far_ps >= 30.0, (cname, far_ps)
         assert t_near is not None and t_far is not None and t_far > t_near
 
     # 2. Default MacroSpec(64, 64) passes full RC 0->1 & 1->0 writes + reads at FF (-40C)
@@ -1019,12 +1087,14 @@ def test_512x64_rc_default_passes_and_degraded_override_catches_sae_collapse(
     assert 0.0 < mode_e["idle"] * 100.0 < min(mode_e["read"], mode_e["write"])
     assert dout_fj > 0.5
 
-    # 4. Honest regression guard: explicit degraded single-track + legacy (done_delay=9, cf=4)
-    #    override still collapses SAE at Xbit_far and fails the far-column read!
-    degraded_spec = MacroSpec(64, 64, done_delay=9, control_fingers=4)
+    # 4. Honest regression guard: ``SAE`` on one riser from the mode row, 13 inverters long, still
+    #    collapses at Xbit_far and fails the far-column read while the near column reads.  (With 9
+    #    inverters the band's own wires leave too little of it for the near column as well.)
+    degraded_spec = MacroSpec(64, 64, done_delay=13, control_fingers=12)
     with monkeypatch.context() as mp:
         mp.setattr(MacroSpec, "sae_m5_tracks", property(lambda _self: 1))
-        sae_drv_deg, sae_far_deg, near_deg, far_deg = _probe(
+        mp.setattr(MacroSpec, "sae_row_stages", property(lambda _self: 0))  # driven from the mode row
+        sae_drv_deg, sae_far_deg, _, near_deg, far_deg = _probe(
             degraded_spec, CORNERS["typical"], "degraded_512x64_rc_1t"
         )
     assert sae_drv_deg > 0.60
