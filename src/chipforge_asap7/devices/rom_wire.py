@@ -3,7 +3,7 @@
 from collections.abc import Iterable, Mapping
 
 from ..layout.rules import CONTACT_SIZE, M4_WIDTH
-from ..verification.stack import STACK_CONDUCTORS
+from ..verification.stack import wire_ohm_per_um
 from .rom_decoder import M5_WIDTH, M6_WIDTH
 
 #: Nominal wire capacitance used by the macro timing bench, in fF/um.
@@ -16,11 +16,7 @@ _WIDTH_NM = {
     "M5": M5_WIDTH,
     "M6": M6_WIDTH,
 }
-OHM_PER_UM = {
-    c.name: c.sheet_resistance_ohm * 1000 / _WIDTH_NM[c.name]
-    for c in STACK_CONDUCTORS
-    if c.name in _WIDTH_NM
-}
+OHM_PER_UM = {layer: wire_ohm_per_um(layer, nm) for layer, nm in _WIDTH_NM.items()}
 
 
 def wire_rc(

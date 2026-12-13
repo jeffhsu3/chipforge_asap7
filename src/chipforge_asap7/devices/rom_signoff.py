@@ -53,7 +53,7 @@ from typing import Any, Literal
 
 from ..layout.grid import GATE_WIDTH
 from ..layout.rules import CONTACT_SIZE
-from ..verification.stack import STACK_CONDUCTORS
+from ..verification.stack import STACK_CONDUCTORS, wire_ohm_per_um
 from .rom_bitcell import (
     STRAP_VSS_Y,
     RomArraySpec,
@@ -108,7 +108,7 @@ __all__ = [
 
 # ── ASAP7 stack electrical constants (from verification/stack.py) ─────────────
 _STACK = {c.name: c for c in STACK_CONDUCTORS}
-M1_OHM_PER_UM = _STACK["M1"].sheet_resistance_ohm * 1000.0 / CONTACT_SIZE
+M1_OHM_PER_UM = wire_ohm_per_um("M1", CONTACT_SIZE)
 M2_OHM_PER_UM = OHM_PER_UM["M2"]
 M4_OHM_PER_UM = OHM_PER_UM["M4"]
 M5_OHM_PER_UM = OHM_PER_UM["M5"]
@@ -1631,7 +1631,7 @@ def build_power_grid_mesh(
         # landing via V4+V3+V2 stacks onto every M2 VSS strap row (or every other strap row).
         add_r("RPDN_VSS_OUTER", "vss_m3_outer", "vss_ext_ret", 0.5)
         add_r("RPDN_VSS_LANE", "vss_m3_lane", "vss_ext_ret", 0.5)
-        r_m5_wide_per_um = _STACK["M5"].sheet_resistance_ohm * 1000.0 / m5_strap_width_nm
+        r_m5_wide_per_um = wire_ohm_per_um("M5", m5_strap_width_nm)
         r_via_stack = V2_OHM + V3_OHM + V4_OHM  # 1 via stack per strap crossing (56.1 Ohm)
         # Drop vertical M5 straps with an even count so x = 0 and x = half_w_um
         # are strapped while x = half_w_um / 2 (default active tile) sits at
@@ -1696,7 +1696,7 @@ def build_power_grid_mesh(
         r_vdd_pin_eq = 0.25
     else:  # m5_mesh: reinforced dual wide M5/M6 VDD straps over decoder & sense lane
         r_m5_wide_vdd = (
-            _STACK["M5"].sheet_resistance_ohm * 1000.0 / (2.0 * m5_strap_width_nm)
+            wire_ohm_per_um("M5", 2.0 * m5_strap_width_nm)
         ) * (bank_h_um / 4.0) + (V3_OHM + V4_OHM) / 4.0
         add_r("RPDN_VDD_OUTER", "vdd_stripe_outer", "VDD_EXT", 0.5)
         add_r("RPDN_VDD_LANE", "vdd_stripe_lane", "VDD_EXT", 0.5)

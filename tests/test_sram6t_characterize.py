@@ -495,7 +495,7 @@ def test_reduced_netlist_draws_the_latch_rows_clock_tracks(wordlines, bits):
             assert set(ladder) == {"l", "r"}
             for side, latches in sides.items():
                 um = row.lead_columns * 0.054 / 2 + latches * 0.378
-                assert float(ladder[side]) == pytest.approx(168.415 * um / 2, abs=1e-3)
+                assert float(ladder[side]) == pytest.approx(233.19 * um / 2, abs=1e-3)
                 assert re.search(rf"^C_{root}_{side} {root}_{side} vss {0.2 * um:.5f}f$", text, re.MULTILINE)
                 # Every latch's two gates on this clock, kept or a load, on its side's node.
                 kept = len(re.findall(rf"^Nma{c}_m[pn][ft]\d+ \S+ {root}_{side} ", text, re.MULTILINE))

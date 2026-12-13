@@ -89,7 +89,8 @@ row's read in ngspice, every word a BSIM-CMG 107 transistor, at TT, RVT,
 programmed bit beside `words - 1` other programmed words, the most drain
 capacitance it can have. `BLU` reads an unprogrammed bit beside the same
 words, so only their leakage pulls it down. The bitline is an M2 RC ladder
-(168 Ω/µm, an assumed 0.2 fF/µm), read from its far word.
+(233 Ω/µm, an assumed 0.2 fF/µm), read from its far word. The times below were
+taken at 168 Ω/µm, before the drawn width was corrected for the copper's.
 
 By default the bench also draws the selected wordline (M3 strap, strap-row via
 stack, gate poly and every row's gate), the decoder's NAND and wordline

@@ -69,6 +69,8 @@ from typing import Any, Literal
 
 from ..layout.grid import FIN_WIDTH, GATE_PITCH
 from ..layout.layers import box, require_gdspy
+from ..layout.rules import CONTACT_SIZE
+from ..verification.stack import wire_ohm_per_um
 from .cli import parse_spec, write_gds
 from .delay_cell import DelayChain, DelayFrame, chain as delay_chain
 from .finfet import SELECT_X_ENC, VT_LAYERS
@@ -758,10 +760,10 @@ def auto_prech_delay(
     bank_h_um = bot_phys * (fins + 1) * 0.0285
 
     # Distributed half-array BL RC tail (0.55 -> 0.95 VDD) at SS 0.63 V, 125 °C:
-    # M2 wire (~58 nm/word, 168.4 Ohm/um, 0.1163 fF/um) + bitcell drain cap
+    # M2 wire (~58 nm/word, 18 nm wide, 0.1163 fF/um) + bitcell drain cap
     # (~0.017 fF/fin/word) charged by a 6-fin PMOS (~2.6 kOhm effective triode).
     half_um = half_words * 0.058
-    r_bl_kohm = 0.1684 * half_um + 0.35
+    r_bl_kohm = wire_ohm_per_um("M2", CONTACT_SIZE) / 1000 * half_um + 0.35
     c_bl_ff = 0.1163 * half_um + 0.017 * fins * half_words + 1.5
     tail_ps = 2.0 * (2.6 + 0.50 * r_bl_kohm) * c_bl_ff
 

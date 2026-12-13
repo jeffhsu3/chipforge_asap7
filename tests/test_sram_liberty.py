@@ -272,7 +272,7 @@ def test_sram6t_model_interpolates_between_the_runs(c_key, wl, bits, ps, read, w
 
 
 def test_sram6t_delay_grows_with_width():
-    """But for two dips of a few ps: the wide wordline takes over at 66 bits,
+    """But for two dips of a few ps: the runs' wide wordline took over at 66 bits,
     and at 256 words and 8 to 10 bits the replica's driver is packed some 7 um
     from its load."""
     from itertools import pairwise
@@ -310,8 +310,9 @@ def test_sram6t_hold_and_clock_high_bound_the_latch_clock_in_spice():
             spec = Sram6tSpec(wl, bits)
             t = estimate_6t(spec, c_key)
             assert t.hold_ps["ADDR"] == t.hold_ps["WEB"] == t.hold_ps["DIN"]
-            # The Liberty margin is over a model that bounds the run by itself.
-            assert views.MARGIN * shut <= t.hold_ps["DIN"] <= views.MARGIN * (shut + 22.0), (c_key, wl, bits)
+            # The Liberty margin is over a model that bounds the run by itself
+            # (the runs took M2 and M3 at 168 ohm/um, the model 233).
+            assert views.MARGIN * shut <= t.hold_ps["DIN"] <= views.MARGIN * (shut + 27.0), (c_key, wl, bits)
             assert views.MARGIN * pn_low <= t.min_pulse_width_high_ps, (c_key, wl, bits)
             assert pn_low <= views.clk_to_pn_ps(spec, c_key) <= pn_low + 36.0, (c_key, wl, bits)
     # On PRECHN the latches of 512 x 64 shut 277 ps after CLK at the slow corner.

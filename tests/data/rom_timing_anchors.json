@@ -228,6 +228,8 @@
         "--mux",
         "4",
         "--selective-precharge",
+        "--prech-delay",
+        "20",
         "--flow-through",
         "--array.bitcell.fins",
         "1",

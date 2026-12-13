@@ -92,6 +92,7 @@ from ..sram1r1w.periphery import (
     _taper,
 )
 from ..sram1r1w.periphery import control_row as _edge_controller
+from ..verification.stack import wire_ohm_per_um
 from .array import WORDLINE_M3_NM
 from .column import MUX, ColumnSpec, column_netlist, column_pins, io_spec
 
@@ -122,8 +123,9 @@ COLUMN_UM = MUX * 0.270
 #: What one 6T cell's two 2-fin pass gates present to its wordline: the 8T
 #: figure, 0.181 fF, less its 0.594 um of wire.
 WORDLINE_GATE_FF_PER_CELL = 0.181 - 0.594 * WIRE_FF_PER_UM
-#: The tallest post-decode NAND a wordline driver slice takes (fins): the
-#: tallest device there is (`finfet.MAX_FINS`, from the released collateral).
+#: The tallest post-decode NAND a wordline driver slice takes past
+#: `WIDE_STACK_BITS` (fins; to there it is `RUNSET_ACTIVE_FINS`): the tallest
+#: device there is (`finfet.MAX_FINS`, from the released collateral).
 #: ASAP7's ACTIVE.W.2 asks for a whole number of fins and names no maximum;
 #: the public KLayout runset lists heights to 12 fins only
 #: (`RUNSET_ACTIVE_FINS`) and reports a taller NAND falsely, so a slice past
@@ -139,11 +141,17 @@ SLICE_NAND_FINS = MAX_FINS
 #: reading; adding the solved difference to it would give 0.27.
 WIDE_WORDLINE_CAP_RATIO = 1.55
 #: A stack this many bits wide or less keeps the bitcell's own 18 nm wordline;
-#: a wider one (more than 32 columns a half) draws `WIDE_WORDLINE_M3_NM`.
-#: At 64 columns the 18 nm line is 11.6 kOhm from end to end: the far cell's
+#: a wider one (more than 16 columns a half) draws `WIDE_WORDLINE_M3_NM`.
+#: At 64 columns the 18 nm line is 16.1 kOhm from end to end: the far cell's
 #: wordline rises late and low, and neither a longer sense delay nor more
-#: ``SAE`` risers recover the far read.
-WIDE_WORDLINE_BITS = 64
+#: ``SAE`` risers recover the far read.  At 32 columns, 8.1 kOhm, a macro
+#: reads, but at the fast corner 2048x64's far bitlines have split 96 mV when
+#: ``SAE`` fires and 512x64's write margin is 30 ps; wide, 412 mV and 185 ps.
+WIDE_WORDLINE_BITS = 32
+#: A stack past this many bits takes four ``SAE`` risers for two, a longer
+#: pulse and a taller post-decode NAND (`MacroSpec.sae_m5_tracks`,
+#: `auto_done_delay`, `SLICE_NAND_FINS`).
+WIDE_STACK_BITS = 64
 #: The wide wordline: three times the bitcell's, 54 nm from the next one.
 WIDE_WORDLINE_M3_NM = 54
 #: A wordline's M3 capacitance (fF/um) by its width (nm): the bitcell's is
@@ -157,8 +165,8 @@ def wordline_ff_per_cell(m3_nm: int = WORDLINE_M3_NM) -> float:
 
 
 def wordline_ohm_per_um(m3_nm: int = WORDLINE_M3_NM) -> float:
-    """A wordline's M3 resistance by its drawn width: the layer's sheet resistance."""
-    return OHM_PER_UM["M3"] * WORDLINE_M3_NM / m3_nm
+    """An M3 line's resistance by its drawn width."""
+    return wire_ohm_per_um("M3", m3_nm)
 
 
 WORDLINE_FF_PER_CELL = wordline_ff_per_cell()
@@ -167,7 +175,7 @@ PRECHN_M3_NM = 18
 #: Bits past which ``PRECHN`` takes its strap, its tapered chain, its driver
 #: rows and its second risers (`PRECHN_STRAP_NM`, `PRECHN_ROWS`), and
 #: ``SAE`` its last stages in those rows.  At 64 bits a stack's two tracks
-#: are 2.9 kOhm and the band's wiring from one driver 1.1 to 2.5 kOhm, and
+#: are 4.0 kOhm and the band's wiring from one driver 1.1 to 2.5 kOhm, and
 #: 512x64 and 1024x64 do not read their far column at the fast corner.  At 32
 #: bits they do, but from one driver the far column's precharge turns off 50
 #: (256 words) to 110 ps (1024) after its wordline rises, at 1024 words after
@@ -175,7 +183,7 @@ PRECHN_M3_NM = 18
 #: the two meet within some 5 ps.
 PRECHN_ROWS_BITS = 16
 #: The strap beside each ``PRECHN`` track past `PRECHN_ROWS_BITS`, nm
-#: (`ColumnSpec.prechn_strap`).  At 64 columns a track alone is 11.6 kOhm
+#: (`ColumnSpec.prechn_strap`).  At 64 columns a track alone is 16.1 kOhm
 #: under 1536 fins of precharge gates: its far end is still below the
 #: precharge pFETs' threshold when the amplifiers fire.  With the strap the
 #: line is 8 times the metal, and its far end follows within some 100 ps.
@@ -242,7 +250,10 @@ B_SPLIT_FINGERS = 64
 #: its load, as heavy as a whole line's, then stand in rows some 11 um apart
 #: at 28 to 38 and 52 to 60 bits: ``RWLR`` rises 45 to 60 ps after the
 #: wordlines, and ``SAE`` waits for it.  The split replica has both in one row.
-B_SPLIT_WIDE_FINGERS, B_SPLIT_WIDE_BITS = 32, 26
+#: To `B_SPLIT_WIDE_WORDLINES` word slots a side (256 words) the line keeps its
+#: one driver, 36 fingers at most: from 56 bits the band there has no M5
+#: tracks for four units.
+B_SPLIT_WIDE_FINGERS, B_SPLIT_WIDE_BITS, B_SPLIT_WIDE_WORDLINES = 32, 26, 32
 #: Band wiring from a driver row's output bars to its own stack's pins, ohm:
 #: the upper stack's, the lower stack's.  ``PRECHN``'s is two M5 risers for
 #: each of the spine's two lines, about 4 um to the upper edge's jog (past the
@@ -250,12 +261,12 @@ B_SPLIT_WIDE_FINGERS, B_SPLIT_WIDE_BITS = 32, 26
 #: and 4.6 um of strapped M3 under the strips; ``SAE``'s is two or four risers
 #: (`MacroSpec.sae_m5_tracks`) from its own gate beside.  These are what
 #: ``scripts/sram6t_band_feed.py`` solves from drawn bands, as resistor
-#: networks, over 23 sizes from 64x18 to 2048x128, the mean of the row's p and
-#: n bars: 161 to 217 ohm up and 121 to 167 down for ``PRECHN``, and for
-#: ``SAE`` 310 to 369 and 233 to 301 on two risers, 260 to 287 and 220 to 238
+#: networks, over 26 sizes from 64x18 to 2048x128, the mean of the row's p and
+#: n bars: 160 to 218 ohm up and 120 to 179 down for ``PRECHN``, and for
+#: ``SAE`` 304 to 385 and 238 to 309 on two risers, 256 to 294 and 210 to 245
 #: on four.
-PRECHN_FEED_OHM = (220.0, 165.0)
-SAE_FEED_OHM = {2: (400.0, 300.0), 4: (290.0, 240.0)}
+PRECHN_FEED_OHM = (220.0, 180.0)
+SAE_FEED_OHM = {2: (400.0, 310.0), 4: (295.0, 245.0)}
 #: Half the control end's height, um: the M5 from the controller's row to a
 #: driver row, of the net that reaches both.
 PRECHN_LINK_M5_UM = 10.0
@@ -310,7 +321,7 @@ def auto_done_delay(wordlines: int, bits: int) -> int:
     pulse").
     """
     _ = wordlines
-    for most, inverters in ((32, 11), (WIDE_WORDLINE_BITS, 17), (96, 27)):
+    for most, inverters in ((32, 11), (WIDE_STACK_BITS, 17), (96, 27)):
         if bits <= most:
             return inverters
     return 35
@@ -440,18 +451,19 @@ class MacroSpec:
     def slice_stage_effort(self) -> float:
         """The wordline driver's stage effort: 4, raised when the NAND would outgrow a device.
 
-        At 4 the post-decode NAND grows with the wordline's load.  To 64 bits
-        it is 12 fins at most.  Past that it is taller, up to
-        `SLICE_NAND_FINS`; where the load asks for more still, a higher
-        effort holds the NAND there and gives the driver fewer fins than the
-        load asks at 4.
+        At 4 the post-decode NAND grows with the wordline's load.  To
+        `WIDE_STACK_BITS` it stops at the 12 fins the public runset lists,
+        past that at `SLICE_NAND_FINS`; where the load asks for more, a
+        higher effort holds the NAND there and gives the driver fewer fins
+        than the load asks at 4.
         """
+        tallest = RUNSET_ACTIVE_FINS if self.bits <= WIDE_STACK_BITS else SLICE_NAND_FINS
 
         def nand_fins(effort: float) -> int:
             return size_decoder(self.wordline_load_ff, self.wordlines, stage_effort=effort).nand_rows[0][0]
 
         effort = 4.0
-        while nand_fins(effort) > SLICE_NAND_FINS:
+        while nand_fins(effort) > tallest:
             effort += 0.25
         return effort
 
@@ -596,7 +608,7 @@ class MacroSpec:
         """
         if self.bits <= 16:
             return 1
-        return 2 if self.bits <= WIDE_WORDLINE_BITS else 4
+        return 2 if self.bits <= WIDE_STACK_BITS else 4
 
     # ── Rows ──────────────────────────────────────────────────────────────────
     @property
@@ -620,8 +632,8 @@ class MacroSpec:
     def b_split(self) -> bool:
         """Whether each ``B`` line's last two stages are units beside the strips
         (`b_driver_rows`), and ``RB``'s a copy of one (`replica_row`)."""
-        most = B_SPLIT_WIDE_FINGERS if self.bits > B_SPLIT_WIDE_BITS else B_SPLIT_FINGERS
-        return self.b_fingers[-1] > most
+        wide = self.bits > B_SPLIT_WIDE_BITS and self.wordlines > B_SPLIT_WIDE_WORDLINES
+        return self.b_fingers[-1] > (B_SPLIT_WIDE_FINGERS if wide else B_SPLIT_FINGERS)
 
     @property
     def b_unit(self) -> tuple[int, int]:

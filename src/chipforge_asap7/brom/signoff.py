@@ -79,7 +79,7 @@ from ..devices.spice import (
 )
 from ..layout.grid import GATE_WIDTH
 from ..layout.rules import CONTACT_SIZE, M4_WIDTH
-from ..verification.stack import STACK_CONDUCTORS
+from ..verification.stack import STACK_CONDUCTORS, wire_ohm_per_um
 from .compiler import BromSpec
 from .extraction import DEFAULT_BROM_STACK_CAP_FF_PER_UM
 from .selector import array_height, block_y, default_selector_plan, mid_tap_ys
@@ -146,12 +146,12 @@ __all__ = [
 
 # ── ASAP7 stack & FasterCap-calibrated B-ROM interconnect constants ───────────
 _STACK = {c.name: c for c in STACK_CONDUCTORS}
-M1_OHM_PER_UM = _STACK["M1"].sheet_resistance_ohm * 1000.0 / CONTACT_SIZE
-M2_OHM_PER_UM = _STACK["M2"].sheet_resistance_ohm * 1000.0 / CONTACT_SIZE
-M3_OHM_PER_UM = _STACK["M3"].sheet_resistance_ohm * 1000.0 / CONTACT_SIZE
-M4_OHM_PER_UM = _STACK["M4"].sheet_resistance_ohm * 1000.0 / M4_WIDTH
-M5_OHM_PER_UM = _STACK["M5"].sheet_resistance_ohm * 1000.0 / 24.0
-M6_OHM_PER_UM = _STACK["M6"].sheet_resistance_ohm * 1000.0 / 32.0
+M1_OHM_PER_UM = wire_ohm_per_um("M1", CONTACT_SIZE)
+M2_OHM_PER_UM = wire_ohm_per_um("M2", CONTACT_SIZE)
+M3_OHM_PER_UM = wire_ohm_per_um("M3", CONTACT_SIZE)
+M4_OHM_PER_UM = wire_ohm_per_um("M4", M4_WIDTH)
+M5_OHM_PER_UM = wire_ohm_per_um("M5", 24)
+M6_OHM_PER_UM = wire_ohm_per_um("M6", 32)
 V0_OHM = float(_STACK["Local"].via_resistance_ohm or 19.3796)
 V1_OHM = float(_STACK["M1"].via_resistance_ohm or 19.5347)
 V2_OHM = float(_STACK["M2"].via_resistance_ohm or 19.5347)
@@ -2433,7 +2433,7 @@ def build_brom_power_grid_mesh(
     # ── 2. External PDN ties, M4 header, outer M3 risers, bank & CGEN rails ───
     pin_len_um = bank_h_um + (array_h_um if spec.banks == 2 else 0.0)
     r_m5_pin = pin_len_um * M5_OHM_PER_UM + V4_OHM
-    r_m5_wide_per_um = _STACK["M5"].sheet_resistance_ohm * 1000.0 / m5_strap_width_nm
+    r_m5_wide_per_um = wire_ohm_per_um("M5", m5_strap_width_nm)
     r_via_stack = V2_OHM + V3_OHM + V4_OHM  # 56.07 Ohm per M2<->M5 crossing
     n_bank_rows = max(4, round(bank_h_um / 0.432))
 

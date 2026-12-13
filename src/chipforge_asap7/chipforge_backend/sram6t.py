@@ -41,8 +41,8 @@ __all__ = [
 ASAP7_SRAM6T_BACKEND = "asap7_sram6t"
 #: Drawn split-6T word depths (8 * wordlines for wordlines in 4, 8, ..., 256).
 MACRO_WORDS = (32, 64, 128, 256, 512, 1024, 2048)
-#: Maximum bits per drawn macro at each depth.  Past 64 bits a macro draws
-#: its wordlines wide and senses later (`sram6t.periphery.WIDE_WORDLINE_BITS`),
+#: Maximum bits per drawn macro at each depth.  Past 64 bits a macro
+#: drives and senses a longer stack (`sram6t.periphery.WIDE_STACK_BITS`),
 #: so a word of 65 to 128 bits is one slower macro where it was two.  512
 #: words stop at 64 bits: 512 x 128 has no M5 tracks left for its data lines.
 MAX_BITS_BY_WORDS = {32: 16, 64: 16, 128: 32, 256: 64, 512: 64, 1024: 128, 2048: 128}

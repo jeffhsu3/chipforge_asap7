@@ -69,7 +69,7 @@ from typing import Any
 
 from ..layout.grid import GATE_WIDTH
 from ..layout.rules import CONTACT_SIZE
-from ..verification.stack import STACK_CONDUCTORS
+from ..verification.stack import STACK_CONDUCTORS, wire_ohm_per_um
 from .rom_bitcell import (
     HALF_LIG,
     STRAP_WL_XS,
@@ -103,15 +103,13 @@ DEFAULT_WORDS = (16, 64, 256, 1024)
 DEFAULT_FINS = (1, 2)
 #: Same explicit wire assumption as the BROM routed-RC estimate.
 DEFAULT_WIRE_FF_PER_UM = 0.2
-#: The bitline is a minimum-width M2 track: the stack's sheet resistance
-#: over its width, which the tile draws flush with the 18 nm V1s.
-DEFAULT_WIRE_OHM_PER_UM = next(
-    s.sheet_resistance_ohm for s in STACK_CONDUCTORS if s.name == "M2"
-) / (CONTACT_SIZE / 1000)
+#: The bitline is a minimum-width M2 track, which the tile draws flush with
+#: the 18 nm V1s.
+DEFAULT_WIRE_OHM_PER_UM = wire_ohm_per_um("M2", CONTACT_SIZE)
 VTS = ("rvt", "lvt", "slvt")
 _STACK = {s.name: s for s in STACK_CONDUCTORS}
 #: Every WL is one M3 strap the width of a via, and gate poly at GATE.W.1.
-M3_OHM_PER_UM = _STACK["M3"].sheet_resistance_ohm / (CONTACT_SIZE / 1000)
+M3_OHM_PER_UM = wire_ohm_per_um("M3", CONTACT_SIZE)
 POLY_OHM_PER_UM = _STACK["Gate"].sheet_resistance_ohm / (GATE_WIDTH / 1000)
 #: Only to rank the rows by wordline delay: the BROM model's gate load.
 GATE_FF_PER_FIN_ESTIMATE = 0.0417
