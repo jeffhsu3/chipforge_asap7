@@ -153,8 +153,7 @@ def _schedule(
 ) -> dict[str, list[tuple[float, int]]]:
     pins = [p for p in column_pins(spec) if p not in ("VDD", "VSS", "Q")]
     steps: dict[str, list[tuple[float, int]]] = {p: [(0.0, 0)] for p in pins}
-    for p in ("WRENAN", "OE"):
-        steps[p] = [(0.0, 1)]
+    steps["WRENAN"] = [(0.0, 1)]
     for side in SIDES:
         for r in range(MUX):
             steps[f"YSELN{_suffix(side)}[{r}]"] = [(0.0, 1)]

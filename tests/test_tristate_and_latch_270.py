@@ -26,6 +26,7 @@ from chipforge_asap7.devices import (
 from chipforge_asap7.verification.lvs import run_lvs
 
 TRISTATES = [TristateSpec(), TristateSpec(fins=2)]
+LATCHES = [OutputLatch270Spec(), OutputLatch270Spec(output="inverter")]
 
 
 def _library():
@@ -61,6 +62,23 @@ def test_latch_is_the_released_srlatchs_footprint_with_the_same_pins():
     assert len(gates) == 16 and {"QA", "QAN", "OE", "OEB"} <= set(gates)
 
 
+def test_latch_with_an_inverter_output_has_no_enables_and_the_same_footprint():
+    tristate, inverter = LATCHES
+    assert (inverter.width, inverter.height) == (tristate.width, tristate.height)
+    assert inverter.pins == ("QA", "QAN", "Q", "VDD", "VSS")
+    assert set(inverter.pin_positions) == set(inverter.pins)
+    # The other pins have not moved: a block that takes one takes the other.
+    assert all(inverter.pin_positions[p] == tristate.pin_positions[p] for p in inverter.pins)
+    assert inverter.cell_name != tristate.cell_name
+    # The same fins, two devices of each polarity across the rails and Q.
+    assert sum(d[5] for d in inverter.devices) == sum(d[5] for d in tristate.devices)
+    assert [d[1:5] for d in inverter.devices if "Q" in d[1:4]] == [
+        ("Q", "Y2N", "VSS", "n"), ("Q", "Y2N", "VSS", "n"), ("Q", "Y2N", "VDD", "p"), ("Q", "Y2N", "VDD", "p"),
+    ]  # fmt: skip
+    with pytest.raises(ValueError, match="output is"):
+        OutputLatch270Spec(output="keeper")
+
+
 @pytest.mark.parametrize("spec", TRISTATES, ids=lambda s: s.cell_name)
 def test_tristate_in_a_tapped_row_is_drc_clean(spec, asap7_drc):
     library = _library()
@@ -85,14 +103,15 @@ def test_tristate_matches_its_unit_fin_reference(spec, tmp_path: Path, require_k
     assert result.matched
 
 
-def test_latch_is_drc_clean(asap7_drc):
+@pytest.mark.parametrize("spec", LATCHES, ids=lambda s: s.cell_name)
+def test_latch_is_drc_clean(spec, asap7_drc):
     library = _library()
-    cell = build_output_latch_270(lib=library)
+    cell = build_output_latch_270(spec, lib=library)
     assert asap7_drc(library, cell, tag="latch") == []
 
 
-def test_latch_matches_its_unit_fin_reference(tmp_path: Path, require_klayout):
-    spec = OutputLatch270Spec()
+@pytest.mark.parametrize("spec", LATCHES, ids=lambda s: s.cell_name)
+def test_latch_matches_its_unit_fin_reference(spec, tmp_path: Path, require_klayout):
     library = _library()
     cell = build_output_latch_270(spec, lib=library)
     reference = tmp_path / "reference.spice"

@@ -68,6 +68,7 @@ flattened, device for device.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 
@@ -98,6 +99,7 @@ __all__ = [
     "MacroSpec",
     "auto_control_fingers",
     "auto_done_delay",
+    "b_driver_rows",
     "control_row",
     "controller_nets",
     "decode_devices",
@@ -107,10 +109,12 @@ __all__ = [
     "macro_pins",
     "mode_row",
     "prechn_chain_idle",
-    "prechn_row",
+    "driver_row",
+    "driver_row_nets",
     "rank_row",
     "replica_row",
     "select_row",
+    "split_replica_row",
 ]
 
 #: One column's height, um: a wordline crosses this much of each bit.
@@ -161,14 +165,15 @@ WORDLINE_FF_PER_CELL = wordline_ff_per_cell()
 #: The spine's ``PRECHN`` track on M3, nm: the leaf's own, one a spine side.
 PRECHN_M3_NM = 18
 #: Bits past which ``PRECHN`` takes its strap, its tapered chain, its driver
-#: rows and its second risers (`PRECHN_STRAP_NM`, `PRECHN_ROWS`), and the
-#: timing model draws the spine's lines (`MacroSpec.spine_lines_rc`).  The
-#: line's RC goes with the square of the width: at 64 bits a stack's two
-#: tracks are 2.9 kOhm and the band's wiring from one driver 1.1 to 2.5 kOhm
-#: under 3,700 fins (the access latches' 600 were then on it too), and with
-#: those in the netlist 512x64 and 1024x64 do not read their far column at
-#: the fast corner; at 32 bits it is a quarter.
-PRECHN_ROWS_BITS = 32
+#: rows and its second risers (`PRECHN_STRAP_NM`, `PRECHN_ROWS`), and
+#: ``SAE`` its last stages in those rows.  At 64 bits a stack's two tracks
+#: are 2.9 kOhm and the band's wiring from one driver 1.1 to 2.5 kOhm, and
+#: 512x64 and 1024x64 do not read their far column at the fast corner.  At 32
+#: bits they do, but from one driver the far column's precharge turns off 50
+#: (256 words) to 110 ps (1024) after its wordline rises, at 1024 words after
+#: ``SAE``; from the rows it is 70 to 130 ps before the wordline.  At 16 bits
+#: the two meet within some 5 ps.
+PRECHN_ROWS_BITS = 16
 #: The strap beside each ``PRECHN`` track past `PRECHN_ROWS_BITS`, nm
 #: (`ColumnSpec.prechn_strap`).  At 64 columns a track alone is 11.6 kOhm
 #: under 1536 fins of precharge gates: its far end is still below the
@@ -209,35 +214,53 @@ PRECHN_ROWS = 2
 #: lightest one a stage of the controller's own row can still drive: with
 #: three stages a row it carries 20 fingers of gate at 128 bits, not 50.
 PRECHN_ROW_STAGES = 3
+#: Stages of ``SAE``'s chain in each of those rows, beside ``PRECHN``'s.  From
+#: the mode row the pulse had 8 um of trunk and 18 um of riser to go before
+#: the stacks (1.2 kOhm at 128 bits, on 220 fF), and did not reach the far
+#: columns: from the rows it is 2 and 5 um.
+SAE_ROW_STAGES = 2
 #: The gate load a finger of the chain's last stage takes, in fingers.  The
 #: stage's own load is mostly wire (a stack's line is some 400 ohm to its
 #: middle), so it is sized past `FANOUT`: more fingers only lengthen the row
 #: and the strip of local interconnect that feeds their gates.
 PRECHN_FANOUT = 6
-#: Fingers between gate contacts, and between output columns, of the driver
-#: rows' inverters (`Gate.taps`).
-PRECHN_TAPS = 8
-#: ``PRECHN``'s band wiring from a driver row's output bars to its stack's two
-#: lines at the band's edge, ohm: the upper stack's, the lower stack's.  It
-#: is a part every macro has (for each line two M5 risers, about 4 um to the
-#: upper edge's jog, past the replica column and a rank row, and 2.2 um to
-#: the lower; a V4 and a V3 each; 4.6 um of strapped M3 under the strips),
-#: `PRECHN_FEED_OHM`, and the row's own bars and output columns in parallel,
-#: `PRECHN_TAP_OHM` over the last stage's output columns.  Both bound what
+#: Fingers between gate contacts, and between output columns, of the control
+#: end's long gates (`Gate.taps`).
+GATE_TAPS = 8
+#: The longest gate left with one contact and one output column.  At 16
+#: fingers its strip and bar are 320 and 140 ohm, under a picosecond each.
+LONG_GATE_FINGERS = 16
+#: Fingers of a ``B`` line's last stage past which the line has four drivers,
+#: one by each strip (`MacroSpec.b_split`), not one in the gate rows.  The
+#: line is a rail along each of the four strips (1.3 kOhm of M4 at 128 word
+#: slots a side) and the trunk and risers to them (0.3 to 3 kOhm more): from
+#: one driver the rails of 1024 words wait 300 ps on that wire, whatever the
+#: driver's size, and the sense amplifiers fire before the wordlines rise.
+B_SPLIT_FINGERS = 64
+#: The same for a stack past `B_SPLIT_WIDE_BITS`, where a slice's NAND takes
+#: half as many fins more.  At 512 words the replica's one ``RB`` driver and
+#: its load, as heavy as a whole line's, then stand in rows some 11 um apart
+#: at 28 to 38 and 52 to 60 bits: ``RWLR`` rises 45 to 60 ps after the
+#: wordlines, and ``SAE`` waits for it.  The split replica has both in one row.
+B_SPLIT_WIDE_FINGERS, B_SPLIT_WIDE_BITS = 32, 26
+#: Band wiring from a driver row's output bars to its own stack's pins, ohm:
+#: the upper stack's, the lower stack's.  ``PRECHN``'s is two M5 risers for
+#: each of the spine's two lines, about 4 um to the upper edge's jog (past the
+#: replica column and a rank row) and 2.2 um to the lower, a V4 and a V3 each
+#: and 4.6 um of strapped M3 under the strips; ``SAE``'s is two or four risers
+#: (`MacroSpec.sae_m5_tracks`) from its own gate beside.  These are what
 #: ``scripts/sram6t_band_feed.py`` solves from drawn bands, as resistor
-#: networks, over 256x34 to 2048x128: with 3 columns (34 bits) 160 to 216
-#: ohm up and 122 to 152 down, with 5 (64 bits) 146 to 178 and 107 to 126,
-#: with 10 (128 bits) 138 to 162 and 101 to 111.
-PRECHN_FEED_OHM = (137.0, 90.0)
-PRECHN_TAP_OHM = (250.0, 190.0)
+#: networks, over 23 sizes from 64x18 to 2048x128, the mean of the row's p and
+#: n bars: 161 to 217 ohm up and 121 to 167 down for ``PRECHN``, and for
+#: ``SAE`` 310 to 369 and 233 to 301 on two risers, 260 to 287 and 220 to 238
+#: on four.
+PRECHN_FEED_OHM = (220.0, 165.0)
+SAE_FEED_OHM = {2: (400.0, 300.0), 4: (290.0, 240.0)}
 #: Half the control end's height, um: the M5 from the controller's row to a
 #: driver row, of the net that reaches both.
 PRECHN_LINK_M5_UM = 10.0
-#: From the spine's centre left to the driver rows' input pin, um: half the
-#: last stage and the stages before it.
-PRECHN_ROW_REACH_UM = 4.5
-#: The controller's last ``PRECHN`` stage of its own row, from the control
-#: end's left, um.
+#: The controller's last ``PRECHN`` stage of its own row, from that row's
+#: left end (`MacroSpec.row_x_nm`), um.
 PRECHN_HEAD_UM = 2.0
 #: Fins an access latch puts on each of its row's two clock nets.
 LATCH_CLOCK_FINS = 8
@@ -277,15 +300,20 @@ def auto_control_fingers(wordlines: int, bits: int) -> int:
 
 
 def auto_done_delay(wordlines: int, bits: int) -> int:
-    """Default odd ``done_delay`` inverter count scaling with M5 ``SAE`` riser RC.
+    """Default odd ``done_delay`` inverter count, the length of ``SAE``'s pulse.
 
-    Past `WIDE_WORDLINE_BITS` the far column waits on its wordline too, and
-    13 inverters fire ``SAE`` before its bitlines have split.
+    The pulse thins on the way to the far column, up a stack of M5 with a
+    sense amplifier's 18 fins on it every um.  At the fast corner, where an
+    inverter is 3.3 ps, the far one takes about 20 ps over half the supply to
+    latch.  These leave it 43 to 81 past 32 bits, and 25 to 42 to 32, the
+    least at 1024 and 2048 words of 16 bits (``docs/sram_6t.md``, "The sense
+    pulse").
     """
     _ = wordlines
-    if bits <= 32:
-        return 9
-    return 13 if bits <= WIDE_WORDLINE_BITS else 21
+    for most, inverters in ((32, 11), (WIDE_WORDLINE_BITS, 17), (96, 27)):
+        if bits <= most:
+            return inverters
+    return 35
 
 
 @dataclass(frozen=True)
@@ -449,7 +477,25 @@ class MacroSpec:
 
     @property
     def sae_fingers(self) -> tuple[int, ...]:
-        return _taper(_fingers(SAE_FINS_PER_BIT * self.bits))
+        """The inverters from ``SAEN`` to ``SAE``.  The last `sae_row_stages`
+        are in the driver rows, an equal share in each."""
+        chain, rows = _taper(_fingers(SAE_FINS_PER_BIT * self.bits)), self.prechn_rows
+        head = len(chain) - (min(SAE_ROW_STAGES, len(chain) - 1) if rows else 0)
+        return (*chain[:head], *(rows * math.ceil(f / rows) for f in chain[head:]))
+
+    @property
+    def sae_row_stages(self) -> int:
+        """Stages of ``SAE``'s chain in each driver row, its last:
+        `SAE_ROW_STAGES`, the mode row keeping at least the first; 0 without
+        `prechn_rows`, where the mode row has them all."""
+        return min(SAE_ROW_STAGES, len(self.sae_fingers) - 1) if self.prechn_rows else 0
+
+    @property
+    def sae_link(self) -> str | None:
+        """The net of ``SAE``'s chain that goes from the mode row to the
+        driver rows, or None where the chain stays whole."""
+        stages = self.sae_row_stages
+        return f"SAE_T{len(self.sae_fingers) - 1 - stages}" if stages else None
 
     @property
     def prechn_load_fins(self) -> int:
@@ -463,13 +509,6 @@ class MacroSpec:
         share in each (`PRECHN_ROWS`); 0 to `PRECHN_ROWS_BITS`, where the
         chain is the controller's one inverter."""
         return PRECHN_ROWS if self.bits > PRECHN_ROWS_BITS else 0
-
-    @property
-    def spine_lines_rc(self) -> bool:
-        """Whether the timing model draws ``PRECHN``, ``YSEL`` and ``YSELN`` up
-        each stack as RC ladders: past `PRECHN_ROWS_BITS`.  To there they
-        are one node each, as the anchors to 32 bits were taken."""
-        return self.bits > PRECHN_ROWS_BITS
 
     @property
     def prechn_m5_tracks(self) -> int:
@@ -501,15 +540,16 @@ class MacroSpec:
     @property
     def prechn_feed_ohm(self) -> tuple[float, float] | None:
         """``PRECHN``'s resistance from its driver rows to the upper stack's
-        lines and to the lower stack's (`PRECHN_FEED_OHM`, and
-        `PRECHN_TAP_OHM` over the output columns of a row's last stage); None
-        without `prechn_rows`, where the timing model takes the band's
-        wiring as a capacitance alone."""
-        if not self.prechn_rows:
-            return None
-        columns = len(self.prechn_row.gates[-1].out_columns)
-        up, down = (base + tap / columns for base, tap in zip(PRECHN_FEED_OHM, PRECHN_TAP_OHM, strict=True))
-        return up, down
+        lines and to the lower stack's (`PRECHN_FEED_OHM`); None without
+        `prechn_rows`, where a trunk and two risers take it from the
+        controller's row (`band_wires.spine_wires`)."""
+        return PRECHN_FEED_OHM if self.prechn_rows else None
+
+    @property
+    def sae_feed_ohm(self) -> tuple[float, float] | None:
+        """`prechn_feed_ohm` for ``SAE`` (`SAE_FEED_OHM`), or None where the
+        mode row drives it."""
+        return SAE_FEED_OHM[self.sae_m5_tracks] if self.sae_row_stages else None
 
     @property
     def prechn_row_wiring(self) -> dict[str, tuple[str, float, float]] | None:
@@ -525,7 +565,10 @@ class MacroSpec:
         rows, chain = self.prechn_rows, self.prechn_fingers
         if not rows:
             return None
-        trunk = max(0.0, self.control_width_nm / 2000 - PRECHN_ROW_REACH_UM - PRECHN_HEAD_UM)
+        head = self.row_x_nm / 1000 + PRECHN_HEAD_UM
+        tail = chain[-self.prechn_row_stages :]  # in each row, left of the spine's centre
+        reach = (sum(tail) / rows + 2 * len(tail)) * GATE_PITCH_NM / 1000
+        trunk = max(0.0, self.control_width_nm / 2000 - reach - head)
         m5 = PRECHN_LINK_M5_UM / 2
         track = chain[-1] / rows * GATE_PITCH_NM / 1000
         wiring = {
@@ -547,11 +590,11 @@ class MacroSpec:
     def sae_m5_tracks(self) -> int:
         """Parallel M5 risers carrying ``SAE`` up each column stack.
 
-        One to 32 bits, two to 64.  Past that the pulse reaches the far
+        One to 16 bits, two to 64.  Past that the pulse reaches the far
         column of a 64-column stack too low on two risers to fire its sense
         amplifier, so it takes four.
         """
-        if self.bits <= 32:
+        if self.bits <= 16:
             return 1
         return 2 if self.bits <= WIDE_WORDLINE_BITS else 4
 
@@ -570,8 +613,52 @@ class MacroSpec:
         return f"PRECHN_T{len(self.prechn_fingers) - self.prechn_row_stages - 1}"
 
     @property
-    def prechn_row(self) -> GateRowSpec | None:
-        return prechn_row(self)
+    def driver_row(self) -> GateRowSpec | None:
+        return driver_row(self)
+
+    @property
+    def b_split(self) -> bool:
+        """Whether each ``B`` line's last two stages are units beside the strips
+        (`b_driver_rows`), and ``RB``'s a copy of one (`replica_row`)."""
+        most = B_SPLIT_WIDE_FINGERS if self.bits > B_SPLIT_WIDE_BITS else B_SPLIT_FINGERS
+        return self.b_fingers[-1] > most
+
+    @property
+    def b_unit(self) -> tuple[int, int]:
+        """A driver unit's fingers: each of its last stage's two gates, and the
+        stage before.  Four units are a ``B`` line's last two stages."""
+        return -(-self.b_fingers[-1] // 8), -(-self.b_fingers[-2] // 4)
+
+    @property
+    def b_rows(self) -> int:
+        """Rows of driver units by each half's strips: one where a side's four
+        units stand side by side over its strip, else two of two lines each."""
+        if not self.b_split:
+            return 0
+        room = (self.control_width_nm // 2 - LATCH_TAP_NM) // GATE_PITCH_NM - 2
+        return 1 if 4 * _b_unit_columns(self) <= room else 2
+
+    @property
+    def strip_middles_nm(self) -> tuple[int, int]:
+        """The x of each strip's middle word slot, nm from the control end's left."""
+        half = HALF_END_NM + (self.wordlines + 2) * BITCELL_NM
+        middle = STRIP_OVERHANG_NM + half // 2 - SUPPLY_MARGIN_NM
+        return middle, self.control_width_nm - SUPPLY_MARGIN_NM - middle
+
+    @property
+    def b_riser_nm(self) -> dict[int, tuple[int, int]]:
+        """Each ``B`` line's two risers, left and right, nm from the control
+        end's left: over the middle of its units, which are one above the
+        other in the two halves' rows."""
+        out: dict[int, list[int]] = {j: [] for j in range(4)}
+        for cells in b_driver_rows(self):
+            for x0, row, nets in cells:
+                for gate in row.gates:
+                    if gate.out.startswith("BM"):
+                        net = nets[gate.ins[0]]
+                        middle = (row.placement[0][gate.out] + (gate.columns + 1) / 2) * GATE_PITCH_NM
+                        out[int(net[2])].append(round(x0 + middle))
+        return {j: (xs[0], xs[1]) for j, xs in out.items()}
 
     @property
     def mode(self) -> GateRowSpec:
@@ -590,6 +677,17 @@ class MacroSpec:
         """The widest row the control end holds, nm: a gate pitch inside its
         width, and within `ROW_TAP_REACH_NM` of its tap."""
         return min(self.control_width_nm - GATE_PITCH_NM, ROW_TAP_REACH_NM)
+
+    @property
+    def row_x_nm(self) -> int:
+        """Where the latch rows and the gate rows start, nm from the control
+        end's left: in its middle, under the spine, where it is wider than a
+        row may be.  From 1024 words it is; at 2048 a row at the left end
+        stops short of the spine, and every spine line had 15 to 30 um of
+        trunk (3 kOhm) to its risers.  A multiple of two word slots, so that
+        a row stands to the strips' M3 risers as it does at the left end."""
+        spare = (self.control_width_nm - GATE_PITCH_NM - self.control_row_nm) // 2
+        return max(0, spare // (2 * BITCELL_NM) * (2 * BITCELL_NM))
 
     @property
     def access_latches(self) -> tuple[tuple[tuple[str, str], ...], ...]:
@@ -616,15 +714,14 @@ class MacroSpec:
         each input comes in from the right edge, all on one channel's M4
         tracks.  A row that straddles the spine takes about a track a latch;
         one to its left takes two, as every one of its nets crosses the
-        spine's edge (as at 2048 words, where the spine is past a row's
-        reach).  Every second row stands a column further right, so two
+        spine's edge.  Every second row stands a column further right, so two
         rows facing each other across a channel put no ``D`` or ``Q`` on
         one column."""
         rows = []
         for c, chunk in enumerate(self.access_latches):
             row = access_latch_row(len(chunk))
             room = (self.control_row_nm - LATCH_TAP_NM - row.width) // GATE_PITCH_NM
-            centre = (self.control_width_nm - row.width) // (2 * GATE_PITCH_NM)
+            centre = (self.control_width_nm - row.width) // (2 * GATE_PITCH_NM) - self.row_x_nm // GATE_PITCH_NM
             offset = (centre if centre <= room else 0) + c % 2
             rows.append(replace(row, offset=max(0, min(room, offset))))
         return tuple(rows)
@@ -731,7 +828,7 @@ def control_row(
     (`MacroSpec.latch_clock_fingers`), and with it ``CLKB`` and ``PN``.
     `prechn_fingers` tapers ``EN -> PRECHN`` (`MacroSpec.prechn_fingers`).
     With `row_stages` the chain's last that many stages are not the
-    controller's (`prechn_row` draws them): its last net of the chain is an
+    controller's (`driver_row` draws them): its last net of the chain is an
     output, and ``PRECHN`` an input."""
     row = _edge_controller("R", delay, fingers, latch_fingers, prechn_fingers=prechn_fingers,
                            pn_fingers=_fingers(FINGER_FINS * (1 + latch_fingers)))  # fmt: skip
@@ -759,21 +856,95 @@ def _prechn_tail(row: GateRowSpec, stages: int) -> list[Gate]:
     return tail
 
 
-def prechn_row(spec: MacroSpec) -> GateRowSpec | None:
+def _tapped(gates: Iterable[Gate]) -> tuple[Gate, ...]:
+    """`gates`, each inverter and NAND2 past `LONG_GATE_FINGERS` contacted and
+    tapped every `GATE_TAPS` fingers."""
+    return tuple(
+        replace(g, taps=GATE_TAPS) if g.fingers > LONG_GATE_FINGERS and g.kind in ("inv", "nand2") else g for g in gates
+    )
+
+
+def driver_row(spec: MacroSpec) -> GateRowSpec | None:
     """One of the `MacroSpec.prechn_rows` driver rows: its share of the
-    ``PRECHN`` chain's last `MacroSpec.prechn_row_stages` stages, each gate
-    contacted and tapped every `PRECHN_TAPS` fingers.  None without rows."""
+    ``PRECHN`` chain's last `MacroSpec.prechn_row_stages` stages and, right
+    of them and the other way round, of ``SAE``'s last
+    `MacroSpec.sae_row_stages`, so that the two lines' own gates stand side
+    by side: ``[PRECHN_T2][PRECHN_T3][PRECHN][SAE][SAE_T3]``.  Each gate is
+    contacted and tapped every `GATE_TAPS` fingers.  None without rows."""
     rows = spec.prechn_rows
     if not rows:
         return None
     chain = spec.prechn_fingers
     whole = _edge_controller("R", spec.done_delay, spec.control_fingers, prechn_fingers=chain)
+    tail = _prechn_tail(whole, spec.prechn_row_stages)
+    inputs, outputs = tail[0].ins, ["PRECHN"]
+    if stages := spec.sae_row_stages:
+        sae = _chain("SAEN", "SAE", spec.sae_fingers)[-stages:]
+        tail += sae[::-1]
+        inputs, outputs = (*inputs, *sae[0].ins), [*outputs, "SAE"]
     gates = tuple(
-        replace(g, fingers=g.fingers // rows, taps=PRECHN_TAPS if g.fingers // rows > PRECHN_TAPS else 0)
-        for g in _prechn_tail(whole, spec.prechn_row_stages)
+        replace(g, fingers=g.fingers // rows, taps=GATE_TAPS if g.fingers // rows > GATE_TAPS else 0) for g in tail
     )
     sizes = "x".join(str(g.fingers) for g in gates)
-    return GateRowSpec(gates, inputs=gates[0].ins, outputs=("PRECHN",), tap=True, name=f"sram6t_prechn_row_{sizes}")
+    return GateRowSpec(gates, inputs=inputs, outputs=tuple(outputs), tap=True, name=f"sram6t_driver_row_{sizes}")
+
+
+def _b_unit_columns(spec: MacroSpec) -> int:
+    """Columns of one driver unit: arm, gap, input pin, pre-driver, gap, arm, gap."""
+    arm, pre = spec.b_unit
+    return 2 * (arm + 2) + pre + 3
+
+
+def b_driver_rows(spec: MacroSpec) -> tuple[tuple[tuple[int, GateRowSpec, dict[str, str]], ...], ...]:
+    """The ``B`` lines' driver rows by one half's strips, the same for both
+    halves: for each of `MacroSpec.b_rows` rows its two cells, left and right,
+    as ``(x nm from the control end's left, row, {pin: the macro's net})``.
+
+    Each line has a unit by each strip: the last stage in two gates, an arm
+    each side of the stage before, ``[B/8][T3/4][B/8]``, so that no gate is
+    more than an arm from its driver along 9 ohm a finger of M2.  The line's
+    earlier stages stay in the select row, whose ``B[j]_T2`` comes in on M5.
+    A cell's units stand together, centred on their strip, and it ends in its
+    own tap: from one tap at the row's end the far units of 512 word slots
+    would be past ACTIVE.LUP.1's 30 um.  The right cell starts where the left
+    one ends, so the row's supply rails run through."""
+    if not spec.b_split:
+        return ()
+    arm, pre = spec.b_unit
+    unit = _b_unit_columns(spec)
+    per_row = 4 // spec.b_rows
+    taps = {n: GATE_TAPS if n > GATE_TAPS else 0 for n in (arm, pre)}
+    rows = []
+    for r in range(spec.b_rows):
+        lines = range(r * per_row, (r + 1) * per_row)
+        cells: list[tuple[int, GateRowSpec, dict[str, str]]] = []
+        x0 = 0
+        for side, middle in zip(SIDES, spec.strip_middles_nm, strict=True):
+            gates, at, nets = [], [], {}
+            start = (middle - x0) // GATE_PITCH_NM - per_row * unit // 2
+            last = (spec.control_width_nm - x0 - LATCH_TAP_NM) // GATE_PITCH_NM - 2  # the tap's room
+            start = max(1, min(start, last - per_row * unit))
+            for k, j in enumerate(lines):
+                a = start + k * unit
+                gates += [
+                    Gate(f"BL{j}", "inv", (f"BM{j}",), arm, taps=taps[arm]),
+                    Gate(f"BM{j}", "inv", (f"BT{j}",), pre, taps=taps[pre]),
+                    Gate(f"BR{j}", "inv", (f"BM{j}",), arm, taps=taps[arm]),
+                ]
+                at += [a, a + arm + 3, a + arm + pre + 5]
+                nets |= {f"BT{j}": f"B[{j}]_T{len(spec.b_fingers) - 3}", f"BL{j}": f"B[{j}]", f"BR{j}": f"B[{j}]"}
+            row = GateRowSpec(
+                tuple(gates),
+                inputs=tuple(f"BT{j}" for j in lines),
+                outputs=tuple(f"B{e}{j}" for j in lines for e in "LR"),
+                at=tuple(at),
+                tap=True,
+                name=f"sram6t_b_{spec.words}x{spec.bits}_{side.lower()}{r}",
+            )
+            cells.append((x0, row, nets))
+            x0 += row.width
+        rows.append(tuple(cells))
+    return tuple(rows)
 
 
 def prechn_chain_idle(spec: MacroSpec) -> dict[str, int]:
@@ -790,18 +961,20 @@ def prechn_chain_idle(spec: MacroSpec) -> dict[str, int]:
 
 def mode_row(spec: MacroSpec) -> GateRowSpec:
     """``wrenan = NAND(WLEN, WE)``, ``wrena``; ``SAE = SAMPLE . !WE`` (``RE`` is the
-    latched ``WEB``)."""
+    latched ``WEB``), or the stages of it before the driver rows'
+    (`MacroSpec.sae_link`)."""
+    chain = _chain("SAEN", "SAE", spec.sae_fingers)
     wd = _fingers(WRENAN_FINS_PER_BIT * spec.bits)
     gates = [
         Gate("wrenan", "nand2", ("WLEN", "WE"), wd),
         Gate("wrena", "inv", ("wrenan",), _fingers(WRENA_FINS_PER_BIT * spec.bits)),
         Gate("SAEN", "nand2", ("SAMPLE", "RE")),
-        *_chain("SAEN", "SAE", spec.sae_fingers),
+        *chain[: len(chain) - spec.sae_row_stages],
     ]
     return GateRowSpec(
-        tuple(gates),
+        _tapped(gates),
         inputs=("WLEN", "WE", "SAMPLE", "RE"),
-        outputs=("wrena", "wrenan", "SAE"),
+        outputs=("wrena", "wrenan", spec.sae_link or "SAE"),
         name=f"sram6t_mode_{spec.words}x{spec.bits}",
     )
 
@@ -839,7 +1012,13 @@ def _select_name(side: str, net: str, row: int) -> str:
 
 
 def select_row(spec: MacroSpec) -> GateRowSpec:
-    """Each side's column selects, the ``B`` lines, the replica's ``RB``, and the rank's groups."""
+    """Each side's column selects, the ``B`` lines, the replica's ``RB``, and the rank's groups.
+
+    With `MacroSpec.b_split` the lines' last two stages are not here
+    (`b_driver_rows`, `replica_row`), and ``RB``'s third stage also drives
+    ``RBD``: the three quarters of a ``B`` line's next stage that the
+    replica's one unit lacks."""
+    head = len(spec.b_fingers) - (2 if spec.b_split else 0)
     gates: list[Gate] = []
     outputs: list[str] = []
     for s, side in enumerate(SIDES):
@@ -854,8 +1033,8 @@ def select_row(spec: MacroSpec) -> GateRowSpec:
             outputs += [ysel, yseln]
     for j in range(4):
         gates.append(Gate(f"BN{j}", "nand3", ("WLEN", _lit(2, j & 1), _lit(3, j >> 1 & 1))))
-        gates += _chain(f"BN{j}", f"B[{j}]", spec.b_fingers)
-        outputs.append(f"B[{j}]")
+        gates += _chain(f"BN{j}", f"B[{j}]", spec.b_fingers)[:head]
+        outputs.append(gates[-1].out)
     if spec.upper_bits > RANK_BITS:
         loads = spec.slices  # rank gates on each group line, at least
         start = 4
@@ -870,10 +1049,12 @@ def select_row(spec: MacroSpec) -> GateRowSpec:
                 outputs.append(line)
             start += width
     gates.append(Gate("RBN", "nand3", ("WLEN", "WLEN", "WLEN")))
-    gates += _chain("RBN", "RB", spec.b_fingers)
-    outputs.append("RB")
+    gates += _chain("RBN", "RB", spec.b_fingers)[:head]
+    outputs.append(gates[-1].out)
+    if spec.b_split:
+        gates.append(Gate("RBD", "inv", (gates[-1].out,), max(1, spec.b_fingers[-2] - spec.b_unit[1])))
     used = {n for g in gates for n in g.ins} - {g.out for g in gates}
-    return GateRowSpec(tuple(gates), inputs=tuple(sorted(used)), outputs=tuple(outputs),
+    return GateRowSpec(_tapped(gates), inputs=tuple(sorted(used)), outputs=tuple(outputs),
                        name=f"sram6t_select_{spec.words}x{spec.bits}")  # fmt: skip
 
 
@@ -925,9 +1106,24 @@ def _slices(spec: MacroSpec) -> list[Transistor]:
 
 
 def decode_devices(spec: MacroSpec) -> list[Transistor]:
-    """The select row, rank and slices: from ``AL<k>``, ``ALN<k>`` and ``WLEN`` to the
-    selects and every half's wordlines on both sides."""
-    return _gate_row(spec.select, "S_") + _gate_row(spec.rank, "K_") + _slices(spec)
+    """The select row, the ``B`` lines' driver rows, rank and slices: from ``AL<k>``,
+    ``ALN<k>`` and ``WLEN`` to the selects and every half's wordlines on both sides."""
+    out = _gate_row(spec.select, "S_")
+    for half in spec.halves:
+        for cells in b_driver_rows(spec):
+            for side, (_, row, nets) in zip(SIDES, cells, strict=True):
+                out += _gate_row(row, f"D{half}{side}_", nets)
+    return out + _gate_row(spec.rank, "K_") + _slices(spec)
+
+
+def _replica_devices(spec: MacroSpec) -> list[Transistor]:
+    """The replica wordline's driver, on the macro's nets."""
+    if not spec.b_split:
+        return _gate_row(spec.replica, "R_")
+    out = []
+    for k, (_, row) in enumerate(split_replica_row(spec)):
+        out += _gate_row(row, "R_" if k == 0 else f"R{k}_", {"RB": "RB"})
+    return out
 
 
 def _load_gate_fingers(spec: MacroSpec) -> int:
@@ -942,7 +1138,12 @@ def replica_row(spec: MacroSpec) -> GateRowSpec:
     """The replica wordline's driver: ``RWLR`` from ``RB`` as a slice drives a
     wordline from its ``B`` line (a NAND, then an inverter), and on ``RB`` an
     inverter whose input is about the rest of a ``B`` line's slice inputs
-    (``RBX``; cut into ``RBX0``, ``RBX1``, ... past `MAX_LOAD_FINGERS`)."""
+    (``RBX``; cut into ``RBX0``, ``RBX1``, ... past `MAX_LOAD_FINGERS`).
+
+    With `MacroSpec.b_split` it is one driver unit and its rail in one row
+    (`split_replica_row`), and this is that row's first cell."""
+    if spec.b_split:
+        return split_replica_row(spec)[0][1]
     nand, inverter = spec.slice.nand, spec.slice.inverter
     load_fins = (4 * spec.slices - 1) * spec._slice_input_fins
     gate_fins = 4 + 4  # one finger of a row's inverter: 4 fins each way
@@ -958,7 +1159,46 @@ def replica_row(spec: MacroSpec) -> GateRowSpec:
         Gate("RPWN", "nand2", ("RB", "RB"), nand.fingers),
         Gate("RWLR", "inv", ("RPWN",), max(1, round(drive / 4))),
     )
-    return GateRowSpec(gates, inputs=("RB",), outputs=("RWLR",), name=f"sram6t_replica_{spec.words}x{spec.bits}")
+    return GateRowSpec(_tapped(gates), inputs=("RB",), outputs=("RWLR",), name=f"sram6t_replica_{spec.words}x{spec.bits}")
+
+
+def split_replica_row(spec: MacroSpec) -> tuple[tuple[int, GateRowSpec], ...]:
+    """The replica of one of a ``B`` line's four units, its rail and the slice
+    at the rail's end, as ``(x nm, row)`` cells side by side.
+
+    ::
+
+        [RWLR][RPWN][RBX0][ RB ][RB_T3][RBX1]
+
+    ``RB`` is a unit's last stage and ``RB_T3`` the stage before.  The two
+    loads are a rail's slice inputs, half each side of the driver, hung every
+    `GATE_TAPS` fingers on ``RB``'s M2 track: 9.1 ohm a finger beside the
+    gates' own strip, some 6 ohm together, where a strip's rail is 1.31 kOhm
+    over 216 fingers of slice inputs, so each half of it is as long in RC as
+    a half rail.  ``RWLR``'s NAND stands at the track's far end, as the last
+    slice does on its rail.  Past a row's reach from its tap (`512` word
+    slots at 128 bits) ``RBX1`` is a cell of its own, the track running on
+    over the first cell's right edge."""
+    nand, inverter = spec.slice.nand, spec.slice.inverter
+    arm, pre = spec.b_unit
+    drive = inverter.fingers * inverter.rows[0][0]
+    half = max(1, round((spec.slices - 0.5) * spec._slice_input_fins / (2 * FINGER_FINS)))
+    stage = f"RB_T{len(spec.b_fingers) - 3}"
+    gates = _tapped((
+        Gate("RWLR", "inv", ("RPWN",), max(1, round(drive / 4))),
+        Gate("RPWN", "nand2", ("RB", "RB"), nand.fingers),
+        Gate("RBX0", "inv", ("RB",), half),
+        Gate("RB", "inv", ("RB_T3",), 2 * arm),
+        Gate("RB_T3", "inv", (stage,), pre),
+        Gate("RBX1", "inv", ("RB",), half),
+    ))  # fmt: skip
+    name = f"sram6t_replica_{spec.words}x{spec.bits}"
+    whole = GateRowSpec(gates, inputs=(stage,), outputs=("RWLR",), tap=True, name=name)
+    if whole.width <= spec.control_row_nm:
+        return ((0, whole),)
+    first = GateRowSpec(gates[:-1], inputs=(stage,), outputs=("RWLR",), right=("RB",), tap=True, name=name)
+    rest = GateRowSpec(gates[-1:], inputs=("RB",), left=("RB",), tap=True, name=f"{name}_x")
+    return ((0, first), (first.width, rest))
 
 
 def controller_nets(spec: MacroSpec) -> dict[str, str]:
@@ -970,12 +1210,20 @@ def controller_nets(spec: MacroSpec) -> dict[str, str]:
     return nets
 
 
+def driver_row_nets(spec: MacroSpec) -> dict[str, str]:
+    """The macro's net on each of a driver row's pins."""
+    nets = {spec.prechn_link: f"C_{spec.prechn_link}", "PRECHN": "PRECHN"}
+    if spec.sae_link:  # an output of the mode row, under its own name
+        nets |= {spec.sae_link: spec.sae_link, "SAE": "SAE"}
+    return nets
+
+
 def macro_devices(spec: MacroSpec) -> list[Transistor]:
     """Every transistor outside the columns."""
     out = _latch_row(RomAddressLatchRowSpec(latches=1), "CLK", {"D<0>": "CEB", "Q<0>": "CEBL"}, "E_")
     out += _gate_row(spec.controller, "C_", controller_nets(spec))
     for r in range(spec.prechn_rows):
-        out += _gate_row(spec.prechn_row, f"P{r}_", {"PRECHN": "PRECHN", spec.prechn_link: f"C_{spec.prechn_link}"})
+        out += _gate_row(spec.driver_row, f"P{r}_", driver_row_nets(spec))
     out += _gate_row(spec.mode, "W_")
     for c, (chunk, row) in enumerate(zip(spec.access_latches, spec.latch_rows, strict=True)):
         nets = {}
@@ -983,7 +1231,7 @@ def macro_devices(spec: MacroSpec) -> list[Transistor]:
             nets |= {f"D<{k}>": d, f"Q<{k}>": q}
         out += _latch_row(row, "LCK", nets, f"A{c}_")
     out += _gate_row(spec.literals, "N_")
-    return out + decode_devices(spec) + _gate_row(spec.replica, "R_")
+    return out + decode_devices(spec) + _replica_devices(spec)
 
 
 def macro_cdl(spec: MacroSpec) -> str:
@@ -1001,7 +1249,7 @@ def macro_cdl(spec: MacroSpec) -> str:
     lines = list(blocks.values())
     lines.append(f".SUBCKT {spec.name} {' '.join(macro_pins(spec))}")
     lines += [d.cdl() for d in macro_devices(spec)]
-    shared = {"OE": "VDD", "OEB": "VSS", "PRECHN_R": "PRECHN", "WRENA": "wrena", "WRENAN": "wrenan"}
+    shared = {"PRECHN_R": "PRECHN", "WRENA": "wrena", "WRENAN": "wrenan"}
     for i in range(spec.bits):
         half = spec.half_of(i)
         nets = {**shared, "D": f"DL<{i}>", "Q": f"DOUT<{i}>"}

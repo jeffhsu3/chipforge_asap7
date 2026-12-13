@@ -17,6 +17,12 @@ amplifier's outputs arrive), ``OE``/``OEB``/``Q`` on the top.  The cells' M1
 gate bars are lengthened (within their via rows' clearance) so that each pin
 of a row takes its V1 at its own height, 36 nm or more from the next pin's
 M2.
+
+An output that never floats does not need the tristate: with
+``output="inverter"`` row 3 is a two-finger inverter, ``Q = !Y2N``, and there
+is no ``OE`` or ``OEB``.  It is the same twelve fins in the same width, each
+polarity's two devices in parallel where the tristate has them in series:
+about four times the drive, for twice the load on ``Y2N``.
 """
 
 from __future__ import annotations
@@ -46,6 +52,8 @@ OUTPUT_LATCH_270_PINS = ("QA", "QAN", "OE", "OEB", "Q", "VDD", "VSS")
 ROW = 270
 #: Where the QA/QAN pins' M3 starts, above the bottom edge.
 INPUT_BOTTOM = 31
+#: The output row's enables, which an inverter there does not have.
+ENABLES = ("OE", "OEB")
 WIDTH = 432  # the widest cell (the tristate, 324) and a tap
 TAP_X = 324
 #: Half the shortest M2 jog: 38 nm in all, past M2.S.2's 36 nm short edges.
@@ -67,23 +75,46 @@ PIN_VIA = {
     ("TRI", "EN"): (3, 135, 170),   # OE
     ("TRI", "ENB"): (3, 243, 170),  # OEB
     ("TRI", "Q"): (3, 297, 100),    # Q
+    ("OUT", "A"): (3, 135, 150),    # Y2N
+    ("OUT", "Y"): (3, 90, 100),     # Q
 }
 #: The gate bars these pins sit on (``(row, x)``): lengthened to their via.
 GATE_BARS = {("NAND1", "B"), ("NAND1", "A"), ("NAND2", "A"), ("NAND2", "B"),
-             ("TRI", "A"), ("TRI", "EN"), ("TRI", "ENB")}  # fmt: skip
+             ("TRI", "A"), ("TRI", "EN"), ("TRI", "ENB"), ("OUT", "A")}  # fmt: skip
 NET = {
     ("NAND1", "B"): "QA", ("NAND1", "A"): "Y2", ("NAND1", "Y"): "Y1",
     ("NAND2", "A"): "QAN", ("NAND2", "B"): "Y1", ("NAND2", "Y"): "Y2",
     ("INV", "A"): "Y2", ("INV", "Y"): "Y2N",
     ("TRI", "A"): "Y2N", ("TRI", "EN"): "OE", ("TRI", "ENB"): "OEB", ("TRI", "Q"): "Q",
+    ("OUT", "A"): "Y2N", ("OUT", "Y"): "Q",
 }  # fmt: skip
 
 
 @dataclass(frozen=True)
 class OutputLatch270Spec:
-    """The output latch on four 270 nm rows (3-fin devices, the inverter two fingers)."""
+    """The output latch on four 270 nm rows (3-fin devices, the inverter two fingers).
+
+    Args:
+        vt: threshold flavor of every device.
+        output: the row that drives ``Q``: the ``tristate`` on ``OE``/``OEB``,
+            or an ``inverter`` of two fingers that always drives.
+    """
 
     vt: Literal["rvt", "lvt", "slvt", "sram"] = "rvt"
+    output: Literal["tristate", "inverter"] = "tristate"
+
+    def __post_init__(self) -> None:
+        if self.output not in ("tristate", "inverter"):
+            raise ValueError(f"output is 'tristate' or 'inverter', got {self.output!r}")
+
+    @property
+    def tristates(self) -> bool:
+        """Whether ``Q`` can float, and so whether there are ``OE`` and ``OEB``."""
+        return self.output == "tristate"
+
+    @property
+    def pins(self) -> tuple[str, ...]:
+        return tuple(p for p in OUTPUT_LATCH_270_PINS if self.tristates or p not in ENABLES)
 
     @property
     def nand(self) -> NandSpec:
@@ -116,7 +147,7 @@ class OutputLatch270Spec:
 
     @property
     def cell_name(self) -> str:
-        return f"output_latch270{'' if self.vt == 'rvt' else '_' + self.vt}"
+        return f"output_latch270{'' if self.tristates else '_inv'}{'' if self.vt == 'rvt' else '_' + self.vt}"
 
     @property
     def rails(self) -> list[tuple[int, str]]:
@@ -125,13 +156,13 @@ class OutputLatch270Spec:
     @property
     def track_x(self) -> dict[str, int]:
         """x of the M3 pins: ``QA``/``QAN`` at the bottom edge, ``OE``/``OEB``/``Q`` at the top."""
-        return {net: COLUMN[net] for net in ("QA", "QAN", "OE", "OEB", "Q")}
+        return {net: COLUMN[net] for net in self.pins if net in COLUMN}
 
     @property
     def pin_positions(self) -> dict[str, tuple[str, tuple[float, float]]]:
         tx = self.track_x
         pins: dict[str, tuple[str, tuple[float, float]]] = {net: ("M3", (tx[net], 40)) for net in ("QA", "QAN")}
-        pins.update({net: ("M3", (tx[net], self.height - 40)) for net in ("OE", "OEB", "Q")})
+        pins.update({net: ("M3", (tx[net], self.height - 40)) for net in tx if net not in ("QA", "QAN")})
         pins["VSS"] = ("M1", (WIDTH / 2, 0))
         pins["VDD"] = ("M1", (WIDTH / 2, ROW))
         return pins
@@ -139,6 +170,16 @@ class OutputLatch270Spec:
     @property
     def devices(self) -> tuple[tuple[str, str, str, str, str, int], ...]:
         """``(name, drain, gate, source, flavor, fins)`` -- `OutputLatchSpec`'s function."""
+        if self.tristates:
+            output = (  # Q = !Y2N while OE.
+                ("MNA", "N2", "Y2N", "VSS", "n", 3), ("MNE", "Q", "OE", "N2", "n", 3),
+                ("MPA", "N1", "Y2N", "VDD", "p", 3), ("MPE", "Q", "OEB", "N1", "p", 3),
+            )  # fmt: skip
+        else:
+            output = (  # Q = !Y2N, two fingers.
+                ("MNO0", "Q", "Y2N", "VSS", "n", 3), ("MNO1", "Q", "Y2N", "VSS", "n", 3),
+                ("MPO0", "Q", "Y2N", "VDD", "p", 3), ("MPO1", "Q", "Y2N", "VDD", "p", 3),
+            )  # fmt: skip
         return (
             # Y1 = NAND(QA, Y2): QA on the rail side (B), Y2 on the output side (A).
             ("MN1A", "Y1", "Y2", "M1", "n", 3), ("MN1B", "M1", "QA", "VSS", "n", 3),
@@ -149,20 +190,18 @@ class OutputLatch270Spec:
             # Y2N = !Y2, two fingers.
             ("MNI0", "Y2N", "Y2", "VSS", "n", 3), ("MNI1", "Y2N", "Y2", "VSS", "n", 3),
             ("MPI0", "Y2N", "Y2", "VDD", "p", 3), ("MPI1", "Y2N", "Y2", "VDD", "p", 3),
-            # Q = !Y2N while OE.
-            ("MNA", "N2", "Y2N", "VSS", "n", 3), ("MNE", "Q", "OE", "N2", "n", 3),
-            ("MPA", "N1", "Y2N", "VDD", "p", 3), ("MPE", "Q", "OEB", "N1", "p", 3),
+            *output,
         )  # fmt: skip
 
     @property
     def series_nodes(self) -> frozenset[str]:
         """Uncontacted diffusion between two channels: one net per fin in the extraction."""
-        return frozenset({"M1", "M2", "N2"})
+        return frozenset({"M1", "M2", "N2"}) if self.tristates else frozenset({"M1", "M2"})
 
     def netlist(self, name: str | None = None) -> str:
         title = name or self.cell_name
         n_band, p_band = self.bands
-        lines = ["* ASAP7 output latch on four 270 nm rows", f".SUBCKT {title} {' '.join(OUTPUT_LATCH_270_PINS)}"]
+        lines = ["* ASAP7 output latch on four 270 nm rows", f".SUBCKT {title} {' '.join(self.pins)}"]
         for device, d, g, s, flavor, fins in self.devices:
             band = n_band if flavor == "n" else p_band
             bulk = "VSS" if flavor == "n" else "VDD"
@@ -194,7 +233,7 @@ def render_output_latch_270_lvs_schematic(spec: OutputLatch270Spec, *, cell_name
     body = "\n".join(output_latch_270_units(spec))
     return (
         "* ASAP7 270 nm output latch LVS reference: one MOS per FIN x GATE channel\n"
-        f".SUBCKT {name} {' '.join(OUTPUT_LATCH_270_PINS)}\n{body}\n.ENDS {name}\n.END\n"
+        f".SUBCKT {name} {' '.join(spec.pins)}\n{body}\n.ENDS {name}\n.END\n"
     )
 
 
@@ -217,7 +256,11 @@ def build_output_latch_270(
 
     nand = reuse(spec.nand.cell_name, lambda: build_nand(spec.nand, lib=lib, draw_pin_labels=False))
     inv = reuse(spec.inverter.cell_name, lambda: build_inverter(spec.inverter, lib=lib, draw_pin_labels=False))
-    tri = reuse(spec.tristate.cell_name, lambda: build_tristate(spec.tristate, lib=lib, draw_pin_labels=False))
+    if spec.tristates:
+        out = reuse(spec.tristate.cell_name, lambda: build_tristate(spec.tristate, lib=lib, draw_pin_labels=False))
+        out_width = spec.tristate.width
+    else:
+        out, out_width = inv, spec.inverter.width
     support = {kind: RowSupportSpec(stack=spec.stack, kind=kind) for kind in ("filler", "tap")}
     filler, tap = (reuse(s.cell_name, lambda s=s: build_row_support(s, lib=lib)) for s in support.values())
 
@@ -225,12 +268,12 @@ def build_output_latch_270(
         """A cell-frame y in the latch, on a row placed as drawn (even) or mirrored (odd)."""
         return row * ROW + (ROW - y_local if row % 2 else y_local)
 
-    rows = [nand, nand, inv, tri]
-    for row, placed in enumerate(rows):
+    nand_width, inv_width = spec.nand.width, spec.inverter.width
+    rows = [(nand, nand_width), (nand, nand_width), (inv, inv_width), (out, out_width)]
+    for row, (placed, x) in enumerate(rows):
         mirrored = bool(row % 2)
         origin_y = (row + 1) * ROW if mirrored else row * ROW
         cell.add(gdspy.CellReference(placed, origin=(0, origin_y), x_reflection=mirrored))
-        x = spec.nand.width if placed is nand else spec.inverter.width if placed is inv else spec.tristate.width
         while x < TAP_X:
             cell.add(gdspy.CellReference(filler, origin=(x, origin_y), x_reflection=mirrored))
             x += 108
@@ -238,7 +281,10 @@ def build_output_latch_270(
 
     # Pins: a gate bar lengthened to its via, a V1, the M2 jog to the net's column, a V2.
     ends: dict[str, list[float]] = {}
+    unused = "OUT" if spec.tristates else "TRI"
     for (inst, pin), (row, x, y_local) in PIN_VIA.items():
+        if inst == unused:
+            continue
         net, y = NET[(inst, pin)], y_of(row, y_local)
         if (inst, pin) in GATE_BARS:
             seam = y_of(row, 135)
@@ -260,7 +306,7 @@ def build_output_latch_270(
             # bring its own M3 up to its top (M3.S.6, corner to corner).
             box(cell, "M3", x - HALF, INPUT_BOTTOM, x + HALF, hi + CAP)
             continue
-        if net in ("OE", "OEB", "Q"):
+        if net in (*ENABLES, "Q"):
             hi = spec.height
         box(cell, "M3", x - HALF, lo - CAP, x + HALF, hi + (CAP if hi < spec.height else 0))
 

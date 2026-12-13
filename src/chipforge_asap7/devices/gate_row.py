@@ -107,7 +107,12 @@ class Gate:
     finger).  A long inverter needs them: its gates share one strip of local
     interconnect (some 20 ohm a finger) and its drains one M2 bar a band
     (9 ohm a finger), so a hundred fingers fed and tapped at one end sit
-    behind 2 kOhm of strip and 0.9 kOhm of bar.
+    behind 2 kOhm of strip and 0.9 kOhm of bar.  The contacts hang on the
+    input's own M2 track, itself 9 ohm a finger, so past some 60 fingers a
+    gate also wants its driver beside its middle, or cutting in two.
+
+    A NAND2 takes them too (a multiple of 4), for its output alone: its
+    inputs alternate, each pair of stripes with a contact of its own.
     """
 
     out: str
@@ -123,7 +128,8 @@ class Gate:
             raise ValueError(f"{self.out}: a {self.kind} takes {arity} inputs")
         if self.fingers < 1 or (arity == 3 and self.fingers != 1):
             raise ValueError(f"{self.out}: {self.fingers} fingers of a {self.kind}")
-        if self.taps < 0 or self.taps % 2 or (self.taps and self.kind != "inv"):
+        step = {"inv": 2, "nand2": 4}.get(self.kind)
+        if self.taps and (step is None or self.taps < 0 or self.taps % step):
             raise ValueError(f"{self.out}: taps every {self.taps} fingers of a {self.kind}")
 
     @property
@@ -179,10 +185,11 @@ class Gate:
         first = self.out_column
         if not self.taps:
             return (first,)
+        both = zip(self.bands["p"], self.bands["n"], strict=True)
         return tuple(
             i
-            for i, n in enumerate(self.bands["p"])
-            if n == "Y" and (i - first) % self.taps == 0
+            for i, nets in enumerate(both)
+            if nets == ("Y", "Y") and (i - first) % self.taps == 0
         )
 
 
@@ -573,7 +580,8 @@ def _draw_gate(cell: Any, spec: GateRowSpec, gate: Gate) -> None:
             m2_track(cell, y, cover[0] - PAD, cover[-1] + PAD, vias=ys)
             for x in outs:
                 box(cell, "V2", x - 9, y - 9, x + 9, y + 9)
-    tracked = gate.out in spec.net_levels
+    # Each of the output's columns meets its net's track where the track runs.
+    lo, hi = spec.spans.get(gate.out, (0, 0))
     top = spec.height - M3_EDGE if gate.out in spec.outputs else lv["p"] + PAD
     for x in outs:
         m3_column(
@@ -581,7 +589,7 @@ def _draw_gate(cell: Any, spec: GateRowSpec, gate: Gate) -> None:
             x,
             lv["n"] - PAD,
             top,
-            vias=[lv[spec.net_levels[gate.out]]] if tracked and x == x_out else [],
+            vias=[lv[spec.net_levels[gate.out]]] if lo + PAD <= x <= hi - PAD else [],
         )
     for net, run in spec.contacts(gate):
         reach = _reach(lv[spec.net_levels[net]], seam)

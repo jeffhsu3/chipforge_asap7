@@ -25,7 +25,7 @@ VDD (`REPLICA_CELL_NETLIST`).
   real bitline does: its precharge, mux, sense amplifier and write driver
   (all off but the selects, the sense amplifier's nodes would float);
 * the spine's sense amplifier, write driver and output latch tied off:
-  ``SAE``, ``WRENA``, ``D`` and ``OEB`` on VSS, ``WRENAN`` and ``OE`` on VDD.
+  ``SAE``, ``WRENA`` and ``D`` on VSS, ``WRENAN`` on VDD.
 
 Below its first row, in the bottom end row (which holds no M4), M4 straps
 gather each tie: the VSS slots, the selects held off and the spine's own VSS
@@ -110,7 +110,7 @@ def replica_nets(spec: MacroSpec) -> dict[str, str]:
     """The macro's net on each of the replica column's pins (`replica_column_netlist`)."""
     left, right = replica_slots(spec)
     nets = {"RBL": "RBLR", "VDD": "VDD", "VSS": "VSS", "PRECHN": "PRECHN", "PRECHN_R": "PRECHN",
-            "SAE": "VSS", "D": "VSS", "WRENA": "VSS", "WRENAN": "VDD", "OE": "VDD", "OEB": "VSS", "Q": "RPQ"}  # fmt: skip
+            "SAE": "VSS", "D": "VSS", "WRENA": "VSS", "WRENAN": "VDD", "Q": "RPQ"}  # fmt: skip
     for k in range(spec.wordlines):
         nets[f"WL[{k}]"] = "RWLR" if k in left else "VSS"
         nets[f"WL_R[{k}]"] = "RWLR" if k in right else "VSS"
@@ -234,9 +234,8 @@ def build_replica_column(
     # ── The spine's local pins, tied on M4 inside the spine ──────────────────
     vss, vdd = pin_x("VSS"), pin_x("VDD")
     vss_r, vdd_r = pin_x("VSS.R"), pin_x("VDD.R")
-    windows = {"OE": (926, 1077), "OEB": (926, 1077), "SAE": (809, 995),
-               "WRENAN": (145, 200), "WRENA": (169, 235), "D": (145, 235)}  # fmt: skip
-    ties = [("OEB", vss_r), ("OE", vdd_r), ("SAE", vss), ("WRENAN", vdd), ("WRENA", vss), ("D", vss_r)]
+    windows = {"SAE": (809, 995), "WRENAN": (145, 200), "WRENA": (169, 235), "D": (145, 235)}  # fmt: skip
+    ties = [("SAE", vss), ("WRENAN", vdd), ("WRENA", vss), ("D", vss_r)]
     obstacles = [Shape(s.x0, s.y0 + END, s.x1, s.y1 + END)
                  for s in _spine_m4(build_column(cells, _column(spec, ends=False)))]  # fmt: skip
     supply_ties = column_ties(io_x, supply, END, TRACK, obstacles) if supply else []

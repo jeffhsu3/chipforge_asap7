@@ -27,7 +27,7 @@ The column's pins:
 ``YSEL_R[r]``..., ``PRECHN_R``  the same for the right half
 ``SAE``                      sense enable (one phase: low precharges)
 ``D``, ``WRENA``, ``WRENAN``   write data and the write driver's enables
-``OE``, ``OEB``, ``Q``         the output latch's enables and its output
+``Q``                        the output latch's output, always driven
 ==========================  ==================================================
 
 Coordinates are um, the cells' unit; the spine is drawn in nm (gdspy) and
@@ -48,6 +48,7 @@ from ..devices.bitline_mux_270 import M2_Y
 from ..devices.io_column import io_column_pins
 from ..devices.io_column_270 import sideways_block_netlist
 from ..devices.io_column_270_split import SplitIoColumnSpec, build_split_io_column
+from ..devices.output_latch_270 import OutputLatch270Spec
 from ..layout.transform import edge_boundary, rect, require_gdstk
 from .array import WORDLINE_M3_NM, build_half, half_geometry
 from .cells import BITCELL, CellLibrary
@@ -143,8 +144,15 @@ class ColumnSpec:
 def io_spec(m4_track: int | None = None) -> SplitIoColumnSpec:
     """The spine: the compact 4:1 block, at the 6T cell's own bitline heights
     (the defaults); its M4 lines on the tracks `m4_track` nm (mod 48) above
-    its foot, if given.  The block stands at a multiple of 24 nm in x."""
-    return SplitIoColumnSpec(compact=True, m4_grid=None if m4_track is None else (0, m4_track % 48))
+    its foot, if given.  The block stands at a multiple of 24 nm in x.
+
+    The macro's outputs never float, so the latch drives ``Q`` through an
+    inverter: no ``OE`` or ``OEB``."""
+    return SplitIoColumnSpec(
+        compact=True,
+        output_latch=OutputLatch270Spec(output="inverter"),
+        m4_grid=None if m4_track is None else (0, m4_track % 48),
+    )
 
 
 def column_pins(spec: ColumnSpec) -> list[str]:
@@ -156,7 +164,7 @@ def column_pins(spec: ColumnSpec) -> list[str]:
         "PRECHN",
         *(f"{net}_R[{r}]" for net in ("YSEL", "YSELN") for r in rows),
         "PRECHN_R",
-        "SAE", "D", "WRENA", "WRENAN", "OE", "OEB", "Q", "VDD", "VSS",
+        "SAE", "D", "WRENA", "WRENAN", "Q", "VDD", "VSS",
     ]  # fmt: skip
 
 

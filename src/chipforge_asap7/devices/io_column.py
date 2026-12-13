@@ -457,7 +457,9 @@ def io_column_pins(spec: IoColumnSpec) -> tuple[str, ...]:
         else ("SAE", "SAPRECHN")
     )
     writes = ("D", "WRENA", "WRENAN") if spec.writes else ()
-    reads = ("OE", "OEB", "Q") if spec.reads else ()
+    # A 270 nm latch may drive Q through an inverter, which has no enables.
+    enables = ("OE", "OEB") if getattr(spec.output_latch, "tristates", True) else ()
+    reads = (*enables, "Q") if spec.reads else ()
     right = []
     if spec.two_sided:
         right = [

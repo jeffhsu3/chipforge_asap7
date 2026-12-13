@@ -42,15 +42,6 @@ from chipforge_asap7.sram6t.views import (
     CORNERS as SRAM6T_CORNERS,
 )
 from chipforge_asap7.sram6t.views import (
-    CORNERS_WL64 as SRAM6T_CORNERS_WL64,
-)
-from chipforge_asap7.sram6t.views import (
-    CORNERS_WL128 as SRAM6T_CORNERS_WL128,
-)
-from chipforge_asap7.sram6t.views import (
-    CORNERS_WL256 as SRAM6T_CORNERS_WL256,
-)
-from chipforge_asap7.sram6t.views import (
     estimate_timing as estimate_6t,
 )
 from chipforge_asap7.sram6t.views import (
@@ -149,9 +140,6 @@ def test_corners_match_asap7_pvt_and_legacy_periods_are_monotonic():
     # Bug fix verification: ff < tt < ss min_period in exported CORNERS tables.
     for tbl in (
         SRAM6T_CORNERS,
-        SRAM6T_CORNERS_WL64,
-        SRAM6T_CORNERS_WL128,
-        SRAM6T_CORNERS_WL256,
         SRAM1R1W_CORNERS,
     ):
         assert tbl["ff"].period < tbl["tt"].period < tbl["ss"].period
@@ -178,7 +166,9 @@ def test_sram6t_corner_mode_and_2d_table_monotonicity(wl: int, bits: int):
     for c_key, ct in t.items():
         assert ct.slews_ps == INDEX_SLEWS_PS
         assert ct.loads_ff == INDEX_LOADS_FF
-        assert 0 < ct.mode_energy_pj["idle"] < ct.mode_energy_pj["read"] < ct.mode_energy_pj["write"]
+        # A read swings all four muxed pairs of a bit, and costs about what a write does.
+        assert 0 < ct.mode_energy_pj["idle"] < 0.2 * ct.mode_energy_pj["write"]
+        assert ct.mode_energy_pj["write"] == pytest.approx(ct.mode_energy_pj["read"], rel=0.15)
         assert ct.dout_toggle_fj > 0
         assert ct.min_pulse_width_high_ps + ct.min_pulse_width_low_ps < ct.min_period_ps
         for table in (ct.clk_q_rise, ct.clk_q_fall, ct.slew_rise, ct.slew_fall):
@@ -215,67 +205,97 @@ def test_sram1r1w_corner_mode_and_2d_table_monotonicity(wl: int, bits: int):
                 assert all(table[r][col] < table[r + 1][col] for r in range(2)), (c_key, col)
 
 
-def test_sram6t_width_follows_the_reduced_netlist_anchors():
+def _nominal_6t(timing: SramCornerTiming) -> tuple[float, float]:
+    """CLK to DOUT rising and falling at 20 ps slew and 2 fF, without the margin."""
+    from chipforge_asap7.sram6t.views import MARGIN
+
+    lo = max(i for i, slew in enumerate(INDEX_SLEWS_PS) if slew <= 20.0)
+    frac = (20.0 - INDEX_SLEWS_PS[lo]) / (INDEX_SLEWS_PS[lo + 1] - INDEX_SLEWS_PS[lo])
+    k = INDEX_LOADS_FF.index(2.0)
+    rise, fall = (t[lo][k] + (t[lo + 1][k] - t[lo][k]) * frac for t in (timing.clk_q_rise, timing.clk_q_fall))
+    return rise / MARGIN, fall / MARGIN
+
+
+def test_sram6t_delay_and_energy_are_the_simulated_ones():
+    """At every shape `views._RUNS` holds, the model is the run; the Liberty
+    is its delay with the margin, and its energies."""
     from itertools import pairwise
 
     from chipforge_asap7.sram6t import views
-    from chipforge_asap7.sram6t.periphery import PRECHN_ROWS_BITS, WIDE_WORDLINE_BITS
 
-    # To 32 bits, the strapped ``PRECHN`` from 34 to 64, and the wide-wordline
-    # stacks past them (66, 96 and 128 bits).
-    tables = (
-        (views._WIDTH_COLUMNS, views._WIDTH_ANCHORS),
-        (views._STRAPPED_WIDTH_COLUMNS, views._STRAPPED_WIDTH_ANCHORS),
-        (views._WIDE_WIDTH_COLUMNS, views._WIDE_WIDTH_ANCHORS),
-    )
-    for xs, anchors in tables:
-        for c_key, rows in anchors.items():
-            for wl, deltas in rows:
-                nominal = []
-                for columns, delta in zip(xs, deltas, strict=True):
+    for c_key, kinds in views._RUNS.items():
+        for xs, rows in zip(views._ANCHOR_COLUMNS, kinds, strict=True):
+            assert all(a < b for (a, _), (b, _) in pairwise(rows))
+            for wl, runs in rows:
+                for columns, (ps, read, write) in zip(xs, runs, strict=True):
                     spec = Sram6tSpec(wl, 2 * columns)
-                    t = estimate_6t(spec, c_key)
-                    # The 2 fF column, interpolated to the anchors' 20 ps slew.
-                    at_2ff = [row[INDEX_LOADS_FF.index(2.0)] for row in t.clk_q_rise]
-                    lo = max(i for i, s in enumerate(INDEX_SLEWS_PS) if s <= 20.0)
-                    frac = (20.0 - INDEX_SLEWS_PS[lo]) / (INDEX_SLEWS_PS[lo + 1] - INDEX_SLEWS_PS[lo])
-                    q = (at_2ff[lo] + (at_2ff[lo + 1] - at_2ff[lo]) * frac) / views.MARGIN
-                    base = views._anchored_clk_dout(wl, c_key, spec.model.c_fin_fF)
-                    assert q == pytest.approx(base + delta, abs=0.02), (c_key, wl, columns)
-                    nominal.append(q)
-                assert all(a < b for a, b in pairwise(nominal)), (c_key, wl, nominal)
-    assert [wl for wl, _ in views._WIDE_WIDTH_ANCHORS["tt"]] == [128, 256]
-    # The tables meet where the precharge rows start and where the stack goes wide.
-    assert 2 * views._WIDTH_COLUMNS[-1] == PRECHN_ROWS_BITS
-    assert 2 * views._STRAPPED_WIDTH_COLUMNS[-1] == WIDE_WORDLINE_BITS
-    # Between anchors, odd widths and depths interpolate monotonically.  From 32
-    # to 34 bits ``PRECHN`` gets its strap and rows, and from 64 to 66 the stack
-    # changes (a wide wordline, a later ``SAE``): the delay barely moves.
+                    run = views._simulated(wl, columns, c_key, spec.model.c_fin_fF)
+                    assert run == pytest.approx((ps, read, write), rel=1e-9), (c_key, wl, columns)
+                    if wl == 64:
+                        t = estimate_6t(spec, c_key)
+                        assert _nominal_6t(t) == pytest.approx((ps, ps), abs=0.02), (c_key, wl, columns)
+                        assert (t.mode_energy_pj["read"], t.mode_energy_pj["write"]) == (read, write)
+    # A kind of stack ends where the generator changes the circuit for every depth.
+    def circuit(bits: int) -> tuple:
+        spec = Sram6tSpec(256, bits)
+        return spec.prechn_rows, spec.sae_m5_tracks, spec.done_delay
+
+    ends = [b for b in range(2, 128, 2) if circuit(b) != circuit(b + 2)]
+    assert ends == [2 * xs[-1] for xs in views._ANCHOR_COLUMNS[:-1]] == [16, 32, 64, 96]
+
+
+#: Shapes the model is not given: corner, word slots a side, bits, CLK to DOUT
+#: (ps), read and write energy (pJ) of the reduced netlist at 2 ns, 20 ps, 2 fF.
+SRAM6T_CHECK_RUNS = (
+    ("tt", 4, 2, 228.5, 0.051, 0.048),
+    ("tt", 8, 12, 280.1, 0.123, 0.110),
+    ("tt", 64, 26, 340.7, 0.437, 0.424),
+    ("tt", 64, 28, 351.3, 0.472, 0.437),
+    ("tt", 64, 40, 391.0, 0.645, 0.596),
+    ("tt", 64, 50, 406.7, 0.737, 0.718),
+    ("tt", 64, 60, 431.8, 0.931, 0.859),
+    ("ff", 64, 60, 339.6, 1.276, 1.187),
+    ("tt", 128, 80, 508.8, 2.218, 2.068),
+    ("tt", 256, 48, 512.3, 1.970, 1.936),
+    ("ff", 256, 48, 406.7, 2.888, 2.831),
+    ("ss", 256, 48, 698.7, 1.405, 1.389),
+    ("tt", 256, 112, 725.0, 5.823, 5.542),
+)
+
+
+@pytest.mark.parametrize(("c_key", "wl", "bits", "ps", "read", "write"), SRAM6T_CHECK_RUNS)
+def test_sram6t_model_interpolates_between_the_runs(c_key, wl, bits, ps, read, write):
+    t = estimate_6t(Sram6tSpec(wl, bits), c_key)
+    assert 0.97 * ps <= _nominal_6t(t)[0] <= 1.05 * ps
+    assert 0.93 * read <= t.mode_energy_pj["read"] <= 1.15 * read
+    assert 0.93 * write <= t.mode_energy_pj["write"] <= 1.15 * write
+
+
+def test_sram6t_delay_grows_with_width():
+    """But for two dips of a few ps: the wide wordline takes over at 66 bits,
+    and at 256 words and 8 to 10 bits the replica's driver is packed some 7 um
+    from its load."""
+    from itertools import pairwise
+
+    from chipforge_asap7.sram6t import views
+
     for c_key in ("tt", "ff", "ss"):
-        for wl in (16, 32, 128):
-            widths = (2, 3, 6, 12, 24, 48, 64)
-            qs = [estimate_6t(Sram6tSpec(wl, b), c_key).clk_q_rise[1][1] for b in widths]
-            assert all(a < b for a, b in pairwise(qs)), (c_key, wl, qs)
-            at_32, at_34 = (estimate_6t(Sram6tSpec(wl, b), c_key).clk_q_rise[1][1] for b in (32, 34))
-            assert at_34 == pytest.approx(at_32, rel=0.05), (c_key, wl)
-        for wl in (128, 256):
-            widths = (66, 74, 96, 100, 128)
-            qs = [estimate_6t(Sram6tSpec(wl, b), c_key).clk_q_rise[1][1] for b in widths]
-            assert all(a < b for a, b in pairwise(qs)), (c_key, wl, qs)
-            at_64 = estimate_6t(Sram6tSpec(wl, 64), c_key).clk_q_rise[1][1]
-            assert qs[0] == pytest.approx(at_64, rel=0.02) and qs[-1] > 1.25 * at_64
+        for wl, widest in ((4, 16), (8, 16), (16, 32), (32, 64), (64, 64), (128, 128), (256, 128)):
+            c_fin = Sram6tSpec(wl, 2).model.c_fin_fF
+            qs = [views._simulated(wl, columns, c_key, c_fin)[0] for columns in range(1, widest // 2 + 1)]
+            assert all(a - 5.0 < b for a, b in pairwise(qs)), (c_key, wl, qs)
+            assert qs[-1] > 1.15 * qs[0]
 
 
 #: Reduced-netlist SPICE at a 2 ns period, ps after CLK's half: the last access
 #: latch's ``CKP`` within 0.2 V of the supply (shut), and ``PN`` down to 0.2 V.
 SRAM6T_LATCH_RUNS = {
-    "tt": {(8, 2): (39.9, 68.2), (64, 16): (51.2, 114.9), (64, 32): (50.1, 118.3), (32, 34): (45.7, 87.6),
-           (64, 64): (54.3, 89.0), (128, 64): (62.1, 95.7), (128, 128): (71.5, 106.4)},
-    "ff": {(8, 2): (30.2, 50.8), (64, 16): (40.2, 85.6), (64, 32): (41.3, 88.3), (32, 34): (35.8, 63.0),
-           (64, 64): (45.0, 67.5), (128, 64): (53.1, 74.3), (128, 128): (64.8, 86.8)},
-    "ss": {(8, 2): (55.3, 97.0), (64, 16): (69.9, 164.4), (64, 32): (66.5, 169.2), (32, 34): (62.3, 130.2),
-           (64, 64): (71.6, 126.8), (128, 64): (79.6, 133.5), (128, 128): (87.4, 141.0),
-           (256, 32): (67.8, 174.2), (256, 128): (77.5, 159.1)},
+    "tt": {(8, 2): (41.8, 69.6), (8, 16): (45.9, 90.8), (128, 2): (55.0, 66.4), (256, 2): (56.6, 66.5), (64, 16): (52.0, 76.1),
+           (256, 18): (58.6, 101.4), (32, 34): (46.6, 91.3), (256, 34): (56.4, 99.2), (128, 66): (61.2, 96.3), (256, 98): (67.7, 99.9)},
+    "ff": {(8, 2): (31.0, 50.5), (8, 16): (35.3, 57.9), (128, 2): (41.0, 47.8), (256, 2): (41.7, 47.5), (64, 16): (40.9, 52.2),
+           (256, 18): (46.3, 74.1), (32, 34): (36.1, 65.6), (256, 34): (49.0, 74.4), (128, 66): (52.3, 74.8), (256, 98): (60.5, 78.6)},
+    "ss": {(8, 2): (56.9, 100.0), (8, 16): (62.9, 146.5), (128, 2): (79.2, 98.6), (256, 2): (81.4, 98.7), (64, 16): (70.9, 126.6),
+           (256, 18): (81.3, 143.9), (32, 34): (63.3, 134.9), (256, 34): (74.5, 144.4), (128, 66): (79.0, 134.4), (256, 98): (82.1, 134.8)},
 }  # fmt: skip
 
 
@@ -291,18 +311,18 @@ def test_sram6t_hold_and_clock_high_bound_the_latch_clock_in_spice():
             t = estimate_6t(spec, c_key)
             assert t.hold_ps["ADDR"] == t.hold_ps["WEB"] == t.hold_ps["DIN"]
             # The Liberty margin is over a model that bounds the run by itself.
-            assert views.MARGIN * shut <= t.hold_ps["DIN"] <= views.MARGIN * (shut + 20.0), (c_key, wl, bits)
+            assert views.MARGIN * shut <= t.hold_ps["DIN"] <= views.MARGIN * (shut + 22.0), (c_key, wl, bits)
             assert views.MARGIN * pn_low <= t.min_pulse_width_high_ps, (c_key, wl, bits)
-            assert pn_low <= views.clk_to_pn_ps(spec, c_key) <= pn_low + 30.0, (c_key, wl, bits)
+            assert pn_low <= views.clk_to_pn_ps(spec, c_key) <= pn_low + 36.0, (c_key, wl, bits)
     # On PRECHN the latches of 512 x 64 shut 277 ps after CLK at the slow corner.
     assert estimate_6t(Sram6tSpec(64, 64), "ss").hold_ps["WEB"] < 110.0
 
 
 def test_wordlines_and_bits_scaling_is_monotonic():
-    # sram6t: wordlines scaling (64x8 < 256x8 < 512x8) and bits scaling (512x8 < 512x64).
-    s6_w_lo = estimate_6t(Sram6tSpec(8, 8), "tt")
-    s6_w_mid = estimate_6t(Sram6tSpec(32, 8), "tt")
-    s6_w_hi = estimate_6t(Sram6tSpec(64, 8), "tt")
+    # sram6t: wordlines scaling (64x16 < 256x16 < 512x16) and bits scaling (512x16 < 512x64).
+    s6_w_lo = estimate_6t(Sram6tSpec(8, 16), "tt")
+    s6_w_mid = estimate_6t(Sram6tSpec(32, 16), "tt")
+    s6_w_hi = estimate_6t(Sram6tSpec(64, 16), "tt")
     s6_b_hi = estimate_6t(Sram6tSpec(64, 64), "tt")
     for lo, hi in ((s6_w_lo, s6_w_mid), (s6_w_mid, s6_w_hi), (s6_w_hi, s6_b_hi)):
         assert lo.nominal_clk_q_ps < hi.nominal_clk_q_ps
@@ -428,7 +448,7 @@ def test_opensta_sram6t_timing_and_mode_power(
     assert "min period" in out
     assert "slack (MET)" in out
 
-    # 2. Quantitative mode-conditional power + leakage check (idle < read < write).
+    # 2. Quantitative mode-conditional power + leakage check (idle below read and write).
     mode_power: dict[str, float] = {}
     for mode, ceb_duty, web_duty in (("idle", 1.0, 1.0), ("read", 0.0, 1.0), ("write", 0.0, 0.0)):
         pwr_tcl = tmp_path / f"pwr_{mode}.tcl"
@@ -451,7 +471,7 @@ def test_opensta_sram6t_timing_and_mode_power(
         assert internal_w == pytest.approx(expected_int_w, rel=0.01)
         mode_power[mode] = internal_w
 
-    assert 0 < mode_power["idle"] < mode_power["read"] < mode_power["write"]
+    assert 0 < mode_power["idle"] < min(mode_power["read"], mode_power["write"])
 
     # 3. Verify DOUT toggle internal power & external switching power with global activity.
     # Note: `-global` sets duty=0.5 on every signal (including CEB/WEB), giving

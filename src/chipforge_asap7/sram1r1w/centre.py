@@ -244,7 +244,7 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
             raise ValueError(f"{spec.name}: more lines than M5 tracks over the {side} IO ({t.net} at {x:.3f} um)")
     block_h = round(control.height * 1000)
     block_top = block_y + block_h
-    top_is_channel = len(control.items) % 2 == 1
+    top_is_channel = control.rows % 2 == 1
     t1 = _gap_track(block_top + (TRUNK_CLEAR if top_is_channel else GAP_CLEAR))
     r1 = _fin_up(t1 + GAP_CLEAR, foot)
     while (r1 + h + p_nm) % TRACK:

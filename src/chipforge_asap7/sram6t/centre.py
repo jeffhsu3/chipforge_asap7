@@ -25,7 +25,8 @@ What crosses the control end does so on M5, over its rows:
   to the riser through a V3 and a V4.  R1's literals stand right of the
   centre, R2's left of it, in the quarters the rank rows leave empty.
 * **B lines.** Each ``B[j]`` rises on M5 by each strip's inner end, to the
-  rail of each half's strip, through a V4.
+  rail of each half's strip, through a V4; or, with a driver unit by each
+  strip (`MacroSpec.b_split`), over its units, near the rails' middles.
 * **The columns' lines.** Each spine line (``YSEL``, ``YSELN``, ``PRECHN``,
   ``SAE``, ``wrena``, ``wrenan``, both sides') and each bit's ``DL<i>`` rises
   on M5 near its spine pin, through the strips' empty space under the spine,
@@ -170,10 +171,15 @@ def centre_targets(
     # its own strip's rail, while a DL may take any track right of D.  Placed
     # after them, from about 50 bits the DLs filled the right strip's inner
     # end and pushed its B risers past the centre, onto no rail.
+    # With a driver by each strip (`MacroSpec.b_split`) the risers stand over
+    # those, near the rails' middles.
+    control_x0 = width / 2 - (spec.control_width_nm + SUPPLY_MARGIN_NM) / 2000 + SUPPLY_MARGIN
     for j in range(4):
         inset = 0.048 + j * TRACK / 1000
-        targets += [Target(f"B[{j}]", strip_end - inset, first=True),
-                    Target(f"B[{j}]", width - strip_end + inset, first=True)]  # fmt: skip
+        xs = (strip_end - inset, width - strip_end + inset)
+        if spec.b_split:
+            xs = tuple(control_x0 + x / 1000 for x in spec.b_riser_nm[j])
+        targets += [Target(f"B[{j}]", x, first=True) for x in xs]
     for i, net in enumerate(rows["L"].right):
         targets.append(Target(net, centre + 0.15 + i * LITERAL_PITCH, ("top",), pad=True, direction=1))
     for net, x in replica_targets(spec, cells).items():
@@ -246,7 +252,7 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
                                 y_track=round((y_track - block_y) % TRACK))  # fmt: skip
     block_h = round(control.height * 1000)
     block_top = block_y + block_h
-    top_is_channel = len(control.items) % 2 == 1
+    top_is_channel = control.rows % 2 == 1
     # The replica column over the control end: its straps on the band's M4
     # tracks (its foot on a multiple of 48), its fins in phase with the
     # columns' (the upper columns' foot is `foot + h + p_nm` on the fin grid).

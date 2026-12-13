@@ -26,13 +26,10 @@ What runs where:
 * **Each bit's ``DL<i>``** is an M5 line up to its column, dropping into
   ``D``.  Above it, on the same track, its ``Q`` rises on M5 to the stack's
   far edge, as ``DOUT<i>``.
-* **``OE`` and ``OEB``** are tied in each column, on M4, to the spine's own
-  ``VDD`` and ``VSS`` lines beside them: the macro's output latch is always
-  transparent while it reads.
 
 The drops sit where the spine leaves M4 free: ``WRENAN``, ``WRENA`` and
-``D`` reach only below the spine's first M4 row; ``SAE``, ``Q``, ``OE`` and
-``OEB`` above its last.  `jogs.pack_on_tracks` puts each window's jogs on
+``D`` reach only below the spine's first M4 row; ``SAE`` and ``Q`` above
+its last.  `jogs.pack_on_tracks` puts each window's jogs on
 the macro's M4 tracks there, clear of the spine's M4 and of each other.
 Each column draws its spine's M4 on those tracks too (`ColumnSpec.m4_track`):
 1080 nm is 22.5 tracks, so even and odd columns are two spine variants.  M5 line ends in a column are on a
@@ -91,7 +88,7 @@ LOCAL_NETS = {"SAE": "SAE", "WRENA": "wrena", "WRENAN": "wrenan"}
 #: from 809 nm.  Each jog takes an M4 track in its window where it can; the
 #: packer checks every candidate against the spine's M4 itself.
 WINDOWS = {
-    "Q": (997, 1077), "OE": (926, 1077), "OEB": (926, 1077), "SAE": (809, 995),
+    "Q": (997, 1077), "SAE": (809, 995),
     "WRENAN": (144, 200), "WRENA": (169, 240), "D": (144, 240),
 }  # fmt: skip
 
@@ -205,7 +202,6 @@ def build_stack(
     obstacles += [t.shape for t in supply_ties]
     x5 = {net: _riser_xs(entries[net]) for net in LOCAL_NETS.values()}
     track = {i: _riser_xs(entries[f"DL<{i}>"])[0] for i in bits}
-    vdd_r, vss_r = pin_x("VDD.R"), pin_x("VSS.R")
     # Each column's jogs, as many on the macro's M4 tracks as fit.  A column
     # 1080 nm tall puts every other column's foot 24 nm off the track
     # lattice, which leaves its low window one track for three jogs; the two
@@ -214,14 +210,12 @@ def build_stack(
     for j, (i, y) in enumerate(zip(bits, ys, strict=True)):
         jobs = {
             "Q": (pin_x("Q"), track[i]),
-            "OEB": (pin_x("OEB"), vss_r),
-            "OE": (pin_x("OE"), vdd_r),
             "SAE": (pin_x("SAE"), *x5["SAE"]),
             "WRENAN": (pin_x("WRENAN"), *x5["wrenan"]),
             "WRENA": (pin_x("WRENA"), *x5["wrena"]),
             "D": (pin_x("D"), track[i]),
         }
-        for group in (("Q", "OEB", "OE", "SAE"), ("WRENAN", "WRENA", "D")):
+        for group in (("Q", "SAE"), ("WRENAN", "WRENA", "D")):
             wanted = [(f"{key}@{j}", span(*jobs[key]), y, WINDOWS[key]) for key in group]
             placed |= pack_on_tracks(wanted, [*obstacles, *(jog.shape for jog in placed.values())], tracks)
 
@@ -234,8 +228,6 @@ def build_stack(
     for j, i in enumerate(bits):
         for key, pin, others in (
             ("Q", pin_x("Q"), (track[i],)),
-            ("OEB", pin_x("OEB"), (vss_r,)),
-            ("OE", pin_x("OE"), (vdd_r,)),
             ("SAE", pin_x("SAE"), x5["SAE"]),
             ("WRENAN", pin_x("WRENAN"), x5["wrenan"]),
             ("WRENA", pin_x("WRENA"), x5["wrena"]),
@@ -244,9 +236,8 @@ def build_stack(
             jog = placed[f"{key}@{j}"]
             rect(cell, (um(jog.lo), um(jog.y - 12), um(jog.hi), um(jog.y + 12)), M4)
             cell.add(gdstk.Reference(via34, (um(pin), um(jog.y))))
-            via = via34 if key in ("OE", "OEB") else via45
             for other in others:
-                cell.add(gdstk.Reference(via, (um(other), um(jog.y))))
+                cell.add(gdstk.Reference(via45, (um(other), um(jog.y))))
         q, d = placed[f"Q@{j}"], placed[f"D@{j}"]
         lines.append((track[i], 0, lattice(d.y + 23, j, True)))
         lines.append((track[i], lattice(q.y - 23, j, False), height))
@@ -312,7 +303,7 @@ def build_stack(
             elif p in LOCAL_NETS:
                 nets.append(LOCAL_NETS[p])
             else:
-                nets.append({"D": f"DL<{i}>", "Q": f"DOUT<{i}>", "OE": "VDD", "OEB": "VSS"}.get(p, p))
+                nets.append({"D": f"DL<{i}>", "Q": f"DOUT<{i}>"}.get(p, p))
         out.append(f"X{j} {' '.join(nets)} {s.name}")
     out += [f".ENDS {name}", ".END", ""]
     return Stack(cell, half, bits, um(height), "\n".join(out), tuple(stack_pin_list))
