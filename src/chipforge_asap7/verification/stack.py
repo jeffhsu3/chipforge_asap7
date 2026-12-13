@@ -21,13 +21,19 @@ __all__ = [
     "Conductor",
     "calibration_manifest",
     "technology_definition",
+    "wire_ohm_per_um",
     "write_kpex_technology",
 ]
 
 
 @dataclass(frozen=True)
 class Conductor:
-    """One routed conductor in the open extraction stack (dimensions in um)."""
+    """One routed conductor in the open extraction stack (dimensions in um).
+
+    ``sheet_resistance_ohm`` is per square as drawn, at the layer's minimum
+    width: what a tool that divides a drawn length by a drawn width needs
+    (`wire_ohm_per_um` for a wider wire).
+    """
 
     name: str
     lvs_name: str
@@ -42,6 +48,19 @@ class Conductor:
     via_width_um: float | None = None
     via_resistance_ohm: float | None = None
 
+
+#: Copper of an M1 or M2 line in the released xACT netlists
+#: (asap7sc7p5t_28, ``CDL/xAct3D_extracted``): one drawn 18 nm wide is 13 nm
+#: of copper at 3.03147 ohm a square of that, 233 ohm/um.  Wider copper is
+#: less resistive: 1.837 ohm a square from 29 nm on.  `wire_ohm_per_um` takes
+#: a straight line between the two, which the netlists' medians stay under but
+#: for 22 to 24 nm, 5% over it.
+THIN_DRAWN_NM, THIN_COPPER_NM, THIN_COPPER_SHEET_OHM = 18.0, 13.0, 3.03147
+WIDE_COPPER_NM, WIDE_COPPER_SHEET_OHM = 29.0, 1.837
+#: The same line per square as drawn.  M3 has M1's and M2's drawn width and
+#: thickness but is in no released netlist: it takes their figures.
+THIN_SHEET_OHM = THIN_COPPER_SHEET_OHM * THIN_DRAWN_NM / THIN_COPPER_NM
+THIN_METALS = ("M1", "M2", "M3")
 
 # Z locations preserve released thicknesses and the paper's 2:1 metal aspect
 # ratio.  Absolute dielectric gaps above M1 are not published; they are a
@@ -82,7 +101,7 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         19,
         0.223,
         0.036,
-        3.03147,
+        THIN_SHEET_OHM,
         "released_xact",
         0.18,
         "v1",
@@ -96,7 +115,7 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         20,
         0.277,
         0.036,
-        3.03147,
+        THIN_SHEET_OHM,
         "released_xact",
         0.18,
         "v2",
@@ -110,7 +129,7 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         30,
         0.331,
         0.036,
-        3.03147,
+        THIN_SHEET_OHM,
         "public_geometry_extrapolation",
         0.35,
         "v3",
@@ -199,6 +218,22 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         0.50,
     ),
 )
+
+
+def wire_ohm_per_um(layer: str, width_nm: float) -> float:
+    """A wire's resistance by its drawn width.
+
+    M1 to M3 lose `THIN_DRAWN_NM` - `THIN_COPPER_NM` of it, and their copper's
+    sheet resistance falls with the width that is left; the metals above have
+    no released figure and take the layer's sheet resistance at every width.
+    """
+    conductor = next(c for c in STACK_CONDUCTORS if c.name == layer)
+    if layer not in THIN_METALS or width_nm <= THIN_DRAWN_NM:
+        return conductor.sheet_resistance_ohm * 1000 / width_nm
+    copper = width_nm - (THIN_DRAWN_NM - THIN_COPPER_NM)
+    wide = min((copper - THIN_COPPER_NM) / (WIDE_COPPER_NM - THIN_COPPER_NM), 1.0)
+    sheet = THIN_COPPER_SHEET_OHM + wide * (WIDE_COPPER_SHEET_OHM - THIN_COPPER_SHEET_OHM)
+    return sheet * 1000 / copper
 
 
 def _pair(layer: int, datatype: int = 0) -> dict[str, int]:

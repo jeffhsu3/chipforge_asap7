@@ -59,7 +59,7 @@ from ..devices.spice import (
     translate_asap7_model,
 )
 from ..layout.rules import CONTACT_SIZE, M4_WIDTH
-from ..verification.stack import STACK_CONDUCTORS
+from ..verification.stack import wire_ohm_per_um
 from .circuit import Circuit, Device
 from .compiler import BromSpec
 from .distribution import size_control_distribution
@@ -170,11 +170,7 @@ _WIDTH_NM: dict[str, int] = {
     "M5": _M5_WIDTH_NM,
     "M6": _M6_WIDTH_NM,
 }
-OHM_PER_UM: dict[str, float] = {
-    c.name: c.sheet_resistance_ohm * 1000.0 / _WIDTH_NM[c.name]
-    for c in STACK_CONDUCTORS
-    if c.name in _WIDTH_NM
-}
+OHM_PER_UM: dict[str, float] = {layer: wire_ohm_per_um(layer, nm) for layer, nm in _WIDTH_NM.items()}
 _R_V0 = 19.38
 _R_V1 = 19.53
 _R_V2 = 19.53

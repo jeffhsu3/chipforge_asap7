@@ -478,7 +478,9 @@ def _bridge_rc(spec: RomDecoderSpec) -> dict[str, tuple[float, float, float, flo
 #: bits at 1 fin (251 ps) reads at typical and slow but not at fast, with its
 #: far latch fully open; 480 (339 ps) and 592 bits (480 ps) never read.  A
 #: second bank (592 bits: 159 ps) or column muxing, whose rows buffer
-#: ``PRECHN``, brings a wide macro back under it.
+#: ``PRECHN``, brings a wide macro back under it.  Those runs and their RCs
+#: took M2 and M3 at 168 ohm/um; at the 233 the stack has now, 280 bits are
+#: 198 ps at 1 fin and past the limit at 2.
 MUX1_PRECHN_RC_LIMIT_PS = 235.0
 
 

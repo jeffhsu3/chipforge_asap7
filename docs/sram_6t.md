@@ -302,7 +302,9 @@ driver in the gate rows the rails of 1024 words wait up to 300 ps on that
 wire, whatever the driver's size. So where a line's last stage is past 64
 fingers, or past 32 in a macro wider than 26 bits (`MacroSpec.b_split`: from
 28 bits at 512 and 1024 words, at every width at 2048), its last two stages
-are four units, one by each strip (`periphery.b_driver_rows`):
+are four units, one by each strip (`periphery.b_driver_rows`). At 256 words
+and fewer the line keeps one driver, 36 fingers at most: from 56 bits there
+are no M5 tracks in the band for the units.
 
 ```
 [ B/8 ][ T3/4 ][ B/8 ]      one unit: an arm each side of the stage before
@@ -393,8 +395,8 @@ M5 to the stack's far edge as `DOUT<i>`. The output latch always drives its
 where the block's default, a tristate, would have its enables tied.
 `SAE` takes one riser to 16 bits, two to 64 and four
 past that (`MacroSpec.sae_m5_tracks`). Past 16 bits each `PRECHN` track
-takes a 126 nm strap ([Precharge](#precharge)); past 64 bits the wordlines
-are drawn 54 nm wide ([Past 64 bits](#past-64-bits)).
+takes a 126 nm strap ([Precharge](#precharge)); past 32 bits the wordlines
+are drawn 54 nm wide ([The wide wordline](#the-wide-wordline)).
 
 The jogs go where the spine leaves M4 free: `WRENAN`, `WRENA` and `D`
 0.144–0.240 um up the column, and `SAE` and `Q` 0.81–1.08 um up.
@@ -547,6 +549,11 @@ the two within 5% at 64 x 2 and 128 x 8:
 | 512 x 2 | 262.2 ps | 262.5 ps | 157.7 ps | 157.8 ps |
 | 2048 x 2 | 323.7 ps | 324.1 ps | 142.2 ps | 142.5 ps |
 
+The tables from here on, and the Liberty's (`views._RUNS`), are still from
+runs with M1 to M3 at 168 Ohm/um and an 18 nm wordline to 64 bits. With both
+changed, eight sizes from 1024 x 16 to 2048 x 128 at the three corners read up
+to 8% slower, inside the Liberty's 25% margin.
+
 With the RC, every read and write passes at every corner, at every size in the
 tables below. `CLK` to `DOUT` at the far column, typical / fast / slow, in ps,
 at a 2 ns period, 20 ps slew and 2 fF:
@@ -640,8 +647,8 @@ not searched.
 64 bits, 6,216 at 128. To 16 bits it is one inverter among the controller's
 gates. Past that, three things are in the way:
 
-- **The line up a stack.** The leaves' 18 nm M3 track is 11.6 kOhm at 64
-  columns, 5.8 kOhm for a stack's two.
+- **The line up a stack.** The leaves' 18 nm M3 track is 16.1 kOhm at 64
+  columns, 8.1 kOhm for a stack's two.
 - **The band.** From the one driver among the controller's gates the net
   crosses the control end on 24 nm M4 and M5 and 18 nm M3: 2.0 to 2.4 kOhm
   to each stack's lines.
@@ -660,7 +667,7 @@ its wordline rises, at 1024 words after `SAE`. So past 16 bits
   array's side, in the columns, the end rows and the band's stub. It is
   joined to the track everywhere but beside a leaf's V2: a V2 has to be
   flush with its M3 on a pair of sides, so the join stops 18 nm short of
-  each via. A stack's two lines are about 0.7 kOhm at 64 columns.
+  each via. A stack's two lines are about 0.5 kOhm at 64 columns.
 - **Chain.** `EN` to `PRECHN` is three or five inverters, tapered to a last
   stage at a fanout of 6 (`PRECHN_FANOUT`): 3, 8 and 20 fingers at 18 bits,
   3, 12 and 36 at 34, 2, 5, 12, 30 and 66 at 64, and 3, 7, 20, 50 and 130 at
@@ -672,9 +679,9 @@ its wordline rises, at 1024 words after `SAE`. So past 16 bits
 - **Risers.** Each of the spine's two lines takes two M5 risers.
 
 From a row's output bars to its stack's lines the timing model takes 220 ohm
-up and 165 down (`PRECHN_FEED_OHM`). `scripts/sram6t_band_feed.py`, a resistor
-network of the net's M2 to M5 in a built macro's band, gives 161 to 217 and 121
-to 167 over 23 sizes from 64 x 18 to 2048 x 128.
+up and 180 down (`PRECHN_FEED_OHM`). `scripts/sram6t_band_feed.py`, a resistor
+network of the net's M2 to M5 in a built macro's band, gives 160 to 218 and 120
+to 179 over 26 sizes from 64 x 18 to 2048 x 128.
 
 Past 16 bits the reduced netlist keeps this wiring: `PRECHN`, `YSEL` and
 `YSELN` up each stack as ladders with the columns' gates on their taps, the
@@ -702,7 +709,7 @@ the fast corner. Two things fix it:
 - **Driver rows.** Past 16 bits `SAE`'s last two stages stand beside
   `PRECHN`'s in the two driver rows, one by each stack
   (`SAE_ROW_STAGES`). Only the stage before crosses the control end. A row's
-  feed to its stack is 400 ohm up and 300 down on two risers, 290 and 240 on
+  feed to its stack is 400 ohm up and 310 down on two risers, 295 and 245 on
   four (`SAE_FEED_OHM`).
 - **Length.** `auto_done_delay` grows with the stack.
 
@@ -727,21 +734,37 @@ columns a half: 69 um of wordline and of `SAE` riser. Built as a 64-bit
 stack is, it fails the reduced-RC run at typical. The far bit never reads,
 and a far write of 0 fails:
 
-- The bitcell's 18 nm wordline is 11.6 kOhm from end to end. A 340 ps
-  wordline pulse peaks at 0.55 V at the far column.
+- The bitcell's 18 nm wordline is 16.1 kOhm from end to end. Even at the
+  11.6 kOhm it was first taken for, a 340 ps wordline pulse peaks at 0.55 V
+  at the far column.
 - `SAE`, then a pulse of about 70 ps on two M5 risers, reaches the far column
   at 0.32 V.
 
 A longer sense delay alone, or more risers alone, does not recover the read:
 the far bitlines have split 53 to 93 mV when `SAE` fires, because the
-wordline is late. So a stack past 64 bits (`periphery.WIDE_WORDLINE_BITS`)
-changes these together:
+wordline is late. So a stack past 64 bits has the wide wordline, and
+(`periphery.WIDE_STACK_BITS`) changes these too:
 
 | | To 64 bits | Past 64 bits |
 |---|---|---|
-| Wordline on M3 | the bitcell's 18 nm | 54 nm, drawn over it (`ColumnSpec.wordline_m3`) |
 | `done_delay` | 11, or 17 past 32 bits | 27, or 35 past 96 |
 | `SAE` risers on M5 | 1, or 2 past 16 bits | 4 |
+
+### The wide wordline
+
+Past 32 bits (`periphery.WIDE_WORDLINE_BITS`) the wordline is 54 nm of M3,
+drawn over the bitcell's 18 (`ColumnSpec.wordline_m3`). A 64-bit stack reads
+without it, but at the fast corner with little to spare:
+
+| Fast corner | Far bitline split at `SAE`, 18 / 54 nm | Write margin | CLK to DOUT |
+|---|---|---|---|
+| 512 x 64 | 254 / 741 mV | 30 / 185 ps | 350 / 351 ps |
+| 1024 x 64 | 127 / 602 mV | 52 / 223 ps | 382 / 387 ps |
+| 2048 x 64 | 96 / 412 mV | 150 / 353 ps | 486 / 503 ps |
+
+From 60 to 64 bits its load would ask the post-decode NAND for 14 fins; a
+stage effort of 4.25 holds it at 12, the tallest the public runset lists. (The
+runs above had 14.)
 
 The wide wordline is three bitcell widths on the same track, in the rows and
 across the end rows, 54 nm from the next wordline. The deck does not check
@@ -749,8 +772,10 @@ M3 under the SRAM marker, so a test measures it on a drawn macro: each
 wordline is one line the height of its half, and no other M3 comes within
 72 nm of it (the deck's M3 spaces are 18 to 31 nm).
 
-Its resistance is the layer's sheet resistance over its width, 56 Ohm/um
-against 168. Its capacitance is the 0.2 fF/um wire figure times 1.55
+Its resistance is 37 Ohm/um against 233: the released extraction takes 5 nm
+off a wire's drawn width and gives wide copper a lower resistivity
+(`verification.stack.wire_ohm_per_um`). Its capacitance is the 0.2 fF/um wire
+figure times 1.55
 (`WIDE_WORDLINE_CAP_RATIO`): the ratio of the two widths in a field solve
 (`scripts/sram6t_wordline_cap.py`, FasterCap) of one wordline among its
 neighbours, over the array's own M1 and M2 and under the columns' M4 ties,
@@ -758,8 +783,8 @@ neighbours, over the array's own M1 and M2 and under the columns' M4 ties,
 37.4 fF a half at 128 bits (see [Wordline strips](#wordline-strips) for its
 NAND).
 
-Every read and write of the reduced-RC run passes at every corner, far
-column:
+Past 64 bits every read and write of the reduced-RC run passes at every
+corner, far column:
 
 | Macro | CLK to DOUT, typical / fast / slow | Write margin, typical / fast / slow |
 |---|---|---|

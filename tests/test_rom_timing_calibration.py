@@ -247,8 +247,15 @@ def anchors():
 
 
 @needs_anchors
-def test_the_shipped_calibration_is_the_fit_of_its_anchors(anchors):
-    assert rom_views.ROM_TIMING_CALIBRATION == fit_calibration(anchors)
+def test_the_shipped_calibration_bounds_the_fit_of_its_anchors(anchors):
+    """The anchors were simulated with M2 and M3 at 168 ohm/um, the estimate
+    now takes 233 (`verification.stack.wire_ohm_per_um`), and a fit of the two
+    would take the correction back out.  Until the anchors are measured again
+    the shipped scales stay those fitted at 168, up to 8% over the fit."""
+    shipped, fit = rom_views.ROM_TIMING_CALIBRATION.delay_scale, fit_calibration(anchors).delay_scale
+    assert shipped.keys() == fit.keys()
+    for key, scale in shipped.items():
+        assert fit[key] <= scale <= 1.08 * fit[key], key
 
 
 @needs_anchors

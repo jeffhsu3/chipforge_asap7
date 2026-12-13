@@ -115,7 +115,9 @@ chip-enable constraints keep a 1.5 margin.
 
 Each scale is the smallest that puts every anchor's estimate at least 1.05
 times its measurement times 1.25. The anchors are in
-`tests/data/rom_timing_anchors.json`. `scripts/fit_rom_timing_calibration.py
+`tests/data/rom_timing_anchors.json`. They were simulated with M2 and M3 at
+168 Ω/µm, before the stack took the released extraction's 233, and the scales
+stay as fitted then until they are measured again. `scripts/fit_rom_timing_calibration.py
 collect` gathers them from `--characterize` reports, and `fit --write` refits
 `ROM_TIMING_CALIBRATION` in `rom_views.py`. The scales are per read and per
 mux family: the estimate is optimistic for a shallow mux-1 macro, which is
@@ -224,7 +226,9 @@ with no buffer. When its far end rises too late, the near replica ends the
 read while the far bitlines are still precharging. `estimate_timing` refuses a
 mux-1 macro whose `PRECHN` RC, from `wire_estimates`, is over 235 ps
 (`rom_timing.MUX1_PRECHN_RC_LIMIT_PS`), and the target search then picks two
-banks or a mux.
+banks or a mux. The RCs below are at the 168 Ω/µm the runs took for M2 and
+M3. At the 233 the stack has now they are some 37% higher, so 280 bits at 2
+fins are refused too.
 
 | Shape | `PRECHN` RC (ps) | Result |
 |---|---:|---|
@@ -414,7 +418,7 @@ increased macro area from 2177.50 to 2181.15 µm².
 
 **M4 clock straps.** A coarse row with at least 16 stages adds M4 in
 parallel with each of its four M2 clock tracks (`RomShiftRowSpec.clk_straps`).
-The resistance of each track falls from 168 to 61 Ω/µm.
+The resistance of each track falls from 233 to 67 Ω/µm.
 
 - Row 0's two straps sit under its return tracks, and Row 1's under its ring
   tracks, so every M4 track in the row is two tracks from the next.

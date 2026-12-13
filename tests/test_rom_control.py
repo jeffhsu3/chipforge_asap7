@@ -443,10 +443,10 @@ def test_auto_prech_delay_is_even_and_calibrated_to_geometry():
         assert d >= 4 and d % 2 == 0 and d <= 28
     assert small_b1 == 4
     assert small_b2 == 6
-    assert mid_b1 == 10
-    assert mid_b2 == 14  # +4 stages for dual-bank M5 bridge skew
+    assert mid_b1 == 12
+    assert mid_b2 == 16  # +4 stages for dual-bank M5 bridge skew
     assert mid_b2_f2 > mid_b2
-    assert 20 <= big_b2 <= 24
+    assert 24 <= big_b2 <= 28
 
     # 16K (half_words=1024 > 512) exceeds the 28-stage cap and is guarded cleanly.
     with pytest.raises(ValueError, match="28-stage cap"):

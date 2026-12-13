@@ -33,7 +33,7 @@ import gdstk
 import numpy as np
 
 from chipforge_asap7.layout.layers import LAYERS
-from chipforge_asap7.verification.stack import STACK_CONDUCTORS
+from chipforge_asap7.verification.stack import STACK_CONDUCTORS, wire_ohm_per_um
 
 METALS = ("M2", "M3", "M4", "M5")
 VIAS = {"V2": ("M2", "M3"), "V3": ("M3", "M4"), "V4": ("M4", "M5")}
@@ -155,7 +155,7 @@ def main(argv: list[str]) -> None:
         box = shapes[key][i]
         width = min(box[2] - box[0], box[3] - box[1])
         on.sort()
-        edges += [(a, b, max(ohm[key].sheet_resistance_ohm * (cb - ca) / width, JOIN_OHM)) for (ca, a), (cb, b) in pairwise(on)]
+        edges += [(a, b, max(wire_ohm_per_um(key, width) * (cb - ca) / 1000, JOIN_OHM)) for (ca, a), (cb, b) in pairwise(on)]
     conductance = np.zeros((count, count))
     for a, b, r in edges:
         conductance[a, a] += 1 / r

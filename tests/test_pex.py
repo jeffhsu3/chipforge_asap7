@@ -25,8 +25,10 @@ from chipforge_asap7.verification.pex import (
     run_open_pex,
 )
 from chipforge_asap7.verification.stack import (
+    STACK_CONDUCTORS,
     calibration_manifest,
     technology_definition,
+    wire_ohm_per_um,
     write_kpex_technology,
 )
 
@@ -40,6 +42,22 @@ def _fastercap() -> Path | None:
         return find_fastercap()
     except FileNotFoundError:
         return None
+
+
+def test_thin_metals_follow_the_released_extraction():
+    """The released xACT netlists draw M1 and M2 18 nm wide and extract 13 nm
+    of copper at 3.031 ohm a square, 233 ohm/um; wide copper is 1.837 ohm a
+    square.  The metals above keep the layer's sheet resistance."""
+    sheet = {c.name: c.sheet_resistance_ohm for c in STACK_CONDUCTORS}
+    for layer in ("M1", "M2", "M3"):
+        assert wire_ohm_per_um(layer, 18) == pytest.approx(233.19, abs=0.01)
+        assert sheet[layer] * 1000 / 18 == pytest.approx(wire_ohm_per_um(layer, 18))
+        assert wire_ohm_per_um(layer, 54) == pytest.approx(1837 / 49)
+        assert wire_ohm_per_um(layer, 34) == pytest.approx(1837 / 29)
+        by_width = [wire_ohm_per_um(layer, nm) for nm in range(10, 200)]
+        assert by_width == sorted(by_width, reverse=True)
+    assert wire_ohm_per_um("M4", 24) == pytest.approx(94.733, abs=0.001)
+    assert wire_ohm_per_um("M5", 48) == pytest.approx(wire_ohm_per_um("M5", 24) / 2)
 
 
 def test_unit_finfet_normalization_is_runnable_spice():

@@ -168,7 +168,7 @@ def test_the_column_adds_no_drc_finding_beyond_the_tiles(
 def test_the_column_matches_its_netlist(cells, tmp_path: Path, require_klayout, bottom, top, wordline_m3):
     """Four word slots a side: KLayout's compare slows steeply with more identical cells.
     With its end rows, the reference holds each end row's dummies (`end_row_netlist`).
-    A wide wordline (a stack past 64 bits) shorts none to the next."""
+    A wide wordline (a stack past 32 bits) shorts none to the next."""
     from chipforge_asap7.verification import run_hierarchical_lvs
 
     spec = ColumnSpec(4, bottom=bottom, top=top, wordline_m3=wordline_m3)
@@ -926,10 +926,10 @@ def _find_openroad_and_tech_lef() -> tuple[Path | None, Path | None]:
 
 
 def test_the_post_decode_nand_takes_up_to_18_fins_before_the_stage_effort_rises():
-    """To 64 bits a stage effort of 4 asks the post-decode NAND for 12 fins at
-    most and the slice is what it was.  Past that (a wide wordline's load) the
-    NAND is taller, to the 18 fins of the tallest device: ACTIVE.W.2 asks for
-    a whole number of fins, and only the public runset's list stops at 12.
+    """To 58 bits a stage effort of 4 asks the post-decode NAND for 12 fins at
+    most, and to 64 the effort holds it there, the tallest the public
+    runset's list has.  Past that the NAND is taller, to the 18 fins of the
+    tallest device: ACTIVE.W.2 asks for a whole number of fins.
     Where 4 would ask for more than 18 (28 at 128 bits), the effort rises."""
     from chipforge_asap7.devices.driver_slice import RUNSET_ACTIVE_FINS, DriverSliceSpec
     from chipforge_asap7.devices.finfet import MAX_FINS
@@ -937,11 +937,14 @@ def test_the_post_decode_nand_takes_up_to_18_fins_before_the_stage_effort_rises(
     from chipforge_asap7.sram6t.periphery import SLICE_NAND_FINS, MacroSpec
 
     assert SLICE_NAND_FINS == MAX_FINS == 18
-    for wl, bits in ((8, 2), (64, 32), (128, 64), (256, 64)):
+    for wl, bits in ((8, 2), (64, 32), (128, 48), (256, 58)):
         spec = MacroSpec(wl, bits)
         assert spec.slice_stage_effort == 4.0 and spec.slice.drc_verifiable
         sizing = size_decoder(spec.wordline_load_ff, wl)
         assert spec.slice == DriverSliceSpec.from_sizing(sizing, max_active_fins=RUNSET_ACTIVE_FINS)
+    for wl in (32, 64, 128, 256):
+        spec = MacroSpec(wl, 64)
+        assert spec.slice_stage_effort == 4.25 and spec.slice.nand.rows == ((12, 6),) and spec.slice.drc_verifiable
     for wl, bits, effort, nand in (
         (128, 66, 4.0, (14, 7)),
         (128, 80, 4.0, (18, 9)),
@@ -1007,7 +1010,8 @@ SPLIT_SHAPES = ((64, 28), (64, 40), (64, 60), (64, 64), (64, 128), (128, 32), (1
 
 def test_a_long_b_line_has_a_driver_unit_by_each_strip():
     """Past `B_SPLIT_FINGERS`, or past `B_SPLIT_WIDE_FINGERS` in a macro wider
-    than `B_SPLIT_WIDE_BITS`, a ``B`` line's last two stages are four units,
+    than `B_SPLIT_WIDE_BITS` and deeper than 256 words, a ``B`` line's last
+    two stages are four units,
     ``[B/8][T3/4][B/8]``, one over each half's strip on each side, at least
     the fins they replace; the stages before stay in the select row.  The
     replica's ``RB`` is one such unit, on one rail's slice inputs, with
@@ -1023,7 +1027,7 @@ def test_a_long_b_line_has_a_driver_unit_by_each_strip():
         split_replica_row,
     )
 
-    for wl, bits in ((8, 16), (32, 32), (64, 26), (128, 16), (128, 26)):
+    for wl, bits in ((8, 16), (32, 32), (32, 58), (32, 64), (64, 26), (128, 16), (128, 26)):
         spec = MacroSpec(wl, bits)
         assert spec.b_fingers[-1] <= B_SPLIT_FINGERS and not spec.b_split and b_driver_rows(spec) == ()
     assert MacroSpec(128, 26).b_fingers[-1] > MacroSpec(64, 28).b_fingers[-1]  # the narrower one keeps one driver
@@ -1237,16 +1241,16 @@ def test_sram6t_512x64_has_dual_m5_sae_risers_joined_as_one_net():
     assert len(roots) == 1
 
 
-def test_a_stack_past_64_bits_takes_a_wide_wordline():
-    """To 64 bits the wordline is the bitcell's own 18 nm of M3 (and to 16
+def test_a_stack_past_32_bits_takes_a_wide_wordline():
+    """To 32 bits the wordline is the bitcell's own 18 nm of M3 (and to 16
     the column is the cell it was; past that it straps its precharge).  Past
-    64 it is 54 nm: a third of the resistance, and the capacitance of the
-    field-solved ratio, in the load the driver is sized for as in the wire
+    32 it is 54 nm: a sixth of the resistance (wide copper is less resistive,
+    and loses less of its width), and the capacitance of the field-solved ratio, in the load the driver is sized for as in the wire
     the characterizer draws."""
     from chipforge_asap7.devices.rom_wire import OHM_PER_UM, WIRE_FF_PER_UM
     from chipforge_asap7.sram6t.periphery import WIDE_WORDLINE_CAP_RATIO, WORDLINE_FF_PER_CELL, MacroSpec
 
-    for wl, bits in ((8, 2), (64, 16), (64, 32), (64, 64), (128, 64), (256, 64)):
+    for wl, bits in ((8, 2), (64, 16), (64, 32), (128, 32), (256, 32)):
         spec = MacroSpec(wl, bits)
         strap = 126 if bits > 16 else 0
         assert spec.wordline_m3_nm == 18
@@ -1254,10 +1258,10 @@ def test_a_stack_past_64_bits_takes_a_wide_wordline():
         assert spec.column.name.endswith("_pc126") == bool(strap) and "_wl54" not in spec.column.name
         assert (spec.wordline_ohm_per_um, spec.wordline_wire_ff_per_um) == (OHM_PER_UM["M3"], WIRE_FF_PER_UM)
         assert spec.wordline_load_ff == pytest.approx(WORDLINE_FF_PER_CELL * (bits // 2) * 4)
-    for wl, bits in ((64, 66), (128, 128), (256, 128)):
+    for wl, bits in ((64, 34), (64, 64), (256, 64), (64, 66), (128, 128), (256, 128)):
         spec = MacroSpec(wl, bits)
         assert spec.wordline_m3_nm == 54
-        assert spec.wordline_ohm_per_um == pytest.approx(OHM_PER_UM["M3"] / 3)
+        assert spec.wordline_ohm_per_um == pytest.approx(37.49, abs=0.01)
         assert spec.wordline_wire_ff_per_um == pytest.approx(WIRE_FF_PER_UM * WIDE_WORDLINE_CAP_RATIO)
         per_cell = WORDLINE_FF_PER_CELL + 0.270 * WIRE_FF_PER_UM * (WIDE_WORDLINE_CAP_RATIO - 1)
         assert spec.wordline_load_ff == pytest.approx(per_cell * (bits // 2) * 4)

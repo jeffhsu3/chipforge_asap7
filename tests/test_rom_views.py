@@ -610,9 +610,11 @@ def test_an_unbuffered_prechn_too_slow_to_read_is_refused():
             mux=mux,
         )
 
-    # SPICE at 1024 words and the fast corner: 280 bits at 2 fins reads, 400
-    # at 1 fin does not; a second bank brings 592 back.
-    assert mux1_precharge_rc(wide(280, fins=2, strap=16)) <= MUX1_PRECHN_RC_LIMIT_PS
+    # SPICE at 1024 words and the fast corner reads at 229 ps and not at 251:
+    # 280 bits are under that at 1 fin and past it at 2, 400 past it at 1; a
+    # second bank brings 592 back.
+    assert mux1_precharge_rc(wide(280)) <= MUX1_PRECHN_RC_LIMIT_PS
+    assert mux1_precharge_rc(wide(280, fins=2, strap=16)) > MUX1_PRECHN_RC_LIMIT_PS
     assert mux1_precharge_rc(wide(400)) > MUX1_PRECHN_RC_LIMIT_PS
     assert mux1_precharge_rc(wide(592, banks=2)) <= MUX1_PRECHN_RC_LIMIT_PS
     assert mux1_precharge_rc(wide(148, mux=4)) is None
