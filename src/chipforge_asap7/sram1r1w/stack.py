@@ -48,6 +48,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from ..layout.layers import LAYERS
+from ..layout.straps import PAD_HALF_X, VIA_HALF
 from ..layout.transform import edge_boundary, rect, require_gdstk
 from ..sram6t.jogs import Shape, conflict, pack_on_tracks, span
 from ..sram6t.stack import _cdl_blocks, _riser_xs
@@ -141,6 +142,20 @@ def _column_ties(
             else:
                 raise RuntimeError(f"{name}: no M4 track for the {side} {net} tie at the column at {foot} nm")
     return ties
+
+
+def _tie_outer_vss(cell: Any, width: float, top: float) -> None:
+    """Finish the right VSS strap on the last column's overhanging M1 rail.
+
+    Interior seams get this contact from the next column. The final M1
+    rail lies outside the placement boundary, so add_supply_straps skips
+    it. Both stacks have the same orientation before placement.
+    """
+    x = width - COLUMN_STRAPS["right"]["VSS"] / 1000
+    rail = top + 0.0135
+    for layer, half in (("V1", VIA_HALF), ("M2", PAD_HALF_X), ("V2", VIA_HALF)):
+        rect(cell, (x - half, rail - VIA_HALF, x + half, rail + VIA_HALF), LAYERS[layer]["layer"])
+    rect(cell, (x - VIA_HALF, top, x + VIA_HALF, rail + VIA_HALF), M3)
 
 
 def _close_gate_ends(cell: Any, column: Any, foot: int) -> None:
@@ -299,6 +314,7 @@ def build_stack(
         taken = [*obstacles, *(jog.shape for jog in placed.values()), *(t.shape for t in ties)]
         ties += _column_ties(supply, w_nm, y, tracks, taken, name)
     draw_ties(cell, library, ties)
+    _tie_outer_vss(cell, width, um(height))
     _close_gate_ends(cell, columns[-1], ys[-1])
     rect(cell, (0, 0, width, um(height)), BOUNDARY)
 

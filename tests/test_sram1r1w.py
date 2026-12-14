@@ -649,6 +649,21 @@ def macro32x4():
     return spec, cells, build_macro(spec, cells)
 
 
+def test_both_outer_rails_join_the_macro_supplies_in_metal(macro32x4):
+    """LVS joins like-named supply labels even on an isolated end rail."""
+    from chipforge_asap7.verification.connectivity import MetalGraph
+
+    _, _, macro = macro32x4
+    flat = macro.cell.copy("flat_supplies", deep_copy=True).flatten()
+    graph = MetalGraph(flat)
+    vdd, vss = (
+        {graph.label_root(label) for label in flat.labels if label.text == net}
+        for net in ("VDD", "VSS")
+    )
+    assert len(vdd) == len(vss) == 1
+    assert vdd.isdisjoint(vss)
+
+
 def test_the_macro_keeps_its_shapes_inside_its_boundary(macro32x4):
     """But for the columns' own M2 supply pad, 1 nm past the left edge."""
     from chipforge_asap7.layout.transform import edge_boundary
@@ -695,7 +710,7 @@ def test_the_liberty_times_every_pin(macro32x4):
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize(("wordlines", "bits"), [(32, 4), (16, 20), (32, 28)])
+@pytest.mark.parametrize(("wordlines", "bits"), [(32, 4), (16, 20), (16, 28), (32, 28)])
 def test_the_macro_is_drc_clean_but_for_its_io_cells(tmp_path: Path, external_tool, wordlines, bits):
     from conftest import find_gdscheck_or_none
 
@@ -820,10 +835,10 @@ def test_macro_spec_auto_sizing_taper_and_explicit_overrides():
     )
 
     for wl, bits, cf, wd, rd, sae_f, tracks in (
-        (16, 2, 4, 21, 7, (4,), 1),
-        (32, 16, 4, 21, 7, (4,), 1),
-        (16, 20, 8, 31, 11, (2, 5, 12), 2),
-        (32, 28, 8, 31, 11, (3, 7, 17), 2),
+        (16, 2, 4, 19, 7, (4,), 1),
+        (32, 16, 4, 19, 9, (4,), 1),
+        (16, 20, 8, 27, 9, (2, 5, 12), 2),
+        (32, 28, 8, 39, 9, (3, 7, 17), 2),
     ):
         spec = MacroSpec(wl, bits)
         assert spec.control_fingers == cf == auto_control_fingers(wl, bits)
@@ -876,7 +891,7 @@ def test_sram1r1w_128x28_has_dual_m5_sae_risers_joined_as_one_net():
     spec = MacroSpec(32, 28)
     assert (spec.control_fingers, spec.read_delay, spec.sae_fingers, spec.sae_m5_tracks) == (
         8,
-        11,
+        9,
         (3, 7, 17),
         2,
     )

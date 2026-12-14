@@ -73,7 +73,6 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property
 
 from ..devices.driver_slice import RUNSET_ACTIVE_FINS, DriverSliceSpec
-from ..devices.finfet import MAX_FINS
 from ..devices.gate_row import Gate, GateRowSpec
 from ..devices.rom_latch import LATCH_COLUMNS, RomAddressLatchRowSpec
 from ..devices.rom_netlist import Transistor
@@ -92,7 +91,7 @@ from ..sram1r1w.periphery import (
     _taper,
 )
 from ..sram1r1w.periphery import control_row as _edge_controller
-from ..verification.stack import wire_ohm_per_um
+from ..verification.stack import WIRE_CORNER, wire_ohm_per_um
 from .array import WORDLINE_M3_NM
 from .column import MUX, ColumnSpec, column_netlist, column_pins, io_spec
 
@@ -123,15 +122,9 @@ COLUMN_UM = MUX * 0.270
 #: What one 6T cell's two 2-fin pass gates present to its wordline: the 8T
 #: figure, 0.181 fF, less its 0.594 um of wire.
 WORDLINE_GATE_FF_PER_CELL = 0.181 - 0.594 * WIRE_FF_PER_UM
-#: The tallest post-decode NAND a wordline driver slice takes past
-#: `WIDE_STACK_BITS` (fins; to there it is `RUNSET_ACTIVE_FINS`): the tallest
-#: device there is (`finfet.MAX_FINS`, from the released collateral).
-#: ASAP7's ACTIVE.W.2 asks for a whole number of fins and names no maximum;
-#: the public KLayout runset lists heights to 12 fins only
-#: (`RUNSET_ACTIVE_FINS`) and reports a taller NAND falsely, so a slice past
-#: 64 bits is not `drc_verifiable` there.  gdscheck checks the rule itself.
-#: The driver's own rows are still cut at 12 fins: more rows cost them nothing.
-SLICE_NAND_FINS = MAX_FINS
+#: Keep the post-decode NAND within the public runset's ACTIVE height
+#: table, even at 128 bits. The final inverter can span several rows.
+SLICE_NAND_FINS = RUNSET_ACTIVE_FINS
 #: The wide wordline's capacitance over the bitcell's, per um.  A field solve
 #: (``scripts/sram6t_wordline_cap.py``, FasterCap) of one wordline among its
 #: neighbours, over the array's own M1 and M2 and under each column's two M4
@@ -142,15 +135,10 @@ SLICE_NAND_FINS = MAX_FINS
 WIDE_WORDLINE_CAP_RATIO = 1.55
 #: A stack this many bits wide or less keeps the bitcell's own 18 nm wordline;
 #: a wider one (more than 16 columns a half) draws `WIDE_WORDLINE_M3_NM`.
-#: At 64 columns the 18 nm line is 16.1 kOhm from end to end: the far cell's
-#: wordline rises late and low, and neither a longer sense delay nor more
-#: ``SAE`` risers recover the far read.  At 32 columns, 8.1 kOhm, a macro
-#: reads, but at the fast corner 2048x64's far bitlines have split 96 mV when
-#: ``SAE`` fires and 512x64's write margin is 30 ps; wide, 412 mV and 185 ps.
+#: At 64 columns the 18 nm line is 9.2 kOhm typical and 13.0 kOhm
+#: maximum. The 54 nm line reduces that to 1.55 and 1.89 kOhm.
 WIDE_WORDLINE_BITS = 32
-#: A stack past this many bits takes four ``SAE`` risers for two, a longer
-#: pulse and a taller post-decode NAND (`MacroSpec.sae_m5_tracks`,
-#: `auto_done_delay`, `SLICE_NAND_FINS`).
+#: Use four parallel SAE risers and a longer pulse past this width.
 WIDE_STACK_BITS = 64
 #: The wide wordline: three times the bitcell's, 54 nm from the next one.
 WIDE_WORDLINE_M3_NM = 54
@@ -174,16 +162,10 @@ WORDLINE_FF_PER_CELL = wordline_ff_per_cell()
 PRECHN_M3_NM = 18
 #: Bits past which ``PRECHN`` takes its strap, its tapered chain, its driver
 #: rows and its second risers (`PRECHN_STRAP_NM`, `PRECHN_ROWS`), and
-#: ``SAE`` its last stages in those rows.  At 64 bits a stack's two tracks
-#: are 4.0 kOhm and the band's wiring from one driver 1.1 to 2.5 kOhm, and
-#: 512x64 and 1024x64 do not read their far column at the fast corner.  At 32
-#: bits they do, but from one driver the far column's precharge turns off 50
-#: (256 words) to 110 ps (1024) after its wordline rises, at 1024 words after
-#: ``SAE``; from the rows it is 70 to 130 ps before the wordline.  At 16 bits
-#: the two meet within some 5 ps.
+#: ``SAE`` its last stages in those rows. See docs/sram_6t.md for the RC experiments.
 PRECHN_ROWS_BITS = 16
 #: The strap beside each ``PRECHN`` track past `PRECHN_ROWS_BITS`, nm
-#: (`ColumnSpec.prechn_strap`).  At 64 columns a track alone is 16.1 kOhm
+#: (`ColumnSpec.prechn_strap`).  At 64 columns a track alone is 9.2 kOhm typical
 #: under 1536 fins of precharge gates: its far end is still below the
 #: precharge pFETs' threshold when the amplifiers fire.  With the strap the
 #: line is 8 times the metal, and its far end follows within some 100 ps.
@@ -231,42 +213,26 @@ SAE_ROW_STAGES = 2
 #: stage's own load is mostly wire (a stack's line is some 400 ohm to its
 #: middle), so it is sized past `FANOUT`: more fingers only lengthen the row
 #: and the strip of local interconnect that feeds their gates.
-PRECHN_FANOUT = 6
-#: Fingers between gate contacts, and between output columns, of the control
-#: end's long gates (`Gate.taps`).
+PRECHN_FANOUT = 8
+#: Fingers between gate contacts and output columns of long gates.
 GATE_TAPS = 8
 #: The longest gate left with one contact and one output column.  At 16
-#: fingers its strip and bar are 320 and 140 ohm, under a picosecond each.
+#: fingers its strip and bar are 320 and 115 ohm at typical.
 LONG_GATE_FINGERS = 16
 #: Fingers of a ``B`` line's last stage past which the line has four drivers,
 #: one by each strip (`MacroSpec.b_split`), not one in the gate rows.  The
-#: line is a rail along each of the four strips (1.3 kOhm of M4 at 128 word
-#: slots a side) and the trunk and risers to them (0.3 to 3 kOhm more): from
-#: one driver the rails of 1024 words wait 300 ps on that wire, whatever the
-#: driver's size, and the sense amplifiers fire before the wordlines rise.
+#: line drives four M4 rails, each up to 27.65 um, plus the band.
 B_SPLIT_FINGERS = 64
-#: The same for a stack past `B_SPLIT_WIDE_BITS`, where a slice's NAND takes
-#: half as many fins more.  At 512 words the replica's one ``RB`` driver and
-#: its load, as heavy as a whole line's, then stand in rows some 11 um apart
-#: at 28 to 38 and 52 to 60 bits: ``RWLR`` rises 45 to 60 ps after the
-#: wordlines, and ``SAE`` waits for it.  The split replica has both in one row.
-#: To `B_SPLIT_WIDE_WORDLINES` word slots a side (256 words) the line keeps its
-#: one driver, 36 fingers at most: from 56 bits the band there has no M5
-#: tracks for four units.
-B_SPLIT_WIDE_FINGERS, B_SPLIT_WIDE_BITS, B_SPLIT_WIDE_WORDLINES = 32, 26, 32
-#: Band wiring from a driver row's output bars to its own stack's pins, ohm:
-#: the upper stack's, the lower stack's.  ``PRECHN``'s is two M5 risers for
-#: each of the spine's two lines, about 4 um to the upper edge's jog (past the
-#: replica column and a rank row) and 2.2 um to the lower, a V4 and a V3 each
-#: and 4.6 um of strapped M3 under the strips; ``SAE``'s is two or four risers
-#: (`MacroSpec.sae_m5_tracks`) from its own gate beside.  These are what
-#: ``scripts/sram6t_band_feed.py`` solves from drawn bands, as resistor
-#: networks, over 26 sizes from 64x18 to 2048x128, the mean of the row's p and
-#: n bars: 160 to 218 ohm up and 120 to 179 down for ``PRECHN``, and for
-#: ``SAE`` 304 to 385 and 238 to 309 on two risers, 256 to 294 and 210 to 245
-#: on four.
-PRECHN_FEED_OHM = (220.0, 180.0)
-SAE_FEED_OHM = {2: (400.0, 310.0), 4: (295.0, 245.0)}
+#: Split sooner at 1024 words and above when wide. At 512 words the
+#: shorter rails and smaller NAND loads allow one driver through 64 bits.
+B_SPLIT_WIDE_FINGERS, B_SPLIT_WIDE_BITS, B_SPLIT_WIDE_WORDLINES = 32, 26, 64
+#: Upper and lower driver feeds in ohms, including vias. Use the same
+#: import-time corner as the ladders. See scripts/sram6t_band_feed.py.
+PRECHN_FEED_OHM = {"typical": (145.0, 120.0), "maximum": (185.0, 150.0)}[WIRE_CORNER]
+SAE_FEED_OHM = {
+    "typical": {2: (245.0, 195.0), 4: (185.0, 155.0)},
+    "maximum": {2: (330.0, 260.0), 4: (245.0, 205.0)},
+}[WIRE_CORNER]
 #: Half the control end's height, um: the M5 from the controller's row to a
 #: driver row, of the net that reaches both.
 PRECHN_LINK_M5_UM = 10.0
@@ -316,15 +282,13 @@ def auto_done_delay(wordlines: int, bits: int) -> int:
     The pulse thins on the way to the far column, up a stack of M5 with a
     sense amplifier's 18 fins on it every um.  At the fast corner, where an
     inverter is 3.3 ps, the far one takes about 20 ps over half the supply to
-    latch.  These leave it 43 to 81 past 32 bits, and 25 to 42 to 32, the
-    least at 1024 and 2048 words of 16 bits (``docs/sram_6t.md``, "The sense
-    pulse").
+    latch. See docs/sram_6t.md for the far-column measurements.
     """
     _ = wordlines
-    for most, inverters in ((32, 11), (WIDE_STACK_BITS, 17), (96, 27)):
+    for most, inverters in ((32, 11), (WIDE_STACK_BITS, 15), (96, 21)):
         if bits <= most:
             return inverters
-    return 35
+    return 29
 
 
 @dataclass(frozen=True)
@@ -449,21 +413,12 @@ class MacroSpec:
 
     @property
     def slice_stage_effort(self) -> float:
-        """The wordline driver's stage effort: 4, raised when the NAND would outgrow a device.
-
-        At 4 the post-decode NAND grows with the wordline's load.  To
-        `WIDE_STACK_BITS` it stops at the 12 fins the public runset lists,
-        past that at `SLICE_NAND_FINS`; where the load asks for more, a
-        higher effort holds the NAND there and gives the driver fewer fins
-        than the load asks at 4.
-        """
-        tallest = RUNSET_ACTIVE_FINS if self.bits <= WIDE_STACK_BITS else SLICE_NAND_FINS
-
+        """Trade driver height for effort, keeping the NAND within 12 fins."""
         def nand_fins(effort: float) -> int:
             return size_decoder(self.wordline_load_ff, self.wordlines, stage_effort=effort).nand_rows[0][0]
 
-        effort = 4.0
-        while nand_fins(effort) > tallest:
+        effort = 5.5
+        while nand_fins(effort) > SLICE_NAND_FINS:
             effort += 0.25
         return effort
 
@@ -527,7 +482,7 @@ class MacroSpec:
         """M5 risers that take ``PRECHN`` from the control end to each of the
         spine's two lines: one, and two with `prechn_rows`.  A driver row is
         some 4 um of M5 from the upper stack's line (the replica column and a
-        rank row stand between), 360 ohm on one 24 nm track."""
+        rank row stand between), 224 ohm typical on one 24 nm track."""
         return 2 if self.prechn_rows else 1
 
     @property
@@ -555,13 +510,25 @@ class MacroSpec:
         lines and to the lower stack's (`PRECHN_FEED_OHM`); None without
         `prechn_rows`, where a trunk and two risers take it from the
         controller's row (`band_wires.spine_wires`)."""
-        return PRECHN_FEED_OHM if self.prechn_rows else None
+        if not self.prechn_rows:
+            return None
+        fingers = self.prechn_fingers[-1] // self.prechn_rows
+        # Short output bars have fewer parallel taps into the risers.
+        if fingers <= GATE_TAPS:
+            return {"typical": (180.0, 170.0), "maximum": (230.0, 215.0)}[WIRE_CORNER]
+        if self.wordline_m3_nm == 54 and fingers <= 2 * GATE_TAPS:
+            return {"typical": (200.0, 120.0), "maximum": (265.0, 150.0)}[WIRE_CORNER]
+        return PRECHN_FEED_OHM
 
     @property
     def sae_feed_ohm(self) -> tuple[float, float] | None:
         """`prechn_feed_ohm` for ``SAE`` (`SAE_FEED_OHM`), or None where the
         mode row drives it."""
-        return SAE_FEED_OHM[self.sae_m5_tracks] if self.sae_row_stages else None
+        if not self.sae_row_stages:
+            return None
+        if self.wordline_m3_nm == 54 and self.sae_fingers[-1] // self.prechn_rows <= 10:
+            return {"typical": (260.0, 155.0), "maximum": (345.0, 200.0)}[WIRE_CORNER]
+        return SAE_FEED_OHM[self.sae_m5_tracks]
 
     @property
     def prechn_row_wiring(self) -> dict[str, tuple[str, float, float]] | None:
@@ -1184,17 +1151,21 @@ def split_replica_row(spec: MacroSpec) -> tuple[tuple[int, GateRowSpec], ...]:
 
     ``RB`` is a unit's last stage and ``RB_T3`` the stage before.  The two
     loads are a rail's slice inputs, half each side of the driver, hung every
-    `GATE_TAPS` fingers on ``RB``'s M2 track: 9.1 ohm a finger beside the
-    gates' own strip, some 6 ohm together, where a strip's rail is 1.31 kOhm
-    over 216 fingers of slice inputs, so each half of it is as long in RC as
-    a half rail.  ``RWLR``'s NAND stands at the track's far end, as the last
+    `GATE_TAPS` fingers on ``RB``'s M2 track. The track is 7.18 ohm per
+    finger at typical, 5.28 ohm in parallel with the gates' own strip.
+    ``RWLR``'s NAND stands at the track's far end, as the last
     slice does on its rail.  Past a row's reach from its tap (`512` word
     slots at 128 bits) ``RBX1`` is a cell of its own, the track running on
     over the first cell's right edge."""
     nand, inverter = spec.slice.nand, spec.slice.inverter
     arm, pre = spec.b_unit
     drive = inverter.fingers * inverter.rows[0][0]
-    half = max(1, round((spec.slices - 0.5) * spec._slice_input_fins / (2 * FINGER_FINS)))
+    # Keep the slight replica overdrive load for sense margin, but count
+    # both tied inputs of RPWN when they alone exceed 5% of a rail.
+    rail_fins = spec.slices * spec._slice_input_fins
+    rpwn_fins = 2 * nand.fingers * FINGER_FINS
+    allowance = rpwn_fins if rpwn_fins > 0.05 * rail_fins else 0.5 * spec._slice_input_fins
+    half = max(1, round((rail_fins - allowance) / (2 * FINGER_FINS)))
     stage = f"RB_T{len(spec.b_fingers) - 3}"
     gates = _tapped((
         Gate("RWLR", "inv", ("RPWN",), max(1, round(drive / 4))),

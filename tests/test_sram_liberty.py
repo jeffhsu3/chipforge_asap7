@@ -9,7 +9,7 @@ OpenSTA tests verify 0 warnings / 0 errors across ``tt``/``ff``/``ss`` for
 ``report_check_types -min_pulse_width -min_period -max_capacitance -max_transition``,
 and quantitative ``report_power`` (leakage within 1% of ``cell_leakage_power``
 and mode-conditional dynamic power matching ``E_mode * f`` with
-``idle < read < write`` for 1RW and ``idle < read < write < rw`` for 1R1W).
+idle below either access, simultaneous access highest for 1R1W).
 
 Full GDS/LEF/manifest ``write_views()`` + OpenROAD ``read_lef`` tests run when
 ``gdstk`` and OpenFinRAM cell libraries are available.
@@ -17,6 +17,7 @@ Full GDS/LEF/manifest ``write_views()`` + OpenROAD ``read_lef`` tests run when
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import re
@@ -194,7 +195,7 @@ def test_sram1r1w_corner_mode_and_2d_table_monotonicity(wl: int, bits: int):
 
     for c_key, ct in t.items():
         m = ct.mode_energy_pj
-        assert 0 < m["idle"] < m["read"] < m["write"] < m["rw"]
+        assert 0 < m["idle"] < m["write"] < m["read"] < m["rw"]
         assert ct.dout_toggle_fj > 0
         assert ct.min_pulse_width_high_ps + ct.min_pulse_width_low_ps < ct.min_period_ps
         for table in (ct.clk_q_rise, ct.clk_q_fall, ct.slew_rise, ct.slew_fall):
@@ -205,15 +206,57 @@ def test_sram1r1w_corner_mode_and_2d_table_monotonicity(wl: int, bits: int):
                 assert all(table[r][col] < table[r + 1][col] for r in range(2)), (c_key, col)
 
 
-def _nominal_6t(timing: SramCornerTiming) -> tuple[float, float]:
+def _nominal_delay(timing: SramCornerTiming) -> tuple[float, float]:
     """CLK to DOUT rising and falling at 20 ps slew and 2 fF, without the margin."""
-    from chipforge_asap7.sram6t.views import MARGIN
-
+    margin = timing.provenance["margin"]
     lo = max(i for i, slew in enumerate(INDEX_SLEWS_PS) if slew <= 20.0)
     frac = (20.0 - INDEX_SLEWS_PS[lo]) / (INDEX_SLEWS_PS[lo + 1] - INDEX_SLEWS_PS[lo])
     k = INDEX_LOADS_FF.index(2.0)
     rise, fall = (t[lo][k] + (t[lo + 1][k] - t[lo][k]) * frac for t in (timing.clk_q_rise, timing.clk_q_fall))
-    return rise / MARGIN, fall / MARGIN
+    return rise / margin, fall / margin
+
+
+def test_sram_wire_runs_fit_slow_liberty():
+    """Keep the maximum-wire check independent of the typical-wire anchors."""
+    seen = set()
+    with (Path(__file__).parents[1] / "docs/sram_wire_results.csv").open() as stream:
+        for row in csv.DictReader(stream):
+            if row["revision"] != "new":
+                continue
+            kind, words, bits = (int(row[k]) for k in ("compiler", "words", "bits"))
+            assert row["passed"] == "True" and float(row["min_write_margin_ps"]) > 0
+            assert float(row["split"]) >= 134 and float(row["pulse"]) >= 18
+            if row["corner"] == "ss" and row["wire"] == "maximum":
+                seen.add((kind, words, bits))
+                if kind == 6:
+                    timing = estimate_6t(Sram6tSpec(words // 8, bits), "ss")
+                else:
+                    timing = estimate_1r1w(Sram1r1wSpec(words // 4, bits), "ss")
+                assert timing.provenance["margin"] == 1.25
+                assert float(row["clk_q_max_ps"]) < 1.25 * min(_nominal_delay(timing))
+    assert len(seen) == 9 + 14
+
+
+def test_512_word_replica_trunk_delay():
+    """The intermediate 48-bit macro is independent of the 44 and 52 bit anchors."""
+    from chipforge_asap7.sram6t.band_wires import replica_trunk_um
+
+    for bits in range(42, 55):
+        assert (replica_trunk_um(Sram6tSpec(64, bits)) > 14) == (43 <= bits <= 53)
+    assert _nominal_delay(estimate_6t(Sram6tSpec(64, 53), "tt"))[0] == pytest.approx(437.8, abs=0.02)
+    for corner, ps in (("tt", 429.4), ("ff", 333.2), ("ss", 596.2)):
+        assert _nominal_delay(estimate_6t(Sram6tSpec(64, 48), corner))[0] == pytest.approx(ps, rel=0.01)
+
+
+def test_sram1r1w_delay_and_energy_are_the_simulated_ones():
+    from chipforge_asap7.sram1r1w import views
+
+    for corner, depths in views._RUNS.items():
+        for wl, runs in depths.items():
+            for bits, (ps, read, write, rw) in zip(views._ANCHOR_BITS, runs, strict=True):
+                timing = estimate_1r1w(Sram1r1wSpec(wl, bits), corner)
+                assert _nominal_delay(timing) == pytest.approx((ps, ps), abs=0.02)
+                assert tuple(timing.mode_energy_pj[k] for k in ("read", "write", "rw")) == (read, write, rw)
 
 
 def test_sram6t_delay_and_energy_are_the_simulated_ones():
@@ -233,7 +276,7 @@ def test_sram6t_delay_and_energy_are_the_simulated_ones():
                     assert run == pytest.approx((ps, read, write), rel=1e-9), (c_key, wl, columns)
                     if wl == 64:
                         t = estimate_6t(spec, c_key)
-                        assert _nominal_6t(t) == pytest.approx((ps, ps), abs=0.02), (c_key, wl, columns)
+                        assert _nominal_delay(t) == pytest.approx((ps, ps), abs=0.02), (c_key, wl, columns)
                         assert (t.mode_energy_pj["read"], t.mode_energy_pj["write"]) == (read, write)
     # A kind of stack ends where the generator changes the circuit for every depth.
     def circuit(bits: int) -> tuple:
@@ -247,34 +290,32 @@ def test_sram6t_delay_and_energy_are_the_simulated_ones():
 #: Shapes the model is not given: corner, word slots a side, bits, CLK to DOUT
 #: (ps), read and write energy (pJ) of the reduced netlist at 2 ns, 20 ps, 2 fF.
 SRAM6T_CHECK_RUNS = (
-    ("tt", 4, 2, 228.5, 0.051, 0.048),
-    ("tt", 8, 12, 280.1, 0.123, 0.110),
-    ("tt", 64, 26, 340.7, 0.437, 0.424),
-    ("tt", 64, 28, 351.3, 0.472, 0.437),
-    ("tt", 64, 40, 391.0, 0.645, 0.596),
-    ("tt", 64, 50, 406.7, 0.737, 0.718),
-    ("tt", 64, 60, 431.8, 0.931, 0.859),
-    ("ff", 64, 60, 339.6, 1.276, 1.187),
-    ("tt", 128, 80, 508.8, 2.218, 2.068),
-    ("tt", 256, 48, 512.3, 1.970, 1.936),
-    ("ff", 256, 48, 406.7, 2.888, 2.831),
-    ("ss", 256, 48, 698.7, 1.405, 1.389),
-    ("tt", 256, 112, 725.0, 5.823, 5.542),
+    ("tt", 4, 2, 228.9, 0.0462, 0.0444),
+    ("tt", 8, 12, 283.6, 0.1164, 0.1034),
+    ("tt", 64, 26, 339.9, 0.43, 0.4085),
+    ("tt", 64, 28, 343.0, 0.451, 0.4257),
+    ("tt", 64, 40, 371.5, 0.5939, 0.5598),
+    ("tt", 64, 50, 434.7, 0.8287, 0.7941),
+    ("tt", 64, 60, 399.5, 0.9068, 0.8629),
+    ("ff", 64, 60, 303.4, 1.3008, 1.2313),
+    ("tt", 128, 80, 468.5, 1.6495, 1.6223),
+    ("tt", 256, 48, 482.0, 1.6412, 1.6812),
+    ("ff", 256, 48, 366.8, 2.202, 2.2373),
+    ("ss", 256, 48, 677.7, 1.2286, 1.2655),
+    ("tt", 256, 112, 605.5, 3.8759, 3.9666),
 )
 
 
 @pytest.mark.parametrize(("c_key", "wl", "bits", "ps", "read", "write"), SRAM6T_CHECK_RUNS)
 def test_sram6t_model_interpolates_between_the_runs(c_key, wl, bits, ps, read, write):
     t = estimate_6t(Sram6tSpec(wl, bits), c_key)
-    assert 0.97 * ps <= _nominal_6t(t)[0] <= 1.05 * ps
+    assert 0.97 * ps <= _nominal_delay(t)[0] <= 1.05 * ps
     assert 0.93 * read <= t.mode_energy_pj["read"] <= 1.15 * read
     assert 0.93 * write <= t.mode_energy_pj["write"] <= 1.15 * write
 
 
 def test_sram6t_delay_grows_with_width():
-    """But for two dips of a few ps: the runs' wide wordline took over at 66 bits,
-    and at 256 words and 8 to 10 bits the replica's driver is packed some 7 um
-    from its load."""
+    """The replica trunk disappears between 512×52 and 512×54."""
     from itertools import pairwise
 
     from chipforge_asap7.sram6t import views
@@ -283,19 +324,53 @@ def test_sram6t_delay_grows_with_width():
         for wl, widest in ((4, 16), (8, 16), (16, 32), (32, 64), (64, 64), (128, 128), (256, 128)):
             c_fin = Sram6tSpec(wl, 2).model.c_fin_fF
             qs = [views._simulated(wl, columns, c_key, c_fin)[0] for columns in range(1, widest // 2 + 1)]
-            assert all(a - 5.0 < b for a, b in pairwise(qs)), (c_key, wl, qs)
+            for columns, (a, b) in enumerate(pairwise(qs), 1):
+                if (wl, columns) == (64, 26):
+                    assert 20 < a - b < 80
+                else:
+                    assert a - 5.0 < b, (c_key, wl, columns, a, b)
             assert qs[-1] > 1.15 * qs[0]
 
 
 #: Reduced-netlist SPICE at a 2 ns period, ps after CLK's half: the last access
 #: latch's ``CKP`` within 0.2 V of the supply (shut), and ``PN`` down to 0.2 V.
 SRAM6T_LATCH_RUNS = {
-    "tt": {(8, 2): (41.8, 69.6), (8, 16): (45.9, 90.8), (128, 2): (55.0, 66.4), (256, 2): (56.6, 66.5), (64, 16): (52.0, 76.1),
-           (256, 18): (58.6, 101.4), (32, 34): (46.6, 91.3), (256, 34): (56.4, 99.2), (128, 66): (61.2, 96.3), (256, 98): (67.7, 99.9)},
-    "ff": {(8, 2): (31.0, 50.5), (8, 16): (35.3, 57.9), (128, 2): (41.0, 47.8), (256, 2): (41.7, 47.5), (64, 16): (40.9, 52.2),
-           (256, 18): (46.3, 74.1), (32, 34): (36.1, 65.6), (256, 34): (49.0, 74.4), (128, 66): (52.3, 74.8), (256, 98): (60.5, 78.6)},
-    "ss": {(8, 2): (56.9, 100.0), (8, 16): (62.9, 146.5), (128, 2): (79.2, 98.6), (256, 2): (81.4, 98.7), (64, 16): (70.9, 126.6),
-           (256, 18): (81.3, 143.9), (32, 34): (63.3, 134.9), (256, 34): (74.5, 144.4), (128, 66): (79.0, 134.4), (256, 98): (82.1, 134.8)},
+    "tt": {
+        (8, 2): (39.9, 70.1),
+        (8, 16): (44.8, 102.2),
+        (128, 2): (53.6, 68.5),
+        (256, 2): (54.8, 68.6),
+        (64, 16): (50.3, 87.6),
+        (256, 18): (56.4, 100.9),
+        (32, 34): (45.1, 94.0),
+        (256, 34): (52.8, 99.6),
+        (128, 66): (56.0, 97.2),
+        (256, 98): (59.2, 94.3),
+    },
+    "ff": {
+        (8, 2): (30.3, 51.6),
+        (8, 16): (34.6, 67.4),
+        (128, 2): (39.7, 49.3),
+        (256, 2): (40.6, 49.3),
+        (64, 16): (39.0, 55.8),
+        (256, 18): (43.9, 73.4),
+        (32, 34): (35.0, 66.3),
+        (256, 34): (43.1, 71.3),
+        (128, 66): (46.0, 71.5),
+        (256, 98): (51.5, 71.3),
+    },
+    "ss": {
+        (8, 2): (55.0, 100.4),
+        (8, 16): (61.2, 154.4),
+        (128, 2): (76.2, 100.5),
+        (256, 2): (77.8, 100.7),
+        (64, 16): (68.8, 144.2),
+        (256, 18): (77.4, 145.6),
+        (32, 34): (61.6, 139.0),
+        (256, 34): (70.6, 146.2),
+        (128, 66): (74.2, 143.6),
+        (256, 98): (75.8, 135.9),
+    },
 }  # fmt: skip
 
 
@@ -310,8 +385,7 @@ def test_sram6t_hold_and_clock_high_bound_the_latch_clock_in_spice():
             spec = Sram6tSpec(wl, bits)
             t = estimate_6t(spec, c_key)
             assert t.hold_ps["ADDR"] == t.hold_ps["WEB"] == t.hold_ps["DIN"]
-            # The Liberty margin is over a model that bounds the run by itself
-            # (the runs took M2 and M3 at 168 ohm/um, the model 233).
+            # The Liberty margin is over a model that bounds the run by itself.
             assert views.MARGIN * shut <= t.hold_ps["DIN"] <= views.MARGIN * (shut + 27.0), (c_key, wl, bits)
             assert views.MARGIN * pn_low <= t.min_pulse_width_high_ps, (c_key, wl, bits)
             assert pn_low <= views.clk_to_pn_ps(spec, c_key) <= pn_low + 36.0, (c_key, wl, bits)
@@ -552,7 +626,7 @@ def test_opensta_sram1r1w_timing_and_4mode_power(
     assert "min period" in out
     assert "slack (MET)" in out
 
-    # 4-mode quantitative power check: idle < read < write < rw.
+    # 4-mode quantitative power check: reads and writes each fall between idle and concurrent access.
     mode_power: dict[str, float] = {}
     for mode, reb_duty, web_duty in (
         ("idle", 1.0, 1.0),
@@ -578,7 +652,7 @@ def test_opensta_sram1r1w_timing_and_4mode_power(
         assert internal_w == pytest.approx(timing.mode_energy_pj[mode] * 1e-12 * freq_hz, rel=0.01)
         mode_power[mode] = internal_w
 
-    assert 0 < mode_power["idle"] < mode_power["read"] < mode_power["write"] < mode_power["rw"]
+    assert 0 < mode_power["idle"] < mode_power["write"] < mode_power["read"] < mode_power["rw"]
 
 
 # ── Timing report JSON round-trip & manifest validation ──────────────────────

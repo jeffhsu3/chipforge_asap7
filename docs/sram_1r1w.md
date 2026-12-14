@@ -154,8 +154,8 @@ phases in order, and lowers them in reverse once its `DONE` falls:
 | `READY` | none | the replica bitline, inverted |
 | `DONE` delay | `write_delay`: the write pulse | `read_delay`: how long `sae` stays high |
 
-`write_delay` defaults to 21 inverters (31 past 16 bits) and `read_delay` to
-7 (11 past 16 bits). A write turns its wordline off before its driver, and
+`write_delay` defaults to 19 inverters (27 past 16 bits) and `read_delay` to
+7 (9 past 12 bits). A write turns its wordline off before its driver, and
 its driver off before the precharge. The output latch takes the word at
 `sae` and holds it until the next read.
 
@@ -323,6 +323,11 @@ to M3 straps under them (`sram6t.supply.tie_band`). Each column ties its IO
 blocks' M3 supply straps to the M5 straps with short M4 ties, except the
 left `VSS` strap, which is too near the edge for a V3's M4 pad.
 
+The outer M1 VSS rail extends 13.5 nm beyond the placement boundary.
+At an interior seam the adjacent column supplies its contact. Each stack
+now finishes the last rail with a V1/M2/V2 landing on the right M3 strap.
+Without these contacts the two outside rails were separate metal roots.
+
 ### Pins and views
 
 | pin | layer | where |
@@ -339,10 +344,8 @@ left `VSS` strap, which is too near the edge for a V3's M4 pad.
   macro. M1–M4 are blocked over the whole footprint and M5 where it is
   drawn, so M6 and up route over it.
 - The Verilog is a behavioural model; a same-word read returns X.
-- Without a timing report, the Liberty is **estimated** (`estimate_timing`):
-  anchored to the 128x2 macro bench (`CORNERS`: `CLK` to `DOUT` 272, 201
-  and 390 ps at typical, fast and slow) and the 128x28 hold bench, scaled
-  with depth and width, with a margin of 1.25 (`MARGIN`). Setup starts from
+- Without a timing report, `estimate_timing` uses the [RC runs](#macro-timing)
+  for delay and energy and the 128×28 hold bench for hold. Setup starts from
   a 30 ps estimate (`SETUP`), and the pin capacitances are estimated from
   the gates each pin drives and its M4 wire.
 
@@ -360,42 +363,33 @@ left `VSS` strap, which is too near the edge for a V3's M4 pad.
 
 ## Macro timing
 
-The macro bench (`macro_bench`) is an ngspice transient on `macro_cdl` at
-128 words by 2 bits, with BSIM-CMG OSDI devices and lumped wire capacitance.
-It drives only the macro's pins over 11 cycles, including a read and a write
-on one wordline and a read of the word being written (must return X), and
-checks every read and every cell. A full run takes about 40 min at 2 ns, so
-run the decoder test first.
+The decoder uses stage effort 5 to reduce strip height. Keep the original
+wordline pitch, precharge gates, B taper and two-row drivers. A single SAE
+riser at 64×28 failed the fast maximum-wire read. At 16 bits the original
+seven-stage read delay left under 16 ps at the far end, so nine stages
+start above 12 bits. The write path uses 19 stages through 16 bits, 27
+through 20 and 39 above. At 64×28, FF with maximum wires, the far cell
+held its old one when writing zero with 27 stages. With 39 it flips with
+47 ps to spare. Checking the stored word matters because a cell that never
+flips contributes no crossing to the minimum write margin.
 
-With the replica column, every check passes:
+The two-cycle simultaneous read/write stimulus in
+`test_default_28_bit_rc_passes_reads_and_writes_all_three_corners` also
+passed at both depths and all five wire/device combinations. It writes
+both polarities in the last slot. At FF with maximum wires the SAE peak
+was 79% of supply and the far write margins were 44 and 47 ps.
 
-| corner | period | CLK to `DOUT` | write margin |
-|---|---|---|---|
-| typical | 0.5 ns | 252–272 ps | 66–67 ps |
-| fast | 1 ns | 185–201 ps | 51–52 ps |
-| slow | 1 ns | 364–390 ps | 91–93 ps |
+At 64×28 a full-height internal bus may have no free M5 track. In that
+case route it over the span of its pins, allowing disjoint spans to reuse
+the same track.
 
-Rerun at typical with the two-row drivers and the latches on `LCK`
-(2026-11-20), every check passes: `CLK` to `DOUT` 253–272 ps, write margin
-69–70 ps. The fast and slow corners have not been rerun. The write margin is
-how long the written cell has flipped before its wordline falls. The minimum
-period has not been searched for.
-
-The bench sets each cell's start on `qb` only, with an `.ic`, and each
-output latch's on one node; holding both does not converge. It runs with
-`chgtol=1e-16 trtol=3`, because with ngspice's defaults the typical
-timestep collapses where a write and a read switch at once.
-
-`run_hold_bench` (`--hold`) measures the hold on the periphery's netlist. It
-sweeps each input's change from −20 to 60 ps after `CLK`'s rise in 5 ps
-steps, with 10 fF of estimated wire on each `LCK` and `PRECHN`. At 128x28,
-the earliest change every latch ignored:
-
-| corner | write port | read port | `CLK` to `LCK` / `PRECHN` |
-|---|---|---|---|
-| typical | 15 ps | 10 ps | 24 / 64 ps |
-| fast | 10 ps | 5 ps | 18 / 47 ps |
-| slow | 25 ps | 20 ps | 33 / 91 ps |
+[The comparison](sram_wire_results.md) lists results by depth and width.
+`views._RUNS` records CLK to DOUT and separate read, write and concurrent
+energy from RC transients at both depths. Read energy can exceed write
+energy because reads discharge the read port and drive the outputs.
+The Liberty interpolates within a depth and uses the same 1.25 delay
+margin as the split macro. Pin loads, setup, hold, slew, leakage, idle
+energy and minimum period remain estimates.
 
 ## The chipforge backend
 
@@ -440,7 +434,5 @@ Yosys 0.55; 0.69 dropped `abc -fast`.
 - Characterise the Liberty from the drawn macro's extraction (as the 6T's
   `sram6t/extraction.py`), for its setup, hold, pin loads and `CLK` to
   `DOUT`.
-- Re-bench the fast and slow corners with the two-row drivers and `LCK`
-  (typical is rerun).
 - A chipforge consumer of `create_1r1w_sram`.
 - Redraw the IO cells on taller rows for gdscheck v0.2.1's `M1.S.2`/`M2.S.2`.

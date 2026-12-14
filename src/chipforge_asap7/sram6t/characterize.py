@@ -330,6 +330,7 @@ class ReducedMacroNetlist:
     reduction_stats: dict[str, Any]
     idle_nodes: dict[str, int]
     active_replica_rows: tuple[tuple[str, int], ...]
+    far_sae_node: str
 
     @property
     def watched_bits(self) -> tuple[int, int]:
@@ -1772,6 +1773,7 @@ def reduced_macro_netlist(
         reduction_stats=stats,
         idle_nodes=idle_nodes,
         active_replica_rows=rep_ic_cells,
+        far_sae_node=f"xm.{far_sae}",
     )
 
 
@@ -1868,13 +1870,15 @@ def _run_transient(
     if corner.temperature_c < 0:
         # The second attempt keeps the step and loosens the current tolerance:
         # past 16 bits a macro's operating point at -40C (its PRECHN chain and lines)
-        # does not converge at 1e-12, and at 1 ps steps a run takes hours.  The
-        # third, a shunt of 1e8 ohm a node, is for 1024x128, which finds none at
-        # 1e9 in ngspice 45; it moves CLK to DOUT by 0.6 ps at the sizes that run both.
+        # can fail to converge at 1e-12. Try 1e-10 with both shunts. In
+        # ngspice 45 the typical-wire 1024x128 needs 1e9 at 2 ps, while
+        # maximum wires work at 1e8. The 1e9 run agreed within 0.2 ps
+        # with a 0.5 ps step and 1e-11 current tolerance.
         attempts: list[tuple[float, str, str, bool]] = [
             (init_step, "1e9", "1e-12", klu_ok),
             (init_step, "1e9", "1e-11", klu_ok),
             (init_step, "1e8", "1e-10", klu_ok),
+            (init_step, "1e9", "1e-10", klu_ok),
             (min(init_step, 1.0), "1e9", "1e-12", klu_ok),
             (min(init_step, 1.0), "1e9", "1e-11", klu_ok),
         ]
@@ -2100,9 +2104,14 @@ def run_reduced_cycles(
     active_slots: Sequence[int] | None = None,
     max_step_ps: float = 2.0,
     subtract_quiet_leakage: bool = True,
+    measure_sense: bool = False,
     timeout_s: float = 600.0,
 ) -> ReducedCycleResult:
-    """Simulate a ``macro_bench.Cycle`` sequence on ``reduced_macro_netlist``."""
+    """Simulate a ``macro_bench.Cycle`` sequence on ``reduced_macro_netlist``.
+
+    With ``measure_sense``, each read also reports the far column's pulse
+    above half VDD and the bitline differential at its leading edge.
+    """
     if isinstance(corner, str):
         _, c_obj = _rom_corner(corner)
     else:
@@ -2166,6 +2175,16 @@ def run_reduced_cycles(
         for b in red.watched_bits:
             inst = red.cell_instance(addr, b)
             watch.extend((f"{inst}.q", f"{inst}.qb"))
+
+    sense_pairs = {}
+    if measure_sense:
+        watch.append(red.far_sae_node)
+        for addr in watched_addrs:
+            loc = spec.location(addr)
+            suffix = "_r" if loc["side"] == "R" else ""
+            pair = tuple(f"xm.xbit_far.{net}{suffix}_{loc['row']}" for net in ("bl", "bln"))
+            sense_pairs[addr] = pair
+            watch.extend(node for node in pair if node not in watch)
 
     stop_ps = (len(cycles) + 1.5) * period_ps
     sim = _run_transient(
@@ -2233,10 +2252,20 @@ def run_reduced_cycles(
                 if len(hits):
                     delays.append(float(hits[0] - edge))
             clk_qs.extend(delays)
+            sense = {}
+            if measure_sense:
+                up = sim.crossing(red.far_sae_node, edge, end, rising=True)
+                down = sim.crossing(red.far_sae_node, up, end, rising=False) if up is not None else None
+                bl, bln = sense_pairs[cyc.read]
+                sense = {
+                    "far_sae_ps": down - up if down is not None else 0.0,
+                    "far_split_mv": 1000 * abs(sim.at(bl, up) - sim.at(bln, up)) if up is not None else None,
+                }
             reads.append(
                 {
                     "cycle": n,
                     "address": cyc.read,
+                    **sense,
                     "ok": ok,
                     "clk_to_dout_ps": max(delays) if delays else None,
                     "energy_pj": e_tot,
