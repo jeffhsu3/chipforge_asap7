@@ -716,3 +716,14 @@ def test_a_paced_sequential_limit_covers_the_time_the_carry_takes():
     # A reader at every edge takes each word at the next one, as the walk did.
     unpaced = liberty_timing(_spec(sequential=True), "slow", measured=walked)
     assert unpaced.min_period == pytest.approx(MEASURED_MARGIN * 2200.0)
+
+
+def test_wide_burst_sizes_recompute_for_a_new_bank_split():
+    burst = _wide(592, 2, ce_paced=True)
+    assert (burst.driver_fingers, burst.control_fingers, burst.done_delay) == (2, 8, 35)
+    one = replace(burst, banks=1)
+    assert (one.driver_fingers, one.control_fingers) == (4, 4)
+    assert replace(one, banks=2) == burst
+    fixed = replace(one, driver_fingers=4, control_fingers=4)
+    manual = replace(fixed, banks=2)
+    assert (manual.driver_fingers, manual.control_fingers) == (4, 4)

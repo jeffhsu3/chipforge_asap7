@@ -107,6 +107,155 @@ tables over load. Pin capacitances are still estimates. A corner the report
 doesn't have keeps the estimate, and each file's header says which it is. The
 manifest records the report's hash and each corner's source and `max_low_ps`.
 
+## Wire corners and read pacing
+
+[Baseline and revised area, SS delays, carry gaps and energy](rom_wire_results.md)
+cover the seven layouts at both wire corners.
+
+The stack chooses wires once at import. Run each corner in a fresh process.
+Minimum-width M1–M3, M4–M5, M6–M7 and M8–M9 use respectively 133, 56,
+24 and 13.3 Ω/µm by default, or 188, 77, 32 and 17.7 Ω/µm with
+`ASAP7_WIRE_CORNER=maximum`. A 36 nm M3 segment uses 38 or 47 Ω/µm.
+The wire corner leaves capacitance and vias alone. Widening M3 still
+changes capacitance. The compiler charges the actual widened spans,
+including their extra SAMPLE load in the read energy estimate.
+
+### Loaded sequential reads
+
+Use 1-fin RVT arrays, global precharge and the geometry-specific strap
+pitch and inset in [the layout table](rom.md#dense-sequential-streams).
+For the 4096 × 355 stream the complete configuration is
+
+```python
+from chipforge_asap7.chipforge_backend.nor_rom import nor_rom_spec
+
+spec = nor_rom_spec(
+    4096, 355, column_mux=4, banks=2, fins=1, strap_every=256,
+    sequential=True, ce_paced=True, selective_precharge=False,
+    control_inset_cpp=57, wordline_m3=36, sample_m3=36,
+)
+```
+
+The reduced BSIM-CMG 107 decks observe both end bits with 1 fF each.
+All other bit positions are programmed. Adjacent addresses normally
+alternate and the last four reads around the carry distinguish it from
+a wrap. After the first K + 2 reads the bench drives CE low, asserts
+REWIND on one clock, waits two further idle clocks and reads words
+0, 1 and 2 again. K is interleave × mux. A pass requires one SAMPLE
+pulse per enabled read, the intended coarse state, and both outputs
+within 0.2 VDD of the right rail at the next clock and the next enabled
+edge. Replay a walk with
+
+```sh
+ASAP7_WIRE_CORNER=maximum python scripts/rom_m3_reads.py --osdi PATH \
+    --shape 4096x355 --corner slow --interval 1500 --carry-every 3
+```
+
+The table gives passing schedules in ps, without margin. CLK to Q is
+the largest observed 50% transition rounded up across passing walks
+for that layout and corner. The carry column is the full spacing from
+read K − 1 to read K. Subtract one clock from the count to get the
+number of disabled edges. These simulations bound the spacing for the tested images. They do not establish minimum periods for arbitrary images.
+
+| Macro | Wires | PVT | CLK to Q | Ordinary | Carry |
+|---|---|---|---:|---:|---:|
+| 4096 × 355 | typical | SS | 1291 | 1500 | 4500 |
+| 4096 × 355 | typical | TT | 1025 | 1400 | 4200 |
+| 4096 × 355 | typical | FF | 879 | 1400 | 4200 |
+| 4096 × 355 | maximum | SS | 1363 | 1500 | 4500 |
+| 4096 × 355 | maximum | FF | 981 | 1800 | 5400 |
+| 2048 × 355 | typical | SS | 1258 | 1600 | 3200 |
+| 2048 × 355 | typical | TT | 1024 | 1350 | 4050 |
+| 2048 × 355 | typical | FF | 893 | 1200 | 3600 |
+| 2048 × 355 | maximum | SS | 1340 | 1600 | 3200 |
+| 2048 × 355 | maximum | FF | 996 | 1600 | 4800 |
+| 4096 × 532 | typical | SS | 2137 | 2700 | 8100 |
+| 4096 × 532 | typical | TT | 1842 | 3200 | 12800 |
+| 4096 × 532 | typical | FF | 1686 | 3200 | 12800 |
+| 4096 × 532 | maximum | SS | 2379 | 3200 | 12800 |
+| 4096 × 532 | maximum | FF | 2000 | 4800 | 19200 |
+
+The estimated Liberty uses these bounds only for matching layout names
+and wire corners. For unmeasured maximum-wire TT, each field takes the
+larger of the SS and FF bounds. A different driver, timer, layer width,
+bank split, fold or inset returns to the general model. `rom_normal_read_interval`
+and `rom_read_interval` take 1.25 times the two spacings, and
+`rom_carry_period` is K. CLK to Q takes the same margin at the reference
+load. The rest of the Liberty remains estimated. A full characterization
+supplies its own read arcs and spacing.
+
+REWIND asserts the internal pointer reset only during CLK high. A short
+high pulse can reset the fine ring while leaving the coarse ring on its
+second stage. On maximum wires the 4096 × 532 pilot failed to rewind at
+3,000 ps SS and 4,200 ps FF, even with idle clocks. It passed at 3,200
+and 4,800 ps respectively. The Liberty therefore also bounds the high
+phase by the tested half-period with margin, including for a timing
+report whose phase search did not exercise rewind. Keep that pulse
+width when pacing CE. The fast runs use extra convergence shunts, so
+their observed rewind bound can be longer than slow's.
+
+**Solver conditions.** The walks used 50% duty and 5 ps input edges,
+with 35 ps edges for some FF retries. SS used 4 ps maximum steps on
+the sequential decks and 2 ps on addressed decks. Some TT and FF
+cases needed a supply ramp, Gear integration and 2 ps steps. The
+nominal numerical shunt was 0.1 fF per node. Convergence retries used
+up to 0.35 fF on passing walks and resistance down to 100 MΩ. Aborted
+transients were excluded. The geometry-based RC model omits coupling
+between switching nets. These are simulations on a predictive process.
+
+**Sizing.** SS trials on the 4096 × 355 two-bank design used 128-row
+strap pitch, typical wires and the dense load above. The last row
+comes from a carry walk. The other trials used three reads each.
+
+| WL / SAMPLE (nm) | WL fingers × fins | CLK to Q (ps) |
+|---|---|---:|
+| 18 / 18 | 4 × 6 | 1317 |
+| 36 / 18 | 4 × 6 | 1327 |
+| 18 / 36 | 4 × 6 | 1286 |
+| 36 / 36 | 4 × 3 | 1368 |
+| 36 / 36 | 4 × 6 | 1296 |
+
+SAMPLE gives most of the benefit at typical. Wide WL adds load on
+short paths. Keep both as options and use both for the measured streams
+where they have been walked on maximum wires. With one bank the
+4096 × 355 trial took 1502 ps. Two shorter branches meet the target.
+The 2048 × 355 and 4096 × 532 mux-2 streams meet their measured schedules
+with one bank. Splitting them at fixed inset and pitch increases the
+footprint from 4361 to 4444 µm² and from 11839 to 12066 µm² respectively.
+At 4096 × 355 the one-bank alternative at 256-row pitch is 8021 µm²,
+but its estimated SS ordinary interval is over 3 ns. Its 1502 ps
+three-read measurement above used 128-row pitch and a stronger driver.
+
+The muxed acknowledgement already traverses the far SAMPLE row before starting DONE, so five stages suffice in all three
+streams. Keep eight SAMPLE fingers. A larger burst SAMPLE driver on its
+own did not repair the loss of a programmed bit at FF.
+
+**Selective precharge.** Use the corner's M2 resistance in the distributed
+tail calculation. At one fin and 256 words per half, one and two banks
+take 10 and 14 stages on typical wires. At 512 words per half they take
+18 and 22 typical, or 22 and 26 maximum. Keep the dual-bank allowance
+for bridge skew and refuse automatic tails beyond 512 words per half or
+28 stages. The 40 µm sequential banks at 512 words per half require
+an additional guard. At both FF wire corners the automatic counts lost
+word 1 on both 355-bit streams with selective precharge, even when given
+3 ns. Automatic sizing refuses that combination. An explicit timer
+remains available for layout experiments.
+
+### Addressed flow-through checks
+
+The 1-fin mux-1 layouts use 64-row straps. The first three use one bank
+and DONE 15. The burst uses the two-bank paced controller described
+[below](#wide-mux-1-banks). Each passed the sequence 0, last address, 0
+at SS, TT and FF with typical wires and at SS and FF with maximum wires.
+The two end bits carry complementary data. Times are bare ps.
+
+| Macro | Tested interval | SS CLK to Q typical / maximum |
+|---|---:|---:|
+| 256 × 148 | 1000 | 617 / 614 |
+| 512 × 148 | 1300 | 771 / 771 |
+| 1024 × 148 | 1900 | 1040 / 1054 |
+| 1024 × 592 | 2100 | 1239 / 1262 |
+
 ## The calibrated estimate
 
 Without a `--timing` report, the Liberty's `clk_q`, `Q` slew, `min_period` and
@@ -115,9 +264,14 @@ chip-enable constraints keep a 1.5 margin.
 
 Each scale is the smallest that puts every anchor's estimate at least 1.05
 times its measurement times 1.25. The anchors are in
-`tests/data/rom_timing_anchors.json`. They were simulated with M2 and M3 at
-168 Ω/µm, before the stack took the released extraction's 233, and the scales
-stay as fitted then until they are measured again. `scripts/fit_rom_timing_calibration.py
+`tests/data/rom_timing_anchors.json`. The nine anchors use typical wires
+(133 Ω/µm M2 and M3). Their circuit digests include wire resistance.
+Run the fit in a process with the default wire corner. For the shipped
+fit, the reduced decks ran dense 1–0–1 reads with 5 ps edges and a
+1 fF load. A bisection bracketed each limit within 8 ps. The flow-through
+SS searches used KLU with a 4 ps maximum step. TT used 2 ps, or 3 ps
+for the 16384-word anchor. The two-phase anchor used 2 ps at both
+corners. Some searches required ramped supplies and shunts to converge. `scripts/fit_rom_timing_calibration.py
 collect` gathers them from `--characterize` reports, and `fit --write` refits
 `ROM_TIMING_CALIBRATION` in `rom_views.py`. The scales are per read and per
 mux family: the estimate is optimistic for a shallow mux-1 macro, which is
@@ -126,14 +280,14 @@ bitline and the sample handshake. At typical / slow:
 
 | Family | Anchors | `clk_q` | Period |
 |---|---|---:|---:|
-| Flow-through, mux > 1 | 4096x72 m4 (also with selective precharge), 4096x148 m4 lvt+skew, 4096x148 m8 b2, 8192x72 m8 b2, 16384x72 m8 b2 | 1.60 / 2.07 | 1.27 / 1.65 |
-| Flow-through, mux 1 | 256x148, 1024x592 b2 (`--done-delay 25`) | 1.78 / 2.52 | 1.76 / 2.41 |
-| Two-phase, mux > 1 | 1024x148 m2 | 1.55 / 1.89 | 1.44 / 2.00 |
+| Flow-through, mux > 1 | 4096x72 m4 (also with selective precharge), 4096x148 m4 lvt+skew, 4096x148 m8 b2, 8192x72 m8 b2, 16384x72 m8 b2 | 1.340 / 1.910 | 1.102 / 1.533 |
+| Flow-through, mux 1 | 256x148, 1024x592 b2 (`--done-delay 25`) | 1.741 / 2.495 | 1.726 / 2.412 |
+| Two-phase, mux > 1 | 1024x148 m2 | 1.460 / 1.827 | 1.352 / 1.893 |
 | No anchors: the 1.5 margin | | 1.50 / 2.16 | 1.50 / 2.16 |
 
-- Across the deep muxed anchors the Liberty is 1.05–1.32 times the
-  measurement times 1.25. At 1024x592 mux 1 it is 1.12–1.29 times.
-- Selective precharge has its own scale, 0.41. A corner no anchor measured
+- Across the deep muxed anchors the Liberty is 1.05–1.30 times the
+  measurement times 1.25. At 1024x592 mux 1 it is 1.18–1.40 times.
+- Selective precharge has its own scale, 0.557. A corner no anchor measured
   takes typical's scale times 0.80 (fast) or 1.44 (slow).
 - A macro outside its family's anchored words and bits gets scales 10% larger,
   and its Liberty header and manifest say it is extrapolated.
@@ -194,7 +348,7 @@ on the measured macros. This read at every corner up to 1024x148. A count
 of 3, about 20 ps, failed to flip `Q` at 256x148. Sequential macros size
 the read timer for the geometry by default. [Wide mux-1 banks](#wide-mux-1-banks)
 
-The shortest period at 50% duty, bare, at 148 bits, in ps. A two-phase period
+Earlier results for the shortest period at 50% duty, bare, at 148 bits, in ps. A two-phase period
 is twice `min_low`:
 
 | Words | two-phase tt | flow-through tt | flow-through ff | flow-through ss | flow-through `clk_q` tt |
@@ -224,11 +378,13 @@ reduced netlist, at 1024 words and 3 ns per read.
 **Precharge.** At mux 1 the controller's `PRECHN` drives every precharge pFET
 with no buffer. When its far end rises too late, the near replica ends the
 read while the far bitlines are still precharging. `estimate_timing` refuses a
-mux-1 macro whose `PRECHN` RC, from `wire_estimates`, is over 235 ps
-(`rom_timing.MUX1_PRECHN_RC_LIMIT_PS`), and the target search then picks two
-banks or a mux. The RCs below are at the 168 Ω/µm the runs took for M2 and
-M3. At the 233 the stack has now they are some 37% higher, so 280 bits at 2
-fins are refused too.
+mux-1 macro whose `PRECHN` RC from `wire_estimates` exceeds 190 ps
+(`rom_timing.MUX1_PRECHN_RC_LIMIT_PS`). At FF the 400-bit one-bank layout
+failed even at 205.9 ps on typical wires. The 280-bit two-fin layout with
+16-row straps read at 182.8 ps and failed on maximum wires at 254.7 ps.
+The 592-bit two-bank burst is at 130.8 and 181.8 ps respectively.
+
+The following earlier measurements used 168 Ω/µm M2 and M3.
 
 | Shape | `PRECHN` RC (ps) | Result |
 |---|---:|---|
@@ -253,8 +409,12 @@ wire no faster, so a short chain leaves the far latch partly or wholly shut:
 | 592 bits, 2 banks, 1 fin | 16.7 | 21 and 23 fail; 25 and 27 read |
 
 `--auto-done-delay` (`auto_done_delay`, which `--auto-size` also applies to a
-flow-through macro) is fitted to fast for mux 1: 27 at 1024x592 b2 and 35 at
-1024x280 with 2 fins. **With a fixed count of 15, a mux-1 bank over about
+flow-through macro) is fitted to fast for mux 1. The original fit gives 27
+at 1024x592 b2 and 35 at 1024x280 with 2 fins. For paced two-bank mux-1
+bursts with at least 256 bits in the lower bank, the compiler now uses at
+least 35 stages, eight controller fingers and two WL driver fingers.
+At maximum-wire FF, a longer timer alone still lost the first programmed
+read even at 45 stages. The revised 592-bit layout passed all five corners. **With a fixed count of 15, a mux-1 bank over about
 200 bits at 2 fins can fail at fast.** Addressed flow-through macros can
 select automatic sizing with `--auto-done-delay`.
 
@@ -418,7 +578,8 @@ increased macro area from 2177.50 to 2181.15 µm².
 
 **M4 clock straps.** A coarse row with at least 16 stages adds M4 in
 parallel with each of its four M2 clock tracks (`RomShiftRowSpec.clk_straps`).
-The resistance of each track falls from 233 to 67 Ω/µm.
+The parallel path reduces track resistance from 133 to 39.4 Ω/µm typical
+and from 188 to 54.6 Ω/µm maximum.
 
 - Row 0's two straps sit under its return tracks, and Row 1's under its ring
   tracks, so every M4 track in the row is two tracks from the next.
@@ -636,7 +797,106 @@ asap7-rom --sequential --flow-through --ce-paced --array.words 4096 \
     --clock-period-ps 2000 --read-interval-cycles 2 --carry-spacing-cycles 4
 ```
 
-### Sequential reads at Llama build sizes
+### Wider M3 for sequential reads
+
+The comparison below used the previous 233 Ω/µm stack and 64-row straps.
+For the current recipes see [wire corners and read pacing](#wire-corners-and-read-pacing).
+
+For the 4096 × 355 stream, set `wordline_m3=36` and `sample_m3=36` in
+`nor_rom_spec`. The first sets `RomArraySpec.wordline_m3` in both banks.
+The second sets `RomDecoderSpec.sample_m3` on both SAMPLE columns and the
+lower lane's SAMPLE_ACKB return. Both default to 18 nm. A wide route adds
+`_wl36` or `_smp36` to the cell name and changes the characterization digest.
+
+```python
+from dataclasses import replace
+from chipforge_asap7.chipforge_backend.nor_rom import nor_rom_spec
+
+spec = replace(
+    nor_rom_spec(
+        4096, 355, column_mux=4, banks=2, fins=1, strap_every=64,
+        sequential=True, ce_paced=True, selective_precharge=False,
+        control_inset_cpp=57, wordline_m3=36, sample_m3=36,
+        periph_vt="lvt", skew_sense=True,
+    ),
+    driver_fins=(6, 6), driver_fingers=4,
+)
+```
+
+Omit `periph_vt` and `skew_sense` for the RVT version. Both use 1-fin RVT
+bitcells and occupy 8,435.4 µm². The CE protocol is unchanged. Word 31
+carries, as does every 32nd read thereafter. Four clocks from that edge
+to the next read means three intervening edges with CE low.
+
+**Geometry and loading.** The wider metal fits on the existing tracks.
+Each strap and row tap keeps 54 nm of narrow M3 centred on its V2. Both
+the estimate and the reduced deck use the actual widened lengths. These
+are 39.041 µm of the lower wordline, 35.613 µm of the lower SAMPLE column
+and 38.592 µm of its return. The decoder channel, bridge and end landings
+keep their original widths. That stack gave 233.19 Ω/µm at 18 nm and about
+59 Ω/µm at 36 nm. M3 uses the M1/M2 resistance curve by assumption.
+
+Run `python scripts/rom_m3_cap.py wl` and repeat with `sample` and `ack`.
+The FasterCap coupons use the alternating 72/90 nm array pitch or the
+54 nm lane pitch, grounded neighbours and orthogonal M2 strips. The lane
+model treats intermittent neighbours as continuous. Subtracting two
+lengths removes end effects. The ratios below scale only the widened
+part of each wire in its existing capacitance model.
+
+| Route | 18 nm (fF/µm) | 36 nm (fF/µm) | Ratio used |
+| --- | ---: | ---: | ---: |
+| Wordline | 0.1136 | 0.1490 | 1.311 |
+| SAMPLE | 0.1188 | 0.1888 | 1.590 |
+| Return | 0.1103 | 0.1557 | 1.412 |
+
+At 72 nm pitch the nearest wordline coupling rises from 0.0252 to
+0.03875 fF/µm. `python scripts/rom_m3_noise.py --osdi PATH` moves this
+part of each ladder's ground capacitance between two lines, drives one
+inverter with a 5 ps edge and holds the other wordline low through its
+inverter. Across both peripheries and all three corners, the highest
+positive excursion was 18.34 mV (LVT, FF), up from 12.95 mV at 18 nm.
+This is a two-line coupling check with distributed bitcell gate loads.
+
+**Loaded reads.** Using the resistance curve above, 1 fF outputs and 5 ps
+slew, the reduced SS deck gave the following three-read bounds. For each
+entry, the first value fails and the second passes, both with CE high
+every edge and with CE high every other edge at twice that clock rate.
+The last column applies the existing 1.25 margin to the passing interval
+with both banks observed. All times are in ps.
+
+| Periphery and routes | Calibrated estimate | Q[0] | Q[0] and Q[354] | With margin |
+| --- | ---: | ---: | ---: | ---: |
+| RVT, 18 nm | 3026 | 1700–1710 | 1700–1710 | 2137.5 |
+| RVT, 36 nm | 2487 | 1495–1500 | 1495–1500 | 1875 |
+| LVT with skew, 36 nm | 2129 | 1170–1180 | 1200–1210 | 1512.5 |
+
+The first three words read 1, 0, 1 at Q[0] with every other site on that
+bit programmed. The two-output check reads the complement at Q[354].
+At 1200 ps the LVT deck with both outputs reached just 0.387 V on Q[0]
+at the first deadline. The single-output deck started high and therefore
+didn't have to switch on that read. Its 1180 ps result gives 1475 ps
+with margin. Use the two-output bound when budgeting the interval.
+These are focused SPICE measurements. The estimate-only Liberty path
+still uses the calibrated estimate. No energy or constraint tables were
+regenerated for this comparison.
+
+Run `python scripts/rom_m3_reads.py --osdi PATH --variant lvt --reads 3
+--interval 1210` and repeat with `--every 2`. Use `--single` for Q[0]
+alone, `--variant baseline` for the original routes or `--variant rvt`
+for wide RVT. Both wide variants passed six alternating reads on a
+2000 ps clock at slow, typical and fast. Use `--reads 34 --interval 2000`
+for the walk from reset. It changes the final four words to 0, 1, 0, 1
+on Q[0] to distinguish a successful carry from a wrap to word zero.
+
+At 50% duty the LVT walk passed all 34 reads from reset at SS, TT and
+FF. The RVT walk passed at SS and TT. At FF the RVT check initialized
+the pointer to word 30 after reset and released it before the first
+clock. Words 30–33 and the coarse pointer transition passed. The full
+RVT FF walk from reset was stopped before completion. In each carry
+check the outputs had to be valid one clock after the carry read and
+again four clocks after it, with one SAMPLE pulse per enabled read.
+
+### Earlier sequential reads at Llama build sizes
 
 Boat ran ngspice 45+ with BSIM-CMG 107, the geometry-based read-path model,
 50% clock duty and 1 fF per observed output. A sample passed when its voltage

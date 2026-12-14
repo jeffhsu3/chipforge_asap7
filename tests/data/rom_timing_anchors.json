@@ -1,5 +1,6 @@
 {
   "format": "chipforge_asap7.rom_timing_anchors.v1",
+  "wire_corner": "typical",
   "anchors": [
     {
       "name": "ft_1024x592_m1_b2_dd25",
@@ -21,20 +22,20 @@
         "2"
       ],
       "macro": "rom_f1_1024x592_s64_b2_k8_a5_e_l_s_q_c4_ft25_pins_9953d8958937",
-      "circuit_sha256": "d8dbdec42a3df99d8da986ae599e50c77a227ca16bcdf2e02f6bf965477b497f",
-      "compiler": "32893ff",
+      "circuit_sha256": "a57886cb0d605d24a34e9b47f18054314026704956625d9f96752351c6dc8585",
+      "compiler": "7e06ace + realistic wires",
       "corners": {
         "slow": {
-          "clk_q_ps": 1283.98,
-          "min_period_ps": 1766.15,
-          "min_low_ps": 657.38,
-          "min_high_ps": 657.38
+          "clk_q_ps": 1276.95,
+          "min_period_ps": 1760.51,
+          "min_low_ps": 662.51,
+          "min_high_ps": 662.51
         },
         "typical": {
-          "clk_q_ps": 912.68,
-          "min_period_ps": 1276.41,
-          "min_low_ps": 506.18,
-          "min_high_ps": 506.18
+          "clk_q_ps": 871.47,
+          "min_period_ps": 1234.21,
+          "min_low_ps": 472.21,
+          "min_high_ps": 472.21
         }
       }
     },
@@ -58,20 +59,20 @@
         "2"
       ],
       "macro": "rom_f1_16384x72_s64_m8_b2_k8_a5_e_l_s_q_c4_ft15_ack_pins_6248e8c7952c",
-      "circuit_sha256": "018b824746de48611048b79babce72899d53dc9f188bf4229952ef2295cc87ed",
-      "compiler": "32893ff",
+      "circuit_sha256": "f048cb99d703459341e1314036c97093bdca195eb8461ff7314d17afbc485a60",
+      "compiler": "7e06ace + realistic wires",
       "corners": {
         "slow": {
-          "clk_q_ps": 2009.76,
-          "min_period_ps": 2021.36,
-          "min_low_ps": 212.48,
-          "min_high_ps": 212.48
+          "clk_q_ps": 1847.8,
+          "min_period_ps": 2100.62,
+          "min_low_ps": 311.62,
+          "min_high_ps": 311.62
         },
         "typical": {
-          "clk_q_ps": 1601.45,
-          "min_period_ps": 1620.71,
-          "min_low_ps": 374.7,
-          "min_high_ps": 374.7
+          "clk_q_ps": 1419.26,
+          "min_period_ps": 1580.41,
+          "min_low_ps": 323.91,
+          "min_high_ps": 352.91
         }
       }
     },
@@ -91,20 +92,20 @@
         "2"
       ],
       "macro": "rom_f1_256x148_s64_k8_a3_e_l_s_q_c4_ft15_pins_9953d8958937",
-      "circuit_sha256": "4b2a04c9bf9257f6fe90c8c2bc3aef6e88eb39e714f9e5e44714fe54de56b045",
-      "compiler": "32893ff",
+      "circuit_sha256": "24c33021c0be7a8d0254eb42f103f92c4c8fefea43bc59328b405f5bbc8ea92f",
+      "compiler": "7e06ace + realistic wires",
       "corners": {
         "slow": {
-          "clk_q_ps": 624.7,
-          "min_period_ps": 732.5,
-          "min_low_ps": 301.5,
-          "min_high_ps": 301.5
+          "clk_q_ps": 624.06,
+          "min_period_ps": 738.75,
+          "min_low_ps": 309.75,
+          "min_high_ps": 309.75
         },
         "typical": {
-          "clk_q_ps": 441.62,
-          "min_period_ps": 534.56,
-          "min_low_ps": 137.6,
-          "min_high_ps": 137.6
+          "clk_q_ps": 435.44,
+          "min_period_ps": 528.44,
+          "min_low_ps": 122.27,
+          "min_high_ps": 128.44
         }
       }
     },
@@ -129,20 +130,20 @@
         "2"
       ],
       "macro": "rom_f1_4096x148_s64_m4_k8_a5_e_l_s_q_c4_ft15_ack_pins_plvt_sk_b2b38eb6ef33",
-      "circuit_sha256": "dca562d1676bc6e4591191d809642b45dd5ff8d07e16f3bcf6531e9af11f71a5",
-      "compiler": "32893ff",
+      "circuit_sha256": "473b1a1bdf9ef72567d9d547d625a755803e6096c9f128d30a5d121400b17127",
+      "compiler": "7e06ace + realistic wires",
       "corners": {
         "slow": {
-          "clk_q_ps": 1085.15,
-          "min_period_ps": 1228.36,
-          "min_low_ps": 20.6,
-          "min_high_ps": 28.4
+          "clk_q_ps": 1025.79,
+          "min_period_ps": 1163.89,
+          "min_low_ps": 14.82,
+          "min_high_ps": 24.64
         },
         "typical": {
-          "clk_q_ps": 854.01,
-          "min_period_ps": 978.35,
-          "min_low_ps": 59.6,
-          "min_high_ps": 90.8
+          "clk_q_ps": 781.74,
+          "min_period_ps": 901.41,
+          "min_low_ps": 18.61,
+          "min_high_ps": 66.24
         }
       }
     },
@@ -166,20 +167,20 @@
         "2"
       ],
       "macro": "rom_f1_4096x148_s64_m8_b2_k8_a4_e_l_s_q_c4_ft15_ack_pins_be2a5d7f33bf",
-      "circuit_sha256": "d99b2fcb36307769075784db96429e7e782e0f5523f1653abcf38d26f6a170c8",
-      "compiler": "32893ff",
+      "circuit_sha256": "94c27b8222b11130f5bc654d7082e88f944a97cb6cdbe34c20f9a05c18fa2304",
+      "compiler": "7e06ace + realistic wires",
       "corners": {
         "slow": {
-          "clk_q_ps": 1226.66,
-          "min_period_ps": 1398.28,
-          "min_low_ps": 59.6,
-          "min_high_ps": 106.4
+          "clk_q_ps": 1193.92,
+          "min_period_ps": 1363.94,
+          "min_low_ps": 79.94,
+          "min_high_ps": 114.91
         },
         "typical": {
-          "clk_q_ps": 883.08,
-          "min_period_ps": 1023.72,
-          "min_low_ps": 90.8,
-          "min_high_ps": 114.2
+          "clk_q_ps": 837.58,
+          "min_period_ps": 973.23,
+          "min_low_ps": 81.23,
+          "min_high_ps": 102.02
         }
       }
     },
@@ -201,20 +202,20 @@
         "2"
       ],
       "macro": "rom_f1_4096x72_s64_m4_k8_a5_e_l_s_q_c4_ft15_ack_pins_b2b38eb6ef33",
-      "circuit_sha256": "ef374dda28d6d76a7acd262e8c8e51575cb44979c9102d0847788a8b59e235d1",
-      "compiler": "32893ff",
+      "circuit_sha256": "089106e3a99a8e52c0933d184879605bf9b92ded67f7e02583d1d500e9eb301c",
+      "compiler": "7e06ace + realistic wires",
       "corners": {
         "slow": {
-          "clk_q_ps": 1145.65,
-          "min_period_ps": 1267.98,
-          "min_low_ps": 90.8,
-          "min_high_ps": 106.4
+          "clk_q_ps": 1103.78,
+          "min_period_ps": 1226.05,
+          "min_low_ps": 68.05,
+          "min_high_ps": 90.57
         },
         "typical": {
-          "clk_q_ps": 850.82,
-          "min_period_ps": 944.27,
-          "min_low_ps": 129.8,
-          "min_high_ps": 129.8
+          "clk_q_ps": 800.19,
+          "min_period_ps": 890.15,
+          "min_low_ps": 86.15,
+          "min_high_ps": 86.15
         }
       }
     },
@@ -239,20 +240,20 @@
         "2"
       ],
       "macro": "rom_f1_4096x72_s64_m4_k8_a5_e_l_s_q_c4_ft15_ack_sp20_pins_a509d72d3e5c",
-      "circuit_sha256": "d9bba428f53b52e0109e66a24cace8315d5b83e0ad65f005b62b61c13fba9b7c",
-      "compiler": "32893ff",
+      "circuit_sha256": "e55da7970dc3f9b637be5812fe4cdd28000594127369995da8b77a9e378d1d6c",
+      "compiler": "7e06ace + realistic wires",
       "corners": {
         "slow": {
-          "clk_q_ps": 1411.34,
-          "min_period_ps": 1466.68,
-          "min_low_ps": 28.4,
-          "min_high_ps": 51.8
+          "clk_q_ps": 1396.21,
+          "min_period_ps": 1468.83,
+          "min_low_ps": 43.83,
+          "min_high_ps": 60.47
         },
         "typical": {
-          "clk_q_ps": 1017.55,
-          "min_period_ps": 1047.98,
-          "min_low_ps": 51.8,
-          "min_high_ps": 67.4
+          "clk_q_ps": 978.88,
+          "min_period_ps": 1024.75,
+          "min_low_ps": 35.75,
+          "min_high_ps": 51.12
         }
       }
     },
@@ -276,20 +277,20 @@
         "2"
       ],
       "macro": "rom_f1_8192x72_s64_m8_b2_k8_a5_e_l_s_q_c4_ft15_ack_pins_6befdc4dae2c",
-      "circuit_sha256": "d00d0338b9e910cd1513576cb160ff06eaaeb9c71bf8f79fe49dbd88733a5c5c",
-      "compiler": "32893ff",
+      "circuit_sha256": "050d724700ed72b863d9bba2b559e7285c5bb4a5dedde94a0a4573ca1d96c59c",
+      "compiler": "7e06ace + realistic wires",
       "corners": {
         "slow": {
-          "clk_q_ps": 1286.82,
-          "min_period_ps": 1420.18,
-          "min_low_ps": 200.0,
-          "min_high_ps": 200.0
+          "clk_q_ps": 1242.83,
+          "min_period_ps": 1376.47,
+          "min_low_ps": 173.47,
+          "min_high_ps": 173.47
         },
         "typical": {
-          "clk_q_ps": 947.99,
-          "min_period_ps": 1047.34,
-          "min_low_ps": 200.34,
-          "min_high_ps": 200.34
+          "clk_q_ps": 887.73,
+          "min_period_ps": 989.14,
+          "min_low_ps": 154.14,
+          "min_high_ps": 154.14
         }
       }
     },
@@ -312,20 +313,20 @@
         "2"
       ],
       "macro": "rom_f1_1024x148_s64_m2_k8_a5_e_l_s_qrk_c4_pins_277e3c2f3f2d",
-      "circuit_sha256": "e6aa10d596f1c25035f12aa3b36e46ac21e3e284f33aeb3fa4bf6546dc4c3d32",
-      "compiler": "32893ff",
+      "circuit_sha256": "a070baafe39494747aaa1c362f207c2706acd584688db69547d4e07a7a8fb4a9",
+      "compiler": "7e06ace + realistic wires",
       "corners": {
         "slow": {
-          "clk_q_ps": 194.11,
+          "clk_q_ps": 179.93,
           "min_period_ps": null,
-          "min_low_ps": 785.03,
-          "min_high_ps": 144.04
+          "min_low_ps": 756.56,
+          "min_high_ps": 140.78
         },
         "typical": {
-          "clk_q_ps": 158.73,
+          "clk_q_ps": 143.81,
           "min_period_ps": null,
-          "min_low_ps": 564.1,
-          "min_high_ps": 112.44
+          "min_low_ps": 540.34,
+          "min_high_ps": 109.92
         }
       }
     }

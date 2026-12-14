@@ -404,8 +404,14 @@ def test_inset_control_rejects_a_clock_riser_in_the_window():
 def test_auto_controller_inset_scales_to_weight_roms(words, bits, mux, banks, selective, paced):
     ordinary = nor_rom_spec(
         words, bits, column_mux=mux, banks=banks, fins=1, strap_every=64,
-        sequential=True, ce_paced=paced, selective_precharge=selective,
+        sequential=True, ce_paced=paced, selective_precharge=False,
     )
+    if selective:
+        # Preserve this placement regression with an explicit timer. The
+        # automatic timer must refuse a bank that missed word 1 in SPICE.
+        with pytest.raises(ValueError, match="fails read-0 at fast"):
+            replace(ordinary, selective_precharge=True)
+        ordinary = replace(ordinary, selective_precharge=True, prech_delay=20 if banks == 1 else 24)
     compact = replace(ordinary, control_inset_cpp="auto")
     assert compact.inset_cpp is not None
     manual = replace(ordinary, control_inset_cpp=compact.inset_cpp)
