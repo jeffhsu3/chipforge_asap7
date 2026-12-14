@@ -468,20 +468,13 @@ def _bridge_rc(spec: RomDecoderSpec) -> dict[str, tuple[float, float, float, flo
     return out
 
 
-#: The slowest unbuffered ``PRECHN`` a mux-1 read survives, as its estimated
-#: wire RC (`wire_estimates`, ohms x fF) in ps.  At mux 1 the controller drives
-#: every bitline's precharge pFET straight from ``PRECHN``; when its far end
-#: rises too late the near replica ends the read before the far bitlines stop
-#: precharging.  The fast corner, whose replica is quickest, is the one that
-#: loses.  In SPICE at 1024 words: 280 bits at 2 fins reads at every corner
-#: with 64-row straps (187 ps) and at fast with 16-row straps (229 ps); 400
-#: bits at 1 fin (251 ps) reads at typical and slow but not at fast, with its
-#: far latch fully open; 480 (339 ps) and 592 bits (480 ps) never read.  A
-#: second bank (592 bits: 159 ps) or column muxing, whose rows buffer
-#: ``PRECHN``, brings a wide macro back under it.  Those runs and their RCs
-#: took M2 and M3 at 168 ohm/um; at the 233 the stack has now, 280 bits are
-#: 198 ps at 1 fin and past the limit at 2.
-MUX1_PRECHN_RC_LIMIT_PS = 235.0
+#: Guard the unbuffered mux-1 PRECHN trunk. At FF the near replica can
+#: finish before the far precharge devices release. With 133 ohm/um M3,
+#: 1024x280 (two fins, strap 16, 182.8 ps) reads but 1024x400 (one fin,
+#: strap 64, 205.9 ps) loses the far programmed bit even at a 2.5 ns clock.
+#: Wire RC alone misses the gate load. Keep the guard below that failure
+#: and check it again at the selected wire corner. Muxed rows buffer PRECHN.
+MUX1_PRECHN_RC_LIMIT_PS = 190.0
 
 
 def mux1_precharge_rc(spec: RomDecoderSpec) -> float | None:

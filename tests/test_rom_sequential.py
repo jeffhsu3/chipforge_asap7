@@ -601,7 +601,8 @@ def test_coarse_clock_straps_cut_the_carry():
     (track_p, _), ret_p = rom_timing._coarse_return_rc(plain)
     (track_s, _), ret_s = rom_timing._coarse_return_rc(strapped)
     assert ret_s == ret_p
-    assert 0.3 * track_p < track_s < 0.4 * track_p
+    m2, m4 = (rom_timing.OHM_PER_UM[layer] for layer in ("M2", "M4"))
+    assert track_s == pytest.approx(track_p * m4 / (m2 + m4))
     assert 1 <= rom_timing._coarse_return_steps(strapped) < rom_timing._coarse_return_steps(plain)
     assert estimate_timing(strapped).min_period < estimate_timing(plain).min_period - 1000
 

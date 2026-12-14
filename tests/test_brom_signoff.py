@@ -42,6 +42,7 @@ from chipforge_asap7.brom.signoff import (
 from chipforge_asap7.brom.signoff import (
     main as signoff_main,
 )
+from chipforge_asap7.verification.stack import WIRE_CORNER
 
 
 def _require_spice() -> Path:
@@ -204,16 +205,22 @@ def test_weak_drive_and_leakage_decks_render_cleanly(tmp_path: Path) -> None:
 
 
 def test_power_grid_mesh_pex_calibration_and_pdn_scaling(tmp_path: Path) -> None:
-    # 1. Calibration check against brom/extraction.py's extracted 2.0-4.1 kOhm edge-pin R
-    for name, d, b, w, bk, lo_r, hi_r in [
-        ("16x4_m1", 16, 4, 1, 1, 1700.0, 2800.0),
-        ("64x16_m4", 64, 16, 4, 1, 2800.0, 4600.0),
-        ("64x16_m4_b2", 64, 16, 4, 2, 2600.0, 4600.0),
+    # 1. Against brom/extraction.py's largest VSS and VDD resistance (ohm) from the edge
+    # pins of the drawn macros: the mesh is 2% under to 15% over it at both wire corners.
+    extracted = {
+        "typical": {"16x4_m1": (1493.0, 1415.8), "64x16_m4": (2228.2, 2059.4), "64x16_m4_b2": (2217.9, 2096.2)},
+        "maximum": {"16x4_m1": (2046.9, 1877.8), "64x16_m4": (3066.4, 2761.6), "64x16_m4_b2": (3037.9, 2721.8)},
+    }[WIRE_CORNER]
+    for name, d, b, w, bk in [
+        ("16x4_m1", 16, 4, 1, 1),
+        ("64x16_m4", 64, 16, 4, 1),
+        ("64x16_m4_b2", 64, 16, 4, 2),
     ]:
         sp = build_brom_hero_spec(d, b, w, bk, fins=2)
         m = build_brom_power_grid_mesh(sp, geometry_name=name, pdn_tier="edge_pin")
-        assert lo_r <= m.r_vss_edge_max_ohm <= hi_r
-        assert lo_r <= m.r_vdd_edge_max_ohm <= hi_r
+        vss, vdd = extracted[name]
+        assert 0.95 * vss <= m.r_vss_edge_max_ohm <= 1.2 * vss
+        assert 0.95 * vdd <= m.r_vdd_edge_max_ohm <= 1.2 * vdd
 
     # 2. Hero 4096x148_m8_b1 PDN tier & pitch monotonicity + global vs selective BL count
     sp_4k = build_brom_hero_spec(4096, 148, 8, 1, fins=2)
