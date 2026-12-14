@@ -90,7 +90,10 @@ def test_the_bitline_is_a_distributed_m2_ladder(tmp_path: Path):
         # 1024 words x 81 nm x 0.2 fF/um; 1023 segments of 81 nm of 18 nm M2.
         assert len(cs) == 1024 and sum(cs) == pytest.approx(16.5888)
         assert len(rs) == 1023
-        assert sum(rs) == pytest.approx(1023 * 0.081 * 3.03147 / 0.013, rel=1e-5)
+        from chipforge_asap7.verification.stack import WIRE_CORNER
+
+        r_m2 = 133 if WIRE_CORNER == "typical" else 188
+        assert sum(rs) == pytest.approx(1023 * 0.081 * r_m2, rel=1e-5)
     # No resistance: one lumped node per line.
     _, rs, cs = ladder(deck_for(tmp_path, words=16, wire_ohm_per_um=0), "P")
     assert rs == [] and len(cs) == 16

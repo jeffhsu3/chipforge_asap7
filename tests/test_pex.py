@@ -26,6 +26,8 @@ from chipforge_asap7.verification.pex import (
 )
 from chipforge_asap7.verification.stack import (
     STACK_CONDUCTORS,
+    WIRE_CORNER,
+    WIRE_OHM_PER_UM,
     calibration_manifest,
     technology_definition,
     wire_ohm_per_um,
@@ -44,20 +46,27 @@ def _fastercap() -> Path | None:
         return None
 
 
-def test_thin_metals_follow_the_released_extraction():
-    """The released xACT netlists draw M1 and M2 18 nm wide and extract 13 nm
-    of copper at 3.031 ohm a square, 233 ohm/um; wide copper is 1.837 ohm a
-    square.  The metals above keep the layer's sheet resistance."""
+def test_wire_resistance_at_minimum_width():
+    """The layer's minimum width has the lambdapdk fork's figure, and the sheet
+    resistance KPEX takes gives the same wire."""
     sheet = {c.name: c.sheet_resistance_ohm for c in STACK_CONDUCTORS}
-    for layer in ("M1", "M2", "M3"):
-        assert wire_ohm_per_um(layer, 18) == pytest.approx(233.19, abs=0.01)
-        assert sheet[layer] * 1000 / 18 == pytest.approx(wire_ohm_per_um(layer, 18))
-        assert wire_ohm_per_um(layer, 54) == pytest.approx(1837 / 49)
-        assert wire_ohm_per_um(layer, 34) == pytest.approx(1837 / 29)
-        by_width = [wire_ohm_per_um(layer, nm) for nm in range(10, 200)]
-        assert by_width == sorted(by_width, reverse=True)
-    assert wire_ohm_per_um("M4", 24) == pytest.approx(94.733, abs=0.001)
-    assert wire_ohm_per_um("M5", 48) == pytest.approx(wire_ohm_per_um("M5", 24) / 2)
+    for corner, wires in WIRE_OHM_PER_UM.items():
+        for layer, width in zip(wires, (18, 18, 18, 24, 24, 32, 32, 40, 40), strict=True):
+            assert wire_ohm_per_um(layer, width, corner) == pytest.approx(wires[layer])
+            if corner == WIRE_CORNER:
+                assert sheet[layer] * 1000 / width == pytest.approx(wires[layer])
+
+
+def test_wire_resistance_by_width():
+    """Wide copper is less resistive, so a wire gains more than its width: 54 nm of M3
+    is 22 ohm/um typical, not 133 / 3.  The maximum corner is above typical at any width."""
+    assert wire_ohm_per_um("M3", 54, "typical") == pytest.approx(22.4, abs=0.1)
+    assert wire_ohm_per_um("M3", 54, "maximum") == pytest.approx(27.4, abs=0.1)
+    for layer in ("M1", "M3", "M4", "M6", "M8"):
+        typical = [wire_ohm_per_um(layer, nm, "typical") for nm in range(12, 200)]
+        maximum = [wire_ohm_per_um(layer, nm, "maximum") for nm in range(12, 200)]
+        assert typical == sorted(typical, reverse=True)
+        assert all(a < b for a, b in zip(typical, maximum, strict=True))
 
 
 def test_unit_finfet_normalization_is_runnable_spice():

@@ -325,6 +325,8 @@ def nor_rom_spec(
     ce_paced: bool = NOR_ROM_DEFAULT_CE_PACED,
     sequential: bool = NOR_ROM_DEFAULT_SEQUENTIAL,
     control_inset_cpp: int | Literal["auto"] | None = None,
+    wordline_m3: int = 18,
+    sample_m3: int = 18,
 ) -> RomDecoderSpec:
     """Build the edge-pinned `RomDecoderSpec` for one bank slice.
 
@@ -381,8 +383,10 @@ def nor_rom_spec(
             bits=bits,
             strap_every=strap_every,
             bitcell=RomBitcellSpec(fins=fins),
+            wordline_m3=wordline_m3,
         ),
         interleave=interleave,
+        sample_m3=sample_m3,
         flow_through=is_flow_through,
         register=not is_flow_through,
         keeper=not is_flow_through,

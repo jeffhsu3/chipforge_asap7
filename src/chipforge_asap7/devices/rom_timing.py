@@ -42,6 +42,7 @@ from typing import Any
 import numpy as np
 
 from ..layout.grid import GATE_PITCH, GATE_WIDTH
+from . import rom_m3
 from .rom_decoder import COARSE_RETURNS, RomDecoderSpec
 from .rom_netlist import (
     Transistor,
@@ -317,6 +318,24 @@ _R_V5 = 17.00
 _WL_OHM_PER_UM = 1.0 / (1.0 / OHM_PER_UM["M3"] + 1.0 / (7.1429 * 1000 / GATE_WIDTH))
 
 
+def _wordline_delta(wide_um: float) -> tuple[float, float]:
+    # Same parallel gate-poly path as a narrow wordline.
+    metal = OHM_PER_UM["M3"] + rom_m3.R_DELTA
+    wide_r = 1.0 / (1.0 / metal + 1.0 / (7.1429 * 1000 / GATE_WIDTH))
+    return (
+        wide_um * (wide_r - _WL_OHM_PER_UM),
+        wide_um * STACK_CAP_FF_PER_UM["M3"] * (rom_m3.WL_CAP_RATIO - 1),
+    )
+
+
+def _sample_rc(rc: tuple[float, float], wide_um: float) -> tuple[float, float]:
+    r, c = rc
+    return (
+        r + wide_um * rom_m3.R_DELTA,
+        c + wide_um * STACK_CAP_FF_PER_UM["M3_dense"] * (rom_m3.SAMPLE_CAP_RATIO - 1),
+    )
+
+
 def _stack_rc(
     segments: Iterable[tuple[str, float]],
     *,
@@ -379,7 +398,8 @@ def _bridge_rc(spec: RomDecoderSpec) -> dict[str, tuple[float, float, float, flo
     # Wordlines launch from the central decoder band upward into the top bank.
     wl_top_r = top_um * _WL_OHM_PER_UM + 0.55 * dec_span_um * OHM_PER_UM["M3"] + 90.0
     wl_top_c = (top_um + 0.5 * dec_span_um) * STACK_CAP_FF_PER_UM["M3"]
-    out["WL"] = (0.0, 0.0, wl_top_r, wl_top_c)
+    dr, dc = _wordline_delta(rom_m3.wordline_um(spec.top_cells))
+    out["WL"] = (0.0, 0.0, wl_top_r + dr, wl_top_c + dc)
 
     if not spec.sense:
         return out
@@ -464,24 +484,19 @@ def _bridge_rc(spec: RomDecoderSpec) -> dict[str, tuple[float, float, float, flo
         )
         t_extra_ff = 1.10 if net.startswith("YSEL<") else 0.60
         t_r, t_c = _stack_rc((("M3_dense", top_lane_um),), extra_ff=t_extra_ff)
+        if net == "SAMPLE" and getattr(spec, "sample_m3", 18) != 18:
+            t_r, t_c = _sample_rc((t_r, t_c), rom_m3.sample_um(spec, top_lane))
         out[net] = (br_r, br_c, max(t_r, 50.0), max(t_c, 0.15))
     return out
 
 
-#: The slowest unbuffered ``PRECHN`` a mux-1 read survives, as its estimated
-#: wire RC (`wire_estimates`, ohms x fF) in ps.  At mux 1 the controller drives
-#: every bitline's precharge pFET straight from ``PRECHN``; when its far end
-#: rises too late the near replica ends the read before the far bitlines stop
-#: precharging.  The fast corner, whose replica is quickest, is the one that
-#: loses.  In SPICE at 1024 words: 280 bits at 2 fins reads at every corner
-#: with 64-row straps (187 ps) and at fast with 16-row straps (229 ps); 400
-#: bits at 1 fin (251 ps) reads at typical and slow but not at fast, with its
-#: far latch fully open; 480 (339 ps) and 592 bits (480 ps) never read.  A
-#: second bank (592 bits: 159 ps) or column muxing, whose rows buffer
-#: ``PRECHN``, brings a wide macro back under it.  Those runs and their RCs
-#: took M2 and M3 at 168 ohm/um; at the 233 the stack has now, 280 bits are
-#: 198 ps at 1 fin and past the limit at 2.
-MUX1_PRECHN_RC_LIMIT_PS = 235.0
+#: Guard the unbuffered mux-1 PRECHN trunk. At FF the near replica can
+#: finish before the far precharge devices release. With 133 ohm/um M3,
+#: 1024x280 (two fins, strap 16, 182.8 ps) reads but 1024x400 (one fin,
+#: strap 64, 205.9 ps) loses the far programmed bit even at a 2.5 ns clock.
+#: Wire RC alone misses the gate load. Keep the guard below that failure
+#: and check it again at the selected wire corner. Muxed rows buffer PRECHN.
+MUX1_PRECHN_RC_LIMIT_PS = 190.0
 
 
 def mux1_precharge_rc(spec: RomDecoderSpec) -> float | None:
@@ -715,6 +730,10 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
     wl_r = array_um * _WL_OHM_PER_UM + 0.40 * gap_um * OHM_PER_UM["M3"] + 150.0
     wl_c = (array_um + gap_um) * STACK_CAP_FF_PER_UM["M3"] + 0.18
 
+    dr, dc = _wordline_delta(rom_m3.wordline_um(spec.cells))
+    wl_r += dr
+    wl_c += dc
+
     # Sense-lane control nets (PRECHN/PRECH_SELN, SAMPLE, YSEL<*>) including
     # horizontal channel distribution from controller to the lane M3 columns.
     lane = spec.sense_lane
@@ -772,6 +791,9 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
             extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3) + 120.0,
             extra_ff=0.30,
         )
+        ctrl_nets["SAMPLE"] = _sample_rc(
+            ctrl_nets["SAMPLE"], rom_m3.sample_um(spec, lane)
+        )
     if spec.mux > 1:
         for way in range(spec.mux):
             ys = f"YSEL<{way}>"
@@ -826,6 +848,7 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
             route = spec.sample_return_segments
             m3_fb = sum(length for layer, length in route if layer == "M3")
             m4_fb = sum(length for layer, length in route if layer == "M4")
+        m3_fb += rom_m3.ack_um(spec) * (rom_m3.ACK_CAP_RATIO - 1)
         fb_c = (
             row_long_rc[1]
             + m3_fb * STACK_CAP_FF_PER_UM["M3"]
@@ -1077,6 +1100,9 @@ def _ladders(
     if spec.sample_feedback:
         lane = spec.sense_lane
         ohms, ff = _stack_rc(spec.sample_return_segments)
+        wide = rom_m3.ack_um(spec)
+        ohms += wide * rom_m3.R_DELTA
+        ff += wide * STACK_CAP_FF_PER_UM["M3"] * (rom_m3.ACK_CAP_RATIO - 1)
         for step in range(LADDER):
             near = _node("SAMPLE_ACKB", step) if step else lane.feedback_net
             far = _node("SAMPLE_ACKB", step + 1)
@@ -3704,6 +3730,8 @@ def circuit_digest(spec: RomDecoderSpec) -> str:
         for d in rom_macro_devices(spec, read_sites(spec))
     )
     digest = hashlib.sha256(repr(devices).encode())
+    if (spec.array.wordline_m3, spec.sample_m3) != (18, 18):
+        digest.update(f"wl{spec.array.wordline_m3}_smp{spec.sample_m3}".encode())
     if spec.sequential and (
         spec.control_row.select_buffers_before_phi1
         or spec.control_row.rows != spec._sequential_control_rows[0]
@@ -3716,7 +3744,14 @@ def circuit_digest(spec: RomDecoderSpec) -> str:
     if spec.inset_cpp is not None:
         routing = (spec.control_x, spec.control_terminal_y, sorted(spec.channel_track_y.items()))
         digest.update(repr(routing).encode())
-    return digest.hexdigest()
+    return _wire_digest(digest.hexdigest())
+
+
+def _wire_digest(circuit: str) -> str:
+    # Refuse old reports and reports for another wire corner, even when
+    # both corners picked identical transistors, strap pitch and timers.
+    wires = sorted(OHM_PER_UM.items())
+    return hashlib.sha256(repr((circuit, wires, rom_m3.R_DELTA)).encode()).hexdigest()
 
 
 def load_report(path: Path, spec: RomDecoderSpec) -> dict[str, CornerTiming]:

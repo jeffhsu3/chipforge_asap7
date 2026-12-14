@@ -10,7 +10,7 @@ Coverage:
   -> JSON report round-trip -> ``macro_liberty(..., timing=...)`` -> OpenSTA ``read_liberty``
   + ``report_checks`` + ``report_check_types`` + ``report_power`` (0 warnings, 0 errors).
 - Honest ``sram6t_512x64`` RC physics check: default ``MacroSpec(64, 64)``
-  (auto-sized ``done_delay=17, control_fingers=12``, 2-track parallel M5 ``SAE``,
+  (auto-sized ``done_delay=15, control_fingers=12``, 2-track parallel M5 ``SAE``,
   14T ``buffered_d=True`` write driver) passes full ``wire_model="rc"`` reads and
   writes (including ``FF -40C``), while an explicit degraded single-track/short-pulse
   override still triggers honest M5 ``SAE`` collapse at ``Xbit_far``.
@@ -23,6 +23,7 @@ import os
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -342,8 +343,9 @@ def _run_full_unreduced_subblock_leakage_nw(
     )
 
     # 3. Full unreduced periphery (all macro_devices).
-    # For large peripheries (>800 devices), split the supply ammeter across two halves
-    # of the same full circuit to avoid single-node Newton KCL residual drift in ngspice.
+    # ngspice leaves a current residual on a supply node that many devices share: at
+    # 128x8 the same full circuit reads 24.9 nW through one ammeter, 27.5 through two,
+    # 26.4 through four and 26.2 through sixteen.  So each ammeter takes 100 devices.
     pdevs = macro_devices(spec)
     idle = _idle_periph_levels(spec, pdevs)
 
@@ -379,13 +381,9 @@ def _run_full_unreduced_subblock_leakage_nw(
             out / tag,
         )
 
-    if len(pdevs) > 800:
-        mid = len(pdevs) // 2
-        p_periph = _run_periph_rail(range(mid), "periph_a") + _run_periph_rail(
-            range(mid, len(pdevs)), "periph_b"
-        )
-    else:
-        p_periph = _run_periph_rail(range(len(pdevs)), "periph_full")
+    sections = [range(k, min(k + 100, len(pdevs))) for k in range(0, len(pdevs), 100)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        p_periph = sum(pool.map(lambda r: _run_periph_rail(r, f"periph_{r.start}"), sections))
     return p_periph + spec.bits * p_col + p_rep
 
 
@@ -471,11 +469,13 @@ def test_reduced_netlist_draws_the_latch_rows_clock_tracks(wordlines, bits):
     the tracks are one node each."""
     import re
 
+    from chipforge_asap7.devices.rom_wire import OHM_PER_UM
+
     spec = MacroSpec(wordlines, bits)
     red = reduced_macro_netlist(spec, wire_model="rc")
     text = red.netlist
     wire = re.findall(r"^R_lck_wire lck lck_w ([0-9.]+)$", text, re.MULTILINE)
-    assert len(wire) == 1 and 100 < float(wire[0]) < 1500
+    assert len(wire) == 1 and float(wire[0]) == pytest.approx(spec.lck_wire[0], abs=1e-3)
     assert "prechn" not in " ".join(re.findall(r"^Nma\d+_\S+ .*$", text, re.MULTILINE))
     assert red.idle_nodes["xm.lck"] == 0
     for c, (chunk, row) in enumerate(zip(spec.access_latches, spec.latch_rows, strict=True)):
@@ -495,7 +495,7 @@ def test_reduced_netlist_draws_the_latch_rows_clock_tracks(wordlines, bits):
             assert set(ladder) == {"l", "r"}
             for side, latches in sides.items():
                 um = row.lead_columns * 0.054 / 2 + latches * 0.378
-                assert float(ladder[side]) == pytest.approx(233.19 * um / 2, abs=1e-3)
+                assert float(ladder[side]) == pytest.approx(OHM_PER_UM["M2"] * um / 2, abs=1e-3)
                 assert re.search(rf"^C_{root}_{side} {root}_{side} vss {0.2 * um:.5f}f$", text, re.MULTILINE)
                 # Every latch's two gates on this clock, kept or a load, on its side's node.
                 kept = len(re.findall(rf"^Nma{c}_m[pn][ft]\d+ \S+ {root}_{side} ", text, re.MULTILINE))
@@ -569,7 +569,7 @@ def test_access_setup_and_hold_are_bracketed_about_the_latch_clock(monkeypatch, 
     assert any(abs(m - raw_hold["WEB"]) < 0.02 for m in moves)  # the limit is a point that was run
 
 
-@pytest.mark.parametrize(("wordlines", "bits", "chain"), [(64, 18, 3), (64, 34, 3), (64, 64, 5), (128, 128, 5)])
+@pytest.mark.parametrize(("wordlines", "bits", "chain"), [(64, 18, 3), (64, 34, 3), (64, 64, 3), (128, 128, 5)])
 def test_reduced_netlist_draws_the_spine_lines_and_the_precharge_rows_wiring(wordlines, bits, chain):
     """In rc mode PRECHN, YSEL and YSELN run up each stack as ladders with the
     omitted columns' gates on their taps, behind the band's trunk and risers.
@@ -1046,13 +1046,13 @@ def test_512x64_rc_default_passes_and_degraded_override_catches_sae_collapse(
             (t_f - t_clk) if (t_f and t_clk) else None,
         )
 
-    # 1. Default MacroSpec(64, 64) (auto done_delay=17, cf=12, 2-track SAE, 14T buffered write driver):
+    # 1. Default MacroSpec(64, 64) (auto done_delay=15, cf=12, 2-track SAE, 14T buffered write driver):
     #    clean read on near & far at BOTH TT and FF (-40C).  The far pulse is held to its time
     #    over half the supply, not its peak: at FF every run with 11 ps or less fails and every one
     #    with 18 ps or more reads, while peaks of 55 to 57% of VDD do both (docs, "The sense pulse").
     default_spec = MacroSpec(64, 64)
     assert (default_spec.done_delay, default_spec.control_fingers, default_spec.sae_m5_tracks) == (
-        17,
+        15,
         12,
         2,
     )
@@ -1074,10 +1074,14 @@ def test_512x64_rc_default_passes_and_degraded_override_catches_sae_collapse(
         tmp_path / "default_512x64_ff_rw",
         period=1.4,
         wire_model="rc",
+        measure_sense=True,
     )
     assert ff_rw.passed, ff_rw
     assert ff_rw.clk_to_dout_ps is not None
     assert ff_rw.min_write_margin_ps is not None and ff_rw.min_write_margin_ps > 20.0
+    for read in ff_rw.reads:
+        assert read["far_sae_ps"] >= 30.0
+        assert read["far_split_mv"] >= 134.0
 
     # 3. At 512x64, idle is >100x below active read/write energy (with zero DL contention).
     def_red = reduced_macro_netlist(default_spec, wire_model="rc")
@@ -1087,10 +1091,10 @@ def test_512x64_rc_default_passes_and_degraded_override_catches_sae_collapse(
     assert 0.0 < mode_e["idle"] * 100.0 < min(mode_e["read"], mode_e["write"])
     assert dout_fj > 0.5
 
-    # 4. Honest regression guard: ``SAE`` on one riser from the mode row, 13 inverters long, still
-    #    collapses at Xbit_far and fails the far-column read while the near column reads.  (With 9
-    #    inverters the band's own wires leave too little of it for the near column as well.)
-    degraded_spec = MacroSpec(64, 64, done_delay=13, control_fingers=12)
+    # 4. Honest regression guard: ``SAE`` on one riser from the mode row, 9 inverters long,
+    #    collapses at Xbit_far and fails the far-column read while the near column reads.  (With 11
+    #    inverters even the far column now reads at typical.)
+    degraded_spec = MacroSpec(64, 64, done_delay=9, control_fingers=12)
     with monkeypatch.context() as mp:
         mp.setattr(MacroSpec, "sae_m5_tracks", property(lambda _self: 1))
         mp.setattr(MacroSpec, "sae_row_stages", property(lambda _self: 0))  # driven from the mode row

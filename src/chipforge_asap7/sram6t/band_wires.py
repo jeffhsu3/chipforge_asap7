@@ -178,7 +178,10 @@ def b_wires(spec: MacroSpec, line: int) -> BWires:
         places = sorted((it.x + it.spec.pin_x(pin)) / 1000 for it in _items(spec)[: 2 + 2 * spec.b_rows] if not it.latch
                         for pin, net in it.nets.items() if net == stage and pin in it.spec.inputs)  # fmt: skip
         risers = dict(zip("LR", (x / 1000 for x in spec.b_riser_nm[line]), strict=True))
-        links, feeds = (B_LINK_UP_UM, B_LINK_DOWN * height), B_FEED_UM
+        # Above 96 bits the longer DONE chain pushes the upper channel
+        # farther from the B driver (4.66 um drawn at 1024x128).
+        up = B_LINK_UP_UM + (1.0 if spec.bits > 96 else 0.0)
+        links, feeds = (up, B_LINK_DOWN * height), B_FEED_UM
         across, between = risers["R"] - risers["L"], B_BETWEEN * height
         outer = {s: min(max(abs(risers[s] - ends[s][0]), 0.0), rail) for s in "LR"}
     else:

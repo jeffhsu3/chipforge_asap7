@@ -16,9 +16,8 @@ DEF name them; the layout and CDL keep the compiler's angle brackets
 
 `estimate_timing` and `macro_liberty` are 100% ``gdstk``-free: they emit
 OpenSTA-clean 2D NLDM timing + 4-mode dynamic/leakage power Liberty via
-:mod:`chipforge_asap7.sram_liberty`, either from an analytical shape-scaled
-model anchored to ``docs/sram_1r1w.md`` (``128x2`` macro bench and ``128x28``
-hold bench across TT/FF/SS) or from a measured
+:mod:`chipforge_asap7.sram_liberty`, either from typical-wire reduced RC
+runs with analytical constraints and slew/load scaling or from a measured
 ``chipforge_asap7.sram_timing.v1`` SPICE report (``--timing``).
 
 Units are um unless named.
@@ -26,7 +25,6 @@ Units are um unless named.
 
 from __future__ import annotations
 
-import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -51,7 +49,6 @@ from ..sram_liberty import (
 from .array import MUX_ROWS
 from .periphery import (
     COLUMN_UM,
-    SELECT_FINS_PER_BIT,
     WORDLINE_FF_PER_CELL,
     MacroSpec,
     macro_devices,
@@ -206,7 +203,7 @@ class CornerTiming:
     slew: float = 30.0
 
 
-#: From the bench tables in ``docs/sram_1r1w.md`` (128x2 read & 128x28 hold).
+#: Legacy bench anchors (128x2 read & 128x28 hold).
 CORNERS: dict[str, CornerTiming] = {
     "tt": CornerTiming("tt_0p70v_25c", 272.0, 500.0, 15.0, 30.0),
     "ff": CornerTiming("ff_0p77v_m40c", 201.0, 380.0, 10.0, 22.0),
@@ -236,7 +233,7 @@ _CORNER_LEAK_SCALE: dict[str, float] = {
     "ff": 0.33,
     "ss": 33.0,
 }
-#: Read-port hold bench anchors at 128x28 (``docs/sram_1r1w.md``, raw ps).
+#: Legacy read-port hold anchors at 128x28, raw ps.
 _READ_HOLD_BENCH_PS: dict[str, float] = {"tt": 10.0, "ff": 5.0, "ss": 20.0}
 #: Analytical TT (0.70V, 25C) BSIM-CMG off-leakage per fin, in nW/fin.
 _RVT_LEAK_NW_PER_FIN = 8.5e-3
@@ -246,33 +243,90 @@ _BITCELL_8T_FINS = 14
 _IO_WRITE_FINS = 182
 _IO_READ_FINS = 252
 #: Wire capacitance per micron (FasterCap calibrated ASAP7 stack, fF/um).
-_CAP_M2_FF_PER_UM = 0.200
 _CAP_M4_FF_PER_UM = 0.159
-_CAP_M5_FF_PER_UM = 0.135
-_DIFFUSION_RATIO = 0.59
+
+#: Typical wires, 2 ns, 20 ps ramps, 2 fF. CLK to DOUT in ps, read, write
+#: and simultaneous read/write energies in pJ. See docs/sram_1r1w.md.
+_Run = tuple[float, float, float, float]
+_ANCHOR_BITS = (2, 4, 8, 16, 18, 20, 28)
+_RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
+    "tt": {
+        16: (
+            (242.77, 0.0516, 0.04653, 0.09934),
+            (255.72, 0.06723, 0.05808, 0.12546),
+            (277.27, 0.09678, 0.08081, 0.17587),
+            (308.06, 0.15725, 0.1275, 0.27862),
+            (294.82, 0.18735, 0.14933, 0.33104),
+            (296.79, 0.20355, 0.15933, 0.35435),
+            (305.47, 0.26402, 0.21145, 0.4608),
+        ),
+        32: (
+            (256.24, 0.06235, 0.05577, 0.12056),
+            (268.74, 0.08067, 0.07, 0.15188),
+            (290.3, 0.1151, 0.09768, 0.21206),
+            (321.06, 0.18541, 0.15357, 0.33385),
+            (307.9, 0.21744, 0.18108, 0.39374),
+            (309.9, 0.23615, 0.19384, 0.42244),
+            (318.69, 0.30586, 0.25651, 0.54879),
+        ),
+    },
+    "ff": {
+        16: (
+            (177.69, 0.07151, 0.06391, 0.1372),
+            (186.69, 0.09259, 0.07923, 0.17195),
+            (201.67, 0.13246, 0.10958, 0.23915),
+            (220.13, 0.21395, 0.17211, 0.37623),
+            (212.4, 0.25437, 0.20263, 0.44802),
+            (213.8, 0.27597, 0.21525, 0.47716),
+            (221.59, 0.35885, 0.28897, 0.62447),
+        ),
+        32: (
+            (186.47, 0.08645, 0.07654, 0.16651),
+            (195.88, 0.11111, 0.09532, 0.20812),
+            (210.84, 0.15713, 0.13219, 0.28791),
+            (229.43, 0.25087, 0.20685, 0.44947),
+            (221.74, 0.29331, 0.24311, 0.52911),
+            (223.18, 0.31817, 0.25926, 0.56521),
+            (231.11, 0.41401, 0.34557, 0.73752),
+        ),
+    },
+    "ss": {
+        16: (
+            (350.46, 0.03832, 0.0346, 0.07386),
+            (369.0, 0.05021, 0.04333, 0.09372),
+            (401.08, 0.07256, 0.06047, 0.13183),
+            (448.61, 0.11852, 0.09559, 0.20985),
+            (430.03, 0.14105, 0.11219, 0.24915),
+            (434.04, 0.15298, 0.11991, 0.26692),
+            (449.19, 0.19211, 0.15902, 0.33917),
+        ),
+        32: (
+            (369.96, 0.04625, 0.04144, 0.08941),
+            (388.47, 0.06018, 0.05204, 0.11313),
+            (420.49, 0.0864, 0.07272, 0.15869),
+            (468.08, 0.14011, 0.11464, 0.25118),
+            (449.48, 0.1642, 0.13662, 0.29738),
+            (453.53, 0.17799, 0.14647, 0.31917),
+            (468.76, 0.22441, 0.19412, 0.40709),
+        ),
+    },
+}
 
 
-def _array_bitlines(spec: MacroSpec, c_fin: float) -> tuple[float, float, float]:
-    """Return ``(bl_um, c_wbl_ff, c_rbl_ff)`` for one 8T column's bitlines."""
-    pitch = spec.tap_pitch or math.gcd(spec.wordlines, 16)
-    taps = spec.wordlines // pitch
-    bl_um = spec.wordlines * 0.108 + taps * 0.216 + 0.216
-    cell_diff_ff = spec.wordlines * 2.0 * _DIFFUSION_RATIO * c_fin
-    c_wbl_ff = bl_um * _CAP_M2_FF_PER_UM + cell_diff_ff
-    c_rbl_ff = bl_um * _CAP_M4_FF_PER_UM + cell_diff_ff
-    return bl_um, c_wbl_ff, c_rbl_ff
+def _simulated(spec: MacroSpec, corner: str) -> _Run:
+    """Interpolate within a controller type. An odd width has the next even upper stack."""
+    rows = _RUNS[corner][16 if spec.wordlines <= 16 else 32]
+    bits = min(_ANCHOR_BITS[-1], 2 * len(spec.halves["U"]))
+    i = next(i for i, width in enumerate(_ANCHOR_BITS) if bits <= width)
+    if bits == _ANCHOR_BITS[i]:
+        return rows[i]
+    lo, hi = _ANCHOR_BITS[i - 1 : i + 1]
+    fraction = (bits - lo) / (hi - lo)
+    return tuple(a + fraction * (b - a) for a, b in zip(rows[i - 1], rows[i], strict=True))
 
 
 def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
-    """Analytical shape-scaled 2D NLDM timing + 4-mode power for ``spec``.
-
-    Anchored to ``docs/sram_1r1w.md`` (``128x2`` macro bench: ``272/201/390 ps``;
-    ``128x28`` hold bench: ``15/10/25 ps`` write, ``10/5/20 ps`` read), scaling
-    with ``wordlines`` (``16``/``32``) and ``bits`` (``2..28``), with 4-mode
-    ``CLK`` power (``idle < read < write < rw``), 8T bitcell + periphery
-    leakage, and strictly monotonic ``ff < tt < ss`` ``min_period``.
-    100% ``gdstk``-free.
-    """
+    """RC-run delay and active energies, with analytical slew, load, constraints and leakage."""
     c_key = normalize_corner(corner)
     c_spec = SRAM_CORNERS[c_key]
     d_scale = _CORNER_DELAY_SCALE[c_key]
@@ -282,42 +336,10 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     vdd2 = vdd * vdd
     c_fin = spec.model.c_fin_fF
 
-    # ── 1. Depth scaling relative to 128x2 (wordlines=32, bits=2) anchor ─────
-    ref_spec = MacroSpec(32, 2)
-    bl_um, c_wbl_ff, c_rbl_ff = _array_bitlines(spec, c_fin)
-    ref_bl_um, _, ref_c_rbl_ff = _array_bitlines(ref_spec, c_fin)
-
-    rbl_rc_ps = 0.5 * OHM_PER_UM["M4"] * bl_um * c_rbl_ff / 1000.0
-    ref_rbl_rc_ps = 0.5 * OHM_PER_UM["M4"] * ref_bl_um * ref_c_rbl_ff / 1000.0
-    delta_rbl_disch_ps = (c_rbl_ff - ref_c_rbl_ff) * 5.8 * d_scale + (rbl_rc_ps - ref_rbl_rc_ps) * rc_scale
-    b_stages_wl = len(MacroSpec(spec.wordlines, 2).b_fingers) - len(ref_spec.b_fingers)
-    delta_depth_ps = delta_rbl_disch_ps + b_stages_wl * 6.5 * d_scale
-    clk_q_b2_raw = CORNERS[c_key].clk_dout + delta_depth_ps
-
-    # ── 2. Word-width scaling (RWL M5 RC, sae M5 riser, buffer stages) ───────
-    h = len(spec.halves["U"])  # ceil(bits / 2); upper half also carries replica column
-    dh = h - 1
-    b2_spec = MacroSpec(spec.wordlines, 2)
-
-    # Upper half wordline spans (h + 1) columns (data + replica) of height 2.376 um each.
+    h = len(spec.halves["U"])
     rwl_um = (h + 1) * COLUMN_UM
-    rwl_um_ref = 2.0 * COLUMN_UM
     c_rwl_ff = WORDLINE_FF_PER_CELL * (h + 1) * MUX_ROWS
-    c_rwl_ref_ff = WORDLINE_FF_PER_CELL * 2 * MUX_ROWS
-    rwl_rc_ps = 0.5 * OHM_PER_UM["M5"] * rwl_um * c_rwl_ff / 1000.0
-    rwl_rc_ref_ps = 0.5 * OHM_PER_UM["M5"] * rwl_um_ref * c_rwl_ref_ff / 1000.0
-    delta_rwl_rc_ps = max(0.0, rwl_rc_ps - rwl_rc_ref_ps) * rc_scale
-
-    # Vertical M5 sae trunk across dh stacked columns.
-    stack_um = dh * COLUMN_UM
-    c_sae_stack_ff = stack_um * _CAP_M5_FF_PER_UM + dh * 18.0 * c_fin
-    sae_rc_ps = 0.5 * OHM_PER_UM["M5"] * stack_um * c_sae_stack_ff / 1000.0 * rc_scale
-
-    # Smooth logical-effort buffer depth for B[j] relative to 2-bit macro.
-    b_fanout_ratio = max(1.0, spec.b_fingers[-1] / b2_spec.b_fingers[-1])
-    delta_buf_ps = math.log(b_fanout_ratio, 4.0) * 9.0 * d_scale
-    # Control-end routing and select fanout growth with bits.
-    delta_bits_ps = 0.55 * (spec.bits - 2) * d_scale
+    clk_q_nom_raw, read_pj, write_pj, rw_pj = _simulated(spec, c_key)
 
     # DOUT exits each column on M4 directly to the right edge (short bar ~0.6 um).
     dout_bar_um = 0.65
@@ -326,8 +348,6 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     # 2-finger 3-fin tristate output latch (2x wider than sram6t -> ~3.2 ps/fF at TT).
     r_out_rise = 3.2 * d_scale + 0.69 * r_dout_ohm / 1000.0 * rc_scale
     r_out_fall = 2.9 * d_scale + 0.69 * r_dout_ohm / 1000.0 * rc_scale
-
-    clk_q_nom_raw = clk_q_b2_raw + delta_rwl_rc_ps + sae_rc_ps + delta_buf_ps + delta_bits_ps
 
     # ── 3. 2D (3 slews x 4 loads) NLDM delay & 20–80% transition tables ───────
     slew_sens = 0.18 * d_scale
@@ -347,7 +367,7 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
             round(
                 MARGIN
                 * (
-                    0.97 * clk_q_nom_raw
+                    clk_q_nom_raw
                     + slew_sens * (s - 20.0)
                     + r_out_fall * (load - 2.0)
                 ),
@@ -449,7 +469,7 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     max_capacitance_ff = 64.0
     max_transition_ps = round(max(250.0, 1.35 * max_slew), 2)
 
-    # ── 6. Analytical 4-mode dynamic energy (pJ) & 8T leakage (nW) ───────────
+    # ── 6. RC active energies, analytical idle (pJ) & 8T leakage (nW) ───────────
     # Idle (REB=1 & WEB=1): CLK pin + dual enable latches + CLKB inputs only.
     c_idle_ff = clk_cap + 4.8 + 0.06 * spec.bits + 0.03 * spec.wordlines
     e_idle_fj = 1.15 * c_idle_ff * vdd2
@@ -458,48 +478,11 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     c_ol_int_ff = 32.0 * c_fin + c_dout_wire_ff
     dout_toggle_fj = round(0.5 * c_ol_int_ff * vdd2, 4)
 
-    # Read port active (!REB & WEB): read controller + read decode + RWL (both halves + replica) + RBL sense + sae.
-    c_read_periph_ff = (
-        22.0 * 8.0 * c_fin
-        + 1.6 * ctrl_w_um * _CAP_M4_FF_PER_UM
-        + 0.5 * spec.address_bits * (input_caps_ff["RADDR"] + 12.0 * c_fin)
-        + 2.0 * spec.slices * 8.0 * c_fin
-        + SELECT_FINS_PER_BIT * spec.bits * 2.0 * c_fin
-        + (2.0 * spec.wordline_load_ff + WORDLINE_FF_PER_CELL * MUX_ROWS)  # U + L + replica RWL
-        + (18.0 * spec.bits * c_fin + 2.0 * stack_um * _CAP_M5_FF_PER_UM)  # sae + rprechn
-        + (c_rbl_ff + 2.0)  # replica bitline RBLR
-    )
-    c_col_read_ff = 0.45 * c_rbl_ff + 36.0 * c_fin
-    e_read_delta_fj = 1.15 * (c_read_periph_ff + spec.bits * c_col_read_ff) * vdd2
-    e_read_fj = e_idle_fj + e_read_delta_fj
-
-    # Write port active (REB & !WEB): write controller + write decode + DIN latches + WWL + full-swing WBL/WBLN + 8T flip.
-    c_write_periph_ff = (
-        34.0 * 8.0 * c_fin  # write_delay=21 controller
-        + 1.6 * ctrl_w_um * _CAP_M4_FF_PER_UM
-        + 0.5 * spec.address_bits * (input_caps_ff["WADDR"] + 12.0 * c_fin)
-        + 0.5 * spec.bits * (input_caps_ff["DIN"] + 14.0 * c_fin + stack_um * _CAP_M5_FF_PER_UM)
-        + 2.0 * spec.slices * 8.0 * c_fin
-        + SELECT_FINS_PER_BIT * spec.bits * 2.0 * c_fin
-        + (2.0 * spec.wordline_load_ff + WORDLINE_FF_PER_CELL * MUX_ROWS)  # U + L + replica WWL
-        + (18.0 * spec.bits * c_fin + 2.0 * stack_um * _CAP_M5_FF_PER_UM)  # wrena/wrenan/wprechn
-    )
-    c_col_write_ff = 1.15 * c_wbl_ff + 52.0 * c_fin + 14.0 * c_fin  # full BL swing + write drv + 8T cell flip
-    e_write_delta_fj = 1.15 * (c_write_periph_ff + spec.bits * c_col_write_ff) * vdd2
-    e_write_fj = e_idle_fj + e_write_delta_fj
-    # Guarantee strict idle < read < write even on narrow 2-bit macros.
-    if e_write_fj <= e_read_fj * 1.05:
-        e_write_fj = e_read_fj * 1.12
-        e_write_delta_fj = e_write_fj - e_idle_fj
-
-    # Simultaneous Read + Write (!REB & !WEB): both independent ports active on one clock.
-    e_rw_fj = e_idle_fj + 1.03 * (e_read_delta_fj + e_write_delta_fj)
-
     mode_energy_pj = {
         "idle": round(e_idle_fj / 1000.0, 6),
-        "read": round(e_read_fj / 1000.0, 6),
-        "write": round(e_write_fj / 1000.0, 6),
-        "rw": round(e_rw_fj / 1000.0, 6),
+        "read": read_pj,
+        "write": write_pj,
+        "rw": rw_pj,
     }
 
     # Static leakage (nW): exact 8T bitcell SRAM-Vt fins + write/read IO + periphery RVT fins.

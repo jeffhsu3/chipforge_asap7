@@ -1,7 +1,8 @@
 """ASAP7 process stack used by the open KPEX/FasterCap flow.
 
 Only part of the vertical/material stack is public.  Values recovered from the
-released xACT3D standard-cell netlists are marked ``released_xact``; geometry
+released xACT3D standard-cell netlists are marked ``released_xact``, the metals'
+resistance ``industry_roadmap`` or ``roadmap_interpolation`` (`WIRE_OHM_PER_UM`); geometry
 from the ASAP7 process paper is marked ``public_geometry``; the remaining
 dielectric and upper-metal values are explicit ``assumption`` or
 ``extrapolation`` entries.  The generated protobuf JSON intentionally contains
@@ -12,12 +13,16 @@ provenance and uncertainty alongside it.
 from __future__ import annotations
 
 import json
+import math
+import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 __all__ = [
     "STACK_CONDUCTORS",
+    "WIRE_CORNER",
+    "WIRE_OHM_PER_UM",
     "Conductor",
     "calibration_manifest",
     "technology_definition",
@@ -49,18 +54,31 @@ class Conductor:
     via_resistance_ohm: float | None = None
 
 
-#: Copper of an M1 or M2 line in the released xACT netlists
-#: (asap7sc7p5t_28, ``CDL/xAct3D_extracted``): one drawn 18 nm wide is 13 nm
-#: of copper at 3.03147 ohm a square of that, 233 ohm/um.  Wider copper is
-#: less resistive: 1.837 ohm a square from 29 nm on.  `wire_ohm_per_um` takes
-#: a straight line between the two, which the netlists' medians stay under but
-#: for 22 to 24 nm, 5% over it.
-THIN_DRAWN_NM, THIN_COPPER_NM, THIN_COPPER_SHEET_OHM = 18.0, 13.0, 3.03147
-WIDE_COPPER_NM, WIDE_COPPER_SHEET_OHM = 29.0, 1.837
-#: The same line per square as drawn.  M3 has M1's and M2's drawn width and
-#: thickness but is in no released netlist: it takes their figures.
-THIN_SHEET_OHM = THIN_COPPER_SHEET_OHM * THIN_DRAWN_NM / THIN_COPPER_NM
-THIN_METALS = ("M1", "M2", "M3")
+#: Wire resistance at minimum width by wire corner, ohm/um: the ASAP7 PEX corners of
+#: our lambdapdk fork, so macros and place-and-route share one set of wires.  ASAP7 was
+#: never made.  ``typical`` is the industry roadmaps' figure for a real 7 nm process and
+#: ``maximum`` the same wires 10% narrower and 10% thinner.  Sources:
+#: github.com/jeffhsu3/lambdapdk, lambdapdk/asap7/base/pex/openroad/README.md.
+WIRE_OHM_PER_UM = {
+    "typical": {
+        "M1": 133.0, "M2": 133.0, "M3": 133.0, "M4": 56.0, "M5": 56.0,
+        "M6": 24.0, "M7": 24.0, "M8": 13.3, "M9": 13.3,
+    },
+    "maximum": {
+        "M1": 188.0, "M2": 188.0, "M3": 188.0, "M4": 77.0, "M5": 77.0,
+        "M6": 32.0, "M7": 32.0, "M8": 17.7, "M9": 17.7,
+    },
+}  # fmt: skip
+#: The wire corner this process uses.  The generators copy resistances into module
+#: constants, so it is fixed at import: run a bench with ``ASAP7_WIRE_CORNER=maximum``.
+WIRE_CORNER = os.environ.get("ASAP7_WIRE_CORNER", "typical")
+if WIRE_CORNER not in WIRE_OHM_PER_UM:
+    raise ValueError(f"ASAP7_WIRE_CORNER must be one of {sorted(WIRE_OHM_PER_UM)}, not {WIRE_CORNER!r}")
+
+
+def _min_width_sheet_ohm(layer: str, width_um: float) -> float:
+    return WIRE_OHM_PER_UM[WIRE_CORNER][layer] * width_um
+
 
 # Z locations preserve released thicknesses and the paper's 2:1 metal aspect
 # ratio.  Absolute dielectric gaps above M1 are not published; they are a
@@ -101,9 +119,9 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         19,
         0.223,
         0.036,
-        THIN_SHEET_OHM,
-        "released_xact",
-        0.18,
+        _min_width_sheet_ohm("M1", 0.018),
+        "industry_roadmap",
+        0.45,
         "v1",
         21,
         0.018,
@@ -115,9 +133,9 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         20,
         0.277,
         0.036,
-        THIN_SHEET_OHM,
-        "released_xact",
-        0.18,
+        _min_width_sheet_ohm("M2", 0.018),
+        "industry_roadmap",
+        0.45,
         "v2",
         25,
         0.018,
@@ -129,9 +147,9 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         30,
         0.331,
         0.036,
-        THIN_SHEET_OHM,
-        "public_geometry_extrapolation",
-        0.35,
+        _min_width_sheet_ohm("M3", 0.018),
+        "industry_roadmap",
+        0.45,
         "v3",
         35,
         0.018,
@@ -143,8 +161,8 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         40,
         0.391,
         0.048,
-        2.27360,
-        "public_geometry_extrapolation",
+        _min_width_sheet_ohm("M4", 0.024),
+        "roadmap_interpolation",
         0.40,
         "v4",
         45,
@@ -157,8 +175,8 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         50,
         0.463,
         0.048,
-        2.27360,
-        "public_geometry_extrapolation",
+        _min_width_sheet_ohm("M5", 0.024),
+        "roadmap_interpolation",
         0.40,
         "v5",
         55,
@@ -171,8 +189,8 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         60,
         0.543,
         0.064,
-        1.70520,
-        "public_geometry_extrapolation",
+        _min_width_sheet_ohm("M6", 0.032),
+        "roadmap_interpolation",
         0.45,
         "v6",
         65,
@@ -185,8 +203,8 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         70,
         0.639,
         0.064,
-        1.70520,
-        "public_geometry_extrapolation",
+        _min_width_sheet_ohm("M7", 0.032),
+        "roadmap_interpolation",
         0.45,
         "v7",
         75,
@@ -199,8 +217,8 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         80,
         0.751,
         0.080,
-        1.36416,
-        "public_geometry_extrapolation",
+        _min_width_sheet_ohm("M8", 0.040),
+        "industry_roadmap",
         0.50,
         "v8",
         85,
@@ -213,27 +231,41 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         90,
         0.871,
         0.080,
-        1.36416,
-        "public_geometry_extrapolation",
+        _min_width_sheet_ohm("M9", 0.040),
+        "industry_roadmap",
         0.50,
     ),
 )
 
 
-def wire_ohm_per_um(layer: str, width_nm: float) -> float:
+def _copper_ohm_per_um(width_nm: float, thickness_nm: float) -> float:
+    """A drawn line's resistance from thin copper's resistivity.
+
+    Fuchs-Sondheimer and Mayadas-Shatzkes: 2 nm of barrier on the sides and the floor,
+    diffuse surfaces, grains as large as the copper's smaller side and a grain boundary
+    reflection of 0.25.  It gives 133 ohm/um at 18 x 36 nm and 12.6 at 40 x 80 nm,
+    where the roadmaps have 133 and 13.3.
+    """
+    width, height = width_nm - 4.0, thickness_nm - 2.0
+    bulk, free_path, reflection = 16.8, 39.0, 0.25  # ohm nm, nm, -
+    a = free_path / min(width, height) * reflection / (1 - reflection)
+    grains = 1 / (3 * (1 / 3 - a / 2 + a**2 - a**3 * math.log(1 + 1 / a)))
+    surfaces = 3 / 8 * free_path * (1 / width + 1 / height)
+    return bulk * (grains + surfaces) / (width * height) * 1000
+
+
+def wire_ohm_per_um(layer: str, width_nm: float, corner: str = WIRE_CORNER) -> float:
     """A wire's resistance by its drawn width.
 
-    M1 to M3 lose `THIN_DRAWN_NM` - `THIN_COPPER_NM` of it, and their copper's
-    sheet resistance falls with the width that is left; the metals above have
-    no released figure and take the layer's sheet resistance at every width.
+    `WIRE_OHM_PER_UM` at minimum width, falling with width as thin copper's does: faster
+    than the width, since the barrier's share and the scattering fall too.  A ``maximum``
+    wire of any width is a tenth of the layer's minimum width narrower.
     """
     conductor = next(c for c in STACK_CONDUCTORS if c.name == layer)
-    if layer not in THIN_METALS or width_nm <= THIN_DRAWN_NM:
-        return conductor.sheet_resistance_ohm * 1000 / width_nm
-    copper = width_nm - (THIN_DRAWN_NM - THIN_COPPER_NM)
-    wide = min((copper - THIN_COPPER_NM) / (WIDE_COPPER_NM - THIN_COPPER_NM), 1.0)
-    sheet = THIN_COPPER_SHEET_OHM + wide * (WIDE_COPPER_SHEET_OHM - THIN_COPPER_SHEET_OHM)
-    return sheet * 1000 / copper
+    minimum, thickness = conductor.thickness_um * 500, conductor.thickness_um * 1000  # 2:1
+    lost, thin = (0.1 * minimum, 0.9) if corner == "maximum" else (0.0, 1.0)
+    drawn, least = (_copper_ohm_per_um(w - lost, thin * thickness) for w in (width_nm, minimum))
+    return WIRE_OHM_PER_UM[corner][layer] * drawn / least
 
 
 def _pair(layer: int, datatype: int = 0) -> dict[str, int]:

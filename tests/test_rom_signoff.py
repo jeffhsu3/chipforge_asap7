@@ -174,9 +174,9 @@ def test_power_grid_mesh_topology_and_strap_scaling() -> None:
         < meshes[64].r_active_m1_strap_span_ohm
     )
     # Check sheet-resistance constants match ASAP7 stack
-    assert M1_OHM_PER_UM == pytest.approx(233.19, rel=1e-3)
-    assert M2_OHM_PER_UM == pytest.approx(233.19, rel=1e-3)
-    assert M5_OHM_PER_UM == pytest.approx(94.733, rel=1e-3)
+    assert M1_OHM_PER_UM == pytest.approx(133.0)
+    assert M2_OHM_PER_UM == pytest.approx(133.0)
+    assert M5_OHM_PER_UM == pytest.approx(56.0)
 
     # PDN tiers have strictly monotonic pin resistance: edge_pins >> m3_ring > m5_mesh
     spec16 = build_hero_spec(g.words, g.bits, g.mux, g.banks, fins=1, strap_every=16)

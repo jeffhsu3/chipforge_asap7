@@ -49,6 +49,7 @@ from chipforge_asap7.devices.rom_timing import (
 from chipforge_asap7.devices.spice import find_default_model_card
 from chipforge_asap7.verification.pex import find_fastercap
 from chipforge_asap7.verification.rom_macro_lvs import rom_macro_reference
+from chipforge_asap7.verification.stack import WIRE_CORNER
 
 
 def _require_spice(external_tool) -> Path:
@@ -774,7 +775,9 @@ def test_extract_macro_parasitics_ce_and_m5_mesh_with_fastercap(
     assert ce_m.net_class == "input_pin"
     assert {"M3", "M4", "M5"} <= set(ce_m.layer_length_um)
     # Bottom-edge M5 pin -> V4 -> M4 pad -> V3 -> controller M3 strictly adds R and C
-    assert ce_m.r_eff_ohm > ce_int.r_eff_ohm + 50.0
+    # KPEX rounds each resistance to 1 mΩ. Both corners now add < 50 Ω.
+    extra = {"typical": 45.840, "maximum": 48.542}[WIRE_CORNER]
+    assert ce_m.r_eff_ohm - ce_int.r_eff_ohm == pytest.approx(extra, abs=0.002)
     assert ce_m.c_pex_ff > ce_int.c_pex_ff + 0.10
 
     # Zero misclassified routed signal nets (only async RESETN uses 'other').

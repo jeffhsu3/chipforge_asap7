@@ -709,7 +709,10 @@ def auto_done_delay(
     # row M2 RC + latch switching across TT/FF/SS.  The slope is fast's: 27 at
     # 1024x592 b2 (25 reads, 23 fails) and 35 at 1024x280 f2 (31 reads).
     stages = 5 + int(bank_h_um * 1.2) + (2 if wl_words >= 1024 else 0)
-    stages = max(5, stages)
+    # The fast/maximum-wire burst needs the extra latch-open time even
+    # after speeding up PRECHN. Keep both wire corners on the same layout.
+    if spec is not None and getattr(spec, "wide_burst", False):
+        stages = max(35, stages)
     return stages if stages % 2 == 1 else stages + 1
 
 
@@ -786,6 +789,15 @@ def auto_prech_delay(
             f"for wl_words={wl_words} (half_words={half_words}, fins={fins}), "
             f"which starves far-end M2 bitline precharge and fails read-0; "
             f"use selective_precharge=False (global precharge)"
+        )
+    # The distributed M2 tail alone cannot size the pulse in a tall
+    # sequential lane. The 40 um banks (710 rows at mux 2, 708 at mux 4)
+    # lose word 1 at FF on both wire corners, even at a 3 ns interval.
+    if getattr(spec, "sequential", False) and half_words == 512 and bank_h_um >= 40:
+        raise ValueError(
+            "automatic selective_precharge fails read-0 at fast for a 512-word "
+            "half with a tall sequential bank; use selective_precharge=False "
+            "(global precharge)"
         )
     return max(4, n)
 

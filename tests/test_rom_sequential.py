@@ -404,8 +404,14 @@ def test_inset_control_rejects_a_clock_riser_in_the_window():
 def test_auto_controller_inset_scales_to_weight_roms(words, bits, mux, banks, selective, paced):
     ordinary = nor_rom_spec(
         words, bits, column_mux=mux, banks=banks, fins=1, strap_every=64,
-        sequential=True, ce_paced=paced, selective_precharge=selective,
+        sequential=True, ce_paced=paced, selective_precharge=False,
     )
+    if selective:
+        # Preserve this placement regression with an explicit timer. The
+        # automatic timer must refuse a bank that missed word 1 in SPICE.
+        with pytest.raises(ValueError, match="fails read-0 at fast"):
+            replace(ordinary, selective_precharge=True)
+        ordinary = replace(ordinary, selective_precharge=True, prech_delay=20 if banks == 1 else 24)
     compact = replace(ordinary, control_inset_cpp="auto")
     assert compact.inset_cpp is not None
     manual = replace(ordinary, control_inset_cpp=compact.inset_cpp)
@@ -601,7 +607,8 @@ def test_coarse_clock_straps_cut_the_carry():
     (track_p, _), ret_p = rom_timing._coarse_return_rc(plain)
     (track_s, _), ret_s = rom_timing._coarse_return_rc(strapped)
     assert ret_s == ret_p
-    assert 0.3 * track_p < track_s < 0.4 * track_p
+    m2, m4 = (rom_timing.OHM_PER_UM[layer] for layer in ("M2", "M4"))
+    assert track_s == pytest.approx(track_p * m4 / (m2 + m4))
     assert 1 <= rom_timing._coarse_return_steps(strapped) < rom_timing._coarse_return_steps(plain)
     assert estimate_timing(strapped).min_period < estimate_timing(plain).min_period - 1000
 

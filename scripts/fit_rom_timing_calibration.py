@@ -24,6 +24,7 @@ import sys
 from pathlib import Path
 
 from chipforge_asap7.devices import rom_views
+from chipforge_asap7.verification.stack import WIRE_CORNER
 from chipforge_asap7.devices.rom_calibration import (
     ANCHORS_FORMAT,
     ANCHORS_PATH,
@@ -53,6 +54,8 @@ def _collect(args: argparse.Namespace) -> int:
         if path.is_file()
         else {"format": ANCHORS_FORMAT, "anchors": []}
     )
+    if data.setdefault("wire_corner", WIRE_CORNER) != WIRE_CORNER:
+        raise SystemExit("cannot combine measurements from different wire corners")
     by_name = {a["name"]: a for a in data["anchors"]}
     extra = shlex.split(args.extra_flags)
     for line in args.list.read_text().splitlines():
@@ -76,6 +79,10 @@ def _collect(args: argparse.Namespace) -> int:
 
 def _fit(args: argparse.Namespace) -> int:
     anchors = load_anchors(args.anchors)
+    if anchors.get("wire_corner", WIRE_CORNER) != WIRE_CORNER:
+        raise SystemExit("ASAP7_WIRE_CORNER must match the anchors being fitted")
+    if args.write and WIRE_CORNER != "typical":
+        raise SystemExit("the default calibration is fitted with typical wires")
     cal = fit_calibration(anchors)
     source = format_calibration(cal)
     print(source)

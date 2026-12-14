@@ -570,10 +570,25 @@ def route_control_end(
     placed_targets += [placed[id(t)] for t in in_order]
     # The trunks are assigned in riser order: keep it the targets' order too.
     risers[:] = [riser_of[id(t)] for t in in_order]
-    for net, cs in where.items():
-        if len(cs) > 1 and net not in by_net:
-            xs = [x for c in cs for x, _ in channels[c].pins[net]]
-            place(net, median(xs), -1, top_edge)
+
+    def internal_risers(compact: bool) -> None:
+        for net, cs in where.items():
+            if len(cs) > 1 and net not in by_net:
+                xs = [x for c in cs for x, _ in channels[c].pins[net]]
+                lo, hi = (min(cs), max(cs)) if compact else (-1, top_edge)
+                place(net, median(xs), lo, hi)
+
+    try:
+        internal_risers(False)
+    except RuntimeError:
+        if not partial:
+            raise
+        # In a narrow 1R1W band the data risers can consume the last
+        # full-height track. Repack internal buses over just their pins.
+        while len(risers) > len(in_order):
+            _, x, _, _ = risers.pop()
+            used[x].pop()
+        internal_risers(True)
     # Trunk spans per channel: pins, the risers landing there, and the right edge.
     right_nm = round(x1 * 1000)
     edge_channel = {n: where[n][0] for n in inputs if n in where}

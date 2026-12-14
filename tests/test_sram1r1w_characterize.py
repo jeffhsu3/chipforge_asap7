@@ -495,10 +495,11 @@ def test_cli_main_writes_report_and_liberty(tmp_path: Path, monkeypatch: pytest.
     assert set(loaded) == {"tt", "ff"}
 
 
-def test_default_128x28_rc_passes_reads_and_writes_all_three_corners(
-    tmp_path: Path, external_tool
+@pytest.mark.parametrize("wordlines", [16, 32])
+def test_default_28_bit_rc_passes_reads_and_writes_all_three_corners(
+    tmp_path: Path, external_tool, wordlines: int
 ):
-    """Default ``MacroSpec(32, 28)`` (``sram1r1w_128x28``) passes simultaneous R+W
+    """Both 28-bit depths pass simultaneous R+W
     under ``wire_model="rc"`` across ``FF``, ``TT``, and ``SS`` with ``sae_far >= 75% VDD``,
     positive far-column write margin, and zero ``FF`` ``DL<far>`` latch deadlocks."""
     from concurrent.futures import ThreadPoolExecutor
@@ -514,14 +515,14 @@ def test_default_128x28_rc_passes_reads_and_writes_all_three_corners(
 
     external_tool(shutil.which("ngspice") is not None, "ngspice is not installed")
     osdi = resolve_osdi(tmp_path)
-    spec = MacroSpec(32, 28)
+    spec = MacroSpec(wordlines, 28)
     assert (
         spec.write_delay,
         spec.read_delay,
         spec.control_fingers,
         spec.sae_fingers,
         spec.sae_m5_tracks,
-    ) == (31, 11, 8, (3, 7, 17), 2)
+    ) == (39, 9, 8, (3, 7, 17), 2)
     red = reduced_macro_netlist(spec, wire_model="rc")
     w_slot = spec.wordlines - 1
     w_addr = w_slot * 4 + 2
@@ -549,7 +550,7 @@ def test_default_128x28_rc_passes_reads_and_writes_all_three_corners(
             watch=("clk", "xm.sae", "xm.sae_ufar", f"dout_{red.bit0}", f"dout_{red.bit_far}", wwl_far, cq, cqb),
             stop_ps=stop_ps,
             max_step_ps=4.0,
-            tag=f"hero128x28_{ck}",
+            tag=f"hero{spec.words}x28_{ck}",
         )
         e0, c0_end = edges[0], edges[1] - 10.0
         e1, c1_end = edges[1], stop_ps - 10.0

@@ -165,13 +165,17 @@ def auto_control_fingers(wordlines: int, bits: int) -> int:
 def auto_read_delay(wordlines: int, bits: int) -> int:
     """Default odd ``read_delay`` inverter count scaling with M5 ``sae`` riser RC."""
     _ = wordlines
-    return 7 if bits <= 16 else 11
+    return 7 if bits <= 12 else 9
 
 
 def auto_write_delay(wordlines: int, bits: int) -> int:
     """Default odd ``write_delay`` inverter count scaling with M3 ``WWL`` RC."""
     _ = wordlines
-    return 21 if bits <= 16 else 31
+    if bits <= 16:
+        return 19
+    # At 64x28 with maximum wires, 27 stages leave the far cell high
+    # on a write of zero. 39 stages give it 47 ps after the flip at FF.
+    return 27 if bits <= 20 else 39
 
 
 def _fingers(load_fins: float) -> int:
@@ -312,7 +316,7 @@ class MacroSpec:
         of driver rows (`even_driver_rows`)."""
         return even_driver_rows(
             DriverSliceSpec.from_sizing(
-                size_decoder(self.wordline_load_ff, self.wordlines), max_active_fins=12
+                size_decoder(self.wordline_load_ff, self.wordlines, stage_effort=5.0), max_active_fins=12
             )
         )
 
