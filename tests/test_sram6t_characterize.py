@@ -23,6 +23,7 @@ import os
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -342,8 +343,9 @@ def _run_full_unreduced_subblock_leakage_nw(
     )
 
     # 3. Full unreduced periphery (all macro_devices).
-    # For large peripheries (>800 devices), split the supply ammeter across two halves
-    # of the same full circuit to avoid single-node Newton KCL residual drift in ngspice.
+    # ngspice leaves a current residual on a supply node that many devices share: at
+    # 128x8 the same full circuit reads 24.9 nW through one ammeter, 27.5 through two,
+    # 26.4 through four and 26.2 through sixteen.  So each ammeter takes 100 devices.
     pdevs = macro_devices(spec)
     idle = _idle_periph_levels(spec, pdevs)
 
@@ -379,13 +381,9 @@ def _run_full_unreduced_subblock_leakage_nw(
             out / tag,
         )
 
-    if len(pdevs) > 800:
-        mid = len(pdevs) // 2
-        p_periph = _run_periph_rail(range(mid), "periph_a") + _run_periph_rail(
-            range(mid, len(pdevs)), "periph_b"
-        )
-    else:
-        p_periph = _run_periph_rail(range(len(pdevs)), "periph_full")
+    sections = [range(k, min(k + 100, len(pdevs))) for k in range(0, len(pdevs), 100)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        p_periph = sum(pool.map(lambda r: _run_periph_rail(r, f"periph_{r.start}"), sections))
     return p_periph + spec.bits * p_col + p_rep
 
 
