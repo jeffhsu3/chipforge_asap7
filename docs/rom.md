@@ -89,8 +89,10 @@ row's read in ngspice, every word a BSIM-CMG 107 transistor, at TT, RVT,
 programmed bit beside `words - 1` other programmed words, the most drain
 capacitance it can have. `BLU` reads an unprogrammed bit beside the same
 words, so only their leakage pulls it down. The bitline is an M2 RC ladder
-(233 Ω/µm, an assumed 0.2 fF/µm), read from its far word. The times below were
-taken at 168 Ω/µm, before the drawn width was corrected for the copper's.
+(133 Ω/µm typical or 188 Ω/µm maximum, an assumed 0.2 fF/µm), read from its
+far word. The comparison below used the earlier 168 Ω/µm assumption.
+See [current macro measurements](rom_timing.md#wire-corners-and-read-pacing)
+for the two new wire corners.
 
 By default the bench also draws the selected wordline (M3 strap, strap-row via
 stack, gate poly and every row's gate), the decoder's NAND and wordline
@@ -496,6 +498,29 @@ These layouts predate trying the select buffers ahead of the `DONE` timer
 the 2048 × 266 and 2048 × 355 slices, the single-bank 4096 × 256 and
 4096 × 266 slices, and the mux-4 4096 × 354 and 4096 × 355 slices. Their
 rows and the area totals above need regenerating.
+
+#### Dense sequential streams
+
+For the current 1-fin RVT streams, use global precharge, the stacked
+controller, the strap pitches below and both 36 nm M3 options. The active array
+uses the existing via landings, so the wider wires do not change the
+track count. The area savings below come from fewer strap rows and
+the resulting controller placement. Areas are compiler footprints in µm².
+The 64-row comparison holds the WL driver size fixed.
+
+| Words × bits | Mux | Banks | Inset (CPP) | WL fingers × fins | 64 rows | Selected pitch | Area |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4096 × 355 | 4 | 2 | 57 | 4 × 6 | 8435.38 | 256 | 8200.85 |
+| 2048 × 355 | 2 | 1 | 50 | 4 × 3 | 4420.69 | 128 | 4360.70 |
+| 4096 × 532 | 2 | 1 | 54 | 2 × 6 | 12069.48 | 128 | 11838.53 |
+
+Each uses an eight-finger SAMPLE driver. The two banks share one WL
+driver. At 640 or more physical bit rows per lower bank a widened
+sequential two-bank WL gets six fins per finger by default. Explicit
+driver sizes still take precedence. Narrow M3 remains the general
+default because the wider routes add capacitance and the measured
+benefit depends on the length of the line. See
+[wire corners and read pacing](rom_timing.md#wire-corners-and-read-pacing).
 
 #### Larger reference geometries
 

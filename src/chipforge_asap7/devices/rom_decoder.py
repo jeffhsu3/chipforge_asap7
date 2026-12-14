@@ -109,6 +109,7 @@ from .rom_bitcell import (
     STRAP_WL_XS,
     RomArraySpec,
     build_rom_array,
+    wide_spans,
 )
 from .rom_control import (
     RomControlSpec,
@@ -421,6 +422,10 @@ _NEEDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
+class _AutoCount(int):
+    """An automatically sized count to re-evaluate on a new geometry."""
+
+
 class _ResolvedDoneDelay(int):
     """An integer in timing views and manifests, with its setting retained for replace()."""
 
@@ -582,6 +587,8 @@ class RomDecoderSpec:
             ``min(n_fins, p_fins, max(2, p_fins // 3))`` (``12p:4n`` on ``M=8``,
             0% area) and keep ``MNA``/``MNB`` at ``"rvt"`` when ``periph_vt``
             is ``"lvt"`` or ``"slvt"`` to raise the sense trip point.
+        sample_m3: width in nm (18 or 36) between SAMPLE taps and on the
+            feedback riser of a muxed sequential macro.
         stacked_delay: in a sequential macro, draw the controller's ``DONE``
             and ``P2DONE`` timers as stacked delay chains
             (`chipforge_asap7.devices.delay_cell`) sized for their inverter
@@ -617,7 +624,7 @@ class RomDecoderSpec:
     register: bool = False
     keeper: bool = False
     control: bool = False
-    control_fingers: int = 4
+    control_fingers: int = _AutoCount(4)
     flow_through: bool = False
     done_delay: int | None = _ResolvedDoneDelay(15)
     edge_pins: bool = False
@@ -635,6 +642,25 @@ class RomDecoderSpec:
     shift_delay: int | None = None
     stacked_delay: bool | None = None
     control_inset_cpp: int | Literal["auto"] | None = None
+    sample_m3: int = 18
+
+    def wide_sample_spans(self, lane: RomLaneSpec) -> tuple[tuple[int, int], ...]:
+        """M3 between SAMPLE's row taps, with 18 nm wire at each V2."""
+        if self.sample_m3 == 18:
+            return ()
+        ck = lane.row_spec(1).levels["CK"]
+        taps = (
+            int(lane.to_absolute(r, ck))
+            for r in range(lane.rows)
+            if lane.row_leaves(r)
+        )
+        return wide_spans(lane.y_origin, lane.y_origin + lane.height, taps)
+
+    @property
+    def wide_ack_span(self) -> tuple[int, int]:
+        """Keep the ACK return narrow in the decoder channel and at its tap."""
+        lane = self.sense_lane
+        return lane.feedback_y + 54, lane.height - 54
 
     def __post_init__(self) -> None:
         if self.control_inset_cpp is not None:
@@ -671,6 +697,10 @@ class RomDecoderSpec:
                 f"periph_vt must be one of ('rvt', 'lvt', 'slvt') or None, "
                 f"got {self.periph_vt!r}"
             )
+        if self.sample_m3 not in (18, 36) or not isinstance(self.sample_m3, int):
+            raise ValueError("sample_m3 must be 18 or 36 nm")
+        if self.sample_m3 != 18 and not (self.sequential and self.mux > 1):
+            raise ValueError("wide SAMPLE requires a muxed flow-through sequential ROM")
         if not isinstance(self.skew_sense, bool):
             raise TypeError(f"skew_sense must be a bool, got {self.skew_sense!r}")
         if not isinstance(self.chip_enable, bool):
@@ -772,8 +802,8 @@ class RomDecoderSpec:
             )
         if self.selective_precharge:
             half_words = max(1, wl_words // 2)
-            if self.prech_delay is None:
-                object.__setattr__(self, "prech_delay", auto_prech_delay(self))
+            if self.prech_delay is None or isinstance(self.prech_delay, _AutoCount):
+                object.__setattr__(self, "prech_delay", _AutoCount(auto_prech_delay(self)))
             elif half_words > 512 and self.prech_delay <= 28:
                 raise ValueError(
                     f"selective_precharge with prech_delay={self.prech_delay} is "
@@ -835,20 +865,31 @@ class RomDecoderSpec:
             "done_delay",
             done if done == requested else _ResolvedDoneDelay(done, requested),
         )
-        if self.driver_fingers is None:
+        if isinstance(self.control_fingers, _AutoCount):
+            object.__setattr__(
+                self, "control_fingers", _AutoCount(8 if self.wide_burst else 4)
+            )
+        if self.driver_fingers is None or isinstance(self.driver_fingers, _AutoCount):
             default_df = self._default_driver_fingers()
-            object.__setattr__(self, "driver_fingers", default_df)
+            object.__setattr__(self, "driver_fingers", _AutoCount(default_df))
             # For ultra-deep tall macros (e.g. wl_words >= 2048 at k=8) where
             # periodic in-slot well taps require filler_cpp >= 4 so fingers stay
             # at 2, double WL driver fins vertically inside the already-paid
             # routing pair height (0% macro area penalty).
-            if (
+            deep = (
                 default_df == 2
-                and self.driver_fins is None
-                and self.rows == ((3, 3),)
                 and self._needs_strong_wl_driver()
                 and self.wl_words >= 2048
-            ):
+            )
+            # Each widened branch adds gate-side capacitance. The two
+            # banks share a single driver at the decoder.
+            wide_pair = (
+                self.sequential
+                and self.banks == 2
+                and self.array.wordline_m3 == 36
+                and self.bot_phys_data_bits >= 640
+            )
+            if self.driver_fins is None and self.rows == ((3, 3),) and (deep or wide_pair):
                 object.__setattr__(self, "driver_fins", (6, 6))
         if self.nand.stack.rails != self.inverter.stack.rails:
             raise ValueError(
@@ -930,6 +971,14 @@ class RomDecoderSpec:
             return min(16, max(4, 2 * (self.wl_words // 64)))
         return 2
 
+    @property
+    def wide_burst(self) -> bool:
+        """Paced, unbuffered read with at least 256 bits on each bank."""
+        return (
+            self.ce_paced and not self.sequential and self.mux == 1
+            and self.banks == 2 and self.bot_bits >= 256
+        )
+
     def _needs_strong_wl_driver(self) -> bool:
         """Whether this macro benefits from stronger WL drivers inside the slot."""
         return self.banks == 2 or self.mux >= 4 or self.phys_data_bits >= 128
@@ -943,7 +992,9 @@ class RomDecoderSpec:
     def _default_driver_fingers(self) -> int:
         """Default WL driver finger count (4 inside the 5-CPP slot filler for
         tall/deep macros whenever slot and well-tap budgets permit, else 2)."""
-        if not self._needs_strong_wl_driver():
+        # A long unbuffered PRECHN must release before the replica starts
+        # discharging. Strengthen the controller and keep the slower WL edge.
+        if self.wide_burst or not self._needs_strong_wl_driver():
             return 2
         slot_cpp = (self.interleave * self.array.bitcell.word_pitch) // GATE_PITCH
         nand_cpp = 2 * self.nand_fingers
@@ -3891,6 +3942,8 @@ class RomDecoderSpec:
         )
         skew_tag = "_sk" if self.skew_sense else ""
         seq_tag = f"_seq{self.shift_delay}" if self.sequential else ""
+        if self.sample_m3 != 18:
+            seq_tag += f"_smp{self.sample_m3}"
         seq_tag += "_sd" if self.stacked_timers else ""
         if (
             self.sequential
@@ -4585,6 +4638,19 @@ def build_rom(
         _draw_address_latches(spec, cell, lib)
     if spec.sequential:
         _draw_seq_shift_and_control(spec, cell, lib)
+        if spec.sample_m3 != 18:
+            half_width = spec.sample_m3 // 2
+            lanes = [spec.sense_lane]
+            if spec.banks == 2:
+                lanes.append(spec.top_sense_lane)
+            for bank_lane in lanes:
+                x = bank_lane.sample_x
+                for lo, hi in spec.wide_sample_spans(bank_lane):
+                    box(cell, "M3", x - half_width, lo, x + half_width, hi)
+            x = spec.sense_lane.sense_x
+            lo, hi = spec.wide_ack_span
+            if hi > lo:
+                box(cell, "M3", x - half_width, lo, x + half_width, hi)
         _draw_coarse_shift(spec, cell, lib)
     if spec.banks == 2 and spec.sense:
         top_lane = build_rom_lane(spec.top_sense_lane, top=spec.top_array_y, lib=lib)

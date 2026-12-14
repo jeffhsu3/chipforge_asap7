@@ -285,6 +285,23 @@ def build_rom_bitcell(
     return cell
 
 
+def wide_spans(bottom: int, top: int, vias: Iterable[int]) -> tuple[tuple[int, int], ...]:
+    """Wide sections between ordered V2s (nm).
+
+    V2.M3.AUX.2 needs a narrow landing. Leave 54 nm centred on each via,
+    54 nm at each end and omit short slivers between keepouts.
+    """
+    spans = []
+    lo = bottom + 54
+    for y in vias:
+        if y - 27 - lo >= 54:
+            spans.append((lo, y - 27))
+        lo = max(lo, y + 27)
+    if top - 54 - lo >= 54:
+        spans.append((lo, top - 54))
+    return tuple(spans)
+
+
 @dataclass(frozen=True)
 class RomArraySpec:
     """`words` x `bits` of `bitcell` tiles, with a strap row under every `strap_every` rows.
@@ -296,14 +313,25 @@ class RomArraySpec:
         bitcell: the tile.
         strap_every: bit rows per strap row.  The array starts with a strap,
             so a wordline's poly runs at most this many rows from its M3.
+        wordline_m3: M3 width between strap landings, 18 or 36 nm.
     """
 
     words: int = 16
     bits: int = 16
     bitcell: RomBitcellSpec = RomBitcellSpec()
     strap_every: int = 16
+    wordline_m3: int = 18
+
+    @property
+    def wide_wordline_spans(self) -> tuple[tuple[int, int], ...]:
+        """Keep the wordline narrow at each V2 and both array ends (nm)."""
+        if self.wordline_m3 == 18:
+            return ()
+        return wide_spans(0, self.height, (y + STRAP_WL_Y for y in self.strap_ys))
 
     def __post_init__(self) -> None:
+        if self.wordline_m3 not in (18, 36) or not isinstance(self.wordline_m3, int):
+            raise ValueError("wordline_m3 must be 18 or 36 nm")
         for field in ("words", "bits", "strap_every"):
             value = getattr(self, field)
             if isinstance(value, bool) or not isinstance(value, int):
@@ -323,6 +351,7 @@ class RomArraySpec:
         return (
             f"rom_array{vt_tag}_f{self.bitcell.fins}_{self.words}x{self.bits}"
             f"_s{self.strap_every}"
+            + (f"_wl{self.wordline_m3}" if self.wordline_m3 != 18 else "")
         )
 
     @property
@@ -673,8 +702,12 @@ def build_rom_array(
         box(cell, "M2", x0, y_bl - HALF, x1, y_bl + HALF)
         _label(cell, f"{bitline}<{bit}>", "M2", (x_pin, y_bl))
 
+    spans = spec.wide_wordline_spans
     for word in range(spec.words):
         x = spec.wordline_x(word)
+        for lo, hi in spans:
+            half_width = spec.wordline_m3 // 2
+            box(cell, "M3", x - half_width, lo, x + half_width, hi)
         box(cell, "M3", x - HALF, 0, x + HALF, height)
         _label(cell, f"WL<{first_word + word}>", "M3", (x, height - HALF))
     for x_gate in (-GATE_PITCH // 2, width + GATE_PITCH // 2):

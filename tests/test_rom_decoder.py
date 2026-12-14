@@ -430,7 +430,38 @@ def _extract(tmp_path, spec, sites):
     channels = gdstk.boolean(
         cv.layer_polygons(cell, cv.ACTIVE), gates, "and", precision=1e-6
     )
+    # The device extractor stops at M5. Trace each actual M6 segment
+    # through its V5s to the M5 nets, independently of the routing plan.
+    vias = cv.layer_polygons(cell, cv.LAYERS["V5"]["layer"])
+    bridges = []
+    for i, segment in enumerate(cv.layer_polygons(cell, cv.LAYERS["M6"]["layer"])):
+        name = f"__bridge_{i}"
+        bridges.append(name)
+        for via in vias:
+            if cv.overlap(via, segment):
+                (x0, y0), (x1, y1) = via.bounding_box()
+                cell.add(
+                    gdstk.Label(
+                        name,
+                        ((x0 + x1) / 2, (y0 + y1) / 2),
+                        layer=cv.M5,
+                        texttype=cv.PIN_TEXTTYPE,
+                    )
+                )
     devices, labels = cv.extract_connectivity(cell, expected_channels=len(channels))
+    if bridges:
+        last_pin = max(max(ids) for ids in labels.values())
+        last_device = max(max(d["gate"], *d["terminals"]) for d in devices)
+        nets = cv.DisjointSetUnion(1 + max(last_pin, last_device))
+        for name in bridges:
+            first, *others = labels.pop(name)
+            for other in others:
+                nets.union(first, other)
+
+        for device in devices:
+            device["gate"] = nets.find(device["gate"])
+            device["terminals"] = tuple(map(nets.find, device["terminals"]))
+        labels = {name: set(map(nets.find, ids)) for name, ids in labels.items()}
 
     # Every pin is one net -- the supply grid joins every row's rails, and
     # the array's VSS columns, to the straps -- and no two pins short.

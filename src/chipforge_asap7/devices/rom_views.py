@@ -37,6 +37,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ..layout.grid import FIN_PITCH
 from ..layout.layers import LAYERS, PIN_LAYERS
+from ..verification.stack import WIRE_CORNER
+from . import rom_m3
 from .rom_decoder import RomDecoderSpec
 from .rom_netlist import (
     _controller,
@@ -212,28 +214,28 @@ class TimingCalibration:
 #: writes it, between the markers, from `rom_calibration.fit_calibration`.
 # BEGIN fitted ROM_TIMING_CALIBRATION
 ROM_TIMING_CALIBRATION: TimingCalibration | None = TimingCalibration(
-    id="spice-a73ca39f",
+    id="spice-b88b4a5b",
     delay_scale={
-        ("edge_flow_through/mux1", "fast", "clk_q"): 1.424,
-        ("edge_flow_through/mux1", "fast", "period"): 1.406,
-        ("edge_flow_through/mux1", "slow", "clk_q"): 2.518,
-        ("edge_flow_through/mux1", "slow", "period"): 2.408,
-        ("edge_flow_through/mux1", "typical", "clk_q"): 1.78,
-        ("edge_flow_through/mux1", "typical", "period"): 1.757,
-        ("edge_flow_through/muxed", "fast", "clk_q"): 1.284,
-        ("edge_flow_through/muxed", "fast", "period"): 1.019,
-        ("edge_flow_through/muxed", "slow", "clk_q"): 2.068,
-        ("edge_flow_through/muxed", "slow", "period"): 1.652,
-        ("edge_flow_through/muxed", "typical", "clk_q"): 1.604,
-        ("edge_flow_through/muxed", "typical", "period"): 1.273,
-        ("two_phase/muxed", "fast", "clk_q"): 1.239,
-        ("two_phase/muxed", "fast", "period"): 1.15,
-        ("two_phase/muxed", "slow", "clk_q"): 1.893,
-        ("two_phase/muxed", "slow", "period"): 1.999,
-        ("two_phase/muxed", "typical", "clk_q"): 1.548,
-        ("two_phase/muxed", "typical", "period"): 1.437,
+        ("edge_flow_through/mux1", "fast", "clk_q"): 1.393,
+        ("edge_flow_through/mux1", "fast", "period"): 1.381,
+        ("edge_flow_through/mux1", "slow", "clk_q"): 2.495,
+        ("edge_flow_through/mux1", "slow", "period"): 2.412,
+        ("edge_flow_through/mux1", "typical", "clk_q"): 1.741,
+        ("edge_flow_through/mux1", "typical", "period"): 1.726,
+        ("edge_flow_through/muxed", "fast", "clk_q"): 1.072,
+        ("edge_flow_through/muxed", "fast", "period"): 0.882,
+        ("edge_flow_through/muxed", "slow", "clk_q"): 1.91,
+        ("edge_flow_through/muxed", "slow", "period"): 1.533,
+        ("edge_flow_through/muxed", "typical", "clk_q"): 1.34,
+        ("edge_flow_through/muxed", "typical", "period"): 1.102,
+        ("two_phase/muxed", "fast", "clk_q"): 1.168,
+        ("two_phase/muxed", "fast", "period"): 1.082,
+        ("two_phase/muxed", "slow", "clk_q"): 1.827,
+        ("two_phase/muxed", "slow", "period"): 1.893,
+        ("two_phase/muxed", "typical", "clk_q"): 1.46,
+        ("two_phase/muxed", "typical", "period"): 1.352,
     },
-    sel_prech_scale=0.411,
+    sel_prech_scale=0.557,
     anchored={
         "edge_flow_through/mux1": (256, 1024, 148, 592),
         "edge_flow_through/muxed": (4096, 16384, 72, 148),
@@ -242,6 +244,66 @@ ROM_TIMING_CALIBRATION: TimingCalibration | None = TimingCalibration(
     extrapolation_guard=1.1,
 )
 # END fitted ROM_TIMING_CALIBRATION
+
+# Unmargined upper bounds from scripts/rom_m3_reads.py with 1 fF
+# on each observed Q. The carry interval is the entire edge spacing,
+# including the ordinary interval. See docs/rom_timing.md.
+_WALK_4096X355 = (
+    "rom_f1_4096x355_s256_wl36_m4_b2_k8_a3_np_e_s_q_c4_ft5"
+    "_ack_ce_cp_seq10_smp36_sd_inset57_pins_d6d2191eb80d"
+)
+_WALK_2048X355 = (
+    "rom_f1_2048x355_s128_wl36_m2_k8_a3_np_e_s_q_c4_ft5"
+    "_ack_ce_cp_seq10_smp36_sd_r3_inset50_pins_2ab89ca71601"
+)
+_WALK_4096X532 = (
+    "rom_f1_4096x532_s128_wl36_m2_k8_a3_np_e_s_q_c4_ft5"
+    "_ack_ce_cp_seq12_smp36_sd_r3_inset54_pins_e801f3c831ad"
+)
+_PACED_WALKS: dict[tuple[str, str], tuple[tuple[str, float, float, float], ...]] = {
+    (_WALK_4096X355, "typical"): (
+        ("slow", 1291, 1500, 4500),
+        ("typical", 1025, 1400, 4200),
+        ("fast", 879, 1400, 4200),
+    ),
+    (_WALK_4096X355, "maximum"): (
+        ("slow", 1363, 1500, 4500),
+        ("fast", 981, 1800, 5400),
+    ),
+    (_WALK_2048X355, "typical"): (
+        ("slow", 1258, 1600, 3200),
+        ("typical", 1024, 1350, 4050),
+        ("fast", 893, 1200, 3600),
+    ),
+    (_WALK_2048X355, "maximum"): (
+        ("slow", 1340, 1600, 3200),
+        ("fast", 996, 1600, 4800),
+    ),
+    (_WALK_4096X532, "typical"): (
+        ("slow", 2137, 2700, 8100),
+        ("typical", 1842, 3200, 12800),
+        ("fast", 1686, 3200, 12800),
+    ),
+    (_WALK_4096X532, "maximum"): (
+        ("slow", 2379, 3200, 12800),
+        ("fast", 2000, 4800, 19200),
+    ),
+}
+
+
+def _paced_walks(spec: RomDecoderSpec) -> tuple[tuple[str, float, float, float], ...]:
+    """The general fit has no coarse ring. Match layout and wire corner exactly."""
+    if not (spec.ce_paced and spec.sequential and spec.sample_m3 == 36):
+        return ()
+    walks = _PACED_WALKS.get((spec.macro_name, WIRE_CORNER), ())
+    if walks and WIRE_CORNER == "maximum":
+        # TT on maximum wires has no walk. Bound each field by the worse
+        # endpoint: SS dominates discharge, FF can dominate pointer reset.
+        q = max(row[1] for row in walks)
+        normal = max(row[2] for row in walks)
+        carry = max(row[3] for row in walks)
+        return (*walks, ("typical", q, normal, carry))
+    return walks
 
 
 def _need(spec: RomDecoderSpec) -> None:
@@ -783,6 +845,9 @@ class RomTimingEstimate:
     #: and physical reads between coarse-ring carries (``interleave * mux``).
     normal_min_period: float | None = None
     carry_period: int | None = None
+    #: Dense carry and rewind walks for this exact layout and wire corner.
+    #: Each row is (PVT, CLK to Q, ordinary interval, carry interval) in ps.
+    walks: tuple[tuple[str, float, float, float], ...] = ()
 
     def at(self, corner: str) -> RomTimingEstimate:
         """The delays and power at `corner`; a capacitance doesn't scale."""
@@ -803,6 +868,7 @@ class RomTimingEstimate:
                     "calibration",
                     "extrapolated",
                     "read_scales",
+                    "walks",
                     "carry_period",
                 )
                 or f.name.endswith("_cap")
@@ -816,6 +882,17 @@ class RomTimingEstimate:
                 values[f.name] = val * limit_scale[CALIBRATED_DELAYS[f.name]]
             else:
                 values[f.name] = val * scale
+        for name, q, ordinary, carry in self.walks:
+            if name == corner:
+                values.update(
+                    clk_q=MEASURED_MARGIN * q,
+                    # REWIND asserts PTR_RSTN for the high phase only. A
+                    # shorter pulse can leave the coarse ring on word K
+                    # even with several CE-low clocks before the next read.
+                    min_high=MEASURED_MARGIN * ordinary / 2,
+                    normal_min_period=MEASURED_MARGIN * ordinary,
+                    min_period=MEASURED_MARGIN * carry,
+                )
         return RomTimingEstimate(**values)
 
 
@@ -869,6 +946,9 @@ def estimate_timing(
     check_mux1_precharge(spec)
     if calibration == "default":
         calibration = ROM_TIMING_CALIBRATION
+    walks = ()
+    if calibration is not None and calibration is ROM_TIMING_CALIBRATION and model is None:
+        walks = _paced_walks(spec)
     model = model or LogicalEffortModel()
     columns = column_um or {}
     c_fin, tau = model.c_fin_fF, model.tau_ps
@@ -975,10 +1055,16 @@ def estimate_timing(
         )
 
     column = lane.height / 1000
+    # Scale only the widened spans. The bridge and all via landings stay narrow.
+    wide_column = rom_m3.sample_um(spec, lane)
+    wide_top = rom_m3.sample_um(spec, spec.top_sense_lane) if spec.banks == 2 else 0
+    sample_load_um = sample_um + (wide_column + wide_top) * (rom_m3.SAMPLE_CAP_RATIO - 1)
     sample_branch_cap = (
-        gates["SAMPLE"] * c_fin / spec.banks + column * model.wire_cap_fF_per_um
+        gates["SAMPLE"] * c_fin / spec.banks
+        + (column + wide_column * (rom_m3.SAMPLE_CAP_RATIO - 1)) * model.wire_cap_fF_per_um
     )
-    sample_col_rc = OHM_PER_UM["M3"] * column * sample_branch_cap / 2000
+    sample_r = OHM_PER_UM["M3"] * column + rom_m3.R_DELTA * wide_column
+    sample_col_rc = sample_r * sample_branch_cap / 2000
 
     q_um = max(
         (um for pin, um in columns.items() if pin.startswith(("Q[", "Q<"))),
@@ -991,7 +1077,7 @@ def estimate_timing(
     clk_q = (
         request
         + stage("C_SN")
-        + stage("SAMPLE", sample_um)
+        + stage("SAMPLE", sample_load_um)
         + sample_col_rc
         + stage(f"S_SAMPLEB_R{worst_row}", lane_row_um)
         + stage(f"S_SAMPLEL_R{worst_row}", lane_row_um)
@@ -1040,16 +1126,21 @@ def estimate_timing(
     discharge = (
         tau * bitline_fF / (2 * fins * array_drive * c_fin) + mux_pass
     ) * skew_scale
+    # The far word discharges a distributed half-bitline. The sense node
+    # sees the wire's first moment in addition to the cell and mux delay.
+    bl_r = OHM_PER_UM["M2"] * spec.half.width / 1000
+    discharge += bl_r * bitline_fF / 2000
     wl_cap_um = (
         spec.cells.height + (spec.top_cells.height if spec.banks == 2 else 0)
     ) / 1000
-    wl_branch_um = (
-        max(spec.cells.height, spec.top_cells.height) / 1000
-        if spec.banks == 2
-        else spec.cells.height / 1000
-    )
+    arrays = (spec.cells, spec.top_cells) if spec.banks == 2 else (spec.cells,)
+    wl_cap_um += sum(map(rom_m3.wordline_um, arrays)) * (rom_m3.WL_CAP_RATIO - 1)
     wl_branch_cap = load("WL<0>", wl_cap_um) / spec.banks
-    wl_rc = OHM_PER_UM["M3"] * wl_branch_um * wl_branch_cap / 2000
+    wl_r = max(
+        OHM_PER_UM["M3"] * (a.height / 1000) + rom_m3.R_DELTA * rom_m3.wordline_um(a)
+        for a in arrays
+    )
+    wl_rc = wl_r * wl_branch_cap / 2000
     if spec.sequential:
         # Sequential path: EVAL -> FE<0> (single AND2) -> DW0_N -> WL<0> (no binary predecoder tree).
         decode = stage("FE<0>", 2.0 * row_um) + stage("DW0_N") + stage("WL<0>", wl_cap_um) + wl_rc
@@ -1058,7 +1149,7 @@ def estimate_timing(
     capture = (
         stage("READY", ready_um)
         + stage("C_SN")
-        + stage("SAMPLE", sample_um)
+        + stage("SAMPLE", sample_load_um)
         + sample_col_rc
     )
     t_sel_prech = 0.0
@@ -1093,14 +1184,14 @@ def estimate_timing(
             t_sel_prech *= calibration.sel_prech_scale
         read = request + t_sel_prech + evaluate + decode + discharge + capture
         # Post-read drain only (SAMPLE falls, EVAL falls); no global bitline precharge.
-        precharge = request + stage("C_SN") + stage("SAMPLE", sample_um) + evaluate
+        precharge = request + stage("C_SN") + stage("SAMPLE", sample_load_um) + evaluate
     else:
         read = request + evaluate + decode + discharge + capture
         # CLK rises: SAMPLE falls, EVAL falls, PRECHN falls and the bitlines recover
         # through the bitline precharge pFETs.
         recover = tau * bitline_fF / (2 * (lane.p_fins or 4) * periph_drive * c_fin)
         precharge = (
-            request + stage("C_SN") + stage("SAMPLE", sample_um) + evaluate + recover
+            request + stage("C_SN") + stage("SAMPLE", sample_load_um) + evaluate + recover
         )
 
     def pin_cap(net: str, port: str) -> float:
@@ -1167,6 +1258,11 @@ def estimate_timing(
             segments = spec.sample_return_segments
             length = sum(um for _, um in segments)
             ohms, ff = wire_rc(segments, model.wire_cap_fF_per_um)
+            wide_ack = rom_m3.ack_um(spec)
+            extra_um = wide_ack * (rom_m3.ACK_CAP_RATIO - 1)
+            length += extra_um
+            ohms += wide_ack * rom_m3.R_DELTA
+            ff += extra_um * model.wire_cap_fF_per_um
             return_rc = ohms * ff / 2000
             receiver = stage(lane.feedback_net, lane_row_um + length)
             fb_extra = sample_col_rc + 2 * (receiver + return_rc) + done
@@ -1250,7 +1346,7 @@ def estimate_timing(
         )
         trunk_cap_fF = (
             trunk_prech_cap_fF
-            + load("SAMPLE", across_um)
+            + load("SAMPLE", sample_load_um)
             + load("EVAL", across_um)
             + load("DW0_N")
             + seq_ring_cap_fF
@@ -1260,7 +1356,7 @@ def estimate_timing(
     else:
         trunk_cap_fF = (
             trunk_prech_cap_fF
-            + load("SAMPLE", across_um)
+            + load("SAMPLE", sample_load_um)
             + load("EVAL", across_um)
             + load("DW0_N")
             + 0.5
@@ -1351,7 +1447,8 @@ def estimate_timing(
                 for corner, (_, scale) in CORNERS.items()
             ),
         }
-    return RomTimingEstimate(
+    result = RomTimingEstimate(
+        walks=walks,
         clk_q=q_margin * clk_q,
         slew=q_margin * slew,
         setup=max(MARGIN * setup, MIN_CONSTRAINT_PS),
@@ -1386,6 +1483,7 @@ def estimate_timing(
         carry_period=carry_period,
         **calibrated,
     )
+    return result.at("typical") if walks else result
 
 
 def _bus_type(name: str, width: int) -> str:
@@ -1657,12 +1755,17 @@ def liberty_timing(
         normal *= MEASURED_MARGIN
     else:
         normal = None
+    high = MEASURED_MARGIN * measured.min_high
+    # Characterization's phase search reads data without a rewind.
+    for name, _, ordinary, _ in _paced_walks(spec):
+        if name == corner:
+            high = max(high, MEASURED_MARGIN * ordinary / 2)
     return LibertyTiming(
         corner,
         MEASURED_MARGIN * max(measured.clk_q_rise[load], measured.clk_q_fall[load]),
         MEASURED_MARGIN * period,
         MEASURED_MARGIN * measured.min_low,
-        MEASURED_MARGIN * measured.min_high,
+        high,
         "spice",
         paced=spec.ce_paced,
         normal_read_interval=normal,

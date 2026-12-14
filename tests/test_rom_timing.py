@@ -2316,3 +2316,13 @@ def test_periph_vt_skew_sense_ss_speedup_energy_leakage_and_characterize(
     assert ct.min_period is not None and ct.min_period > 0
     assert ct.read_energy_pj is not None and ct.read_energy_pj > 0
     assert ct.leakage_uw is not None and ct.leakage_uw > 0
+
+
+def test_report_rejects_other_wire_corner(tmp_path, monkeypatch):
+    from chipforge_asap7.devices import rom_timing
+
+    spec = _macro()
+    report = _report(tmp_path, spec)
+    monkeypatch.setitem(rom_timing.OHM_PER_UM, "M2", rom_timing.OHM_PER_UM["M2"] + 1)
+    with pytest.raises(ValueError, match="different circuit"):
+        load_report(report, spec)
