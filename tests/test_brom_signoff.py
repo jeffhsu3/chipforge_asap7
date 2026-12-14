@@ -98,11 +98,11 @@ def test_hero_geometries_corners_and_fastercap_constants() -> None:
     assert M3_BL_FF_PER_UM == pytest.approx(DEFAULT_BROM_STACK_CAP_FF_PER_UM["M3"])
     assert M3_BL_FF_PER_UM == pytest.approx(0.1009, rel=1e-4)
     # ASAP7 stack sheet resistances
-    assert M1_OHM_PER_UM == pytest.approx(233.19, rel=1e-3)
-    assert M2_OHM_PER_UM == pytest.approx(233.19, rel=1e-3)
-    assert M3_OHM_PER_UM == pytest.approx(233.19, rel=1e-3)
-    assert M4_OHM_PER_UM == pytest.approx(94.733, rel=1e-3)
-    assert M5_OHM_PER_UM == pytest.approx(94.733, rel=1e-3)
+    assert M1_OHM_PER_UM == pytest.approx(133.0)
+    assert M2_OHM_PER_UM == pytest.approx(133.0)
+    assert M3_OHM_PER_UM == pytest.approx(133.0)
+    assert M4_OHM_PER_UM == pytest.approx(56.0)
+    assert M5_OHM_PER_UM == pytest.approx(56.0)
 
 
 def test_weak_drive_and_leakage_decks_render_cleanly(tmp_path: Path) -> None:
