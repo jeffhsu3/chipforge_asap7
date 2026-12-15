@@ -647,3 +647,26 @@ def test_extended_width_and_depth_rc_maximum_wires_pass_500mhz(
     assert data["min_write_margin_ps"] > 20.0
     if corner == "ss":
         assert data["clk_q_max_ps"] < data["ss_liberty_nom_ps"]
+
+
+def test_benches_stretch_past_128_words_to_cover_the_minimum_period():
+    """The benches' periods were set at 128 words.  A deeper or wider macro
+    stretches them by its estimated minimum period over 128x28's, so its
+    accesses fit; macros of 128 words up to 28 bits keep them as they were."""
+    from chipforge_asap7.sram1r1w.characterize import _bench_stretch
+    from chipforge_asap7.sram1r1w.periphery import MAX_BITS_BY_WORDS
+    from chipforge_asap7.sram1r1w.views import estimate_timing
+
+    # measure_setup_hold's two-cycle period at 128 words, the shortest bench cycle.
+    for corner, short, period_ps in (("fast", "ff", 620.0), ("typical", "tt", 740.0), ("slow", "ss", 1100.0)):
+        last = 0.0
+        for words, max_bits in MAX_BITS_BY_WORDS.items():
+            for bits in sorted({2, min(28, max_bits), max_bits}):
+                spec = MacroSpec(words // 4, bits)
+                stretch = _bench_stretch(spec, corner)
+                if words <= 128 and bits <= 28:
+                    assert stretch == 1.0, (spec.name, corner)
+                assert period_ps * stretch >= estimate_timing(spec, short).min_period_ps, (spec.name, corner)
+            assert stretch >= last, (spec.name, corner)
+            last = stretch
+        assert last > 2.0, corner  # 1024x64

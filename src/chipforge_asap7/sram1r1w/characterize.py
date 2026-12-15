@@ -111,7 +111,7 @@ from .periphery import (
     macro_pins,
     replica_nets,
 )
-from .views import macro_liberty
+from .views import estimate_timing, macro_liberty
 
 __all__ = [
     "BITCELL_8T_BITLINE_ENTRIES",
@@ -1524,6 +1524,26 @@ def _run_dc_op_leakage_nw(
     raise RuntimeError(f"DC OP leakage ({tag}) failed at {corner.name}: {last_err}")
 
 
+# ── Bench periods ─────────────────────────────────────────────────────────────
+
+#: The macro the benches' periods, stop times and search limits were set on;
+#: every macro of 128 words or fewer cycles within them.
+_TUNED_SPEC = MacroSpec(32, 28)
+
+
+@cache
+def _bench_stretch(spec: MacroSpec, corner: str) -> float:
+    """How many times longer `spec`'s cycle is than the 128x28 macro's at
+    `corner`, by `estimate_timing`'s minimum period, and at least 1.
+
+    The benches' periods, stop times and search limits were set at 128 words.
+    A 256- to 1024-word macro's access, write pulse and precharge take
+    longer, and its wider control end closes the access latches later, so
+    each bench stretches them by this factor to keep the slack it had there."""
+    ref = estimate_timing(_TUNED_SPEC, corner).min_period_ps
+    return max(1.0, estimate_timing(spec, corner).min_period_ps / ref)
+
+
 # ── Parallel Batched Binary Search ────────────────────────────────────────────
 
 
@@ -2061,6 +2081,7 @@ def measure_2d_delay_slew(
         period_ps = 1050.0 if red.spec.bits >= 16 else 950.0
     else:
         period_ps = 900.0 if red.spec.bits >= 16 else 800.0
+    period_ps *= _bench_stretch(red.spec, corner.name)
     w_addr = (red.spec.wordlines - 1) * MUX_ROWS + 2
     # Cycle 0: read addr 0 (Xbit_far: 0->1) + write w_addr (flip Xbit_far 0->1, Xbit0 1->0).
     # Cycle 1: read addr 1 (Xbit_far: 1->0) + write w_addr (flip Xbit_far 1->0, Xbit0 0->1).
@@ -2360,8 +2381,12 @@ def measure_setup_hold(
     """
     vdd = corner.vdd
     ramp_ps = 20.0
-    cyc_p = 1100.0 if corner.name == "slow" else (740.0 if corner.name == "typical" else 620.0)
+    stretch = _bench_stretch(red.spec, corner.name)
+    cyc_p = stretch * (1100.0 if corner.name == "slow" else (740.0 if corner.name == "typical" else 620.0))
     clk_high = 0.45 * cyc_p
+    # The address and DIN latches close on their port's LCK, which a wider
+    # control end delays: their hold searches start and may reach further.
+    latch_hold_hi, hold_max = 60.0 * stretch, 140.0 * stretch
     a = red.spec.address_bits
     addr_msb = a - 1
     w_slot_msb = (1 << (addr_msb - 2)) if addr_msb >= 2 else 0
@@ -2538,7 +2563,7 @@ def measure_setup_hold(
             it[0] += 1
             return _eval_batch(_chk, vs)
 
-        w_ho, r_ho = _search_pair(_batch, -10.0, 60.0, points=4, resolution=resolution, max_high=140.0)
+        w_ho, r_ho = _search_pair(_batch, -10.0, 60.0, points=4, resolution=resolution, max_high=hold_max)
         return round(max(0.0, w_ho), 2), round(max(0.0, r_ho), 2)
 
     # ── 2. Address setup & hold (WADDR + RADDR co-simulated, 2 cycles = r+f) ─
@@ -2650,7 +2675,9 @@ def measure_setup_hold(
             it[0] += 1
             return _eval_batch(_chk, vs)
 
-        wa_ho, ra_ho = _search_pair(_batch, -10.0, 60.0, points=4, resolution=resolution, max_high=140.0)
+        wa_ho, ra_ho = _search_pair(
+            _batch, -10.0, latch_hold_hi, points=4, resolution=resolution, max_high=hold_max
+        )
         return round(max(0.0, wa_ho), 2), round(max(0.0, ra_ho), 2)
 
     # ── 3. DIN setup & hold (2 cycles = fall + rise writing addr 0 & addr 1) ─
@@ -2728,7 +2755,13 @@ def measure_setup_hold(
             return _eval_batch(_chk, vs)
 
         return round(
-            max(0.0, _search_limit(_batch, -10.0, 60.0, points=4, resolution=resolution, max_high=140.0)), 2
+            max(
+                0.0,
+                _search_limit(
+                    _batch, -10.0, latch_hold_hi, points=4, resolution=resolution, max_high=hold_max
+                ),
+            ),
+            2,
         )
 
     # Run all 6 setup/hold sweeps concurrently (leaf SPICE calls share `_pool`).
@@ -2796,10 +2829,12 @@ def measure_mpw_min_period(
     # 2) DOUT_far reads 1 cleanly (>0.8*VDD);
     # 3) Xbit_far flips 0->1 with positive write margin (>= 10 ps before WWL falls).
     mpwh_iter = [0]
+    stretch = _bench_stretch(red.spec, corner.name)
     if red.spec.bits > 16:
         mpwh_stop = 1350.0 if corner.name == "slow" else 900.0
     else:
         mpwh_stop = 1050.0 if corner.name == "slow" else 720.0
+    mpwh_stop *= stretch
 
     def _check_mpwh(idx: int, t_high: float) -> bool:
         edge = 120.0
@@ -2866,6 +2901,7 @@ def measure_mpw_min_period(
         t_high_gen = 820.0 if corner.name == "slow" else 540.0
     else:
         t_high_gen = 680.0 if corner.name == "slow" else 460.0
+    t_high_gen *= stretch
 
     def _check_mpwl(idx: int, t_low: float) -> bool:
         e0 = 120.0
@@ -2918,11 +2954,13 @@ def measure_mpw_min_period(
     # Run mpw_high and mpw_low searches concurrently on `_pool` (2 batches with points=5).
     with ThreadPoolExecutor(max_workers=2) as mpw_pool:
         f_hi = mpw_pool.submit(
-            _search_limit, _mpwh_batch, 25.0, hi_bound, points=5, resolution=resolution, max_high=450.0
-        )
+            _search_limit, _mpwh_batch, 25.0, hi_bound, points=5, resolution=resolution,
+            max_high=450.0 * stretch,
+        )  # fmt: skip
         f_lo = mpw_pool.submit(
-            _search_limit, _mpwl_batch, 25.0, lo_bound_hi, points=5, resolution=resolution, max_high=500.0
-        )
+            _search_limit, _mpwl_batch, 25.0, lo_bound_hi, points=5, resolution=resolution,
+            max_high=500.0 * stretch,
+        )  # fmt: skip
         mpw_high = round(f_hi.result(), 2)
         mpw_low = round(f_lo.result(), 2)
 
@@ -2987,9 +3025,12 @@ def measure_mpw_min_period(
         return _eval_batch(_check_period, vals)
 
     per_lo = max(200.0, mpw_high + mpw_low)
-    per_hi = 1100.0 if corner.name == "slow" else (800.0 if corner.name == "typical" else 650.0)
+    per_hi = stretch * (1100.0 if corner.name == "slow" else (800.0 if corner.name == "typical" else 650.0))
     min_period = round(
-        _search_limit(_per_batch, per_lo, per_hi, points=4, resolution=resolution, max_high=2400.0), 2
+        _search_limit(
+            _per_batch, per_lo, per_hi, points=4, resolution=resolution, max_high=2400.0 * stretch
+        ),
+        2,
     )
     return mpw_high, mpw_low, min_period
 
@@ -3038,6 +3079,7 @@ def measure_mode_energies(
         period_ps = 1100.0 if spec.bits >= 16 else 1000.0
     else:
         period_ps = 950.0 if spec.bits >= 16 else 850.0
+    period_ps *= _bench_stretch(spec, corner.name)
     ramp_ps = 20.0
     init_cells = _init_cells_standard(red)
     w_slot = spec.wordlines - 1

@@ -34,6 +34,16 @@ characterizer first and writes `<name>_timing.json` (with `--corners`,
 saved `chipforge_asap7.sram_timing.v1` report. Without either, the Liberty
 is estimated (see [Pins and views](#pins-and-views)).
 
+The characterizer's benches were set on macros of 128 words. A deeper or
+wider macro's access, write pulse and precharge take longer, so each bench
+stretches its periods, stop times and search limits by `_bench_stretch`:
+how many times longer the macro's `estimate_timing` minimum period is than
+128x28's, at least 1. That is 1.3 to 1.7 at 512 words and 2.0 to 2.6 at
+1024 words; macros of 128 words up to 28 bits keep the old benches. At
+1024×64, typical, the delay bench's CLK to `DOUT` (505 ps) is the same
+either way. On the old 1,100 ps period the energy bench gave 7% less read
+energy (1.64 pJ, not 1.77).
+
 ## Interface and timing contract
 
 `MacroSpec(wordlines, bits)` (`periphery.py`) is a macro of `4 * wordlines`
