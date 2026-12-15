@@ -316,6 +316,13 @@ Rules:
 - The input pins are two M4 tracks (96 nm) apart
   (`control_end.INPUT_PIN_PITCH`), or their V4s and M5 break DRC. This makes
   the band 0.9 µm taller at 128x16 and 1.3 µm at 128x28.
+- Past `RANK_BITS` the read select rows, the controller and literal rows,
+  and the write select rows are packed apart, and each pack is told the
+  others' inputs. A net made in one pack and taken in another (`WALN<k>`,
+  `RALN<k>`, `WEN`, `REN`) must leave its row on an output pin, or the
+  select rows' pins for it are wired to nothing. The router counts a net as
+  driven only where a row's pin carries it, so such a net fails the build
+  ("nets with no driver").
 
 ### The column stacks
 

@@ -956,6 +956,30 @@ def test_sram1r1w_128x28_write_views_passes_openroad_read_lef(tmp_path: Path, ex
     assert f"MASTER {spec.name} BLOCK {len(macro_pins(spec))}" in out
 
 
+@pytest.mark.parametrize(("wordlines", "bits"), [(64, 2), (128, 64), (256, 64)])
+def test_predecoded_control_rows_pin_every_net_another_row_takes(wordlines, bits):
+    """Past RANK_BITS the select rows and the controller/literal rows are
+    packed apart; a net one row makes and another takes (the literals'
+    WALN/RALN<k>, WEN, REN) must still leave its row on an output pin."""
+    from chipforge_asap7.devices.gate_row import GateRowSpec
+    from chipforge_asap7.sram1r1w.control_end import control_items
+    from chipforge_asap7.sram1r1w.periphery import (
+        RANK_BITS,
+        ROW_TAP_REACH_NM,
+        MacroSpec,
+    )
+
+    spec = MacroSpec(wordlines, bits)
+    assert spec.upper_bits > RANK_BITS
+    items = control_items(spec, ROW_TAP_REACH_NM, set())
+    rows = [it.spec for it in items if isinstance(it.spec, GateRowSpec)]
+    for row in rows:
+        made = {g.out for g in row.gates}
+        taken = {i for other in rows if other is not row for i in other.inputs}
+        unpinned = made & taken - set(row.outputs)
+        assert not unpinned, (row.name, sorted(unpinned))
+
+
 @pytest.mark.parametrize(("wordlines", "bits"), [(8, 32), (64, 64), (128, 64), (256, 64)])
 def test_extended_depths_and_wide_64w_build_with_disjoint_nets_and_lef(wordlines, bits):
     """32..1024-word macros up to 64 bits build clean LEFs with disjoint M4/M5 band nets."""

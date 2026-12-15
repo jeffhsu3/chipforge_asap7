@@ -91,20 +91,34 @@ def control_items(spec: MacroSpec, max_width: int, exported: set[str]) -> list[I
     latch_ins = {n for items in groups.values() for item in items for pin, n in item.nets.items()
                  if pin == "PRECHN" or pin.startswith("D<")}  # fmt: skip
 
-    def to_items(raw_gates: list[Gate], tag: str) -> list[Item]:
-        rows = _pack(raw_gates, exported | latch_ins, max_width, tag)
+    def to_items(
+        raw_gates: list[Gate], tag: str, used_elsewhere: frozenset[str] = frozenset()
+    ) -> list[Item]:
+        rows = _pack(raw_gates, exported | latch_ins | used_elsewhere, max_width, tag)
         return [Item(row.name, row, {p: p for p in [*row.inputs, *row.outputs]}) for row in rows]
 
     if spec.upper_bits > RANK_BITS:
-        rs_items = to_items(_renamed(spec.select_rows["R"], "RS_", {}), f"{name}_rs")
         ctrl_gates: list[Gate] = []
         for port in PORTS:
             ctrl_gates += _renamed(spec.controllers[port], f"C{port}_", CONTROLLER_NETS[port])
         ctrl_gates += _renamed(spec.literals, "N_", {})
-        gates = [
-            *to_items(ctrl_gates, f"{name}_c"),
-            *to_items(_renamed(spec.select_rows["W"], "WS_", {}), f"{name}_ws"),
-        ]
+        packs = {
+            "rs": _renamed(spec.select_rows["R"], "RS_", {}),
+            "c": ctrl_gates,
+            "ws": _renamed(spec.select_rows["W"], "WS_", {}),
+        }
+        # `_pack` makes a net an output pin only if a gate of its own pack (or
+        # `exported`) takes it, so each pack is also given the others' inputs:
+        # else a net made in one pack and taken in another (the literals'
+        # WALN/RALN<k>, the controllers' WEN/REN) stays inside its row, and the
+        # select rows' pins for it are wired to nothing.
+        packed = {
+            tag: to_items(gs, f"{name}_{tag}",
+                          frozenset(i for t, other in packs.items() if t != tag for g in other for i in g.ins))
+            for tag, gs in packs.items()
+        }  # fmt: skip
+        rs_items = packed["rs"]
+        gates = [*packed["c"], *packed["ws"]]
         order = [*groups["DL"], *groups["E"], *rs_items, *groups["R"], *groups["W"]]
     else:
         gates = to_items(control_gates(spec), name)
