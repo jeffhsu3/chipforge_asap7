@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from .rom_lane import RomLaneSpec
 
 # Ratios from scripts/rom_m3_cap.py. Keep each model's narrow-wire calibration.
+# A converged solve at the stack's published heights gives 1.31, 1.32 and 1.26.
 WL_CAP_RATIO = 1.311
 SAMPLE_CAP_RATIO = 1.590
 ACK_CAP_RATIO = 1.412

@@ -130,6 +130,7 @@ SLICE_NAND_FINS = RUNSET_ACTIVE_FINS
 #: neighbours, over the array's own M1 and M2 and under each column's two M4
 #: ties, at the open stack's heights and k = 2.7, gives 0.185 fF/um at 54 nm
 #: against 0.119 at 18 nm: 1.51 and 1.60 at solver tolerances of 5 and 3%.
+#: That was before the stack took the published via heights, which give 1.49.
 #: Scaling the nominal figure by the ratio (0.31 fF/um) is the heavier
 #: reading; adding the solved difference to it would give 0.27.
 WIDE_WORDLINE_CAP_RATIO = 1.55

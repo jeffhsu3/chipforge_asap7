@@ -76,6 +76,8 @@ V3_OHM = _STACK["M3"].via_resistance_ohm
 #: cell wiring below; nothing above): 0.0655 fF/um to each adjacent rail, and
 #: 0.0169 to ground plus 0.0032 to each second neighbour, counted as ground.
 #: Without the plane the coupling is 0.0673; over a solid M3, 0.0600.
+#: The plane was 78 nm down.  At the 115 nm of the stack's published heights a
+#: rail's total is 1% lower.
 #: In the same 2-D model, M6 over the M4 ground plane is a 4/3 scale
 #: copy of M4 over M2: width/thickness/pitch/plane clearance are
 #: 32/64/64/104 vs 24/48/48/78 nm. Capacitance per unit length is scale invariant.

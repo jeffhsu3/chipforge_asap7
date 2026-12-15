@@ -5,12 +5,15 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
+from itertools import pairwise
 from pathlib import Path
 
 import gdspy
 import pytest
 
 from chipforge_asap7.devices import FinFETSpec, build_finfet
+from chipforge_asap7.verification import stack
 from chipforge_asap7.verification.lvs import (
     render_finfet_lvs_schematic,
     run_lvs,
@@ -67,6 +70,45 @@ def test_wire_resistance_by_width():
         maximum = [wire_ohm_per_um(layer, nm, "maximum") for nm in range(12, 200)]
         assert typical == sorted(typical, reverse=True)
         assert all(a < b for a, b in zip(typical, maximum, strict=True))
+
+
+def test_via_heights_are_the_published_ones():
+    """The ASAP7 authors' via is a tenth taller than the metal under it is thick: 39.6,
+    52.8, 70.4 and 88 nm.  V0, which they do not give, is as tall as V1."""
+    metals = STACK_CONDUCTORS[2:]
+    gaps = [b.z_um - a.z_um - a.thickness_um for a, b in pairwise(metals)]
+    assert gaps == pytest.approx([1.1 * c.thickness_um for c in metals[:-1]])
+    local, m1 = STACK_CONDUCTORS[1:3]
+    assert m1.z_um - local.z_um - local.thickness_um == pytest.approx(gaps[0])
+
+
+def test_itf_has_the_stack():
+    """`asap7.itf` places the same metals at the same heights.  An ITF lists its layers from
+    the top: a conductor stands on the dielectric under it, inside those above it."""
+    text = re.sub(r"\$.*", "", Path(stack.__file__).with_name("asap7.itf").read_text())
+    layers = re.findall(r"(DIELECTRIC|CONDUCTOR|VIA)\s+(\w+)\s*\{(.*?)\}", text)
+    floor, metals, vias = 0.0, {}, {}
+    for kind, name, body in reversed(layers):
+        values = dict(re.findall(r"(\w+)=(\S+)", body))
+        if kind == "VIA":
+            vias[name] = values
+        elif kind == "CONDUCTOR":
+            metals[name] = (floor, floor + float(values["THICKNESS"]), values)
+        else:
+            floor += float(values["THICKNESS"])
+
+    ours = {c.name: c for c in STACK_CONDUCTORS}
+    lift = metals["M1"][0] - ours["M1"].z_um
+    for name in (f"M{n}" for n in range(1, 10)):
+        bottom, top, values = metals[name]
+        assert bottom - lift == pytest.approx(ours[name].z_um)
+        assert top - bottom == pytest.approx(ours[name].thickness_um)
+        assert float(values["WMIN"]) == pytest.approx(ours[name].thickness_um / 2)
+    assert metals["LIG"][1] == pytest.approx(metals["LISD"][1])
+    for lower, upper in pairwise(STACK_CONDUCTORS[2:]):
+        via = vias[lower.via_above.upper()]
+        assert (via["FROM"], via["TO"]) == (lower.name, upper.name)
+        assert float(via["AREA"]) == pytest.approx(lower.via_width_um**2)
 
 
 def test_unit_finfet_normalization_is_runnable_spice():
