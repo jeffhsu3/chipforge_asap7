@@ -590,20 +590,24 @@ def test_each_decoder_selects_one_row_and_one_wordline(port, wordlines):
 @pytest.mark.slow
 def test_the_access_latches_hold_within_the_liberty(tmp_path: Path, external_tool):
     """The hold bench at 64x2, typical: each port's latches ignore a change
-    the Liberty's hold after CLK rises, and LCK rises well before PRECHN."""
+    the Liberty's hold after CLK rises, and LCK rises well before PRECHN.
+    The bench has no wires, so it also stays within its own 128x28 anchor."""
     from chipforge_asap7.devices.rom_timing import CORNERS, default_osdi
     from chipforge_asap7.sram1r1w.macro_bench import run_hold_bench
     from chipforge_asap7.sram1r1w.periphery import MacroSpec
     from chipforge_asap7.sram1r1w.views import CORNERS as TIMING
+    from chipforge_asap7.sram1r1w.views import estimate_timing
 
     external_tool(shutil.which("ngspice") is not None, "ngspice is not installed")
     try:
         osdi = default_osdi(tmp_path)
     except FileNotFoundError as error:
         pytest.skip(str(error))
-    result = run_hold_bench(MacroSpec(16, 2), CORNERS["typical"], osdi, tmp_path / "hold")
-    for port in "WR":
-        assert result.hold_ps[port] <= TIMING["tt"].hold, result
+    spec = MacroSpec(16, 2)
+    liberty = estimate_timing(spec, "tt").hold_ps
+    result = run_hold_bench(spec, CORNERS["typical"], osdi, tmp_path / "hold")
+    for port, pin in (("W", "WADDR"), ("R", "RADDR")):
+        assert result.hold_ps[port] <= min(TIMING["tt"].hold, liberty[pin]), result
         assert result.lck_ps[port] < result.prechn_ps[port] - 20, result
 
 

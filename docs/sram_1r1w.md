@@ -377,9 +377,10 @@ Without these contacts the two outside rails were separate metal roots.
   drawn, so M6 and up route over it.
 - The Verilog is a behavioural model; a same-word read returns X.
 - Without a timing report, `estimate_timing` uses the [RC runs](#macro-timing)
-  for delay and energy and the 128×28 hold bench for hold. Setup starts from
-  a 30 ps estimate (`SETUP`), and the pin capacitances are estimated from
-  the gates each pin drives and its M4 wire.
+  for delay and energy and the [RC bench's latch hold](#access-latch-hold)
+  for the `WADDR`, `RADDR` and `DIN` hold. Setup starts from a 30 ps
+  estimate (`SETUP`), and the pin capacitances are estimated from the gates
+  each pin drives and its M4 wire.
 
 ### Tile checks
 
@@ -420,8 +421,44 @@ the same track.
 energy from RC transients at both depths. Read energy can exceed write
 energy because reads discharge the read port and drive the outputs.
 The Liberty interpolates within a depth and uses the same 1.25 delay
-margin as the split macro. Pin loads, setup, hold, slew, leakage, idle
-energy and minimum period remain estimates.
+margin as the split macro. Pin loads, setup, slew, leakage, idle energy
+and minimum period remain estimates; the hold is fitted to the RC bench
+(below).
+
+### Access latch hold
+
+`WADDR` and `DIN` latch on the write port's `LCK`, and `RADDR` on the read
+port's. Each holds until its `LCK` has shut the latches. Until 2026-12-15
+the Liberty took every macro's hold from `run_hold_bench` at 128×28, which
+has no wires: `WADDR` and `DIN` 15, 10 and 25 ps at tt, ff and ss, and
+`RADDR` 10, 5 and 20. On the reduced RC bench
+(`characterize.measure_setup_hold`, wire model `rc`), the `CLK` bar, the
+controller's wires and the `LCK` bus delay `LCK`, and more so as the control
+end widens with depth. Raw ps, from 5 ps search steps:
+
+| macro | corner | `WEB`, `REB` | `WADDR` | `RADDR` | `DIN` |
+|---|---|---|---|---|---|
+| 128×28 | ff / tt / ss | 1.2 / 1.2 / 1.2 | 20.8 / 26.4 / 34.8 | 15.2 / 20.8 / 26.4 | 23.6 / 26.4 / 37.6 |
+| 512×64 | ff / tt / ss | 9.6 / 6.8 / 6.8 | 34.5 / 37.2 / 51.7 | 25.8 / 28.6 / 39.3 | 34.5 / 41.4 / 51.7 |
+| 1024×64 | ff / tt / ss | 15.2 / 12.4 / 12.4 | 44.9 / 50.5 / 64.4 | 34.3 / 42.8 / 47.9 | 44.9 / 50.5 / 63.9 |
+
+`tests/test_sram_liberty.py` (`SRAM1R1W_HOLD_RUNS`) lists all 20 runs, from
+64×4 to 1024×64. `latch_hold_ps` adds three parts:
+- 128×28's hold (`_LATCH_HOLD_PS`).
+- How much later the macro's `LCK` arrives (`latch_clock_delay_ps`): 0.6 ps
+  per µm of `CLK` bar past 128×28's, and, for a narrow deep macro, its small
+  `LCK` NAND on a long bus (`_LATCH_DRIVE_PS`). These are fitted, within
+  about 1 ps, to `LCK` in one-cycle runs from 64×4 to 1024×64. A smaller
+  macro's `LCK` arrives at most a few ps sooner, so it keeps 128×28's hold.
+- From 256 words, where the control end predecodes the upper address bits,
+  the most any run held beyond that (`_PREDECODED_HOLD_PS`): 4.9 ps for the
+  write port at tt, 7.2 at ss.
+
+So every run is bounded before the 1.25 margin. At 1024×64 the Liberty's
+`WADDR` hold is 56, 66 and 81 ps at ff, tt and ss, where it was 13, 20 and
+34. `WEB` and `REB` latch on `CLK` itself and held at most 15 ps, within
+their 20 ps estimate (`ENABLE_HOLD`). The bench's `LCK` bus at 1024×64 is
+100 µm of M4. The drawn `wlck` is about 73 µm of M1 to M5, 32 µm of it M2.
 
 ## The chipforge backend
 

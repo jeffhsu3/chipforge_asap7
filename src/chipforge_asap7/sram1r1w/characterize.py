@@ -111,7 +111,13 @@ from .periphery import (
     macro_pins,
     replica_nets,
 )
-from .views import estimate_timing, macro_liberty
+from .views import (
+    clk_bar_um,
+    control_end_height_um,
+    estimate_timing,
+    latch_clock_bus_um,
+    macro_liberty,
+)
 
 __all__ = [
     "BITCELL_8T_BITLINE_ENTRIES",
@@ -885,7 +891,7 @@ def reduced_macro_netlist(
     io_gate_loads = _io_control_gate_loads()
     io_ctrl_nets = tuple(sorted(io_gate_loads))
     ctrl_w_um = spec.control_width_nm / 1000.0
-    ctrl_h_um = 6.5 + 0.18 * spec.bits + 0.03 * spec.wordlines
+    ctrl_h_um = control_end_height_um(spec)
     slots_phys = spec.wordlines + TAP_SLOTS * (spec.wordlines // default_tap_pitch(spec.wordlines))
     array_w_um = slots_phys * SLOT_UM
 
@@ -932,7 +938,7 @@ def reduced_macro_netlist(
         # Realistic distributed ASAP7 interconnect RC.
         # (a) Macro input M4 pin bars.
         pin_lengths_um: dict[str, float] = {
-            "clk": ctrl_w_um + 0.50 * ctrl_h_um,
+            "clk": clk_bar_um(spec),
             "web": 0.45 * ctrl_w_um + 0.6,
             "reb": 0.45 * ctrl_w_um + 0.6,
             **{f"waddr_{k}": 0.55 * ctrl_w_um + 0.8 for k in range(a_bits)},
@@ -952,10 +958,8 @@ def reduced_macro_netlist(
             )
 
         # (b) Internal control-end buses (wlck, rlck, WB[j], RB[j]).
-        w_rows = len(spec.access_latches["W"]) + len(spec.access_latches["DL"]) + len(spec.access_latches["DU"])
-        r_rows = len(spec.access_latches["R"])
-        wlck_um = (0.7 + 0.65 * w_rows) * ctrl_w_um + 0.35 * ctrl_h_um
-        rlck_um = (0.7 + 0.65 * r_rows) * ctrl_w_um
+        wlck_um = latch_clock_bus_um(spec, "W")
+        rlck_um = latch_clock_bus_um(spec, "R")
         _add_pi_segment(
             top_lines,
             rc_cnt,
