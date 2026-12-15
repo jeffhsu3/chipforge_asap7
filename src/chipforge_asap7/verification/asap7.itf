@@ -1,0 +1,110 @@
+$ ASAP7 interconnect stack, nominal, at drawn (1x) size.
+$
+$ ASAP7 is a predictive PDK that was never manufactured: these are its authors' numbers,
+$ not measurements.  Lengths are um, resistances ohm.
+$
+$ Sources
+$   [1] V. Vashishtha, "Predictive Process Design Kits for the 7 nm and 5 nm Technology
+$       Nodes", Arizona State University, 2019, keep.lib.asu.edu/items/157985.
+$       Table 3.1: thickness of every metal and via.  Table 6.1: STI.
+$   [2] L. T. Clark et al., "Design Flows and Collateral for the ASAP7 7nm FinFET Predictive
+$       Process Design Kit", MSE 2017, pages.hmc.edu/harris/research/asap7.pdf.
+$       Table II: sheet and via resistance.  Section III: low-k of ER 2.9 under a hard mask.
+$   [3] The PDK's extracted cells, asap7sc7p5t_28/CDL/xAct3D_extracted: all below M1.
+$   [4] ASAP7 design rule manual, release 1p7: minimum widths and spacings, GDS numbers.
+$
+$ Not published, and marked "assumed" below
+$   * V0 is as tall as V1: [3] gives them the same resistance, 19.4 and 19.5 ohm, on the
+$     same 18 nm cut.
+$   * The dielectric below V0 is oxide, and the low-k goes on for 1 um above M9.
+$ The hard mask's ER is 4.2 here.  [2] prints "42", which nearly doubles the coupling
+$ between neighbouring wires and is then twice what [3] has.
+$
+$ Check: the M1 and M2 of five of [3]'s cells (FAx1, DFFHQNx1, SDFHx1, DFFASRHQNx1 and
+$ ICGx4), solved in 3-D on this stack, couple 14% more from M2 to M2 and 24% more from M1
+$ to M2 than in [3].  OpenROAD 26Q4 reads this file without a warning.
+$
+$ Reading it
+$   * A conductor stands on the dielectric listed under it and is embedded in those above.
+$     So each metal has three: its own level, the hard mask over it and the level of the
+$     via above.  The last two together are the via's height, 1.1 times the metal's
+$     thickness.
+$   * RPSQ is for the drawn width.  [3] has 3.5 times as much on M1 and M2: 233 ohm/um at
+$     18 nm, where [2]'s 1.2 ohm/square gives 67.  The industry roadmaps expect about 133 at
+$     this pitch.
+$   * For a database at 4x, such as asap7_tech_4x, multiply THICKNESS, WMIN and SMIN by 4 and
+$     AREA by 16.  Resistance then stays right, and the extracted capacitance needs a
+$     factor of 1/4.
+$   * GATE, LIG and LISD are there for what lies under M1, not for device extraction.  LIG
+$     stands on the gate and touches LISD's side; [3] gives neither contact a resistance.
+$     SDT (GDS 88), which joins LISD to the source or drain, has no published height.
+
+TECHNOLOGY = asap7
+GLOBAL_TEMPERATURE = 25
+
+DIELECTRIC TOP_ild  { THICKNESS=1.0000 ER=2.9 }                              $ assumed
+DIELECTRIC M9_hm    { THICKNESS=0.0080 ER=4.2 }
+DIELECTRIC M9_ild   { THICKNESS=0.0800 ER=2.9 }
+CONDUCTOR  M9       { THICKNESS=0.0800 WMIN=0.040 SMIN=0.040 RPSQ=0.36 }     $ GDS 90
+
+DIELECTRIC V8_ild   { THICKNESS=0.0800 ER=2.9 }
+DIELECTRIC M8_hm    { THICKNESS=0.0080 ER=4.2 }
+DIELECTRIC M8_ild   { THICKNESS=0.0800 ER=2.9 }
+CONDUCTOR  M8       { THICKNESS=0.0800 WMIN=0.040 SMIN=0.040 RPSQ=0.36 }     $ GDS 80
+
+DIELECTRIC V7_ild   { THICKNESS=0.0640 ER=2.9 }
+DIELECTRIC M7_hm    { THICKNESS=0.0064 ER=4.2 }
+DIELECTRIC M7_ild   { THICKNESS=0.0640 ER=2.9 }
+CONDUCTOR  M7       { THICKNESS=0.0640 WMIN=0.032 SMIN=0.032 RPSQ=0.50 }     $ GDS 70
+
+DIELECTRIC V6_ild   { THICKNESS=0.0640 ER=2.9 }
+DIELECTRIC M6_hm    { THICKNESS=0.0064 ER=4.2 }
+DIELECTRIC M6_ild   { THICKNESS=0.0640 ER=2.9 }
+CONDUCTOR  M6       { THICKNESS=0.0640 WMIN=0.032 SMIN=0.032 RPSQ=0.50 }     $ GDS 60
+
+DIELECTRIC V5_ild   { THICKNESS=0.0480 ER=2.9 }
+DIELECTRIC M5_hm    { THICKNESS=0.0048 ER=4.2 }
+DIELECTRIC M5_ild   { THICKNESS=0.0480 ER=2.9 }
+CONDUCTOR  M5       { THICKNESS=0.0480 WMIN=0.024 SMIN=0.024 RPSQ=0.77 }     $ GDS 50
+
+DIELECTRIC V4_ild   { THICKNESS=0.0480 ER=2.9 }
+DIELECTRIC M4_hm    { THICKNESS=0.0048 ER=4.2 }
+DIELECTRIC M4_ild   { THICKNESS=0.0480 ER=2.9 }
+CONDUCTOR  M4       { THICKNESS=0.0480 WMIN=0.024 SMIN=0.024 RPSQ=0.77 }     $ GDS 40
+
+DIELECTRIC V3_ild   { THICKNESS=0.0360 ER=2.9 }
+DIELECTRIC M3_hm    { THICKNESS=0.0036 ER=4.2 }
+DIELECTRIC M3_ild   { THICKNESS=0.0360 ER=2.9 }
+CONDUCTOR  M3       { THICKNESS=0.0360 WMIN=0.018 SMIN=0.018 RPSQ=1.2 }      $ GDS 30
+
+DIELECTRIC V2_ild   { THICKNESS=0.0360 ER=2.9 }
+DIELECTRIC M2_hm    { THICKNESS=0.0036 ER=4.2 }
+DIELECTRIC M2_ild   { THICKNESS=0.0360 ER=2.9 }
+CONDUCTOR  M2       { THICKNESS=0.0360 WMIN=0.018 SMIN=0.018 RPSQ=1.2 }      $ GDS 20
+
+DIELECTRIC V1_ild   { THICKNESS=0.0360 ER=2.9 }
+DIELECTRIC M1_hm    { THICKNESS=0.0036 ER=4.2 }
+DIELECTRIC M1_ild   { THICKNESS=0.0360 ER=2.9 }
+CONDUCTOR  M1       { THICKNESS=0.0360 WMIN=0.018 SMIN=0.018 RPSQ=1.2 }      $ GDS 19
+
+DIELECTRIC V0_ild   { THICKNESS=0.0360 ER=2.9 }                              $ assumed
+DIELECTRIC LISD_hm  { THICKNESS=0.0036 ER=4.2 }                              $ assumed
+DIELECTRIC LISD_ild { THICKNESS=0.0270 ER=3.9 }                              $ assumed ER
+CONDUCTOR  LISD     { THICKNESS=0.0270 WMIN=0.024 SMIN=0.018 RPSQ=11.2 }     $ GDS 17
+DIELECTRIC CAP_ild  { THICKNESS=0.0210 ER=3.9 }                              $ assumed ER
+CONDUCTOR  LIG      { THICKNESS=0.0480 WMIN=0.016 SMIN=0.018 RPSQ=8.33 }     $ GDS 16, up to LISD's top
+DIELECTRIC GATE_ild { THICKNESS=0.0560 ER=3.9 }                              $ assumed ER
+CONDUCTOR  GATE     { THICKNESS=0.0560 WMIN=0.020 SMIN=0.034 RPSQ=7.14 }     $ GDS 7
+DIELECTRIC STI      { THICKNESS=0.0400 ER=3.9 }
+DIELECTRIC SUB      { THICKNESS=0.0001 ER=3.9 }                              $ its top is the ground plane
+
+VIA V8    { FROM=M8   TO=M9 AREA=0.001600 RPV=6.3 }                          $ GDS 85
+VIA V7    { FROM=M7   TO=M8 AREA=0.001024 RPV=8.2 }                          $ GDS 75
+VIA V6    { FROM=M6   TO=M7 AREA=0.001024 RPV=8.2 }                          $ GDS 65
+VIA V5    { FROM=M5   TO=M6 AREA=0.000576 RPV=11.8 }                         $ GDS 55
+VIA V4    { FROM=M4   TO=M5 AREA=0.000576 RPV=11.8 }                         $ GDS 45
+VIA V3    { FROM=M3   TO=M4 AREA=0.000324 RPV=17.2 }                         $ GDS 35
+VIA V2    { FROM=M2   TO=M3 AREA=0.000324 RPV=17.2 }                         $ GDS 25
+VIA V1    { FROM=M1   TO=M2 AREA=0.000324 RPV=17.2 }                         $ GDS 21
+VIA V0    { FROM=LISD TO=M1 AREA=0.000324 RPV=19.4 }                         $ GDS 18, on LISD
+VIA V0LIG { FROM=LIG  TO=M1 AREA=0.000324 RPV=19.4 }                         $ GDS 18, on LIG

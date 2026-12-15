@@ -1,13 +1,12 @@
 """ASAP7 process stack used by the open KPEX/FasterCap flow.
 
-Only part of the vertical/material stack is public.  Values recovered from the
-released xACT3D standard-cell netlists are marked ``released_xact``, the metals'
-resistance ``industry_roadmap`` or ``roadmap_interpolation`` (`WIRE_OHM_PER_UM`); geometry
-from the ASAP7 process paper is marked ``public_geometry``; the remaining
-dielectric and upper-metal values are explicit ``assumption`` or
-``extrapolation`` entries.  The generated protobuf JSON intentionally contains
-only fields understood by KPEX.  :func:`calibration_manifest` carries the
-provenance and uncertainty alongside it.
+The metals' and vias' heights from M1 up are the ASAP7 authors' (`STACK_CONDUCTORS`),
+and ``asap7.itf`` beside this module has the same stack as an ITF, with the authors' own
+resistances and dielectrics.  Resistances recovered from the released xACT3D
+standard-cell netlists are marked ``released_xact``, the metals' ``industry_roadmap`` or
+``roadmap_interpolation`` (`WIRE_OHM_PER_UM`).  The generated protobuf JSON
+intentionally contains only fields understood by KPEX.
+:func:`calibration_manifest` carries the provenance and uncertainty alongside it.
 """
 
 from __future__ import annotations
@@ -80,10 +79,12 @@ def _min_width_sheet_ohm(layer: str, width_um: float) -> float:
     return WIRE_OHM_PER_UM[WIRE_CORNER][layer] * width_um
 
 
-# Z locations preserve released thicknesses and the paper's 2:1 metal aspect
-# ratio.  Absolute dielectric gaps above M1 are not published; they are a
-# monotonic stack suitable for field solving, then calibrated/bounded against
-# the released INVxp33 xACT view.
+# A metal is twice as thick as its minimum width, and the via above it is a tenth taller
+# than the metal is thick, for the hard mask: table 3.1 of V. Vashishtha, "Predictive
+# Process Design Kits for the 7 nm and 5 nm Technology Nodes", Arizona State University,
+# 2019.  V0's height is not given.  It has V1's here, because the released netlists give
+# both the same resistance on the same cut.  V4 to V8's resistance is an assumption, 1.4
+# to 1.9 times the authors' 11.8, 8.2 and 6.3 ohm.
 STACK_CONDUCTORS: tuple[Conductor, ...] = (
     Conductor(
         "Gate",
@@ -117,7 +118,7 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         "M1",
         "m1",
         19,
-        0.223,
+        0.2446,
         0.036,
         _min_width_sheet_ohm("M1", 0.018),
         "industry_roadmap",
@@ -131,7 +132,7 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         "M2",
         "m2",
         20,
-        0.277,
+        0.3202,
         0.036,
         _min_width_sheet_ohm("M2", 0.018),
         "industry_roadmap",
@@ -145,7 +146,7 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         "M3",
         "m3",
         30,
-        0.331,
+        0.3958,
         0.036,
         _min_width_sheet_ohm("M3", 0.018),
         "industry_roadmap",
@@ -159,7 +160,7 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         "M4",
         "m4",
         40,
-        0.391,
+        0.4714,
         0.048,
         _min_width_sheet_ohm("M4", 0.024),
         "roadmap_interpolation",
@@ -173,7 +174,7 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         "M5",
         "m5",
         50,
-        0.463,
+        0.5722,
         0.048,
         _min_width_sheet_ohm("M5", 0.024),
         "roadmap_interpolation",
@@ -187,7 +188,7 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         "M6",
         "m6",
         60,
-        0.543,
+        0.6730,
         0.064,
         _min_width_sheet_ohm("M6", 0.032),
         "roadmap_interpolation",
@@ -201,7 +202,7 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         "M7",
         "m7",
         70,
-        0.639,
+        0.8074,
         0.064,
         _min_width_sheet_ohm("M7", 0.032),
         "roadmap_interpolation",
@@ -215,7 +216,7 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         "M8",
         "m8",
         80,
-        0.751,
+        0.9418,
         0.080,
         _min_width_sheet_ohm("M8", 0.040),
         "industry_roadmap",
@@ -229,7 +230,7 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         "M9",
         "m9",
         90,
-        0.871,
+        1.1098,
         0.080,
         _min_width_sheet_ohm("M9", 0.040),
         "industry_roadmap",
@@ -479,6 +480,8 @@ def technology_definition() -> dict[str, Any]:
                 "name": f"ild_{conductor.name.lower()}",
                 "layer_type": "LAYER_TYPE_SIMPLE_DIELECTRIC",
                 "simple_dielectric_layer": {
+                    # The authors give 2.9 and a thin hard mask.  2.7 is what the
+                    # released netlists' M2-to-M2 coupling needs at drawn widths.
                     "dielectric_k": 3.9 if conductor.name in {"Gate", "Local"} else 2.7,
                     "reference": "fox" if conductor.name == "Gate" else conductor.name,
                 },
@@ -552,7 +555,7 @@ def calibration_manifest() -> dict[str, Any]:
             "No public ASAP7 Calibre LVS/xACT rule deck is redistributed.",
             "Local combines GATE, LIG, and LISD into one distributed-R sheet.",
             "Diffusion resistance is represented at the terminal/contact boundary.",
-            "M3-M9 resistance and dielectric gaps are extrapolations.",
+            "V0's height, V4-V8's resistance and the dielectrics below M1 are assumptions.",
             "FasterCap models Manhattan 3-D conductors; FinFET device-internal capacitance remains in BSIM-CMG.",
         ],
     }
