@@ -91,11 +91,13 @@ from ..sram_liberty import (
     normalize_corner,
     save_sram_timing_report,
 )
+from ..verification.stack import wire_ohm_per_um
 from .array import (
     MUX_ROWS,
     REPLICA_CELL,
     REPLICA_CELL_NETLIST,
     TAP_SLOTS,
+    WORDLINE_M3_NM,
     default_tap_pitch,
 )
 from .column import BITCELL_NETLIST, ColumnSpec, _pin_name, column_pins
@@ -109,7 +111,13 @@ from .periphery import (
     macro_pins,
     replica_nets,
 )
-from .views import macro_liberty
+from .views import (
+    clk_bar_um,
+    control_end_height_um,
+    estimate_timing,
+    latch_clock_bus_um,
+    macro_liberty,
+)
 
 __all__ = [
     "BITCELL_8T_BITLINE_ENTRIES",
@@ -883,7 +891,7 @@ def reduced_macro_netlist(
     io_gate_loads = _io_control_gate_loads()
     io_ctrl_nets = tuple(sorted(io_gate_loads))
     ctrl_w_um = spec.control_width_nm / 1000.0
-    ctrl_h_um = 6.5 + 0.18 * spec.bits + 0.03 * spec.wordlines
+    ctrl_h_um = control_end_height_um(spec)
     slots_phys = spec.wordlines + TAP_SLOTS * (spec.wordlines // default_tap_pitch(spec.wordlines))
     array_w_um = slots_phys * SLOT_UM
 
@@ -930,7 +938,7 @@ def reduced_macro_netlist(
         # Realistic distributed ASAP7 interconnect RC.
         # (a) Macro input M4 pin bars.
         pin_lengths_um: dict[str, float] = {
-            "clk": ctrl_w_um + 0.50 * ctrl_h_um,
+            "clk": clk_bar_um(spec),
             "web": 0.45 * ctrl_w_um + 0.6,
             "reb": 0.45 * ctrl_w_um + 0.6,
             **{f"waddr_{k}": 0.55 * ctrl_w_um + 0.8 for k in range(a_bits)},
@@ -950,10 +958,8 @@ def reduced_macro_netlist(
             )
 
         # (b) Internal control-end buses (wlck, rlck, WB[j], RB[j]).
-        w_rows = len(spec.access_latches["W"]) + len(spec.access_latches["DL"]) + len(spec.access_latches["DU"])
-        r_rows = len(spec.access_latches["R"])
-        wlck_um = (0.7 + 0.65 * w_rows) * ctrl_w_um + 0.35 * ctrl_h_um
-        rlck_um = (0.7 + 0.65 * r_rows) * ctrl_w_um
+        wlck_um = latch_clock_bus_um(spec, "W")
+        rlck_um = latch_clock_bus_um(spec, "R")
         _add_pi_segment(
             top_lines,
             rc_cnt,
@@ -992,11 +998,15 @@ def reduced_macro_netlist(
         _add_pi_segment(top_lines, rc_cnt, "rblr_1", "rblr_mid", "rblr", 0.5 * rblr_r, 0.5 * rblr_c)
         rep_nets["rbl_0"] = "rblr_col"
 
-        # (d) Active wordlines: WWL on M3, RWL on M5, distributed pi-ladder to Xbit_far.
+        # (d) Active wordlines: WWL on M3 (36 nm wide past 32 bits), RWL on M5.
         for i in slots_tuple:
             for wl, layer in (("wwl", "M3"), ("rwl", "M5")):
-                r_per_um = OHM_PER_UM[layer]
-                c_per_um = CAP_FF_PER_UM[layer]
+                if wl == "wwl" and spec.wordline_m3 > WORDLINE_M3_NM:
+                    r_per_um = wire_ohm_per_um("M3", spec.wordline_m3)
+                    c_per_um = CAP_FF_PER_UM["M3"] * 1.28
+                else:
+                    r_per_um = OHM_PER_UM[layer]
+                    c_per_um = CAP_FF_PER_UM[layer]
                 # Upper half: driver -> Xreplica (0.5 col) -> Xbit0 (1.0 col) -> 4-seg ladder -> Xbit_far.
                 u_drv = f"{wl}u_{i}"
                 u_rep = f"{wl}u_{i}_rep"
@@ -1069,7 +1079,11 @@ def reduced_macro_netlist(
         for net in io_ctrl_nets:
             loads_per_col = io_gate_loads[net]
             n_segs = _LADDER_SEGS if net in critical_io_nets else 2
-            n_tracks = spec.sae_m5_tracks if net == "sae" else 1
+            n_tracks = (
+                spec.sae_m5_tracks
+                if net == "sae"
+                else (spec.wprechn_m5_tracks if net == "wprechn" else 1)
+            )
             r_net = r_m5 / n_tracks
             c_net = c_m5 * n_tracks
             r_v4_net = _R_V4 / n_tracks
@@ -1132,16 +1146,26 @@ def reduced_macro_netlist(
                         _emit_passive_gate(top_lines, load_cnt, l_end, model, length, tot_f - f0, bias, "vdd_p")
 
         # (f) DL<bit0> and DL<bit_far> M5 risers from DIN latches to column Write IO D.
+        # Overflow bits past 16 per half jog over array tap tracks on M4 to Write IO D.
         dl0_um = band_riser_um + 1.5 * COLUMN_UM
         dlf_um = band_riser_um + ((h + 0.5) if far_half == "U" else 0.5) * COLUMN_UM
-        for tag, bit_i, lum, target_map in (
-            ("dl0", bit0, dl0_um, b0_nets),
-            ("dlf", bit_far, dlf_um, bf_nets),
+        jog_um = ((h - 16) // 4 + 1) * 18 * SLOT_UM if h > 16 else 0.0
+        for tag, bit_i, lum, j_um, target_map in (
+            ("dl0", bit0, dl0_um, 0.0, b0_nets),
+            ("dlf", bit_far, dlf_um, jog_um, bf_nets),
         ):
             src = f"dl_{bit_i}"
             mid, dst = f"{src}_m", f"{src}_col"
             _add_pi_segment(top_lines, rc_cnt, f"{tag}_0", src, mid, 0.5 * lum * r_m5 + _R_V4, 0.5 * lum * c_m5)
-            _add_pi_segment(top_lines, rc_cnt, f"{tag}_1", mid, dst, 0.5 * lum * r_m5 + _R_V3, 0.5 * lum * c_m5)
+            _add_pi_segment(
+                top_lines,
+                rc_cnt,
+                f"{tag}_1",
+                mid,
+                dst,
+                0.5 * lum * r_m5 + OHM_PER_UM["M4"] * j_um + _R_V3,
+                0.5 * lum * c_m5 + CAP_FF_PER_UM["M4"] * j_um,
+            )
             target_map["d"] = dst
 
         # (g) DOUT<bit0> and DOUT<bit_far> M4 pin bars from Read IO Q to macro right edge.
@@ -1504,6 +1528,26 @@ def _run_dc_op_leakage_nw(
     raise RuntimeError(f"DC OP leakage ({tag}) failed at {corner.name}: {last_err}")
 
 
+# ── Bench periods ─────────────────────────────────────────────────────────────
+
+#: The macro the benches' periods, stop times and search limits were set on;
+#: every macro of 128 words or fewer cycles within them.
+_TUNED_SPEC = MacroSpec(32, 28)
+
+
+@cache
+def _bench_stretch(spec: MacroSpec, corner: str) -> float:
+    """How many times longer `spec`'s cycle is than the 128x28 macro's at
+    `corner`, by `estimate_timing`'s minimum period, and at least 1.
+
+    The benches' periods, stop times and search limits were set at 128 words.
+    A 256- to 1024-word macro's access, write pulse and precharge take
+    longer, and its wider control end closes the access latches later, so
+    each bench stretches them by this factor to keep the slack it had there."""
+    ref = estimate_timing(_TUNED_SPEC, corner).min_period_ps
+    return max(1.0, estimate_timing(spec, corner).min_period_ps / ref)
+
+
 # ── Parallel Batched Binary Search ────────────────────────────────────────────
 
 
@@ -1634,10 +1678,9 @@ def _integrate_window_pj(
             [float(np.interp(t1_ps, time_ps, power_w))],
         )
     )
-    if subtract_quiet:
-        t_q = t0_ps + 0.85 * (t1_ps - t0_ps)
-        q_mask = ts >= t_q
-        p_quiet = float(np.median(ps[q_mask])) if np.any(q_mask) else 0.0
+    if subtract_quiet and t1_ps > t0_ps:
+        t_q = t0_ps + 0.92 * (t1_ps - t0_ps)
+        p_quiet = float(np.median(np.interp(np.linspace(t_q, t1_ps, 33), ts, ps)))
         ps = ps - max(0.0, p_quiet)
     # W * ps = 1e-12 J = 1 pJ!
     return max(0.0, float(np.trapezoid(ps, ts)))
@@ -2042,6 +2085,7 @@ def measure_2d_delay_slew(
         period_ps = 1050.0 if red.spec.bits >= 16 else 950.0
     else:
         period_ps = 900.0 if red.spec.bits >= 16 else 800.0
+    period_ps *= _bench_stretch(red.spec, corner.name)
     w_addr = (red.spec.wordlines - 1) * MUX_ROWS + 2
     # Cycle 0: read addr 0 (Xbit_far: 0->1) + write w_addr (flip Xbit_far 0->1, Xbit0 1->0).
     # Cycle 1: read addr 1 (Xbit_far: 1->0) + write w_addr (flip Xbit_far 1->0, Xbit0 0->1).
@@ -2341,8 +2385,12 @@ def measure_setup_hold(
     """
     vdd = corner.vdd
     ramp_ps = 20.0
-    cyc_p = 1100.0 if corner.name == "slow" else (740.0 if corner.name == "typical" else 620.0)
+    stretch = _bench_stretch(red.spec, corner.name)
+    cyc_p = stretch * (1100.0 if corner.name == "slow" else (740.0 if corner.name == "typical" else 620.0))
     clk_high = 0.45 * cyc_p
+    # The address and DIN latches close on their port's LCK, which a wider
+    # control end delays: their hold searches start and may reach further.
+    latch_hold_hi, hold_max = 60.0 * stretch, 140.0 * stretch
     a = red.spec.address_bits
     addr_msb = a - 1
     w_slot_msb = (1 << (addr_msb - 2)) if addr_msb >= 2 else 0
@@ -2519,7 +2567,7 @@ def measure_setup_hold(
             it[0] += 1
             return _eval_batch(_chk, vs)
 
-        w_ho, r_ho = _search_pair(_batch, -10.0, 60.0, points=4, resolution=resolution, max_high=140.0)
+        w_ho, r_ho = _search_pair(_batch, -10.0, 60.0, points=4, resolution=resolution, max_high=hold_max)
         return round(max(0.0, w_ho), 2), round(max(0.0, r_ho), 2)
 
     # ── 2. Address setup & hold (WADDR + RADDR co-simulated, 2 cycles = r+f) ─
@@ -2631,7 +2679,9 @@ def measure_setup_hold(
             it[0] += 1
             return _eval_batch(_chk, vs)
 
-        wa_ho, ra_ho = _search_pair(_batch, -10.0, 60.0, points=4, resolution=resolution, max_high=140.0)
+        wa_ho, ra_ho = _search_pair(
+            _batch, -10.0, latch_hold_hi, points=4, resolution=resolution, max_high=hold_max
+        )
         return round(max(0.0, wa_ho), 2), round(max(0.0, ra_ho), 2)
 
     # ── 3. DIN setup & hold (2 cycles = fall + rise writing addr 0 & addr 1) ─
@@ -2709,7 +2759,13 @@ def measure_setup_hold(
             return _eval_batch(_chk, vs)
 
         return round(
-            max(0.0, _search_limit(_batch, -10.0, 60.0, points=4, resolution=resolution, max_high=140.0)), 2
+            max(
+                0.0,
+                _search_limit(
+                    _batch, -10.0, latch_hold_hi, points=4, resolution=resolution, max_high=hold_max
+                ),
+            ),
+            2,
         )
 
     # Run all 6 setup/hold sweeps concurrently (leaf SPICE calls share `_pool`).
@@ -2777,10 +2833,12 @@ def measure_mpw_min_period(
     # 2) DOUT_far reads 1 cleanly (>0.8*VDD);
     # 3) Xbit_far flips 0->1 with positive write margin (>= 10 ps before WWL falls).
     mpwh_iter = [0]
+    stretch = _bench_stretch(red.spec, corner.name)
     if red.spec.bits > 16:
         mpwh_stop = 1350.0 if corner.name == "slow" else 900.0
     else:
         mpwh_stop = 1050.0 if corner.name == "slow" else 720.0
+    mpwh_stop *= stretch
 
     def _check_mpwh(idx: int, t_high: float) -> bool:
         edge = 120.0
@@ -2847,6 +2905,7 @@ def measure_mpw_min_period(
         t_high_gen = 820.0 if corner.name == "slow" else 540.0
     else:
         t_high_gen = 680.0 if corner.name == "slow" else 460.0
+    t_high_gen *= stretch
 
     def _check_mpwl(idx: int, t_low: float) -> bool:
         e0 = 120.0
@@ -2899,11 +2958,13 @@ def measure_mpw_min_period(
     # Run mpw_high and mpw_low searches concurrently on `_pool` (2 batches with points=5).
     with ThreadPoolExecutor(max_workers=2) as mpw_pool:
         f_hi = mpw_pool.submit(
-            _search_limit, _mpwh_batch, 25.0, hi_bound, points=5, resolution=resolution, max_high=450.0
-        )
+            _search_limit, _mpwh_batch, 25.0, hi_bound, points=5, resolution=resolution,
+            max_high=450.0 * stretch,
+        )  # fmt: skip
         f_lo = mpw_pool.submit(
-            _search_limit, _mpwl_batch, 25.0, lo_bound_hi, points=5, resolution=resolution, max_high=500.0
-        )
+            _search_limit, _mpwl_batch, 25.0, lo_bound_hi, points=5, resolution=resolution,
+            max_high=500.0 * stretch,
+        )  # fmt: skip
         mpw_high = round(f_hi.result(), 2)
         mpw_low = round(f_lo.result(), 2)
 
@@ -2968,9 +3029,12 @@ def measure_mpw_min_period(
         return _eval_batch(_check_period, vals)
 
     per_lo = max(200.0, mpw_high + mpw_low)
-    per_hi = 1100.0 if corner.name == "slow" else (800.0 if corner.name == "typical" else 650.0)
+    per_hi = stretch * (1100.0 if corner.name == "slow" else (800.0 if corner.name == "typical" else 650.0))
     min_period = round(
-        _search_limit(_per_batch, per_lo, per_hi, points=4, resolution=resolution, max_high=2400.0), 2
+        _search_limit(
+            _per_batch, per_lo, per_hi, points=4, resolution=resolution, max_high=2400.0 * stretch
+        ),
+        2,
     )
     return mpw_high, mpw_low, min_period
 
@@ -3019,6 +3083,7 @@ def measure_mode_energies(
         period_ps = 1100.0 if spec.bits >= 16 else 1000.0
     else:
         period_ps = 950.0 if spec.bits >= 16 else 850.0
+    period_ps *= _bench_stretch(spec, corner.name)
     ramp_ps = 20.0
     init_cells = _init_cells_standard(red)
     w_slot = spec.wordlines - 1

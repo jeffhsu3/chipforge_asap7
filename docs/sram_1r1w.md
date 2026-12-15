@@ -24,13 +24,25 @@ write IO | edge cap | array: N wordlines x 4 mux rows, a tap every gcd(N,16) | r
 | `asap7 sram column-bench --wordlines 32` | `column_bench` | ngspice transient on one column's CDL |
 | `asap7 sram 1r1w-characterize --wordlines 32 --bits 28` | `characterize` | reduced-netlist SPICE characterization into a timing report |
 
-A drawn macro has 16 or 32 wordlines (64 or 128 words) of 2 to 28 bits. The
-benches take `--corners` (`typical`, `fast`, `slow`) and `--output-dir`.
+A drawn macro has 8 to 256 wordlines (`32` to `1024` words, `MACRO_WORDS`)
+of 2 to 32 bits through 128 words, or 2 to 64 bits at 256 to 1024 words
+(`MAX_BITS_BY_WORDS`). The benches take `--corners` (`typical`, `fast`,
+`slow`) and `--output-dir`.
 `asap7 sram 1r1w` also takes `--characterize`, which runs the reduced-netlist
 characterizer first and writes `<name>_timing.json` (with `--corners`,
 `--wire-model rc|bench` and `--characterize-jobs`), or `--timing <report>`, a
 saved `chipforge_asap7.sram_timing.v1` report. Without either, the Liberty
 is estimated (see [Pins and views](#pins-and-views)).
+
+The characterizer's benches were set on macros of 128 words. A deeper or
+wider macro's access, write pulse and precharge take longer, so each bench
+stretches its periods, stop times and search limits by `_bench_stretch`:
+how many times longer the macro's `estimate_timing` minimum period is than
+128x28's, at least 1. That is 1.3 to 1.7 at 512 words and 2.0 to 2.6 at
+1024 words; macros of 128 words up to 28 bits keep the old benches. At
+1024×64, typical, the delay bench's CLK to `DOUT` (505 ps) is the same
+either way. On the old 1,100 ps period the energy bench gave 7% less read
+energy (1.64 pJ, not 1.77).
 
 ## Interface and timing contract
 
@@ -154,10 +166,15 @@ phases in order, and lowers them in reverse once its `DONE` falls:
 | `READY` | none | the replica bitline, inverted |
 | `DONE` delay | `write_delay`: the write pulse | `read_delay`: how long `sae` stays high |
 
-`write_delay` defaults to 19 inverters (27 past 16 bits) and `read_delay` to
-7 (9 past 12 bits). A write turns its wordline off before its driver, and
-its driver off before the precharge. The output latch takes the word at
-`sae` and holds it until the next read.
+`write_delay` defaults to 19 inverters through 16 bits, 27 through 20, 39
+through 28, 47 through 32, and 83 past 32 bits (with floors of 45, 65, and 95
+inverters at 256 wordlines); `read_delay` defaults to 7 inverters through 12
+bits, 9 through 28, 11 through 32, and 51 past 32 bits. Past 32 bits
+(`WIDE_WORDLINE_BITS`), `control_fingers` increases to 12, both controllers
+use `WIDE_CTRL_CHAIN = (3, 8, 24)` on `PRECHN` (and write `EVAL`), and `PN`
+uses `WIDE_PN_FINGERS = 4`. A write turns its wordline off before its
+driver, and its driver off before the precharge. The output latch takes the
+word at `sae` and holds it until the next read.
 
 A read's sense is timed by a replica column (`MacroSpec.replica_column`) at
 the foot of the upper half, on its real wordlines. Every cell in its row 0
@@ -181,8 +198,10 @@ The enable is on the four `B` lines, so the `PS` lines are static through an
 access. A slow `PS` line adds to the address setup, not to the access.
 
 Every gate is sized for its load. A wordline's load is 0.181 fF per cell,
-wire included (OpenFinRAM's figure), times `4 * h` cells. `size_decoder`
-sizes the slices for it, with at most 12 active fins per slice device.
+wire included (OpenFinRAM's figure), or `0.207 fF` per cell past 32 bits where
+`WWL` (`WLA`) widens to a `36 nm` M3 strap (`WIDE_WORDLINE_FF_PER_CELL`),
+times `4 * h` cells. `size_decoder` sizes the slices for it, with at most 12
+active fins per slice device.
 
 `macro_cdl(spec, cells)` is the macro's netlist: flat outside the columns,
 one transistor per device, and one `column_netlist` instance per bit.
@@ -217,10 +236,11 @@ The pair takes its decode from its bottom edge: `B[j]` on M4 rails to pins
 and `SEL_A[k]` (M5).
 
 Rules:
-- Each strip has one tap, past a filler beyond the array's left end; a tap
-  beside a slice or under the array breaks DRC. `ACTIVE.LUP.1` allows 30 um
-  to a tap, about 256 wordlines. A longer strip is refused until it has a
-  second tap.
+- Each strip has one tap past a filler beyond the array's left end through 128
+  wordlines (`28 um`), and two taps at 256 wordlines (`56 um`, split into
+  `wl_strip_a_*` / `wl_strip_b_*` halves with Port A's overhanging right-end
+  tap aligned `+13.5 nm` onto the IO top rail); a tap beside a slice or under
+  the array breaks DRC (`ACTIVE.LUP.1` allows 30 um to a tap).
 - Every M4 and M5 shape is on a routing track (`M4.AUX.2`, `M5.AUX.2`): 12 nm
   past a multiple of 48 nm, in the column's frame.
 
@@ -238,12 +258,14 @@ Rules:
 ```
 
 Each rank row is a `GateRowSpec` with its gates placed (`at`) under their
-slices, 8 gate columns a slice. The read row's `PS` runs on M3 into both
-pairs' `SEL_B`; the write row's goes up to the slice's `SEL_A` M5 track.
-The literals come in on M2 from each row's right edge (`GateRowSpec.right`).
-Six literals and the `PSN` nets fill a row's seven M2 levels, so the rank
-takes two or three upper address bits: 16 or 32 wordlines, 64 or 128 words.
-Other sizes raise `NotImplementedError`.
+slices, 8 gate columns a slice (`left_tap=True`, left edge aligned to the
+strip pair). The read row's `PS` runs on M3 into both pairs' `SEL_B`; the
+write row's goes up to the slice's `SEL_A` M5 track. The literals come in on
+M2 from each row's right edge (`GateRowSpec.right`). `RANK_BITS` spans two to
+six upper address bits (`8..256` wordlines, `32..1024` words): direct decode
+at 8 wordlines, two groups at 16–128 wordlines, and three `(2, 2, 2)`
+predecoded groups at 256 wordlines (12 lines, 13 M2 levels). Other sizes
+raise `NotImplementedError`.
 
 Rules:
 - `MacroSpec.slice` gives the driver an even number of rows
@@ -263,7 +285,7 @@ Each port's gate and latch rows are DRC clean when terminated and match
 their netlists. The
 wordline core (32x2) and the strips (32 wordlines) match in LVS and add no
 DRC finding beside a column. `test_each_decoder_selects_one_row_and_one_wordline`
-checks each port's decode at 4 to 128 wordlines: one `ysel`, one wordline in
+checks each port's decode at 8 to 256 wordlines: one `ysel`, one wordline in
 each half, and none without the enable.
 
 ## The macro tile
@@ -295,12 +317,22 @@ Rules:
   when one ends going down in the channel where the other starts going up
   (`M5.S.3`).
 - Each column line leaves the band on M5 over its IO block, and an upper and
-  a lower `DL` share a track. The write IO has 25 M5 tracks: 11 for the
-  write port's column lines and 14 for `DL` pairs. So a macro holds at most
-  `MAX_BITS = 28` bits.
+  a lower `DL` share a track. Past 32 bits (`WIDE_WORDLINE_BITS`), `wprechn`
+  uses two M5 tracks (`wprechn_m5_tracks`), `DL<0..31>` take the 16 write-IO
+  tracks, and overflow `DL<i>` lines route vertically on free M5 tracks over
+  the internal array taps before jogging on M4 (`256..1024` words leave enough
+  tap-column M5 tracks for up to `MAX_BITS = 64`; `32..128` words cap at
+  `32` bits in `MAX_BITS_BY_WORDS`).
 - The input pins are two M4 tracks (96 nm) apart
   (`control_end.INPUT_PIN_PITCH`), or their V4s and M5 break DRC. This makes
   the band 0.9 µm taller at 128x16 and 1.3 µm at 128x28.
+- Past `RANK_BITS` the read select rows, the controller and literal rows,
+  and the write select rows are packed apart, and each pack is told the
+  others' inputs. A net made in one pack and taken in another (`WALN<k>`,
+  `RALN<k>`, `WEN`, `REN`) must leave its row on an output pin, or the
+  select rows' pins for it are wired to nothing. The router counts a net as
+  driven only where a row's pin carries it, so such a net fails the build
+  ("nets with no driver").
 
 ### The column stacks
 
@@ -345,9 +377,10 @@ Without these contacts the two outside rails were separate metal roots.
   drawn, so M6 and up route over it.
 - The Verilog is a behavioural model; a same-word read returns X.
 - Without a timing report, `estimate_timing` uses the [RC runs](#macro-timing)
-  for delay and energy and the 128×28 hold bench for hold. Setup starts from
-  a 30 ps estimate (`SETUP`), and the pin capacitances are estimated from
-  the gates each pin drives and its M4 wire.
+  for delay and energy and the [RC bench's latch hold](#access-latch-hold)
+  for the `WADDR`, `RADDR` and `DIN` hold. Setup starts from a 30 ps
+  estimate (`SETUP`), and the pin capacitances are estimated from the gates
+  each pin drives and its M4 wire.
 
 ### Tile checks
 
@@ -388,8 +421,44 @@ the same track.
 energy from RC transients at both depths. Read energy can exceed write
 energy because reads discharge the read port and drive the outputs.
 The Liberty interpolates within a depth and uses the same 1.25 delay
-margin as the split macro. Pin loads, setup, hold, slew, leakage, idle
-energy and minimum period remain estimates.
+margin as the split macro. Pin loads, setup, slew, leakage, idle energy
+and minimum period remain estimates; the hold is fitted to the RC bench
+(below).
+
+### Access latch hold
+
+`WADDR` and `DIN` latch on the write port's `LCK`, and `RADDR` on the read
+port's. Each holds until its `LCK` has shut the latches. Until 2026-12-15
+the Liberty took every macro's hold from `run_hold_bench` at 128×28, which
+has no wires: `WADDR` and `DIN` 15, 10 and 25 ps at tt, ff and ss, and
+`RADDR` 10, 5 and 20. On the reduced RC bench
+(`characterize.measure_setup_hold`, wire model `rc`), the `CLK` bar, the
+controller's wires and the `LCK` bus delay `LCK`, and more so as the control
+end widens with depth. Raw ps, from 5 ps search steps:
+
+| macro | corner | `WEB`, `REB` | `WADDR` | `RADDR` | `DIN` |
+|---|---|---|---|---|---|
+| 128×28 | ff / tt / ss | 1.2 / 1.2 / 1.2 | 20.8 / 26.4 / 34.8 | 15.2 / 20.8 / 26.4 | 23.6 / 26.4 / 37.6 |
+| 512×64 | ff / tt / ss | 9.6 / 6.8 / 6.8 | 34.5 / 37.2 / 51.7 | 25.8 / 28.6 / 39.3 | 34.5 / 41.4 / 51.7 |
+| 1024×64 | ff / tt / ss | 15.2 / 12.4 / 12.4 | 44.9 / 50.5 / 64.4 | 34.3 / 42.8 / 47.9 | 44.9 / 50.5 / 63.9 |
+
+`tests/test_sram_liberty.py` (`SRAM1R1W_HOLD_RUNS`) lists all 20 runs, from
+64×4 to 1024×64. `latch_hold_ps` adds three parts:
+- 128×28's hold (`_LATCH_HOLD_PS`).
+- How much later the macro's `LCK` arrives (`latch_clock_delay_ps`): 0.6 ps
+  per µm of `CLK` bar past 128×28's, and, for a narrow deep macro, its small
+  `LCK` NAND on a long bus (`_LATCH_DRIVE_PS`). These are fitted, within
+  about 1 ps, to `LCK` in one-cycle runs from 64×4 to 1024×64. A smaller
+  macro's `LCK` arrives at most a few ps sooner, so it keeps 128×28's hold.
+- From 256 words, where the control end predecodes the upper address bits,
+  the most any run held beyond that (`_PREDECODED_HOLD_PS`): 4.9 ps for the
+  write port at tt, 7.2 at ss.
+
+So every run is bounded before the 1.25 margin. At 1024×64 the Liberty's
+`WADDR` hold is 56, 66 and 81 ps at ff, tt and ss, where it was 13, 20 and
+34. `WEB` and `REB` latch on `CLK` itself and held at most 15 ps, within
+their 20 ps estimate (`ENABLE_HOLD`). The bench's `LCK` bus at 1024×64 is
+100 µm of M4. The drawn `wlck` is about 73 µm of M1 to M5, 32 µm of it M2.
 
 ## The chipforge backend
 
@@ -402,10 +471,13 @@ of the word written at the same edge is undefined.
 Importing `chipforge_asap7` with that chipforge registers the `"asap7"`
 provider, so `get_two_port_provider("asap7").create_1r1w_sram(depth, bits)`
 returns a grid of these macros (`plan`):
-- each macro holds 64 or 128 words (`MACRO_WORDS`);
-- a word wider than 28 bits is cut into slices as even as can be (60 bits
-  are three 20-bit macros);
-- deeper memories are banks of 128-word macros, picked by the high address
+- each macro holds `32`, `64`, `128`, `256`, `512`, or `1024` words (`MACRO_WORDS`);
+- per-depth widths cap at `MAX_BITS_BY_WORDS` (`32` bits through 128 words and
+  `64` bits from 256 to 1024 words); wider words split evenly into minimum
+  slices (for example, a Llama-3.2-3B / Llama-3.1-8B KV head `1024x128` plans
+  as `1 bank` of two `sram1r1w_1024x64` slices, while `512x64`, `1024x32`, and
+  `1024x64` fit in single macros);
+- deeper memories are banks of 1024-word macros, picked by the high address
   bits through `WEB` or `REB`; `dat_r` takes the bank of the last read;
 - a one-bit memory uses a two-bit macro.
 
@@ -429,8 +501,6 @@ Yosys 0.55; 0.69 dropped `abc -fast`.
 
 ## Next
 
-- A rank for other than two or three upper address bits (16 or 32
-  wordlines), for more words per macro.
 - Characterise the Liberty from the drawn macro's extraction (as the 6T's
   `sram6t/extraction.py`), for its setup, hold, pin loads and `CLK` to
   `DOUT`.

@@ -558,7 +558,7 @@ def _settle(devices, inputs):
     raise AssertionError("the logic did not settle")
 
 
-@pytest.mark.parametrize("wordlines", [4, 8, 16, 32, 128])
+@pytest.mark.parametrize("wordlines", [8, 32, 128, 256])
 @pytest.mark.parametrize("port", ["W", "R"])
 def test_each_decoder_selects_one_row_and_one_wordline(port, wordlines):
     """Switch level, from the latched address: one select row, one wordline
@@ -590,20 +590,24 @@ def test_each_decoder_selects_one_row_and_one_wordline(port, wordlines):
 @pytest.mark.slow
 def test_the_access_latches_hold_within_the_liberty(tmp_path: Path, external_tool):
     """The hold bench at 64x2, typical: each port's latches ignore a change
-    the Liberty's hold after CLK rises, and LCK rises well before PRECHN."""
+    the Liberty's hold after CLK rises, and LCK rises well before PRECHN.
+    The bench has no wires, so it also stays within its own 128x28 anchor."""
     from chipforge_asap7.devices.rom_timing import CORNERS, default_osdi
     from chipforge_asap7.sram1r1w.macro_bench import run_hold_bench
     from chipforge_asap7.sram1r1w.periphery import MacroSpec
     from chipforge_asap7.sram1r1w.views import CORNERS as TIMING
+    from chipforge_asap7.sram1r1w.views import estimate_timing
 
     external_tool(shutil.which("ngspice") is not None, "ngspice is not installed")
     try:
         osdi = default_osdi(tmp_path)
     except FileNotFoundError as error:
         pytest.skip(str(error))
-    result = run_hold_bench(MacroSpec(16, 2), CORNERS["typical"], osdi, tmp_path / "hold")
-    for port in "WR":
-        assert result.hold_ps[port] <= TIMING["tt"].hold, result
+    spec = MacroSpec(16, 2)
+    liberty = estimate_timing(spec, "tt").hold_ps
+    result = run_hold_bench(spec, CORNERS["typical"], osdi, tmp_path / "hold")
+    for port, pin in (("W", "WADDR"), ("R", "RADDR")):
+        assert result.hold_ps[port] <= min(TIMING["tt"].hold, liberty[pin]), result
         assert result.lck_ps[port] < result.prechn_ps[port] - 20, result
 
 
@@ -710,7 +714,7 @@ def test_the_liberty_times_every_pin(macro32x4):
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize(("wordlines", "bits"), [(32, 4), (16, 20), (16, 28), (32, 28)])
+@pytest.mark.parametrize(("wordlines", "bits"), [(16, 20), (32, 32), (64, 64), (256, 32)])
 def test_the_macro_is_drc_clean_but_for_its_io_cells(tmp_path: Path, external_tool, wordlines, bits):
     from conftest import find_gdscheck_or_none
 
@@ -791,8 +795,10 @@ def test_a_word_wider_than_the_write_io_has_tracks_for_is_refused():
     from chipforge_asap7.sram1r1w.macro import MAX_BITS, build_macro
     from chipforge_asap7.sram1r1w.periphery import MacroSpec
 
-    with pytest.raises(ValueError, match="M5 tracks"):
-        build_macro(MacroSpec(32, MAX_BITS + 2), load_cell_library())
+    cells = load_cell_library()
+    for wl, bits in ((32, 34), (64, MAX_BITS + 2)):
+        with pytest.raises(ValueError, match="M5 tracks"):
+            build_macro(MacroSpec(wl, bits), cells)
 
 
 def _find_openroad_and_tech_lef() -> tuple[Path | None, Path | None]:
@@ -834,11 +840,13 @@ def test_macro_spec_auto_sizing_taper_and_explicit_overrides():
         control_row,
     )
 
-    for wl, bits, cf, wd, rd, sae_f, tracks in (
-        (16, 2, 4, 19, 7, (4,), 1),
-        (32, 16, 4, 19, 9, (4,), 1),
-        (16, 20, 8, 27, 9, (2, 5, 12), 2),
-        (32, 28, 8, 39, 9, (3, 7, 17), 2),
+    for wl, bits, cf, wd, rd, sae_f, tracks, wl_m3, wp_tracks in (
+        (16, 2, 4, 19, 7, (4,), 1, 18, 1),
+        (32, 16, 4, 19, 9, (4,), 1, 18, 1),
+        (16, 20, 8, 27, 9, (2, 5, 12), 2, 18, 1),
+        (32, 28, 8, 39, 9, (3, 7, 17), 2, 18, 1),
+        (64, 64, 12, 83, 51, (3, 11, 37), 2, 36, 2),
+        (256, 64, 12, 95, 51, (3, 11, 37), 2, 36, 2),
     ):
         spec = MacroSpec(wl, bits)
         assert spec.control_fingers == cf == auto_control_fingers(wl, bits)
@@ -847,6 +855,8 @@ def test_macro_spec_auto_sizing_taper_and_explicit_overrides():
         assert spec.sae_fingers == sae_f
         assert len(spec.sae_fingers) % 2 == 1
         assert spec.sae_m5_tracks == tracks
+        assert spec.wordline_m3 == wl_m3
+        assert spec.wprechn_m5_tracks == wp_tracks
 
     # Small macros keep the exact legacy read controller name & single SAMPLE inverter.
     assert "_s" not in MacroSpec(16, 2).controllers["R"].name
@@ -948,3 +958,90 @@ def test_sram1r1w_128x28_write_views_passes_openroad_read_lef(tmp_path: Path, ex
     out = res.stdout + res.stderr
     assert res.returncode == 0 and "ERROR" not in out, out
     assert f"MASTER {spec.name} BLOCK {len(macro_pins(spec))}" in out
+
+
+@pytest.mark.parametrize(("wordlines", "bits"), [(64, 2), (128, 64), (256, 64)])
+def test_predecoded_control_rows_pin_every_net_another_row_takes(wordlines, bits):
+    """Past RANK_BITS the select rows and the controller/literal rows are
+    packed apart; a net one row makes and another takes (the literals'
+    WALN/RALN<k>, WEN, REN) must still leave its row on an output pin."""
+    from chipforge_asap7.devices.gate_row import GateRowSpec
+    from chipforge_asap7.sram1r1w.control_end import control_items
+    from chipforge_asap7.sram1r1w.periphery import (
+        RANK_BITS,
+        ROW_TAP_REACH_NM,
+        MacroSpec,
+    )
+
+    spec = MacroSpec(wordlines, bits)
+    assert spec.upper_bits > RANK_BITS
+    items = control_items(spec, ROW_TAP_REACH_NM, set())
+    rows = [it.spec for it in items if isinstance(it.spec, GateRowSpec)]
+    for row in rows:
+        made = {g.out for g in row.gates}
+        taken = {i for other in rows if other is not row for i in other.inputs}
+        unpinned = made & taken - set(row.outputs)
+        assert not unpinned, (row.name, sorted(unpinned))
+
+
+@pytest.mark.parametrize(("wordlines", "bits"), [(8, 32), (64, 64), (128, 64), (256, 64)])
+def test_extended_depths_and_wide_64w_build_with_disjoint_nets_and_lef(wordlines, bits):
+    """32..1024-word macros up to 64 bits build clean LEFs with disjoint M4/M5 band nets."""
+    from chipforge_asap7.sram1r1w.macro import build_macro
+    from chipforge_asap7.sram1r1w.periphery import MacroSpec
+    from chipforge_asap7.sram1r1w.views import flow_name, macro_lef
+    from chipforge_asap7.verification.connectivity import MetalGraph
+
+    spec = MacroSpec(wordlines, bits)
+    cells = load_cell_library()
+    macro = build_macro(spec, cells)
+    lef = macro_lef(spec, macro)
+    assert re.findall(r"^  PIN (\S+)$", lef, re.MULTILINE) == [
+        flow_name(p) for p in macro.pins
+    ]
+    # Check full-macro metal connectivity up to 128 words and band connectivity at 256..1024 words.
+    check_cell = macro.cell if spec.words < 256 else macro.band.cell
+    flat = check_cell.copy(f"flat_{spec.name}", deep_copy=True).flatten()
+    graph = MetalGraph(flat)
+    by_root: dict[int, str] = {}
+    for lb in check_cell.labels:
+        roots = graph.at(lb.layer, lb.origin)
+        assert len(roots) == 1, (spec.name, lb.text, roots)
+        root = next(iter(roots))
+        prev = by_root.setdefault(root, lb.text)
+        assert prev == lb.text, f"{spec.name}: {prev} shorted to {lb.text}"
+
+
+@pytest.mark.parametrize("wordlines", [4, 512])
+def test_rank_refuses_depths_outside_supported_range(wordlines):
+    from chipforge_asap7.sram1r1w.band import rank_layout_row
+    from chipforge_asap7.sram1r1w.macro import build_macro
+    from chipforge_asap7.sram1r1w.periphery import MacroSpec
+
+    spec = MacroSpec(wordlines, 2)
+    with pytest.raises(NotImplementedError):
+        rank_layout_row(spec, "W", [0.0], -1.0, 1.0)
+    with pytest.raises((NotImplementedError, ValueError)):
+        build_macro(spec, load_cell_library())
+
+
+def test_sram1r1w_extraction_flattens_and_closes_column_edges(tmp_path: Path, require_klayout):
+    from chipforge_asap7.sram1r1w.extraction import (
+        cut_floating_column_edges,
+        flatten_cdl,
+    )
+    from chipforge_asap7.sram1r1w.macro import build_macro
+    from chipforge_asap7.sram1r1w.periphery import MacroSpec, macro_cdl
+
+    spec = MacroSpec(8, 2)
+    cells = load_cell_library()
+    macro = build_macro(spec, cells)
+    drawn = tmp_path / "drawn.gds"
+    cut = tmp_path / "cut.gds"
+    cells.library.write_gds(str(drawn))
+    cut_floating_column_edges(drawn, cut)
+    assert cut.is_file()
+    flat_cdl = flatten_cdl(macro_cdl(spec, cells), macro.cell.name)
+    assert f".SUBCKT {spec.name} " in flat_cdl
+    assert "\nX" not in flat_cdl
+

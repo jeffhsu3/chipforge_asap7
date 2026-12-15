@@ -490,8 +490,8 @@ def route_control_end(
     for it in items:
         if it.latch:
             driven |= {n for p, n in it.nets.items() if p.startswith("Q<")}
-        else:
-            driven |= {it.nets.get(g.out, g.out) for g in it.spec.gates}
+        else:  # a gate's output reaches the channels only through a pin
+            driven |= {it.nets[g.out] for g in it.spec.gates if g.out in it.nets}
     # A target may also be driven from the core (the replica's RBLR).
     missing = {n for n in where if n not in driven} - inputs - {t.net for t in targets}
     if missing:

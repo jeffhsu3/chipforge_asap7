@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from ..devices.rom_wire import OHM_PER_UM
+from ..devices.rom_wire import OHM_PER_UM, wire_ohm_per_um
 from ..layout.layers import LAYERS
 from ..layout.transform import edge_boundary
 from ..sram_liberty import (
@@ -49,6 +49,9 @@ from ..sram_liberty import (
 from .array import MUX_ROWS
 from .periphery import (
     COLUMN_UM,
+    RANK_BITS,
+    WIDE_WORDLINE_BITS,
+    WIDE_WORDLINE_FF_PER_CELL,
     WORDLINE_FF_PER_CELL,
     MacroSpec,
     macro_devices,
@@ -199,7 +202,7 @@ class CornerTiming:
     library: str
     clk_dout: float  # CLK rising to DOUT, benched at 128x2
     period: float  # min period estimate, ps (strictly monotonic ff < tt < ss)
-    hold: float  # access latches' hold to CLK rising, benched at 128x28
+    hold: float  # access latches' hold to CLK rising, hold bench without wires at 128x28 (not the Liberty's)
     slew: float = 30.0
 
 
@@ -233,8 +236,32 @@ _CORNER_LEAK_SCALE: dict[str, float] = {
     "ff": 0.33,
     "ss": 33.0,
 }
-#: Legacy read-port hold anchors at 128x28, raw ps.
-_READ_HOLD_BENCH_PS: dict[str, float] = {"tt": 10.0, "ff": 5.0, "ss": 20.0}
+#: Hold to CLK rising of the access latches at 128x28, raw ps, from the
+#: reduced RC bench (`characterize.measure_setup_hold`, wire model ``rc``).
+#: ``WADDR`` and ``DIN`` latch on the write port's ``LCK``, ``RADDR`` on the
+#: read port's; each holds until its ``LCK`` has risen at the latches.
+_LATCH_HOLD_PS: dict[str, dict[str, float]] = {
+    "tt": {"WADDR": 26.4, "RADDR": 20.8, "DIN": 26.4},
+    "ff": {"WADDR": 20.8, "RADDR": 15.2, "DIN": 23.6},
+    "ss": {"WADDR": 34.8, "RADDR": 26.4, "DIN": 37.6},
+}
+#: How much later ``LCK`` reaches the latches, ps per um of the ``CLK`` bar
+#: (`clk_bar_um`) past 128x28's: the bar's own RC, and the controller and
+#: ``LCK`` bus, which grow with the control end.
+_LATCH_CLOCK_PS_PER_UM: dict[str, float] = {"tt": 0.62, "ff": 0.6, "ss": 0.65}
+#: ps for each fF of ``LCK``'s bus on a finger of its NAND, past 128x28's: a
+#: narrow macro's small NAND still drives a deep one's long bus.
+_LATCH_DRIVE_PS: dict[str, float] = {"tt": 0.5, "ff": 0.0, "ss": 2.2}
+#: What the access latches hold past their ``LCK`` from 256 words, where the
+#: control end predecodes the upper address bits (past `RANK_BITS`), ps per
+#: port: the most any RC bench run there held beyond the model above.
+_PREDECODED_HOLD_PS: dict[str, dict[str, float]] = {
+    "tt": {"W": 4.9, "R": 1.1},
+    "ff": {"W": 3.9, "R": 0.9},
+    "ss": {"W": 7.2, "R": 3.6},
+}
+#: The macro `_LATCH_HOLD_PS` was measured on.
+_LATCH_HOLD_SPEC = MacroSpec(32, 28)
 #: Analytical TT (0.70V, 25C) BSIM-CMG off-leakage per fin, in nW/fin.
 _RVT_LEAK_NW_PER_FIN = 8.5e-3
 _SRAM_LEAK_NW_PER_FIN = 4.25e-3
@@ -248,7 +275,7 @@ _CAP_M4_FF_PER_UM = 0.159
 #: Typical wires, 2 ns, 20 ps ramps, 2 fF. CLK to DOUT in ps, read, write
 #: and simultaneous read/write energies in pJ. See docs/sram_1r1w.md.
 _Run = tuple[float, float, float, float]
-_ANCHOR_BITS = (2, 4, 8, 16, 18, 20, 28)
+_ANCHOR_BITS = (2, 4, 8, 16, 18, 20, 28, 32, 64)
 _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
     "tt": {
         16: (
@@ -259,6 +286,8 @@ _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
             (294.82, 0.18735, 0.14933, 0.33104),
             (296.79, 0.20355, 0.15933, 0.35435),
             (305.47, 0.26402, 0.21145, 0.4608),
+            (308.21, 0.30603, 0.24206, 0.53126),
+            (335.49, 0.62968, 0.51109, 1.10346),
         ),
         32: (
             (256.24, 0.06235, 0.05577, 0.12056),
@@ -268,6 +297,8 @@ _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
             (307.9, 0.21744, 0.18108, 0.39374),
             (309.9, 0.23615, 0.19384, 0.42244),
             (318.69, 0.30586, 0.25651, 0.54879),
+            (320.63, 0.35405, 0.29293, 0.63147),
+            (350.67, 0.71345, 0.61118, 1.28886),
         ),
     },
     "ff": {
@@ -279,6 +310,8 @@ _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
             (212.4, 0.25437, 0.20263, 0.44802),
             (213.8, 0.27597, 0.21525, 0.47716),
             (221.59, 0.35885, 0.28897, 0.62447),
+            (224.86, 0.41968, 0.33791, 0.72871),
+            (267.26, 1.16352, 0.77603, 1.87762),
         ),
         32: (
             (186.47, 0.08645, 0.07654, 0.16651),
@@ -288,6 +321,8 @@ _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
             (221.74, 0.29331, 0.24311, 0.52911),
             (223.18, 0.31817, 0.25926, 0.56521),
             (231.11, 0.41401, 0.34557, 0.73752),
+            (233.87, 0.47893, 0.40127, 0.85348),
+            (277.87, 1.25797, 0.89401, 2.0923),
         ),
     },
     "ss": {
@@ -299,6 +334,8 @@ _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
             (430.03, 0.14105, 0.11219, 0.24915),
             (434.04, 0.15298, 0.11991, 0.26692),
             (449.19, 0.19211, 0.15902, 0.33917),
+            (453.37, 0.23184, 0.18158, 0.40251),
+            (458.83, 0.38019, 0.3737, 0.72989),
         ),
         32: (
             (369.96, 0.04625, 0.04144, 0.08941),
@@ -308,21 +345,100 @@ _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
             (449.48, 0.1642, 0.13662, 0.29738),
             (453.53, 0.17799, 0.14647, 0.31917),
             (468.76, 0.22441, 0.19412, 0.40709),
+            (471.41, 0.2689, 0.22123, 0.48009),
+            (480.66, 0.44795, 0.45228, 0.87701),
         ),
     },
 }
 
 
-def _simulated(spec: MacroSpec, corner: str) -> _Run:
-    """Interpolate within a controller type. An odd width has the next even upper stack."""
-    rows = _RUNS[corner][16 if spec.wordlines <= 16 else 32]
-    bits = min(_ANCHOR_BITS[-1], 2 * len(spec.halves["U"]))
+def _interp_bits(rows: tuple[_Run, ...], bits: int) -> _Run:
     i = next(i for i, width in enumerate(_ANCHOR_BITS) if bits <= width)
     if bits == _ANCHOR_BITS[i]:
         return rows[i]
     lo, hi = _ANCHOR_BITS[i - 1 : i + 1]
     fraction = (bits - lo) / (hi - lo)
-    return tuple(a + fraction * (b - a) for a, b in zip(rows[i - 1], rows[i], strict=True))
+    return tuple(a + fraction * (b - a) for a, b in zip(rows[i - 1], rows[i], strict=True))  # type: ignore[return-value]
+
+
+def _simulated(spec: MacroSpec, corner: str) -> _Run:
+    """Interpolate within the RC-anchored 16/32 wordline tables and scale smoothly
+    for 8, 64, 128, and 256 wordlines (32..1024 words). An odd width takes the
+    next even upper stack."""
+    bits = min(_ANCHOR_BITS[-1], 2 * len(spec.halves["U"]))
+    if spec.wordlines in (16, 32):
+        return _interp_bits(_RUNS[corner][spec.wordlines], bits)
+    v16 = _interp_bits(_RUNS[corner][16], bits)
+    v32 = _interp_bits(_RUNS[corner][32], bits)
+    slope = tuple(b - a for a, b in zip(v16, v32, strict=True))
+    if spec.wordlines < 16:
+        step = (spec.wordlines - 16) / 16.0
+        return tuple(max(0.01, a + step * d) for a, d in zip(v16, slope, strict=True))  # type: ignore[return-value]
+    step = (spec.wordlines - 32) / 16.0
+    extra_wl_ps = (
+        9.0 * _CORNER_DELAY_SCALE[corner]
+        + 0.0025 * (spec.wordlines - 32) ** 2 * _CORNER_RC_SCALE[corner]
+    )
+    return (
+        v32[0] + step * slope[0] + extra_wl_ps,
+        v32[1] + step * slope[1],
+        v32[2] + step * slope[2],
+        v32[3] + step * slope[3],
+    )
+
+
+def control_end_height_um(spec: MacroSpec) -> float:
+    """The control end's height as the timing estimates and the reduced bench take it, um."""
+    return 6.5 + 0.18 * spec.bits + 0.03 * spec.wordlines
+
+
+def clk_bar_um(spec: MacroSpec) -> float:
+    """``CLK``'s M4 pin bar as the reduced bench draws it, um: across the
+    control end and half way up it."""
+    return spec.control_width_nm / 1000.0 + 0.5 * control_end_height_um(spec)
+
+
+def latch_clock_bus_um(spec: MacroSpec, port: str) -> float:
+    """A port's ``LCK`` bus as the reduced bench draws it, um of M4: across
+    the control end and along each of the port's latch rows, and the write
+    port's also up the control end to its ``DIN`` rows."""
+    width = spec.control_width_nm / 1000.0
+    if port == "W":
+        rows = sum(len(spec.access_latches[group]) for group in ("W", "DL", "DU"))
+        return (0.7 + 0.65 * rows) * width + 0.35 * control_end_height_um(spec)
+    return (0.7 + 0.65 * len(spec.access_latches["R"])) * width
+
+
+def latch_clock_delay_ps(spec: MacroSpec, port: str, corner: str = "tt") -> float:
+    """How much later than at 128x28 a port's ``LCK`` shuts its access latches
+    after CLK rises, ps (negative for a smaller macro): a wider control end
+    lengthens the ``CLK`` bar, the controller's wires and the ``LCK`` bus
+    (`_LATCH_CLOCK_PS_PER_UM`), and a narrow macro's small ``LCK`` NAND
+    drives that bus slowly (`_LATCH_DRIVE_PS`)."""
+    c_key = normalize_corner(corner)
+
+    def drive(s: MacroSpec) -> float:
+        return _CAP_M4_FF_PER_UM * latch_clock_bus_um(s, port) / s.latch_clock_fingers(port)
+
+    ref = _LATCH_HOLD_SPEC
+    return _LATCH_CLOCK_PS_PER_UM[c_key] * (clk_bar_um(spec) - clk_bar_um(ref)) + _LATCH_DRIVE_PS[
+        c_key
+    ] * (drive(spec) - drive(ref))
+
+
+def latch_hold_ps(spec: MacroSpec, pin: str, corner: str = "tt") -> float:
+    """The hold of `pin` (``WADDR``, ``RADDR`` or ``DIN``) to CLK rising, ps
+    without the Liberty's margin: the RC bench's at 128x28 (`_LATCH_HOLD_PS`),
+    plus how much later this macro's ``LCK`` arrives (`latch_clock_delay_ps`),
+    plus `_PREDECODED_HOLD_PS` from 256 words.  A smaller macro's ``LCK``
+    arrives at most a few ps sooner, inside the bench's 5 ps steps, so it
+    keeps 128x28's hold."""
+    c_key = normalize_corner(corner)
+    port = "R" if pin == "RADDR" else "W"
+    hold = _LATCH_HOLD_PS[c_key][pin] + max(0.0, latch_clock_delay_ps(spec, port, c_key))
+    if spec.upper_bits > RANK_BITS:
+        hold += _PREDECODED_HOLD_PS[c_key][port]
+    return hold
 
 
 def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
@@ -338,7 +454,8 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
 
     h = len(spec.halves["U"])
     rwl_um = (h + 1) * COLUMN_UM
-    c_rwl_ff = WORDLINE_FF_PER_CELL * (h + 1) * MUX_ROWS
+    wc_ff = WIDE_WORDLINE_FF_PER_CELL if spec.bits > WIDE_WORDLINE_BITS else WORDLINE_FF_PER_CELL
+    c_rwl_ff = wc_ff * (h + 1) * MUX_ROWS
     clk_q_nom_raw, read_pj, write_pj, rw_pj = _simulated(spec, c_key)
 
     # DOUT exits each column on M4 directly to the right edge (short bar ~0.6 um).
@@ -401,8 +518,10 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     )
 
     # ── 4. Min period, min pulse widths, setup & hold ─────────────────────────
-    # Write wordline (WWL) runs on M3 across (h + 1) columns.
-    wwl_rc_ps = 0.5 * OHM_PER_UM["M3"] * rwl_um * c_rwl_ff / 1000.0 * rc_scale
+    # Write wordline (WWL) runs on M3 across (h + 1) columns (36 nm past 32 bits).
+    wwl_rc_ps = (
+        0.5 * wire_ohm_per_um("M3", spec.wordline_m3) * rwl_um * c_rwl_ff / 1000.0 * rc_scale
+    )
     prech_recover_raw = (72.0 + 1.10 * spec.wordlines + 0.50 * spec.bits) * d_scale
     write_cycle_raw = (265.0 + 1.25 * spec.wordlines + 0.75 * spec.bits) * d_scale + wwl_rc_ps
     min_period_raw = max(
@@ -420,10 +539,8 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
         2,
     )
 
-    # Setup & hold per pin class (anchored to docs/sram_1r1w.md hold bench at 128x28).
-    w_hold_anchor = CORNERS[c_key].hold
-    r_hold_anchor = _READ_HOLD_BENCH_PS[c_key]
-    w_scale = 0.85 + 0.15 * min(spec.bits / 28.0, 1.5)
+    # Setup & hold per pin class.  The access latches hold until their port's
+    # LCK has shut them (`latch_hold_ps`).
     addr_decode_extra = 2.0 * max(0, spec.upper_bits - 2) * d_scale
     setup_ps = {
         "WEB": round(MARGIN * SETUP * d_scale, 2),
@@ -435,9 +552,9 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     hold_ps = {
         "WEB": round(MARGIN * ENABLE_HOLD * d_scale, 2),
         "REB": round(MARGIN * ENABLE_HOLD * d_scale, 2),
-        "WADDR": round(MARGIN * w_hold_anchor * w_scale, 2),
-        "RADDR": round(MARGIN * max(r_hold_anchor, 8.0 * d_scale), 2),
-        "DIN": round(MARGIN * w_hold_anchor * w_scale, 2),
+        "WADDR": round(MARGIN * latch_hold_ps(spec, "WADDR", c_key), 2),
+        "RADDR": round(MARGIN * latch_hold_ps(spec, "RADDR", c_key), 2),
+        "DIN": round(MARGIN * latch_hold_ps(spec, "DIN", c_key), 2),
     }
 
     # ── 5. Pin capacitances (fF) ──────────────────────────────────────────────
@@ -445,7 +562,7 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     clk_fins = sum(d.fins for d in devs if d.gate == "CLK")
     ctrl_w_um = spec.control_width_nm / 1000.0
     total_latches = 2 + 2 * spec.address_bits + spec.bits
-    ctrl_h_um = 6.5 + 0.18 * spec.bits + 0.03 * spec.wordlines
+    ctrl_h_um = control_end_height_um(spec)
     # CLK drives dual enable latches + both W & R CLKB NAND2s + M4/M5 control-end trunk.
     clk_cap = round(
         clk_fins * c_fin

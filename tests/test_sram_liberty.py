@@ -24,6 +24,7 @@ import re
 import shutil
 import subprocess
 from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -180,7 +181,7 @@ def test_sram6t_corner_mode_and_2d_table_monotonicity(wl: int, bits: int):
                 assert all(table[r][col] < table[r + 1][col] for r in range(2)), (c_key, col)
 
 
-@pytest.mark.parametrize("wl,bits", [(16, 4), (32, 28)])
+@pytest.mark.parametrize("wl,bits", [(16, 4), (32, 28), (64, 64), (256, 64)])
 def test_sram1r1w_corner_mode_and_2d_table_monotonicity(wl: int, bits: int):
     spec = Sram1r1wSpec(wl, bits)
     t = {c: estimate_1r1w(spec, c) for c in ("ff", "tt", "ss")}
@@ -195,7 +196,9 @@ def test_sram1r1w_corner_mode_and_2d_table_monotonicity(wl: int, bits: int):
 
     for c_key, ct in t.items():
         m = ct.mode_energy_pj
-        assert 0 < m["idle"] < m["write"] < m["read"] < m["rw"]
+        assert 0 < m["idle"] < min(m["write"], m["read"]) and max(m["write"], m["read"]) < m["rw"]
+        if bits <= 28:
+            assert m["write"] < m["read"]
         assert ct.dout_toggle_fj > 0
         assert ct.min_pulse_width_high_ps + ct.min_pulse_width_low_ps < ct.min_period_ps
         for table in (ct.clk_q_rise, ct.clk_q_fall, ct.slew_rise, ct.slew_fall):
@@ -393,6 +396,64 @@ def test_sram6t_hold_and_clock_high_bound_the_latch_clock_in_spice():
     assert estimate_6t(Sram6tSpec(64, 64), "ss").hold_ps["WEB"] < 110.0
 
 
+#: The 1R1W's hold to CLK rising on the reduced RC bench
+#: (`characterize.measure_setup_hold`, wire model ``rc``, 5 ps steps), raw ps:
+#: ``(wordlines, bits): (WEB and REB, WADDR, RADDR, DIN)``.  See
+#: ``docs/sram_1r1w.md``, "Access latch hold".
+SRAM1R1W_HOLD_RUNS: dict[str, dict[tuple[int, int], tuple[float, float, float, float]]] = {
+    "tt": {
+        (16, 4): (0.0, 23.6, 19.31, 20.8),
+        (32, 2): (0.0, 23.6, 20.8, 20.8),
+        (32, 28): (1.2, 26.4, 20.8, 26.4),
+        (64, 64): (5.31, 35.24, 25.46, 28.28),
+        (128, 2): (5.31, 36.03, 28.95, 28.95),
+        (128, 64): (6.8, 37.15, 28.57, 41.43),
+        (256, 2): (6.8, 48.57, 37.72, 41.77),
+        (256, 32): (9.6, 46.24, 37.38, 46.24),
+        (256, 64): (12.4, 50.46, 42.77, 50.46),
+    },
+    "ff": {
+        (32, 28): (1.2, 20.8, 15.2, 23.6),
+        (128, 2): (5.31, 28.81, 21.76, 21.76),
+        (128, 64): (9.6, 34.48, 25.83, 34.48),
+        (256, 2): (6.8, 37.98, 30.35, 30.35),
+        (256, 64): (15.2, 44.88, 34.31, 44.88),
+    },
+    "ss": {
+        (32, 2): (0.0, 34.8, 26.4, 26.4),
+        (32, 28): (1.2, 34.8, 26.4, 37.6),
+        (128, 2): (1.2, 49.14, 38.7, 38.7),
+        (128, 64): (6.8, 51.72, 39.34, 51.72),
+        (256, 2): (6.8, 67.83, 51.0, 56.09),
+        (256, 64): (12.4, 64.41, 47.9, 63.94),
+    },
+}  # fmt: skip
+
+
+def test_sram1r1w_hold_bounds_the_rc_bench():
+    """``WADDR``, ``RADDR`` and ``DIN`` hold until their port's ``LCK`` has
+    shut the access latches: the model, before the Liberty's margin, bounds
+    every RC bench run from 64 to 1024 words by itself, and by at most 17 ps.
+    ``WEB`` and ``REB`` latch on ``CLK`` and hold far less than their Liberty."""
+    from chipforge_asap7.sram1r1w import views
+
+    for c_key, runs in SRAM1R1W_HOLD_RUNS.items():
+        for (wl, bits), (enable, *latched) in runs.items():
+            spec = Sram1r1wSpec(wl, bits)
+            hold = estimate_1r1w(spec, c_key).hold_ps
+            for pin, ps in zip(("WADDR", "RADDR", "DIN"), latched, strict=True):
+                model = views.latch_hold_ps(spec, pin, c_key)
+                assert ps <= model <= ps + 17.0, (c_key, wl, bits, pin, model)
+                assert hold[pin] == round(views.MARGIN * model, 2)
+            assert enable <= min(hold["WEB"], hold["REB"]), (c_key, wl, bits)
+    # Past 128 words the hold grows with the control end: 1024 x 64's WADDR
+    # holds twice 128 x 28's, which the old 128 x 28 anchor gave every macro.
+    for c_key in ("tt", "ff", "ss"):
+        assert views.latch_hold_ps(Sram1r1wSpec(256, 64), "WADDR", c_key) > 1.7 * views.latch_hold_ps(
+            Sram1r1wSpec(32, 28), "WADDR", c_key
+        )
+
+
 def test_wordlines_and_bits_scaling_is_monotonic():
     # sram6t: wordlines scaling (64x16 < 256x16 < 512x16) and bits scaling (512x16 < 512x64).
     s6_w_lo = estimate_6t(Sram6tSpec(8, 16), "tt")
@@ -407,11 +468,14 @@ def test_wordlines_and_bits_scaling_is_monotonic():
         assert lo.mode_energy_pj["write"] < hi.mode_energy_pj["write"]
         assert lo.leakage_nw < hi.leakage_nw
 
-    # sram1r1w: wordlines scaling (64x4 < 128x4) and bits scaling (128x4 < 128x28).
+    # sram1r1w: wordlines scaling (32x16..1024x16) and bits scaling (128x4 < 128x28, 256x32 < 256x64).
+    s8_depths = [estimate_1r1w(Sram1r1wSpec(wl, 16), "tt") for wl in (8, 16, 32, 64, 128, 256)]
     s8_w_lo = estimate_1r1w(Sram1r1wSpec(16, 4), "tt")
     s8_w_hi = estimate_1r1w(Sram1r1wSpec(32, 4), "tt")
     s8_b_hi = estimate_1r1w(Sram1r1wSpec(32, 28), "tt")
-    for lo, hi in ((s8_w_lo, s8_w_hi), (s8_w_hi, s8_b_hi)):
+    s8_w64_lo = estimate_1r1w(Sram1r1wSpec(64, 32), "tt")
+    s8_w64_hi = estimate_1r1w(Sram1r1wSpec(64, 64), "tt")
+    for lo, hi in (*pairwise(s8_depths), (s8_w_lo, s8_w_hi), (s8_w_hi, s8_b_hi), (s8_w64_lo, s8_w64_hi)):
         assert lo.nominal_clk_q_ps < hi.nominal_clk_q_ps
         assert lo.min_period_ps < hi.min_period_ps
         assert lo.input_caps_ff["CLK"] < hi.input_caps_ff["CLK"]

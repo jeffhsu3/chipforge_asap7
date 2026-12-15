@@ -59,7 +59,14 @@ from ..layout.transform import (
     topbot_name,
 )
 from ..verification.sram import io_block_specs
-from .array import MUX_ROWS, REPLICA_CELL, REPLICA_CELL_NETLIST, build_array
+from .array import (
+    MUX_ROWS,
+    REPLICA_CELL,
+    REPLICA_CELL_NETLIST,
+    WORDLINE_M3_NM,
+    _wide,
+    build_array,
+)
 from .cells import FILLER, CellLibrary
 
 __all__ = [
@@ -122,10 +129,12 @@ class ColumnSpec:
     tap_pitch: int | None = None
     m4_track: int | None = None
     replica_row: int | None = None
+    wordline_m3: int = WORDLINE_M3_NM
 
     def __post_init__(self) -> None:
         if self.wordlines < 1:
             raise ValueError(f"wordlines must be positive, got {self.wordlines}")
+        _wide(self.wordline_m3)
 
     @property
     def words(self) -> int:
@@ -135,7 +144,7 @@ class ColumnSpec:
     def name(self) -> str:
         tap = "" if self.tap_pitch is None else f"_tap{self.tap_pitch}"
         rep = "" if self.replica_row is None else f"_rep{self.replica_row}"
-        return f"col1r1w_x{self.wordlines}x{MUX_ROWS}{tap}_sram_8t{rep}{self.track_suffix}"
+        return f"col1r1w_x{self.wordlines}x{MUX_ROWS}{tap}{_wide(self.wordline_m3)}_sram_8t{rep}{self.track_suffix}"
 
     @property
     def track_suffix(self) -> str:
@@ -331,7 +340,9 @@ def build_column(cells: CellLibrary, spec: ColumnSpec | None = None) -> Any:
     for existing in library.cells:
         if existing.name == spec.name:
             return existing
-    array = build_array(library, cells, spec.wordlines, spec.tap_pitch, spec.replica_row)
+    array = build_array(
+        library, cells, spec.wordlines, spec.tap_pitch, spec.replica_row, wordline_m3=spec.wordline_m3
+    )
     specs = io_specs(cells, spec.m4_track)
     blocks = _build_blocks(specs)
     for block in blocks.values():

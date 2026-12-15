@@ -48,10 +48,10 @@ from ..devices.driver_slice import (
 )
 from ..devices.row_support import RowSupportSpec, build_row_support
 from ..layout.layers import LAYERS
-from ..layout.transform import edge_boundary, indexed_labels, rect, require_gdstk
+from ..layout.transform import bbox, edge_boundary, indexed_labels, rect, require_gdstk
 from .cells import CellLibrary
 
-__all__ = ["build_strip_pair", "strip_pair_netlist", "strip_pair_pins"]
+__all__ = ["ONE_TAP_STRIP_UM", "build_strip_pair", "strip_pair_netlist", "strip_pair_pins"]
 
 M3 = LAYERS["M3"]["layer"]
 M4 = LAYERS["M4"]["layer"]
@@ -63,6 +63,10 @@ BOUNDARY = LAYERS["BOUNDARY"]["layer"]
 PIN_TEXTTYPE = 251
 WORDLINE_PITCH = 0.108
 SLICE_WIDTH = 4 * WORDLINE_PITCH
+#: Maximum slice-to-tap reach (um) before a strip needs a second tap (ACTIVE.LUP.1, 30 um).
+ONE_TAP_STRIP_UM = 28.0
+#: Vertical offset (um) between Port A's top VSS rail and the read IO block's bottom VSS rail.
+_IO_RAIL_SHIFT_UM = 0.0135
 #: Support columns, one slot each.  A slice's diffusion and implant overhang
 #: its edge for an abutting neighbour, so a tap beside one breaks the tap's
 #: select enclosure: the tap stands past a filler, and fillers fill the gaps.
@@ -152,6 +156,27 @@ def strip_pair_pins(slices: int, wordlines: int) -> list[str]:
     return [*pins, "VDD", "VSS"]
 
 
+def _io_aligned_support(library: Any, base_cell: Any, name: str, height: float) -> Any:
+    """Clone a 1-slot support cell with its top rail shifted ``+_IO_RAIL_SHIFT_UM``
+    to abut the read-IO block's bottom ``VSS`` rail without DRC errors."""
+    for existing in library.cells:
+        if existing.name == name:
+            return existing
+    v0, m1, lig, lisd = (LAYERS[n]["layer"] for n in ("V0", "M1", "LIG", "LISD"))
+    shifted = base_cell.copy(name, deep_copy=True)
+    shifted.flatten()
+    for p in list(shifted.polygons):
+        bx0, by0, bx1, by1 = bbox(p)
+        if p.layer in (v0, m1, lig) and by1 > height - 0.002:
+            shifted.remove(p)
+            rect(shifted, (bx0, by0 + _IO_RAIL_SHIFT_UM, bx1, by1 + _IO_RAIL_SHIFT_UM), p.layer)
+        elif p.layer == lisd and abs(by1 - height) < 0.002:
+            shifted.remove(p)
+            rect(shifted, (bx0, by0, bx1, height + _IO_RAIL_SHIFT_UM), lisd)
+    library.add(shifted)
+    return shifted
+
+
 def build_strip_pair(cells: CellLibrary, column: Any, spec: DriverSliceSpec) -> Any:
     """The pair under `column` (a `build_column` cell), in its x; returns the gdstk cell.
 
@@ -159,20 +184,23 @@ def build_strip_pair(cells: CellLibrary, column: Any, spec: DriverSliceSpec) -> 
     """
     gdstk = require_gdstk()
     library = cells.library
-    parts = _slice_cells(spec, library)
-    slice_cell = parts["slice"]
     write = {i: float(lb.origin[0]) for i, lb in indexed_labels(column, "WWL").items()}
     read = {i: float(lb.origin[0]) for i, lb in indexed_labels(column, "RWL").items()}
     wordlines = len(write)
     if wordlines % 4 or set(read) != set(write):
         raise ValueError(f"{column.name}: wordlines must come in fours, both ports")
+    pair_name = f"wl_strips_{spec.cell_name}_x{wordlines // 4}"
+    for existing in library.cells:
+        if existing.name == pair_name:
+            return existing
+    parts = _slice_cells(spec, library)
+    slice_cell = parts["slice"]
     _, _, _, height = edge_boundary(slice_cell)
     pins = {
         lb.text: (float(lb.origin[0]), float(lb.origin[1]), lb.layer)
         for lb in slice_cell.labels
     }
 
-    strip = library.new_cell(f"wl_strip_{spec.cell_name}_x{wordlines // 4}")
     starts = []
     for k in range(wordlines // 4):
         x0 = write[4 * k] - WORDLINE_PITCH / 2
@@ -181,7 +209,6 @@ def build_strip_pair(cells: CellLibrary, column: Any, spec: DriverSliceSpec) -> 
                 raise RuntimeError(
                     f"slice {k}: WWL[{4 * k + j}] is off the slice's output"
                 )
-        strip.add(gdstk.Reference(slice_cell, (x0, 0)))
         starts.append(x0)
     spans = [(x0, x0 + SLICE_WIDTH) for x0 in starts]
     # The array: its first cell is the first wordline's, and a tapped array
@@ -189,18 +216,22 @@ def build_strip_pair(cells: CellLibrary, column: Any, spec: DriverSliceSpec) -> 
     array_x0 = write[0] - WORDLINE_PITCH / 2
     slots = round((_array_right(column, array_x0) - array_x0) / WORDLINE_PITCH)
     array_x1 = array_x0 + slots * WORDLINE_PITCH
+    x_left = array_x0 - 2 * WORDLINE_PITCH
+    two_tap = spans[-1][1] - x_left > ONE_TAP_STRIP_UM
+    if spans[-1][1] - x_left > 2 * ONE_TAP_STRIP_UM:
+        raise ValueError("a strip this long needs a third tap (ACTIVE.LUP.1, 30 um)")
     fill = [
         (a[1], b[0])
         for a, b in zip(spans, spans[1:], strict=False)
         if b[0] - a[1] > 1e-6
     ]
-    # Fillers run on under the array's last tap, so its gates end on poly; the
-    # one tap is at the left end.  ACTIVE.LUP.1 allows 30 um to a tap, a strip
-    # of some 256 wordlines.  A tap under the array meets the cells' SRAM
-    # marker (SRAM.LISD.AUX.1), and past it the read IO block's rails.
-    fill.append((spans[-1][1], max(array_x1, spans[-1][1] + WORDLINE_PITCH)))
+    # Fillers run on under the array's last tap, so its gates end on poly; past
+    # ONE_TAP_STRIP_UM a second [tap, filler] stands right of array_x1, under
+    # read IO (away from the array's SRAMDRC marker).
+    end_x = array_x1 if two_tap else max(array_x1, spans[-1][1] + WORDLINE_PITCH)
+    fill.append((spans[-1][1], end_x))
     columns = [
-        (array_x0 - 2 * WORDLINE_PITCH, "tap"),
+        (x_left, "tap"),
         (array_x0 - WORDLINE_PITCH, "filler"),
     ]
     for g0, g1 in fill:
@@ -210,21 +241,43 @@ def build_strip_pair(cells: CellLibrary, column: Any, spec: DriverSliceSpec) -> 
                 f"a {(g1 - g0) * 1000:.0f} nm gap between slices is not whole slots"
             )
         columns += [(g0 + c * WORDLINE_PITCH, "filler") for c in range(count)]
-    for x, kind in columns:
-        strip.add(gdstk.Reference(parts[SUPPORT[kind]], (x, 0)))
-    x_left, x_right = array_x0 - 2 * WORDLINE_PITCH, fill[-1][1]
-    if spans[-1][1] - x_left > 28.0:
-        raise ValueError("a strip this long needs a second tap (ACTIVE.LUP.1, 30 um)")
-    via34, via45 = _via_cells(library)
 
-    pair = library.new_cell(f"wl_strips_{spec.cell_name}_x{wordlines // 4}")
-    # No margin to the column: OpenFinRAM's tile needs half a fin pitch, but
-    # the 1R1W column's fins (its IO blocks', 13.5 nm past a multiple of 27
-    # from its bottom) already share a grid with a slice abutted below.
-    top = 2 * height
-    seam = height  # the shared VSS rail
-    pair.add(gdstk.Reference(strip, (0, seam)))
-    pair.add(gdstk.Reference(strip, (0, seam), x_reflection=True))
+    top, seam = 2 * height, height  # the shared VSS rail
+    pair = library.new_cell(pair_name)
+    if two_tap:
+        io_tap = _io_aligned_support(library, parts[SUPPORT["tap"]], f"{spec.cell_name}_iotap1", height)
+        io_fil = _io_aligned_support(library, parts[SUPPORT["filler"]], f"{spec.cell_name}_iofiller1", height)
+
+        def _half_strip(sname: str, align_io: bool) -> Any:
+            st = library.new_cell(sname)
+            for x0 in starts:
+                st.add(gdstk.Reference(slice_cell, (x0, 0)))
+            for x, kind in columns:
+                st.add(gdstk.Reference(parts[SUPPORT[kind]], (x, 0)))
+            st.add(gdstk.Reference(io_tap if align_io else parts[SUPPORT["tap"]], (array_x1, 0)))
+            st.add(
+                gdstk.Reference(
+                    io_fil if align_io else parts[SUPPORT["filler"]],
+                    (array_x1 + WORDLINE_PITCH, 0),
+                )
+            )
+            return st
+
+        strip_a = _half_strip(f"wl_strip_a_{spec.cell_name}_x{wordlines // 4}", True)
+        strip_b = _half_strip(f"wl_strip_b_{spec.cell_name}_x{wordlines // 4}", False)
+        x_right = array_x1 + 2 * WORDLINE_PITCH
+        pair.add(gdstk.Reference(strip_a, (0, seam)))
+        pair.add(gdstk.Reference(strip_b, (0, seam), x_reflection=True))
+    else:
+        strip = library.new_cell(f"wl_strip_{spec.cell_name}_x{wordlines // 4}")
+        for x0 in starts:
+            strip.add(gdstk.Reference(slice_cell, (x0, 0)))
+        for x, kind in columns:
+            strip.add(gdstk.Reference(parts[SUPPORT[kind]], (x, 0)))
+        x_right = fill[-1][1]
+        pair.add(gdstk.Reference(strip, (0, seam)))
+        pair.add(gdstk.Reference(strip, (0, seam), x_reflection=True))
+    via34, via45 = _via_cells(library)
     sx, sy, layer = pins["SEL"]
     if layer != M3:
         raise RuntimeError("the slice's SEL pin is not on M3")

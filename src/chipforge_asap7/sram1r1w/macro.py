@@ -33,20 +33,16 @@ from ..sram6t.stack import _cdl_blocks
 from ..sram6t.supply import draw_straps
 from .cells import CellLibrary
 from .centre import CentreBand, build_centre_band
-from .periphery import MacroSpec, macro_pins
+from .periphery import MAX_BITS, MAX_BITS_BY_WORDS, MacroSpec, macro_pins
 from .stack import Stack, build_stack
 
-__all__ = ["MAX_BITS", "Macro", "build_macro", "macro_layout_pins"]
+__all__ = ["MAX_BITS", "MAX_BITS_BY_WORDS", "Macro", "build_macro", "macro_layout_pins"]
 
 BOUNDARY = LAYERS["BOUNDARY"]["layer"]
 M4 = LAYERS["M4"]["layer"]
 PIN_TEXTTYPE = 251
 #: The boundary's margin past each stack's end, um.
 END_MARGIN = 0.048
-#: The widest word the band routes: the write IO's M5 holds 25 tracks
-#: between the supply straps, 11 for the port's column lines and one for
-#: each pair of ``DL`` lines (one per half).  Wider words take several macros.
-MAX_BITS = 28
 
 
 @dataclass(frozen=True)
