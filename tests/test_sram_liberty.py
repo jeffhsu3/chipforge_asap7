@@ -24,6 +24,7 @@ import re
 import shutil
 import subprocess
 from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -180,7 +181,7 @@ def test_sram6t_corner_mode_and_2d_table_monotonicity(wl: int, bits: int):
                 assert all(table[r][col] < table[r + 1][col] for r in range(2)), (c_key, col)
 
 
-@pytest.mark.parametrize("wl,bits", [(16, 4), (32, 28)])
+@pytest.mark.parametrize("wl,bits", [(16, 4), (32, 28), (64, 64), (256, 64)])
 def test_sram1r1w_corner_mode_and_2d_table_monotonicity(wl: int, bits: int):
     spec = Sram1r1wSpec(wl, bits)
     t = {c: estimate_1r1w(spec, c) for c in ("ff", "tt", "ss")}
@@ -195,7 +196,9 @@ def test_sram1r1w_corner_mode_and_2d_table_monotonicity(wl: int, bits: int):
 
     for c_key, ct in t.items():
         m = ct.mode_energy_pj
-        assert 0 < m["idle"] < m["write"] < m["read"] < m["rw"]
+        assert 0 < m["idle"] < min(m["write"], m["read"]) and max(m["write"], m["read"]) < m["rw"]
+        if bits <= 28:
+            assert m["write"] < m["read"]
         assert ct.dout_toggle_fj > 0
         assert ct.min_pulse_width_high_ps + ct.min_pulse_width_low_ps < ct.min_period_ps
         for table in (ct.clk_q_rise, ct.clk_q_fall, ct.slew_rise, ct.slew_fall):
@@ -407,11 +410,14 @@ def test_wordlines_and_bits_scaling_is_monotonic():
         assert lo.mode_energy_pj["write"] < hi.mode_energy_pj["write"]
         assert lo.leakage_nw < hi.leakage_nw
 
-    # sram1r1w: wordlines scaling (64x4 < 128x4) and bits scaling (128x4 < 128x28).
+    # sram1r1w: wordlines scaling (32x16..1024x16) and bits scaling (128x4 < 128x28, 256x32 < 256x64).
+    s8_depths = [estimate_1r1w(Sram1r1wSpec(wl, 16), "tt") for wl in (8, 16, 32, 64, 128, 256)]
     s8_w_lo = estimate_1r1w(Sram1r1wSpec(16, 4), "tt")
     s8_w_hi = estimate_1r1w(Sram1r1wSpec(32, 4), "tt")
     s8_b_hi = estimate_1r1w(Sram1r1wSpec(32, 28), "tt")
-    for lo, hi in ((s8_w_lo, s8_w_hi), (s8_w_hi, s8_b_hi)):
+    s8_w64_lo = estimate_1r1w(Sram1r1wSpec(64, 32), "tt")
+    s8_w64_hi = estimate_1r1w(Sram1r1wSpec(64, 64), "tt")
+    for lo, hi in (*pairwise(s8_depths), (s8_w_lo, s8_w_hi), (s8_w_hi, s8_b_hi), (s8_w64_lo, s8_w64_hi)):
         assert lo.nominal_clk_q_ps < hi.nominal_clk_q_ps
         assert lo.min_period_ps < hi.min_period_ps
         assert lo.input_caps_ff["CLK"] < hi.input_caps_ff["CLK"]

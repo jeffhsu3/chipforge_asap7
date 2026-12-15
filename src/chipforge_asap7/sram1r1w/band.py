@@ -53,14 +53,15 @@ from typing import Any
 
 from ..devices.gate_row import Gate, GateRowSpec, build_gate_row
 from ..devices.rom_control import LEVELS
-from ..layout.layers import LAYERS
 from ..devices.rom_latch import M3_EDGE
 from ..devices.rowcell import PAD
+from ..layout.layers import LAYERS
 from ..layout.transform import edge_boundary, rect, require_gdstk
 from .cells import CellLibrary
 from .column import build_column
-from .periphery import RANK_BITS, MacroSpec, rank_row
+from .periphery import MacroSpec, rank_row
 from .strips import (
+    ONE_TAP_STRIP_UM,
     _snap,
     _via_cells,
     build_strip_pair,
@@ -69,11 +70,16 @@ from .strips import (
 )
 
 __all__ = [
+    "MAX_RANK_M2_LEVELS",
+    "MAX_RANK_WORDLINES",
     "RankBand",
     "WordlineCore",
     "build_rank_band",
     "build_wordline_core",
+    "rank_band_height",
     "rank_layout_row",
+    "rank_m2_levels",
+    "rank_row_left",
 ]
 
 M2 = LAYERS["M2"]["layer"]
@@ -90,15 +96,66 @@ INV_AT = {"W": 1, "R": -1}
 STUB_PITCH = 108
 #: The smallest band of a rank row, nm: room for its seven M2 levels.
 MIN_BAND = 243
+#: Fin pitch (nm), the step a band grows by when more M2 tracks are needed.
+_FIN_PITCH = 27
+#: Largest M2 level count and wordline count a rank row holds (1024 words).
+MAX_RANK_M2_LEVELS = 13
+MAX_RANK_WORDLINES = 256
 
 
-def rank_bands(pair_height: float) -> tuple[int, int]:
-    """``(n, p)`` bands, nm, whole fin pitches, for rows that keep a mirrored
-    pair of `pair_height` (um) on its M4 tracks: twice their sum is
+def _band_for_levels(levels: int) -> int:
+    """The smallest band (nm, from `MIN_BAND` in fin pitches) whose rows hold
+    `levels` M2 levels between their via rows: 243, 324, 459 for 7, 9, 13."""
+    probe = (Gate("Y", "inv", ("A",)),)
+    for band in range(MIN_BAND, MIN_BAND + _FIN_PITCH * 32, _FIN_PITCH):
+        try:
+            GateRowSpec(
+                probe,
+                inputs=("A",),
+                outputs=("Y",),
+                band_height=(band, band),
+                m2_levels=levels,
+            )
+        except ValueError:
+            continue
+        return band
+    raise ValueError(f"no band holds {levels} M2 levels")
+
+
+def rank_m2_levels(spec: MacroSpec) -> int:
+    """M2 levels needed by one port's rank row (7 for WL<=32, 9 for 64, 13 for 128..256)."""
+    if spec.upper_bits < 1 or spec.wordlines > MAX_RANK_WORDLINES:
+        raise NotImplementedError(
+            f"the rank's layout takes 8 to {MAX_RANK_WORDLINES} wordlines "
+            f"(32 to {4 * MAX_RANK_WORDLINES} words), not {spec.wordlines}"
+        )
+    row = rank_row(spec, "W")
+    has_local = len(row.gates) > spec.slices
+    levels = max(LEVELS, len(row.inputs) + (1 if has_local else 0))
+    if levels > MAX_RANK_M2_LEVELS:
+        raise NotImplementedError(
+            f"the rank's layout takes 8 to {MAX_RANK_WORDLINES} wordlines "
+            f"(32 to {4 * MAX_RANK_WORDLINES} words), not {spec.wordlines}"
+        )
+    return levels
+
+
+def rank_band_height(spec: MacroSpec) -> tuple[int, int]:
+    """Minimum symmetric ``(n_band, p_band)`` (nm) for `spec`'s rank rows."""
+    lv = rank_m2_levels(spec)
+    if lv > MAX_RANK_M2_LEVELS:
+        return (MIN_BAND, MIN_BAND)
+    b = _band_for_levels(lv)
+    return (b, b)
+
+
+def rank_bands(pair_height: float, min_band: int = MIN_BAND) -> tuple[int, int]:
+    """``(n, p)`` bands >= `min_band`, nm, whole fin pitches, for rows that keep
+    a mirrored pair of `pair_height` (um) on its M4 tracks: twice their sum is
     ``-2 P - 24`` modulo 48 nm."""
     p_nm = round(pair_height * 1000)
     want = (-2 * p_nm - 24) % 48
-    sizes = range(MIN_BAND, MIN_BAND + 27 * 16, 27)
+    sizes = range(min_band, min_band + 27 * 16, 27)
     fits = [
         (n + p, abs(n - p), n, p)
         for n in sizes
@@ -129,6 +186,11 @@ def _sel_pins(pair: Any) -> dict[str, list[float]]:
     return {p: [v[k] for k in sorted(v)] for p, v in xs.items()}
 
 
+def rank_row_left(x_left: float, x_right: float) -> float:
+    """Rank-row origin shifted left past `ONE_TAP_STRIP_UM` so ``left_tap`` clears slice 0."""
+    return round(x_left - 4 * COLUMN, 4) if x_right - x_left > ONE_TAP_STRIP_UM else x_left
+
+
 def rank_layout_row(
     spec: MacroSpec,
     port: str,
@@ -141,11 +203,14 @@ def rank_layout_row(
     """`rank_row` placed under the slices whose read ``SEL`` lines are at
     `read_xs`, as a row from `x_left` to `x_right` whose `outer` band
     (``"p"`` or ``"n"``) meets the pair."""
-    if not 1 < spec.upper_bits <= RANK_BITS:
+    m2_levels = rank_m2_levels(spec)
+    if spec.upper_bits < 1 or spec.wordlines > MAX_RANK_WORDLINES or m2_levels > MAX_RANK_M2_LEVELS:
         raise NotImplementedError(
-            f"the rank's layout takes 2 to {RANK_BITS} address bits, not {spec.upper_bits}"
+            f"the rank's layout takes 8 to {MAX_RANK_WORDLINES} wordlines "
+            f"(32 to {4 * MAX_RANK_WORDLINES} words), not {spec.wordlines}"
         )
     row = rank_row(spec, port)
+    by_out = {g.out: g for g in row.gates}
 
     def x_of(column: int) -> int:  # nm, absolute
         return round((x_left + (column + 1) * COLUMN) * 1000)
@@ -160,23 +225,28 @@ def rank_layout_row(
         line = round((x - x_left) / COLUMN) - 1
         if abs(x_left + (line + 1) * COLUMN - x) > 1e-6:
             raise ValueError(f"slice {s}'s SEL is off the row's gate grid")
-        nand, inv = row.gates[2 * s], row.gates[2 * s + 1]
+        inv = by_out[f"{port}PS[{s}]"]
+        nand = by_out.get(f"{port}PSN{s}")
         inv_at = line + INV_AT[port]
         if not clear(inv, inv_at):
             raise RuntimeError(f"slice {s}: the PS inverter's supply is on a stub")
-        options = [
-            (inv_at - 1 - nand.columns - shift, replace(nand, mirrored=m))
-            for shift in (0, 1)
-            for m in (False, True)
-        ]
-        first, nand = next(((c, g) for c, g in options if clear(g, c)), (None, None))
-        if nand is None:
-            raise RuntimeError(f"slice {s}: no place for its PS NAND off the stubs")
-        gates += [nand, inv]
-        at += [first, inv_at]
+        if nand is not None:
+            options = [
+                (inv_at - 1 - nand.columns - shift, replace(nand, mirrored=m))
+                for shift in (0, 1)
+                for m in (False, True)
+            ]
+            first, nand = next(((c, g) for c, g in options if clear(g, c)), (None, None))
+            if nand is None:
+                raise RuntimeError(f"slice {s}: no place for its PS NAND off the stubs")
+            gates.append(nand)
+            at.append(first)
+        gates.append(inv)
+        at.append(inv_at)
     width = round((x_right - x_left) / COLUMN)
-    # A tap at the right end: where the slices' strips are VSS-edged, the
-    # rows' n-wells meet each other in the band's middle and no other well.
+    need_left_tap = x_right - x_left > ONE_TAP_STRIP_UM
+    # A tap at the right end (and left end past 28 um): where the slices' strips
+    # are VSS-edged, the rows' n-wells meet each other in the band's middle and no other well.
     row = replace(
         row,
         gates=tuple(gates),
@@ -184,11 +254,15 @@ def rank_layout_row(
         right=row.inputs,
         span=width - 1,
         tap=True,
+        left_tap=need_left_tap,
         band_height=bands,
+        m2_levels=m2_levels,
         name=f"{row.name}_rank",
     )
     if row.columns != width - 1:
         raise RuntimeError(f"no room for the {port} rank row's tap")
+    if need_left_tap and not x_of(0) % STUB_PITCH:
+        raise RuntimeError(f"the {port} rank row's left tap tie is on a stub")
     if not x_of(width - 2) % STUB_PITCH:
         raise RuntimeError(f"the {port} rank row's tap tie is on a stub")
     return row
@@ -235,12 +309,13 @@ def build_rank_band(spec: MacroSpec, pair: Any, library: Any, foot: float) -> Ra
     """
     gdstk = require_gdstk()
     x_left, _, x_right, ph = edge_boundary(pair)
+    rx0 = rank_row_left(x_left, x_right)
     sel = _sel_pins(pair)
     edge = spec.slice.rails[-1][1]  # the pair's bottom rail
     outer = "p" if edge == "VDD" else "n"
-    bands = rank_bands(ph)
+    bands = rank_bands(ph, _band_for_levels(rank_m2_levels(spec)))
     rows = {
-        p: rank_layout_row(spec, p, sel["B"], x_left, x_right, outer, bands)
+        p: rank_layout_row(spec, p, sel["B"], rx0, x_right, outer, bands)
         for p in ("W", "R")
     }
     cells = {p: _to_um(r, library, r.name) for p, r in rows.items()}
@@ -259,7 +334,7 @@ def build_rank_band(spec: MacroSpec, pair: Any, library: Any, foot: float) -> Ra
 
     band = library.new_cell(f"sram1r1w_rank_{spec.words}x{spec.bits}")
     for port, cell in cells.items():
-        origin = (x_left, base[port] + (h if flips[port] else 0))
+        origin = (rx0, base[port] + (h if flips[port] else 0))
         band.add(gdstk.Reference(cell, origin, x_reflection=flips[port]))
     via34, via45 = _via_cells(library)
     w = rows["W"]
@@ -267,24 +342,25 @@ def build_rank_band(spec: MacroSpec, pair: Any, library: Any, foot: float) -> Ra
     # The jog's track: inside every write PS output's M3, which runs from
     # under the n via row to the row's top, clear of its ends.
     lo, hi = sorted((at("W", lv["n"] - PAD), at("W", w.height - M3_EDGE)))
-    y = _snap(foot + at("W", (lv["n"] + lv[LEVELS - 1]) / 2)) - foot
+    y = _snap(foot + at("W", (lv["n"] + lv[w.m2_levels - 1]) / 2)) - foot
     if not lo + 0.017 <= y <= hi - 0.017:
         raise RuntimeError("no M4 track on the write PS outputs' M3")
+    w_by_out = {g.out: g for g in w.gates}
     for s, (xr, xw) in enumerate(zip(sel["B"], sel["A"], strict=True)):
         # The read line, the full band.
         rect(band, (xr - 0.009, 0, xr + 0.009, top), M3)
         # The write line: its INV's output, up a V3 to the M4 jog, over to
         # the M5 track, which runs the full band.
-        xo = x_left + w.out_x(w.gates[2 * s + 1]) / 1000
+        xo = rx0 + w.out_x(w_by_out[f"WPS[{s}]"]) / 1000
         band.add(gdstk.Reference(via34, (xo, y)), gdstk.Reference(via45, (xw, y)))
         rect(band, (min(xo, xw) - 0.020, y - 0.012, max(xo, xw) + 0.020, y + 0.012), M4)
         rect(band, (xw - 0.012, 0, xw + 0.012, top), M5)
     for port, row in rows.items():
         for net in row.right:
             _, (x, yy) = row.pin_positions[net]
-            origin = (x_left + x / 1000, at(port, yy))
+            origin = (rx0 + x / 1000, at(port, yy))
             band.add(gdstk.Label(net, origin, layer=M2, texttype=PIN_TEXTTYPE))
-    rect(band, (x_left, 0, x_right, top), LAYERS["BOUNDARY"]["layer"])
+    rect(band, (rx0, 0, x_right, top), LAYERS["BOUNDARY"]["layer"])
     return RankBand(band, rows, top)
 
 
@@ -335,6 +411,7 @@ def build_wordline_core(spec: MacroSpec, cells: CellLibrary) -> WordlineCore:
     column = build_column(cells, spec.column)
     pair = build_strip_pair(cells, column, spec.slice)
     x_left, _, x_right, ph = edge_boundary(pair)
+    rx0 = rank_row_left(x_left, x_right)
     foot = band_foot(ph)
     band = build_rank_band(spec, pair, library, foot)
     h = band.height
@@ -344,7 +421,7 @@ def build_wordline_core(spec: MacroSpec, cells: CellLibrary) -> WordlineCore:
         gdstk.Reference(band.cell, (0, foot)),
         gdstk.Reference(pair, (0, foot), x_reflection=True),
     )
-    rect(core, (x_left, foot - ph, x_right, foot + h + ph), LAYERS["BOUNDARY"]["layer"])
+    rect(core, (rx0, foot - ph, x_right, foot + h + ph), LAYERS["BOUNDARY"]["layer"])
     for half, flip in (("U", False), ("L", True)):
         for lb in pair.labels:
             if lb.text.startswith("SEL_") or (flip and lb.text in ("VDD", "VSS")):

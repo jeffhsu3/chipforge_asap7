@@ -27,7 +27,15 @@ from ..sram6t.control_end import (
     _renamed,
     route_control_end,
 )
-from .periphery import CONTROLLER_NETS, GATE_PITCH_NM, LATCH_CLOCKS, PORTS, MacroSpec
+from .periphery import (
+    CONTROLLER_NETS,
+    GATE_PITCH_NM,
+    LATCH_CLOCKS,
+    PORTS,
+    RANK_BITS,
+    ROW_TAP_REACH_NM,
+    MacroSpec,
+)
 
 __all__ = ["INPUT_PIN_PITCH", "build_control_end", "control_gates", "control_items"]
 
@@ -74,16 +82,35 @@ def control_items(spec: MacroSpec, max_width: int, exported: set[str]) -> list[I
     the gate rows, and the upper
     half's ``DIN`` latches, so each half's ``DL`` risers run from their
     rows to their own edge and can share tracks (`route_control_end`'s
-    `partial`)."""
+    `partial`). Past ``RANK_BITS`` (predecoded group lines), the read select
+    rows stand below the write latches and the write select rows at the top of
+    the gate rows, so every ``RG*`` (down) and ``WG*`` (up) stays in disjoint
+    channels and can share M5 tracks over the read IO."""
     name = f"sram1r1w_ctl_{spec.words}x{spec.bits}"
     groups = _latch_items(spec, max_width, name)
     latch_ins = {n for items in groups.values() for item in items for pin, n in item.nets.items()
                  if pin == "PRECHN" or pin.startswith("D<")}  # fmt: skip
-    rows = _pack(control_gates(spec), exported | latch_ins, max_width, name)
-    gates = [Item(row.name, row, {p: p for p in [*row.inputs, *row.outputs]}) for row in rows]
-    # The read address latches stand below the write's: each RAL<k> leaves
-    # down and each WAL<k> up (to the rank rows), so the two share a track.
-    order = [*groups["DL"], *groups["E"], *groups["R"], *groups["W"]]
+
+    def to_items(raw_gates: list[Gate], tag: str) -> list[Item]:
+        rows = _pack(raw_gates, exported | latch_ins, max_width, tag)
+        return [Item(row.name, row, {p: p for p in [*row.inputs, *row.outputs]}) for row in rows]
+
+    if spec.upper_bits > RANK_BITS:
+        rs_items = to_items(_renamed(spec.select_rows["R"], "RS_", {}), f"{name}_rs")
+        ctrl_gates: list[Gate] = []
+        for port in PORTS:
+            ctrl_gates += _renamed(spec.controllers[port], f"C{port}_", CONTROLLER_NETS[port])
+        ctrl_gates += _renamed(spec.literals, "N_", {})
+        gates = [
+            *to_items(ctrl_gates, f"{name}_c"),
+            *to_items(_renamed(spec.select_rows["W"], "WS_", {}), f"{name}_ws"),
+        ]
+        order = [*groups["DL"], *groups["E"], *rs_items, *groups["R"], *groups["W"]]
+    else:
+        gates = to_items(control_gates(spec), name)
+        # The read address latches stand below the write's: each RAL<k> leaves
+        # down and each WAL<k> up (to the rank rows), so the two share a track.
+        order = [*groups["DL"], *groups["E"], *groups["R"], *groups["W"]]
     # Rows 2k + 1 and 2k + 2 stand back to back, and a latch row's clock M3
     # reaches its edge at the same x in every latch row: two latch rows on
     # different clocks may not meet there, so a gate row goes between them.
@@ -93,7 +120,13 @@ def control_items(spec: MacroSpec, max_width: int, exported: set[str]) -> list[I
             items += gates
             gates = []
             continue
-        if items and len(items) % 2 == 0 and items[-1].latch and items[-1].nets["PRECHN"] != it.nets["PRECHN"]:
+        if (
+            items
+            and len(items) % 2 == 0
+            and items[-1].latch
+            and it.latch
+            and items[-1].nets["PRECHN"] != it.nets["PRECHN"]
+        ):
             if not gates:
                 raise RuntimeError("no gate row to stand between two latch rows")
             items.append(gates.pop(0))
@@ -106,9 +139,9 @@ def build_control_end(
     blocked: tuple[float, ...] = (), y_track: int = 12,
 ) -> ControlEnd:  # fmt: skip
     """The control end from `x0` to `x1` (um); see `route_control_end`."""
-    width_nm = round((x1 - x0) * 1000)
+    width_nm = min(round((x1 - x0) * 1000) - GATE_PITCH_NM, ROW_TAP_REACH_NM)
     exported = {t.net for t in targets} | edge
-    items = control_items(spec, width_nm - GATE_PITCH_NM, exported)
+    items = control_items(spec, width_nm, exported)
     name = f"sram1r1w_ctl_{spec.words}x{spec.bits}"
     # The inputs' pins two tracks apart: on adjacent tracks their V4s and M5
     # up from the edge crowd one another (V4 cut spacing, M5 end-of-line).

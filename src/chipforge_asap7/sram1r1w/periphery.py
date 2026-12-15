@@ -93,16 +93,24 @@ from ..devices.nand import NandSpec
 from ..devices.rom_latch import RomAddressLatchRowSpec
 from ..devices.rom_netlist import Transistor, _rows
 from ..devices.sizing import LogicalEffortModel, size_decoder
-from .array import MUX_ROWS
+from .array import MUX_ROWS, WIDE_WORDLINE_M3_NM, WORDLINE_M3_NM
 from .cells import CellLibrary
 from .column import ColumnSpec, column_netlist, column_pins
 
 __all__ = [
     "CONTROLLER_NETS",
     "LATCH_CLOCKS",
+    "MACRO_WORDS",
+    "MAX_BITS",
+    "MAX_BITS_BY_WORDS",
     "MIN_DRIVER_FINS",
     "REPLICA_ROW",
+    "ROW_TAP_REACH_NM",
     "SAE_FINS_PER_BIT",
+    "WIDE_CTRL_CHAIN",
+    "WIDE_PN_FINGERS",
+    "WIDE_WORDLINE_BITS",
+    "WIDE_WORDLINE_FF_PER_CELL",
     "MacroSpec",
     "auto_control_fingers",
     "auto_read_delay",
@@ -118,6 +126,20 @@ __all__ = [
     "replica_nets",
     "select_row",
 ]
+
+#: Supported macro depths (4 words per wordline, 8 to 256 wordlines) and width limits.
+MACRO_WORDS = (32, 64, 128, 256, 512, 1024)
+MAX_BITS_BY_WORDS = {32: 32, 64: 32, 128: 32, 256: 64, 512: 64, 1024: 64}
+MAX_BITS = 64
+#: Max control-end / latch-row span (nm) within ACTIVE.LUP.1 (30 um) minus margins.
+ROW_TAP_REACH_NM = 28_000
+#: Stacks wider than this widen WWL M3 to 36 nm and use 2-track tapered precharge.
+WIDE_WORDLINE_BITS = 32
+#: What one 8T cell presents to a 36 nm WWL (FasterCap scaled M3 cap + pass gates).
+WIDE_WORDLINE_FF_PER_CELL = 0.207
+#: Tapered controller stages and feedback inverter sizing past `WIDE_WORDLINE_BITS`.
+WIDE_CTRL_CHAIN = (3, 8, 24)
+WIDE_PN_FINGERS = 4
 
 #: The column's fixed widths, nm: the write IO, the edge cap, the read IO;
 #: a cell's pitch and a tap's (`ColumnSpec`).
@@ -159,23 +181,40 @@ PORTS = {"W": "write", "R": "read"}
 def auto_control_fingers(wordlines: int, bits: int) -> int:
     """Default controller output driver fingers for a ``wordlines * 4`` x ``bits`` macro."""
     _ = wordlines
-    return 4 if bits <= 16 else 8
+    if bits <= 16:
+        return 4
+    if bits <= WIDE_WORDLINE_BITS:
+        return 8
+    return 12
 
 
 def auto_read_delay(wordlines: int, bits: int) -> int:
     """Default odd ``read_delay`` inverter count scaling with M5 ``sae`` riser RC."""
     _ = wordlines
-    return 7 if bits <= 12 else 9
+    if bits <= 12:
+        return 7
+    if bits <= 28:
+        return 9
+    if bits <= WIDE_WORDLINE_BITS:
+        return 11
+    return 51
 
 
 def auto_write_delay(wordlines: int, bits: int) -> int:
-    """Default odd ``write_delay`` inverter count scaling with M3 ``WWL`` RC."""
-    _ = wordlines
+    """Default odd ``write_delay`` inverter count scaling with ``WWL`` and ``WBL`` RC."""
     if bits <= 16:
-        return 19
-    # At 64x28 with maximum wires, 27 stages leave the far cell high
-    # on a write of zero. 39 stages give it 47 ps after the flip at FF.
-    return 27 if bits <= 20 else 39
+        base = 19
+    elif bits <= 20:
+        base = 27
+    elif bits <= 28:
+        base = 39
+    elif bits <= WIDE_WORDLINE_BITS:
+        base = 47
+    else:
+        base = 83
+    if wordlines >= 256:
+        return max(base, 45 if bits <= 28 else (65 if bits <= WIDE_WORDLINE_BITS else 95))
+    return base
 
 
 def _fingers(load_fins: float) -> int:
@@ -196,6 +235,11 @@ def _groups(bits: int) -> tuple[int, ...]:
     count = math.ceil(bits / 3)
     base, extra = divmod(bits, count)
     return tuple(base + (g < extra) for g in range(count))
+
+
+def _rank_groups(bits: int) -> tuple[int, ...]:
+    """1R1W rank predecode groups: ``(2, 2, 2)`` at 6 upper bits (12 lines, 13 M2 levels)."""
+    return (2, 2, 2) if bits == 6 else _groups(bits)
 
 
 #: The fewest fins a driver row is drawn with (`DriverSliceSpec.from_sizing`'s floor).
@@ -293,13 +337,20 @@ class MacroSpec:
         return "U" if bit in self.halves["U"] else "L"
 
     @property
+    def wordline_m3(self) -> int:
+        """Drawn M3 width (nm) for ``WWL`` inside each array row."""
+        return WIDE_WORDLINE_M3_NM if self.bits > WIDE_WORDLINE_BITS else WORDLINE_M3_NM
+
+    @property
     def column(self) -> ColumnSpec:
-        return ColumnSpec(self.wordlines, self.tap_pitch)
+        return ColumnSpec(self.wordlines, self.tap_pitch, wordline_m3=self.wordline_m3)
 
     @property
     def replica_column(self) -> ColumnSpec:
         """The replica: a column whose row `REPLICA_ROW` is a replica row."""
-        return ColumnSpec(self.wordlines, self.tap_pitch, replica_row=REPLICA_ROW)
+        return ColumnSpec(
+            self.wordlines, self.tap_pitch, replica_row=REPLICA_ROW, wordline_m3=self.wordline_m3
+        )
 
     @property
     def name(self) -> str:
@@ -308,7 +359,10 @@ class MacroSpec:
     @property
     def wordline_load_ff(self) -> float:
         """What one half's wordline driver sees: every cell along it, with its wire."""
-        return WORDLINE_FF_PER_CELL * len(self.halves["U"]) * MUX_ROWS
+        per_cell = (
+            WIDE_WORDLINE_FF_PER_CELL if self.bits > WIDE_WORDLINE_BITS else WORDLINE_FF_PER_CELL
+        )
+        return per_cell * len(self.halves["U"]) * MUX_ROWS
 
     @cached_property
     def slice(self) -> DriverSliceSpec:
@@ -364,17 +418,43 @@ class MacroSpec:
         """Parallel M5 risers carrying ``sae`` up each column stack."""
         return 2 if self.bits > 16 else 1
 
+    @property
+    def wprechn_m5_tracks(self) -> int:
+        """Parallel M5 risers carrying ``wprechn`` up each column stack."""
+        return 2 if self.bits > WIDE_WORDLINE_BITS else 1
+
     # ── Rows ──────────────────────────────────────────────────────────────────
     @property
     def controllers(self) -> dict[str, GateRowSpec]:
+        if self.bits <= WIDE_WORDLINE_BITS:
+            return {
+                "W": control_row("W", self.write_delay, self.control_fingers, self.latch_clock_fingers("W")),
+                "R": control_row(
+                    "R",
+                    self.read_delay,
+                    self.control_fingers,
+                    self.latch_clock_fingers("R"),
+                    sample_fingers=self.sae_fingers,
+                ),
+            }
         return {
-            "W": control_row("W", self.write_delay, self.control_fingers, self.latch_clock_fingers("W")),
+            "W": control_row(
+                "W",
+                self.write_delay,
+                self.control_fingers,
+                self.latch_clock_fingers("W"),
+                prechn_fingers=WIDE_CTRL_CHAIN,
+                eval_fingers=WIDE_CTRL_CHAIN,
+                pn_fingers=WIDE_PN_FINGERS,
+            ),
             "R": control_row(
                 "R",
                 self.read_delay,
                 self.control_fingers,
                 self.latch_clock_fingers("R"),
                 sample_fingers=self.sae_fingers,
+                prechn_fingers=WIDE_CTRL_CHAIN,
+                pn_fingers=WIDE_PN_FINGERS,
             ),
         }
 
@@ -422,7 +502,7 @@ class MacroSpec:
             "R": [(f"RADDR<{k}>", f"RAL<{k}>") for k in range(a)],
             "DU": [(f"DIN<{i}>", f"DL<{i}>") for i in self.halves["U"]],
         }  # fmt: skip
-        room = self.control_width_nm - GATE_PITCH_NM - LATCH_TAP_NM
+        room = min(self.control_width_nm - GATE_PITCH_NM, ROW_TAP_REACH_NM) - LATCH_TAP_NM
         fit = 1
         while RomAddressLatchRowSpec(latches=fit + 1).width <= room:
             fit += 1
@@ -477,6 +557,7 @@ def control_row(
     latch_fingers: int = 1,
     sample_fingers: tuple[int, ...] | None = None,
     prechn_fingers: tuple[int, ...] | None = None,
+    eval_fingers: tuple[int, ...] | None = None,
     pn_fingers: int = 1,
 ) -> GateRowSpec:
     """A port's controller: the NOR ROM's edge controller, fused for this macro.
@@ -487,13 +568,15 @@ def control_row(
     latches; ``CLKB`` is sized for it and the two NOR2s it also drives.
     `sample_fingers`, when given, tapers ``SN -> SAMPLE`` with an odd inverter
     chain (defaulting to a single `fingers`-finger inverter); `prechn_fingers`
-    does the same for ``EN -> PRECHN``.  `pn_fingers` sizes ``PN``, which a
-    wide ``LCK`` loads on the way to ``EVAL``."""
+    does the same for ``EN -> PRECHN`` and `eval_fingers` for ``EV0 -> EVB``.
+    `pn_fingers` sizes ``PN``, which a wide ``LCK`` loads on the way to ``EVAL``."""
     read = port == "R"
     sample_chain = (fingers,) if sample_fingers is None else tuple(sample_fingers)
     prechn_chain = (fingers,) if prechn_fingers is None else tuple(prechn_fingers)
+    eval_chain = (fingers,) if eval_fingers is None else tuple(eval_fingers)
     for label, given, stages in (("sample_fingers", sample_fingers, sample_chain),
-                                 ("prechn_fingers", prechn_fingers, prechn_chain)):  # fmt: skip
+                                 ("prechn_fingers", prechn_fingers, prechn_chain),
+                                 ("eval_fingers", eval_fingers, eval_chain)):  # fmt: skip
         if not stages or len(stages) % 2 == 0 or any(f < 1 for f in stages):
             raise ValueError(f"{label} must be a non-empty odd sequence of positive ints, got {given!r}")
     chain = [f"DL{i}" for i in range(delay - 1)] + ["DONE"]
@@ -511,9 +594,18 @@ def control_row(
         Gate("LCK", "nand2", ("CLKB", "PN"), latch_fingers),
         Gate("ERN", "nor2", ("REQ", "SAMPLE")),
         Gate("EV0", "nor2", ("ERN", "PN")),
-        Gate("EVB", "inv", ("EV0",), 1 if read else fingers),
-        Gate("EVAL", "inv", ("EVB",), fingers),
     ]
+    if read or len(eval_chain) == 1:
+        ev_f = eval_chain[0]
+        gates += [
+            Gate("EVB", "inv", ("EV0",), 1 if read else ev_f),
+            Gate("EVAL", "inv", ("EVB",), ev_f),
+        ]
+    else:
+        gates += [
+            *_chain("EV0", "EVB", eval_chain),
+            Gate("EVAL", "inv", ("EVB",), eval_chain[-1]),
+        ]
     if read:
         gates += [
             Gate("READY", "inv", ("RBL",)),
@@ -528,6 +620,7 @@ def control_row(
     ]
     s_tag = "" if sample_chain == (fingers,) else f"_s{'x'.join(map(str, sample_chain))}"
     s_tag += "" if prechn_chain == (fingers,) else f"_p{'x'.join(map(str, prechn_chain))}"
+    s_tag += "" if (read or eval_chain == (fingers,)) else f"_e{'x'.join(map(str, eval_chain))}"
     s_tag += "" if pn_fingers == 1 else f"_n{pn_fingers}"
     return GateRowSpec(
         tuple(gates),
@@ -580,7 +673,7 @@ def select_row(spec: MacroSpec, port: str) -> GateRowSpec:
     if spec.upper_bits > RANK_BITS:
         loads = spec.slices // 2  # rank gates on each group line, at least
         start = 4
-        for g, width in enumerate(_groups(spec.upper_bits)):
+        for g, width in enumerate(_rank_groups(spec.upper_bits)):
             for v in range(1 << width):
                 lits = tuple(_lit(port, start + b, v >> b & 1) for b in range(width))
                 line = _group_line(port, g, v)
@@ -620,7 +713,7 @@ def rank_row(spec: MacroSpec, port: str) -> GateRowSpec:
             ins = tuple(_lit(port, 4 + b, s >> b & 1) for b in range(u))
         else:
             ins, shift = [], 0
-            for g, width in enumerate(_groups(u)):
+            for g, width in enumerate(_rank_groups(u)):
                 ins.append(_group_line(port, g, s >> shift & ((1 << width) - 1)))
                 shift += width
             ins = tuple(ins)

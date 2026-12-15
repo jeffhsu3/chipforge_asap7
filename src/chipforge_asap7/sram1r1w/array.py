@@ -27,6 +27,7 @@ from ..layout.transform import (
     clone_label,
     direct_label,
     edge_boundary,
+    rect,
     require_gdstk,
 )
 from .cells import (
@@ -44,7 +45,9 @@ __all__ = [
     "REPLICA_CELL_NETLIST",
     "REPLICA_TIE",
     "TAP_SLOTS",
+    "WIDE_WORDLINE_M3_NM",
     "WORDLINES",
+    "WORDLINE_M3_NM",
     "array_name",
     "build_array",
     "build_row",
@@ -58,7 +61,20 @@ MUX_ROWS = 4
 TAP_SLOTS = 2
 WORDLINES = ("WLA", "WLB")
 BITLINES = ("BLA", "BLAN", "BLB", "BLBN")
-V0, M1 = 18, 19
+V0, M1, M3 = 18, 19, 30
+#: The bitcell's own write wordline M3 width (nm) and the wide strap drawn
+#: into its 36 nm free corridor for stacks past 32 bits (4x lower R at max wires).
+WORDLINE_M3_NM = 18
+WIDE_WORDLINE_M3_NM = 36
+
+
+def _wide(wordline_m3: int) -> str:
+    """The cell-name tag of a write wordline width other than the bitcell's."""
+    if wordline_m3 < WORDLINE_M3_NM or wordline_m3 > WIDE_WORDLINE_M3_NM or wordline_m3 % 2:
+        raise ValueError(
+            f"wordline_m3 must be even and {WORDLINE_M3_NM}..{WIDE_WORDLINE_M3_NM} nm, got {wordline_m3}"
+        )
+    return "" if wordline_m3 == WORDLINE_M3_NM else f"_wl{wordline_m3}"
 #: The tie, in every bitcell master's own frame (all three draw it alike):
 #: a V0 on ``QB``'s LISD (x 42-66, y 24-118 nm) and M1 up into the VDD bar
 #: (y 120-150 nm), as the 6T replica cell's (`sram6t.replica`).
@@ -121,21 +137,41 @@ def _supply_label(cell: Any, prefix: str) -> Any:
     return labels[0]  # the first, as OpenFinRAM's arrays take it
 
 
-def row_name(wordlines: int, tap_pitch: int, replica: bool = False) -> str:
-    return f"sramcol_x{wordlines}{f'_tap{tap_pitch}' if tap_pitch else ''}_sram_8t{'_rep' if replica else ''}"
+def row_name(
+    wordlines: int, tap_pitch: int, replica: bool = False, wordline_m3: int = WORDLINE_M3_NM
+) -> str:
+    return (
+        f"sramcol_x{wordlines}{f'_tap{tap_pitch}' if tap_pitch else ''}"
+        f"{_wide(wordline_m3)}_sram_8t{'_rep' if replica else ''}"
+    )
 
 
-def array_name(wordlines: int, tap_pitch: int, replica_row: int | None = None) -> str:
+def array_name(
+    wordlines: int,
+    tap_pitch: int,
+    replica_row: int | None = None,
+    wordline_m3: int = WORDLINE_M3_NM,
+) -> str:
     rep = "" if replica_row is None else f"_rep{replica_row}"
-    return f"array_x{wordlines}x{MUX_ROWS}{f'_tap{tap_pitch}' if tap_pitch else ''}_sram_8t{rep}"
+    return (
+        f"array_x{wordlines}x{MUX_ROWS}{f'_tap{tap_pitch}' if tap_pitch else ''}"
+        f"{_wide(wordline_m3)}_sram_8t{rep}"
+    )
 
 
-def build_row(library: Any, cells: CellLibrary, wordlines: int, tap_pitch: int, replica: bool = False) -> Any:
+def build_row(
+    library: Any,
+    cells: CellLibrary,
+    wordlines: int,
+    tap_pitch: int,
+    replica: bool = False,
+    wordline_m3: int = WORDLINE_M3_NM,
+) -> Any:
     """One bitline set through `wordlines` cells, labelled ``WLA[i]``/``WLB[i]``
     at each cell and its bitlines and supplies at the last one; with
     `replica`, every cell tied as a replica cell (`REPLICA_TIE`)."""
     gdstk = require_gdstk()
-    name = row_name(wordlines, tap_pitch, replica)
+    name = row_name(wordlines, tap_pitch, replica, wordline_m3)
     if name in {c.name for c in library.cells}:
         return next(c for c in library.cells if c.name == name)
     bitcell = cells.cells[BITCELL]
@@ -175,6 +211,10 @@ def build_row(library: Any, cells: CellLibrary, wordlines: int, tap_pitch: int, 
             label = direct_label(bitcell, pin)
             point = _point(tuple(label.origin), origin, mirror_x=mirror)
             row.add(clone_label(label, f"{pin}[{index}]", point))
+            if pin == "WLA" and wordline_m3 > WORDLINE_M3_NM:
+                ex = (wordline_m3 - WORDLINE_M3_NM) / 1000
+                px_lo, px_hi = (point[0] - 0.009 - ex, point[0] + 0.009) if mirror else (point[0] - 0.009, point[0] + 0.009 + ex)
+                rect(row, (px_lo, 0.0, px_hi, height), M3)
     for slot in tap_slots:
         row.add(gdstk.Reference(cells.cells[TAP], origin=(slot * width - tx0, -ty0)))
 
@@ -199,9 +239,13 @@ def build_row(library: Any, cells: CellLibrary, wordlines: int, tap_pitch: int, 
 
 
 def build_array(
-    library: Any, cells: CellLibrary, wordlines: int, tap_pitch: int | None = None,
+    library: Any,
+    cells: CellLibrary,
+    wordlines: int,
+    tap_pitch: int | None = None,
     replica_row: int | None = None,
-) -> Any:  # fmt: skip
+    wordline_m3: int = WORDLINE_M3_NM,
+) -> Any:
     """`MUX_ROWS` rows, every other mirrored in y: one data bit's array.
 
     Labels ``WLA[i]``/``WLB[i]`` (from the first row; the wordlines run through
@@ -210,11 +254,15 @@ def build_array(
     """
     gdstk = require_gdstk()
     tap_pitch = default_tap_pitch(wordlines) if tap_pitch is None else tap_pitch
-    name = array_name(wordlines, tap_pitch, replica_row)
+    name = array_name(wordlines, tap_pitch, replica_row, wordline_m3)
     if name in {c.name for c in library.cells}:
         return next(c for c in library.cells if c.name == name)
-    row = build_row(library, cells, wordlines, tap_pitch)
-    replica = None if replica_row is None else build_row(library, cells, wordlines, tap_pitch, replica=True)
+    row = build_row(library, cells, wordlines, tap_pitch, wordline_m3=wordline_m3)
+    replica = (
+        None
+        if replica_row is None
+        else build_row(library, cells, wordlines, tap_pitch, replica=True, wordline_m3=wordline_m3)
+    )
     x0, y0, x1, y1 = edge_boundary(row)
     width, height = x1 - x0, y1 - y0
     array = library.new_cell(name)

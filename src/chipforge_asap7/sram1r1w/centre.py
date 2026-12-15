@@ -57,7 +57,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..devices.gate_row import GateRowSpec
-from ..devices.rom_control import LEVELS
 from ..devices.rom_latch import M3_EDGE
 from ..devices.rowcell import PAD
 from ..layout.layers import LAYERS
@@ -65,6 +64,7 @@ from ..layout.transform import edge_boundary, rect, require_gdstk
 from ..sram6t.control_end import ControlEnd, Target, _snap_track
 from ..sram6t.supply import straps, tie_band
 from .band import (
+    _band_for_levels,
     _pair_net,
     _row_cdl,
     _sel_pins,
@@ -72,11 +72,21 @@ from .band import (
     band_foot,
     rank_bands,
     rank_layout_row,
+    rank_m2_levels,
+    rank_row_left,
 )
 from .cells import CellLibrary
 from .column import build_column
 from .control_end import build_control_end
-from .periphery import PORTS, REPLICA_ROW, SUPPLY_MARGIN_NM, MacroSpec
+from .periphery import (
+    MAX_BITS_BY_WORDS,
+    PORTS,
+    RANK_BITS,
+    REPLICA_ROW,
+    SUPPLY_MARGIN_NM,
+    WIDE_WORDLINE_BITS,
+    MacroSpec,
+)
 from .strips import _via_cells, build_strip_pair, strip_pair_netlist, strip_pair_pins
 
 __all__ = ["CentreBand", "build_centre_band", "column_lines"]
@@ -179,8 +189,41 @@ def _read_tracks(read_xs: list[float], write_xs: list[float]) -> list[float]:
     return out
 
 
+def _free_array_tap_xs(
+    column: Any,
+    pair: Any,
+    write_m5: list[float],
+    read_m5: list[float],
+    x_left: float,
+    x_right: float,
+    wordlines: int,
+) -> list[float]:
+    """M5 tracks over array tap cells clear of column, strip-pair, and rank M5."""
+    occupied = {
+        round((b[0][0] + b[1][0]) * 500)
+        for cell in (column, pair)
+        for p in cell.get_polygons(depth=None)
+        if p.layer == M5
+        for b in (p.bounding_box(),)
+    } | {round(x * 1000) for x in (*write_m5, *read_m5)}
+    arr_x0_nm = round((x_left + 0.216) * 1000)
+    tail_clear_nm = 312 if wordlines >= 256 else (96 if wordlines >= 128 else 0)
+    x_hi_nm = round(x_right * 1000) - tail_clear_nm
+    return [
+        x / 1000
+        for x in range(arr_x0_nm, x_hi_nm)
+        if x % TRACK == 12 and all(abs(x - m) >= 60 for m in occupied)
+    ]
+
+
 def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
     """The strip pairs, the rank rows and the control end between them, wired; see the module."""
+    limit = MAX_BITS_BY_WORDS.get(spec.words, WIDE_WORDLINE_BITS)
+    if spec.bits > limit:
+        raise ValueError(
+            f"{spec.name}: more lines than M5 tracks allow at {spec.words} words "
+            f"({spec.bits} > {limit} bits)"
+        )
     gdstk = require_gdstk()
     library = cells.library
     column = build_column(cells, spec.column)
@@ -193,8 +236,9 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
     p_nm = round(ph * 1000)
     outer = "p" if spec.slice.rails[-1][1] == "VDD" else "n"
     sel = _sel_pins(pair)
-    bands = rank_bands(ph)
-    rows = {p: rank_layout_row(spec, p, sel["B"], x_left, x_right, outer, bands) for p in PORTS}
+    rx0 = rank_row_left(x_left, x_right)
+    bands = rank_bands(ph, _band_for_levels(rank_m2_levels(spec)))
+    rows = {p: rank_layout_row(spec, p, sel["B"], rx0, x_right, outer, bands) for p in PORTS}
     row_cells = {p: _to_um(r, library, r.name) for p, r in rows.items()}
     h = rows["W"].height  # nm
     # As in the core: a row's outer rail meets its pair's.
@@ -202,34 +246,70 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
     name = f"sram1r1w_centre_{spec.words}x{spec.bits}"
 
     # ── Heights, nm ──────────────────────────────────────────────────────────
+    stagger_lits = spec.bits > 28 or spec.wordlines not in (16, 32)
     foot = round(band_foot(ph) * 1000)  # R2's bottom; the lower pair hangs from it
     bottom = foot - p_nm
-    t2 = _gap_track(foot + h + GAP_CLEAR)
-    block_y = _fin_up(t2 + GAP_CLEAR, foot)
+    t2_0 = _gap_track(foot + h + GAP_CLEAR)
+    t2_tracks = (t2_0, t2_0 + 2 * TRACK) if stagger_lits else (t2_0,)
+    t2 = t2_tracks[0]
+    block_y = _fin_up(t2_tracks[-1] + GAP_CLEAR, foot)
 
     # ── Targets: where each net leaves the control end ───────────────────────
+    write_m5 = list(sel["A"])
+    read_m5 = _read_tracks(sel["B"], write_m5)
     io_pins = {lb.text: float(lb.origin[0]) for lb in column.labels if lb.layer == M3}
     targets: list[Target] = []
     for port in PORTS:
         targets += [Target(net, io_pins[net]) for net in column_lines(port)]
     for _ in range(spec.sae_m5_tracks - 1):
         targets.append(Target("sae", io_pins["sae"]))
-    for i in range(spec.bits):
-        edge = "top" if spec.half_of(i) == "U" else "bottom"
-        targets.append(Target(f"DL<{i}>", io_pins["D"], (edge,)))
-    literal_x = x_right + LITERAL_START
+    for _ in range(spec.wprechn_m5_tracks - 1):
+        targets.append(Target("wprechn", io_pins["wprechn"]))
+    free_tap_xs = (
+        _free_array_tap_xs(column, pair, write_m5, read_m5, x_left, x_right, spec.wordlines)
+        if spec.bits > WIDE_WORDLINE_BITS
+        else []
+    )
+    dl_cap = WIDE_WORDLINE_BITS // 2
+    for half in "UL":
+        for idx, i in enumerate(spec.halves[half]):
+            edge = "top" if half == "U" else "bottom"
+            if spec.bits <= WIDE_WORDLINE_BITS or idx < dl_cap:
+                targets.append(Target(f"DL<{i}>", io_pins["D"], (edge,)))
+            else:
+                if idx - dl_cap >= len(free_tap_xs):
+                    raise ValueError(
+                        f"{spec.name}: more DL<i> lines than array tap M5 tracks ({spec.bits})"
+                    )
+                targets.append(Target(f"DL<{i}>", free_tap_xs[idx - dl_cap], (edge,), first=True))
+    predecoded = spec.upper_bits > RANK_BITS
+    literal_x = x_right + (0.024 if predecoded else LITERAL_START)
     for a, b in zip(rows["W"].right, rows["R"].right, strict=True):
-        # A latched pair (WAL up, RAL down from lower rows) shares a track.
-        shared = a.startswith("WAL<")
-        targets += [Target(a, literal_x, ("top",)), Target(b, literal_x + (0 if shared else TRACK / 1000), ("bottom",))]
+        # A latched pair (WAL up, RAL down from lower rows) or a predecoded
+        # group pair (WG up, RG down from lower RS_ rows) shares a track.
+        shared = a.startswith(("WAL<", "WG"))
+        dir_lit = 1 if predecoded else 0
+        targets += [
+            Target(a, literal_x, ("top",), direction=dir_lit),
+            Target(b, literal_x + (0 if shared else TRACK / 1000), ("bottom",), direction=dir_lit),
+        ]
         literal_x += (1 if shared else 2) * TRACK / 1000
+    # At WL=128..256 (12 group lines + 11 read-IO lines), free M5 tracks
+    # immediately left of the rank's right edge hold B rails.
+    b_x = (
+        (
+            x_right - 0.288
+            if spec.wordlines >= 256
+            else (x_right - 0.072 if spec.wordlines >= 128 else x_right + 0.024)
+        )
+        if predecoded
+        else literal_x
+    )
     for port in PORTS:
         for j in range(4):
-            targets.append(Target(f"{port}B[{j}]", literal_x, direction=1))
+            targets.append(Target(f"{port}B[{j}]", b_x, direction=1))
     tap = replica_tap(cells, spec)
     targets.insert(0, Target("RBLR", tap[0] / 1000, ("top",)))  # first: it has two tracks to take
-    write_m5 = list(sel["A"])
-    read_m5 = _read_tracks(sel["B"], write_m5)
     supply = straps(0, round(width * 1000))
     strap_m5 = tuple(x / 1000 for side in supply.values() for x in side.values())
     control = build_control_end(spec, library, SUPPLY_MARGIN, width, targets, _edge_nets(spec),
@@ -238,15 +318,18 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
     rblr = next(round(x * 1000) for t, x in control.risers if t.net == "RBLR")
     if not tap[1] <= rblr <= tap[2]:
         raise RuntimeError(f"{spec.name}: RBLR's riser at {rblr} nm is off its bitline ({tap[1]}..{tap[2]} nm)")
+    arr_x1 = x_right - (0.216 if spec.wordlines >= 256 else 0.0)
     for t, x in control.risers:  # the column lines leave the band beside the strips
-        if (t.net in lines or t.net.startswith("DL<")) and x_left - 0.024 < x < x_right + 0.024:
+        if t.net in lines and x_left + 0.216 - 0.024 < x < arr_x1 + 0.024:
             side = "write" if x < width / 2 else "read"
             raise ValueError(f"{spec.name}: more lines than M5 tracks over the {side} IO ({t.net} at {x:.3f} um)")
     block_h = round(control.height * 1000)
     block_top = block_y + block_h
     top_is_channel = control.rows % 2 == 1
-    t1 = _gap_track(block_top + (TRUNK_CLEAR if top_is_channel else GAP_CLEAR))
-    r1 = _fin_up(t1 + GAP_CLEAR, foot)
+    t1_0 = _gap_track(block_top + (TRUNK_CLEAR if top_is_channel else GAP_CLEAR))
+    t1_tracks = (t1_0, t1_0 + 2 * TRACK) if stagger_lits else (t1_0,)
+    t1 = t1_tracks[-1]
+    r1 = _fin_up(t1_tracks[-1] + GAP_CLEAR, foot)
     while (r1 + h + p_nm) % TRACK:
         r1 += FIN
     band_top = r1 + h
@@ -264,7 +347,7 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
     via34, via45 = _via_cells(library)
     cell.add(gdstk.Reference(pair, (0, um(band_top))), gdstk.Reference(pair, (0, um(foot)), x_reflection=True))
     for port, rc in row_cells.items():
-        cell.add(gdstk.Reference(rc, (x_left, um(base[port] + (h if flips[port] else 0))), x_reflection=flips[port]))
+        cell.add(gdstk.Reference(rc, (rx0, um(base[port] + (h if flips[port] else 0))), x_reflection=flips[port]))
     cell.add(gdstk.Reference(control.cell, (0, um(block_y))))
 
     def jog(x: float, x5: float, y: float, pad: float = 0.024) -> None:
@@ -275,11 +358,12 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
     w = rows["W"]
     lv = w.levels
     lo, hi = sorted((row_y("W", lv["n"] - PAD), row_y("W", h - M3_EDGE)))
-    y_w = _snap_track(row_y("W", (lv["n"] + lv[LEVELS - 1]) / 2))
+    y_w = _snap_track(row_y("W", (lv["n"] + lv[w.m2_levels - 1]) / 2))
     if not lo + 17 <= y_w <= hi - 17:
         raise RuntimeError("no M4 track on the write PS outputs' M3")
+    w_by_out = {g.out: g for g in w.gates}
     for s, (xr, xw, x5) in enumerate(zip(sel["B"], write_m5, read_m5, strict=True)):
-        xo = x_left + w.out_x(w.gates[2 * s + 1]) / 1000
+        xo = rx0 + w.out_x(w_by_out[f"WPS[{s}]"]) / 1000
         jog(xo, xw, y_w, 0.020)
         rect(cell, (xw - 0.012, um(foot), xw + 0.012, um(band_top)), M5)
         rect(cell, (xr - 0.009, um(foot), xr + 0.009, um(t2 + 17)), M3)
@@ -304,7 +388,9 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
             rail = rails[f"B_{'A' if t.net[0] == 'W' else 'B'}{t.net[2:]}"]
             for y in (band_top + rail, foot - rail):
                 cell.add(gdstk.Reference(via45, (x, um(y))))
-                rect(cell, (x_right - 0.010, um(y - 12), x + 0.024, um(y + 12)), M4)
+                x_lo_m4 = min(x - 0.024, x_right - 0.010)
+                x_hi_m4 = max(x + 0.024, x_right)
+                rect(cell, (x_lo_m4, um(y - 12), x_hi_m4, um(y + 12)), M4)
             rect(cell, (x - 0.012, um(block_top), x + 0.012, um(band_top + rail + END_ABOVE)), M5)
             rect(cell, (x - 0.012, um(foot - rail - END_BELOW), x + 0.012, um(block_y)), M5)
         else:  # a literal: R1's above, R2's below
@@ -312,17 +398,18 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
             row = rows[port]
             _, (px, py) = row.pin_positions[t.net]
             y = row_y(port, py)
-            gx = x_left + px / 1000
-            t_gap = t1 if port == "W" else t2
+            gx = rx0 + px / 1000
+            parity = ((round(x * 1000) - 12) // TRACK) % len(t1_tracks)
+            t_gap = t1_tracks[parity] if port == "W" else t2_tracks[parity]
             rect(cell, (gx - 0.001, um(y - 9), x + 0.020, um(y + 9)), M2)
             rect(cell, (x - 0.009, um(y - 9), x + 0.009, um(y + 9)), V2)
             a, b = sorted((y, t_gap))
             rect(cell, (x - 0.009, um(a - 17), x + 0.009, um(b + 17)), M3)
             jog(x, x, t_gap)
             if port == "W":
-                rect(cell, (x - 0.012, um(block_top), x + 0.012, um(t1 + END_ABOVE)), M5)
+                rect(cell, (x - 0.012, um(block_top), x + 0.012, um(t1_tracks[-1] + END_ABOVE)), M5)
             else:
-                rect(cell, (x - 0.012, um(t2 - END_BELOW), x + 0.012, um(block_y)), M5)
+                rect(cell, (x - 0.012, um(t2_tracks[0] - END_BELOW), x + 0.012, um(block_y)), M5)
     for lb in control.cell.labels:
         if lb.layer == M4:
             labels.append((lb.text, float(lb.origin[0]), float(lb.origin[1]) + um(block_y), M4))

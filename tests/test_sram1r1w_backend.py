@@ -20,9 +20,58 @@ from chipforge_asap7.chipforge_backend.sram1r1w import (
     macro_views,
     plan,
 )
-from chipforge_asap7.sram1r1w.macro import MAX_BITS
+from chipforge_asap7.sram1r1w.macro import MAX_BITS, MAX_BITS_BY_WORDS
 
-SHAPES = [(64, 8), (100, 3), (1, 1), (300, 60), (128, MAX_BITS), (129, MAX_BITS + 1)]
+SHAPES = [
+    (32, 8),
+    (64, 8),
+    (100, 3),
+    (1, 1),
+    (256, 16),
+    (300, 60),
+    (512, 32),
+    (128, 32),
+    (256, 64),
+    (1024, 64),
+    (1025, 65),
+]
+
+
+def test_plan_collapses_kv_metadata_bank_without_depth_mux():
+    grid = plan(512, 32)
+    assert grid.words == 512
+    assert grid.banks == 1
+    assert grid.slices == (32,)
+    assert grid.macro_names == ["sram1r1w_512x32"]
+
+    for words, bits, expected_name in (
+        (1024, 32, "sram1r1w_1024x32"),
+        (512, 64, "sram1r1w_512x64"),
+        (1024, 64, "sram1r1w_1024x64"),
+    ):
+        g = plan(words, bits)
+        assert g.words == words
+        assert g.banks == 1
+        assert g.slices == (bits,)
+        assert g.macro_names == [expected_name]
+
+    kv_head = plan(1024, 128)
+    assert kv_head.words == 1024
+    assert kv_head.banks == 1
+    assert kv_head.slices == (64, 64)
+    assert kv_head.macro_names == ["sram1r1w_1024x64"]
+
+    kv_deep = plan(2048, 128)
+    assert kv_deep.words == 1024
+    assert kv_deep.banks == 2
+    assert kv_deep.slices == (64, 64)
+    assert kv_deep.macro_names == ["sram1r1w_1024x64"]
+
+    capped = plan(128, 64)
+    assert capped.words == 128
+    assert capped.banks == 1
+    assert capped.slices == (32, 32)
+    assert capped.macro_names == ["sram1r1w_128x32"]
 
 
 def test_importing_the_package_registers_the_provider():
@@ -36,7 +85,9 @@ def test_importing_the_package_registers_the_provider():
 def test_the_grid_holds_the_memory_in_macros_the_compiler_builds(depth, bits):
     grid = plan(depth, bits)
     assert grid.words in MACRO_WORDS and grid.depth >= depth
-    assert sum(grid.slices) >= bits and all(2 <= b <= MAX_BITS for b in grid.slices)
+    assert sum(grid.slices) >= bits and all(
+        2 <= b <= MAX_BITS_BY_WORDS[grid.words] <= MAX_BITS for b in grid.slices
+    )
     assert max(grid.slices) - min(grid.slices) <= 1  # as even as can be
     memory = Asap7TwoPortSram(depth, bits)
     assert memory.macro_names == grid.macro_names
@@ -167,8 +218,12 @@ def test_macro_views_are_written_once(tmp_path: Path, monkeypatch):
     timing_json = tmp_path / "timing.json"
     macro_views("sram1r1w_64x8", tmp_path, timing_report=timing_json)
     assert calls[-1] == ("sram1r1w_64x8", timing_json)
+    macro_views("sram1r1w_1024x64", tmp_path)
+    assert calls[-1] == ("sram1r1w_1024x64", None)
     with pytest.raises(ValueError, match="words"):
-        macro_views("sram1r1w_256x8", tmp_path)
+        macro_views("sram1r1w_2048x8", tmp_path)
+    with pytest.raises(ValueError):
+        macro_views("sram1r1w_128x33", tmp_path)
 
 
 def test_the_provider_owns_its_macros_for_the_flow(tmp_path: Path, monkeypatch):
@@ -176,9 +231,12 @@ def test_the_provider_owns_its_macros_for_the_flow(tmp_path: Path, monkeypatch):
     from chipforge_asap7.chipforge_backend import sram1r1w
 
     monkeypatch.setattr(sram1r1w, "rom_macros_dir", lambda: tmp_path)
-    assert two_port.is_two_port_macro("sram1r1w_128x28")
+    assert two_port.is_two_port_macro("sram1r1w_128x32")
+    assert two_port.is_two_port_macro("sram1r1w_1024x64")
     for name in (
-        "sram1r1w_128x29",
+        "sram1r1w_128x33",
+        "sram1r1w_1024x65",
+        "sram1r1w_2048x32",
         "sram1r1w_96x8",
         "sram1r1w_64x1",
         "sram_x64y8",

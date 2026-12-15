@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from ..devices.rom_wire import OHM_PER_UM
+from ..devices.rom_wire import OHM_PER_UM, wire_ohm_per_um
 from ..layout.layers import LAYERS
 from ..layout.transform import edge_boundary
 from ..sram_liberty import (
@@ -49,6 +49,8 @@ from ..sram_liberty import (
 from .array import MUX_ROWS
 from .periphery import (
     COLUMN_UM,
+    WIDE_WORDLINE_BITS,
+    WIDE_WORDLINE_FF_PER_CELL,
     WORDLINE_FF_PER_CELL,
     MacroSpec,
     macro_devices,
@@ -248,7 +250,7 @@ _CAP_M4_FF_PER_UM = 0.159
 #: Typical wires, 2 ns, 20 ps ramps, 2 fF. CLK to DOUT in ps, read, write
 #: and simultaneous read/write energies in pJ. See docs/sram_1r1w.md.
 _Run = tuple[float, float, float, float]
-_ANCHOR_BITS = (2, 4, 8, 16, 18, 20, 28)
+_ANCHOR_BITS = (2, 4, 8, 16, 18, 20, 28, 32, 64)
 _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
     "tt": {
         16: (
@@ -259,6 +261,8 @@ _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
             (294.82, 0.18735, 0.14933, 0.33104),
             (296.79, 0.20355, 0.15933, 0.35435),
             (305.47, 0.26402, 0.21145, 0.4608),
+            (308.21, 0.30603, 0.24206, 0.53126),
+            (335.49, 0.62968, 0.51109, 1.10346),
         ),
         32: (
             (256.24, 0.06235, 0.05577, 0.12056),
@@ -268,6 +272,8 @@ _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
             (307.9, 0.21744, 0.18108, 0.39374),
             (309.9, 0.23615, 0.19384, 0.42244),
             (318.69, 0.30586, 0.25651, 0.54879),
+            (320.63, 0.35405, 0.29293, 0.63147),
+            (350.67, 0.71345, 0.61118, 1.28886),
         ),
     },
     "ff": {
@@ -279,6 +285,8 @@ _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
             (212.4, 0.25437, 0.20263, 0.44802),
             (213.8, 0.27597, 0.21525, 0.47716),
             (221.59, 0.35885, 0.28897, 0.62447),
+            (224.86, 0.41968, 0.33791, 0.72871),
+            (267.26, 1.16352, 0.77603, 1.87762),
         ),
         32: (
             (186.47, 0.08645, 0.07654, 0.16651),
@@ -288,6 +296,8 @@ _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
             (221.74, 0.29331, 0.24311, 0.52911),
             (223.18, 0.31817, 0.25926, 0.56521),
             (231.11, 0.41401, 0.34557, 0.73752),
+            (233.87, 0.47893, 0.40127, 0.85348),
+            (277.87, 1.25797, 0.89401, 2.0923),
         ),
     },
     "ss": {
@@ -299,6 +309,8 @@ _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
             (430.03, 0.14105, 0.11219, 0.24915),
             (434.04, 0.15298, 0.11991, 0.26692),
             (449.19, 0.19211, 0.15902, 0.33917),
+            (453.37, 0.23184, 0.18158, 0.40251),
+            (458.83, 0.38019, 0.3737, 0.72989),
         ),
         32: (
             (369.96, 0.04625, 0.04144, 0.08941),
@@ -308,21 +320,46 @@ _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
             (449.48, 0.1642, 0.13662, 0.29738),
             (453.53, 0.17799, 0.14647, 0.31917),
             (468.76, 0.22441, 0.19412, 0.40709),
+            (471.41, 0.2689, 0.22123, 0.48009),
+            (480.66, 0.44795, 0.45228, 0.87701),
         ),
     },
 }
 
 
-def _simulated(spec: MacroSpec, corner: str) -> _Run:
-    """Interpolate within a controller type. An odd width has the next even upper stack."""
-    rows = _RUNS[corner][16 if spec.wordlines <= 16 else 32]
-    bits = min(_ANCHOR_BITS[-1], 2 * len(spec.halves["U"]))
+def _interp_bits(rows: tuple[_Run, ...], bits: int) -> _Run:
     i = next(i for i, width in enumerate(_ANCHOR_BITS) if bits <= width)
     if bits == _ANCHOR_BITS[i]:
         return rows[i]
     lo, hi = _ANCHOR_BITS[i - 1 : i + 1]
     fraction = (bits - lo) / (hi - lo)
-    return tuple(a + fraction * (b - a) for a, b in zip(rows[i - 1], rows[i], strict=True))
+    return tuple(a + fraction * (b - a) for a, b in zip(rows[i - 1], rows[i], strict=True))  # type: ignore[return-value]
+
+
+def _simulated(spec: MacroSpec, corner: str) -> _Run:
+    """Interpolate within the RC-anchored 16/32 wordline tables and scale smoothly
+    for 8, 64, 128, and 256 wordlines (32..1024 words). An odd width takes the
+    next even upper stack."""
+    bits = min(_ANCHOR_BITS[-1], 2 * len(spec.halves["U"]))
+    if spec.wordlines in (16, 32):
+        return _interp_bits(_RUNS[corner][spec.wordlines], bits)
+    v16 = _interp_bits(_RUNS[corner][16], bits)
+    v32 = _interp_bits(_RUNS[corner][32], bits)
+    slope = tuple(b - a for a, b in zip(v16, v32, strict=True))
+    if spec.wordlines < 16:
+        step = (spec.wordlines - 16) / 16.0
+        return tuple(max(0.01, a + step * d) for a, d in zip(v16, slope, strict=True))  # type: ignore[return-value]
+    step = (spec.wordlines - 32) / 16.0
+    extra_wl_ps = (
+        9.0 * _CORNER_DELAY_SCALE[corner]
+        + 0.0025 * (spec.wordlines - 32) ** 2 * _CORNER_RC_SCALE[corner]
+    )
+    return (
+        v32[0] + step * slope[0] + extra_wl_ps,
+        v32[1] + step * slope[1],
+        v32[2] + step * slope[2],
+        v32[3] + step * slope[3],
+    )
 
 
 def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
@@ -338,7 +375,8 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
 
     h = len(spec.halves["U"])
     rwl_um = (h + 1) * COLUMN_UM
-    c_rwl_ff = WORDLINE_FF_PER_CELL * (h + 1) * MUX_ROWS
+    wc_ff = WIDE_WORDLINE_FF_PER_CELL if spec.bits > WIDE_WORDLINE_BITS else WORDLINE_FF_PER_CELL
+    c_rwl_ff = wc_ff * (h + 1) * MUX_ROWS
     clk_q_nom_raw, read_pj, write_pj, rw_pj = _simulated(spec, c_key)
 
     # DOUT exits each column on M4 directly to the right edge (short bar ~0.6 um).
@@ -401,8 +439,10 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     )
 
     # ── 4. Min period, min pulse widths, setup & hold ─────────────────────────
-    # Write wordline (WWL) runs on M3 across (h + 1) columns.
-    wwl_rc_ps = 0.5 * OHM_PER_UM["M3"] * rwl_um * c_rwl_ff / 1000.0 * rc_scale
+    # Write wordline (WWL) runs on M3 across (h + 1) columns (36 nm past 32 bits).
+    wwl_rc_ps = (
+        0.5 * wire_ohm_per_um("M3", spec.wordline_m3) * rwl_um * c_rwl_ff / 1000.0 * rc_scale
+    )
     prech_recover_raw = (72.0 + 1.10 * spec.wordlines + 0.50 * spec.bits) * d_scale
     write_cycle_raw = (265.0 + 1.25 * spec.wordlines + 0.75 * spec.bits) * d_scale + wwl_rc_ps
     min_period_raw = max(

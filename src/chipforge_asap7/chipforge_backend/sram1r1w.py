@@ -1,10 +1,11 @@
 """The ASAP7 8T 1R1W SRAM (`chipforge_asap7.sram1r1w`) behind chipforge's
 1R1W contract (``chipforge.memory.two_port``), as the ``"asap7"`` provider.
 
-One macro holds 64 or 128 words (16 or 32 wordlines) of at most `MAX_BITS`
-bits.  A memory is a grid of them:
+One macro holds 32, 64, 128, 256, 512, or 1024 words (8, 16, 32, 64, 128, or
+256 wordlines) of up to 32 bits at 32 to 128 words and 64 bits at 256 to 1024
+words (`MAX_BITS_BY_WORDS`).  A memory is a grid of them:
 
-- its word is cut into ``ceil(bits / MAX_BITS)`` slices as even as can be,
+- its word is cut into ``ceil(bits / max_bits)`` slices as even as can be,
   side by side on the same addresses;
 - its depth into banks of `plan`'s macro depth, each bank enabled by the
   high address bits: a write's ``WEB`` and a read's ``REB`` go low in the
@@ -40,12 +41,14 @@ from chipforge.memory.two_port import (
 )
 from migen import Case, ClockSignal, If, Instance, Memory, Module, Signal
 
-from ..sram1r1w.macro import MAX_BITS
+from ..sram1r1w.periphery import MACRO_WORDS, MAX_BITS, MAX_BITS_BY_WORDS
 from .paths import rom_macros_dir
 
 __all__ = [
     "ASAP7_1R1W_BACKEND",
     "MACRO_WORDS",
+    "MAX_BITS",
+    "MAX_BITS_BY_WORDS",
     "Asap7TwoPortSram",
     "Plan",
     "macro_views",
@@ -55,8 +58,6 @@ __all__ = [
 ]
 
 ASAP7_1R1W_BACKEND = "asap7"
-#: The depths a macro is built at: 4 words per wordline, 16 or 32 wordlines.
-MACRO_WORDS = (64, 128)
 #: The narrowest macro: one bit per half word.
 MIN_BITS = 2
 
@@ -87,7 +88,8 @@ def plan(depth: int, bits: int) -> Plan:
     if depth < 1 or bits < 1:
         raise ValueError(f"a 1R1W memory needs words and bits, got {depth}x{bits}")
     words = next((w for w in MACRO_WORDS if depth <= w), MACRO_WORDS[-1])
-    n = ceil(bits / MAX_BITS)
+    max_bits = MAX_BITS_BY_WORDS[words]
+    n = ceil(bits / max_bits)
     base, extra = divmod(bits, n)
     slices = tuple(max(MIN_BITS, base + (k < extra)) for k in range(n))
     return Plan(words, slices, ceil(depth / words))
@@ -207,9 +209,8 @@ def parse_macro_name(name: str) -> tuple[int, int] | None:
     if m is None:
         return None
     words, bits = int(m[1]), int(m[2])
-    return (
-        (words, bits) if words in MACRO_WORDS and MIN_BITS <= bits <= MAX_BITS else None
-    )
+    max_bits = MAX_BITS_BY_WORDS.get(words)
+    return (words, bits) if max_bits is not None and MIN_BITS <= bits <= max_bits else None
 
 
 def macro_views(
@@ -231,7 +232,7 @@ def macro_views(
     if shape is None:
         raise ValueError(
             f"{name}: not a macro this compiler builds: sram1r1w_<words>x<bits>, "
-            f"{' or '.join(map(str, MACRO_WORDS))} words of {MIN_BITS} to {MAX_BITS} bits"
+            f"{' or '.join(map(str, MACRO_WORDS))} words up to {MAX_BITS_BY_WORDS} bits"
         )
     words, bits = shape
     out = (root or rom_macros_dir() / "asap7_sram1r1w") / name

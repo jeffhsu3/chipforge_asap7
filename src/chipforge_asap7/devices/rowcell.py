@@ -103,7 +103,7 @@ def label(cell: Any, text: str, metal: str, origin: tuple[float, float]) -> None
     cell.add(require_gdspy().Label(text, origin, layer=layer, texttype=texttype))
 
 
-def draw_frame(cell: Any, stack: RowStack, width: float, vt: str) -> None:
+def draw_frame(cell: Any, stack: RowStack, width: float, vt: str, x0: float = 0) -> None:
     """Implants, wells, the VT layer, the fin and gate grids and the gate cuts.
 
     FIN and GATE are manufacturing grids: every stripe is one gate through
@@ -112,14 +112,14 @@ def draw_frame(cell: Any, stack: RowStack, width: float, vt: str) -> None:
     """
     height = stack.height
     for band in stack.bands():
-        box(cell, band.implant, 0, band.y0, width, band.y1)
+        box(cell, band.implant, x0, band.y0, width, band.y1)
         if band.in_nwell:
-            box(cell, "NWELL", 0, band.y0, width, band.y1)
+            box(cell, "NWELL", x0, band.y0, width, band.y1)
     if vt_layer := VT_LAYERS[vt]:
-        box(cell, vt_layer, 0, 0, width, height)
+        box(cell, vt_layer, x0, 0, width, height)
     for y_fin in stack.fin_grid_ys:
-        box(cell, "FIN", 0, y_fin, width, y_fin + FIN_WIDTH)
-    for x_gate in range(GATE_PITCH // 2, int(width), GATE_PITCH):
+        box(cell, "FIN", x0, y_fin, width, y_fin + FIN_WIDTH)
+    for x_gate in range(int(x0) + GATE_PITCH // 2, int(width), GATE_PITCH):
         box(
             cell,
             "GATE",
@@ -129,14 +129,14 @@ def draw_frame(cell: Any, stack: RowStack, width: float, vt: str) -> None:
             height + POLY_OVERHANG,
         )
     for y_rail, _ in stack.rails:
-        box(cell, "GATE_CUT", 0, y_rail - HALF_CUT, width, y_rail + HALF_CUT)
+        box(cell, "GATE_CUT", x0, y_rail - HALF_CUT, width, y_rail + HALF_CUT)
 
 
-def draw_rails(cell: Any, stack: RowStack, width: float) -> None:
-    """An LI rail under an M1 rail on every row boundary, the full width."""
+def draw_rails(cell: Any, stack: RowStack, width: float, x0: float = 0) -> None:
+    """An LI rail under an M1 rail on every row boundary, from ``x0`` to ``width``."""
     for y_rail, _ in stack.rails:
-        box(cell, "LIG", 0, y_rail - HALF_RAIL, width, y_rail + HALF_RAIL)
-        box(cell, "M1", 0, y_rail - HALF, width, y_rail + HALF)
+        box(cell, "LIG", x0, y_rail - HALF_RAIL, width, y_rail + HALF_RAIL)
+        box(cell, "M1", x0, y_rail - HALF, width, y_rail + HALF)
 
 
 def island(

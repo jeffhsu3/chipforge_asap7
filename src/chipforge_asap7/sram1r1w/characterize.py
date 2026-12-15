@@ -91,11 +91,13 @@ from ..sram_liberty import (
     normalize_corner,
     save_sram_timing_report,
 )
+from ..verification.stack import wire_ohm_per_um
 from .array import (
     MUX_ROWS,
     REPLICA_CELL,
     REPLICA_CELL_NETLIST,
     TAP_SLOTS,
+    WORDLINE_M3_NM,
     default_tap_pitch,
 )
 from .column import BITCELL_NETLIST, ColumnSpec, _pin_name, column_pins
@@ -992,11 +994,15 @@ def reduced_macro_netlist(
         _add_pi_segment(top_lines, rc_cnt, "rblr_1", "rblr_mid", "rblr", 0.5 * rblr_r, 0.5 * rblr_c)
         rep_nets["rbl_0"] = "rblr_col"
 
-        # (d) Active wordlines: WWL on M3, RWL on M5, distributed pi-ladder to Xbit_far.
+        # (d) Active wordlines: WWL on M3 (36 nm wide past 32 bits), RWL on M5.
         for i in slots_tuple:
             for wl, layer in (("wwl", "M3"), ("rwl", "M5")):
-                r_per_um = OHM_PER_UM[layer]
-                c_per_um = CAP_FF_PER_UM[layer]
+                if wl == "wwl" and spec.wordline_m3 > WORDLINE_M3_NM:
+                    r_per_um = wire_ohm_per_um("M3", spec.wordline_m3)
+                    c_per_um = CAP_FF_PER_UM["M3"] * 1.28
+                else:
+                    r_per_um = OHM_PER_UM[layer]
+                    c_per_um = CAP_FF_PER_UM[layer]
                 # Upper half: driver -> Xreplica (0.5 col) -> Xbit0 (1.0 col) -> 4-seg ladder -> Xbit_far.
                 u_drv = f"{wl}u_{i}"
                 u_rep = f"{wl}u_{i}_rep"
@@ -1069,7 +1075,11 @@ def reduced_macro_netlist(
         for net in io_ctrl_nets:
             loads_per_col = io_gate_loads[net]
             n_segs = _LADDER_SEGS if net in critical_io_nets else 2
-            n_tracks = spec.sae_m5_tracks if net == "sae" else 1
+            n_tracks = (
+                spec.sae_m5_tracks
+                if net == "sae"
+                else (spec.wprechn_m5_tracks if net == "wprechn" else 1)
+            )
             r_net = r_m5 / n_tracks
             c_net = c_m5 * n_tracks
             r_v4_net = _R_V4 / n_tracks
@@ -1132,16 +1142,26 @@ def reduced_macro_netlist(
                         _emit_passive_gate(top_lines, load_cnt, l_end, model, length, tot_f - f0, bias, "vdd_p")
 
         # (f) DL<bit0> and DL<bit_far> M5 risers from DIN latches to column Write IO D.
+        # Overflow bits past 16 per half jog over array tap tracks on M4 to Write IO D.
         dl0_um = band_riser_um + 1.5 * COLUMN_UM
         dlf_um = band_riser_um + ((h + 0.5) if far_half == "U" else 0.5) * COLUMN_UM
-        for tag, bit_i, lum, target_map in (
-            ("dl0", bit0, dl0_um, b0_nets),
-            ("dlf", bit_far, dlf_um, bf_nets),
+        jog_um = ((h - 16) // 4 + 1) * 18 * SLOT_UM if h > 16 else 0.0
+        for tag, bit_i, lum, j_um, target_map in (
+            ("dl0", bit0, dl0_um, 0.0, b0_nets),
+            ("dlf", bit_far, dlf_um, jog_um, bf_nets),
         ):
             src = f"dl_{bit_i}"
             mid, dst = f"{src}_m", f"{src}_col"
             _add_pi_segment(top_lines, rc_cnt, f"{tag}_0", src, mid, 0.5 * lum * r_m5 + _R_V4, 0.5 * lum * c_m5)
-            _add_pi_segment(top_lines, rc_cnt, f"{tag}_1", mid, dst, 0.5 * lum * r_m5 + _R_V3, 0.5 * lum * c_m5)
+            _add_pi_segment(
+                top_lines,
+                rc_cnt,
+                f"{tag}_1",
+                mid,
+                dst,
+                0.5 * lum * r_m5 + OHM_PER_UM["M4"] * j_um + _R_V3,
+                0.5 * lum * c_m5 + CAP_FF_PER_UM["M4"] * j_um,
+            )
             target_map["d"] = dst
 
         # (g) DOUT<bit0> and DOUT<bit_far> M4 pin bars from Read IO Q to macro right edge.
@@ -1634,10 +1654,9 @@ def _integrate_window_pj(
             [float(np.interp(t1_ps, time_ps, power_w))],
         )
     )
-    if subtract_quiet:
-        t_q = t0_ps + 0.85 * (t1_ps - t0_ps)
-        q_mask = ts >= t_q
-        p_quiet = float(np.median(ps[q_mask])) if np.any(q_mask) else 0.0
+    if subtract_quiet and t1_ps > t0_ps:
+        t_q = t0_ps + 0.92 * (t1_ps - t0_ps)
+        p_quiet = float(np.median(np.interp(np.linspace(t_q, t1_ps, 33), ts, ps)))
         ps = ps - max(0.0, p_quiet)
     # W * ps = 1e-12 J = 1 pJ!
     return max(0.0, float(np.trapezoid(ps, ts)))

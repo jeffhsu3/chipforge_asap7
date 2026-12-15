@@ -4,9 +4,12 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -580,3 +583,67 @@ def test_default_28_bit_rc_passes_reads_and_writes_all_three_corners(
         res = {ck: (pct, cq_ps, wm) for ck, pct, cq_ps, wm in pool.map(_run_corner, ("ff", "tt", "ss"))}
 
     assert res["ff"][1] < res["tt"][1] < res["ss"][1]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    ("corner", "wordlines", "bits"),
+    [("ff", 256, 32), ("ss", 256, 32), ("ff", 256, 64), ("ss", 256, 64)],
+)
+def test_extended_width_and_depth_rc_maximum_wires_pass_500mhz(
+    tmp_path: Path, external_tool, corner: str, wordlines: int, bits: int
+):
+    """1024x32 and 1024x64 close 500 MHz read/write under ASAP7_WIRE_CORNER=maximum."""
+    external_tool(shutil.which("ngspice") is not None, "ngspice is required")
+    osdi = resolve_osdi(Path(__file__).resolve().parents[1] / "build" / "osdi_cache")
+    src_dir = Path(__file__).resolve().parents[1] / "src"
+    env = dict(os.environ)
+    env["ASAP7_WIRE_CORNER"] = "maximum"
+    env["BSIMCMG107_OSDI"] = str(osdi)
+    prev_py = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{prev_py}" if prev_py else str(src_dir)
+
+    script = (
+        "import json\n"
+        "from pathlib import Path\n"
+        "from chipforge_asap7.sram1r1w.characterize import (\n"
+        "    Cycle, resolve_osdi, run_reduced_cycles,\n"
+        ")\n"
+        "from chipforge_asap7.sram1r1w.periphery import MacroSpec\n"
+        "from chipforge_asap7.sram1r1w.views import estimate_timing\n"
+        f"spec = MacroSpec({wordlines}, {bits})\n"
+        "ones = (1 << spec.bits) - 1\n"
+        "last = spec.words - 1\n"
+        "cycles = (\n"
+        "    Cycle(write=0, data=ones),\n"
+        "    Cycle(read=0),\n"
+        "    Cycle(write=0, data=0),\n"
+        "    Cycle(read=0),\n"
+        "    Cycle(write=last, data=ones, read=1),\n"
+        "    Cycle(write=1, data=0, read=last),\n"
+        ")\n"
+        f"res = run_reduced_cycles(spec, {corner!r}, resolve_osdi(), Path({str(tmp_path)!r}),\n"
+        "                         cycles, period_ps=2000.0, load_ff=2.0, wire_model='rc', timeout_s=1200.0)\n"
+        "payload = {\n"
+        "    'passed': res['passed'],\n"
+        "    'clk_q_max_ps': res['clk_q_max_ps'],\n"
+        "    'min_write_margin_ps': res['min_write_margin_ps'],\n"
+        "    'ss_liberty_nom_ps': estimate_timing(spec, 'ss').nominal_clk_q_ps,\n"
+        "}\n"
+        "print('__RESULT__' + json.dumps(payload))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=1250,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    marker = next(ln for ln in done.stdout.splitlines() if ln.startswith("__RESULT__"))
+    data = json.loads(marker.removeprefix("__RESULT__"))
+    assert data["passed"]
+    assert data["min_write_margin_ps"] > 20.0
+    if corner == "ss":
+        assert data["clk_q_max_ps"] < data["ss_liberty_nom_ps"]

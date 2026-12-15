@@ -179,13 +179,28 @@ def _close_gate_ends(cell: Any, column: Any, foot: int) -> None:
 
 
 def _io_m4(column: Any, width: float) -> list[Shape]:
-    """The column's own M4 over its IO blocks."""
-    out = []
+    """The column's merged M4 shapes, sorted by row for fast stack track checks."""
+    _ = width
+    by_y: dict[tuple[int, int], list[tuple[int, int]]] = {}
     for p in column.get_polygons(depth=None):
+        if p.layer != M4:
+            continue
         (x0, y0), (x1, y1) = p.bounding_box()
-        if p.layer == M4:
-            out.append(Shape(round(x0 * 1000), round(y0 * 1000), round(x1 * 1000), round(y1 * 1000)))
-    return out
+        by_y.setdefault((round(y0 * 1000), round(y1 * 1000)), []).append(
+            (round(x0 * 1000), round(x1 * 1000))
+        )
+    merged: list[Shape] = []
+    for (y0, y1), segs in by_y.items():
+        segs.sort()
+        cx0, cx1 = segs[0]
+        for sx0, sx1 in segs[1:]:
+            if sx0 <= cx1 + 2:
+                cx1 = max(cx1, sx1)
+            else:
+                merged.append(Shape(cx0, y0, cx1, y1))
+                cx0, cx1 = sx0, sx1
+        merged.append(Shape(cx0, y0, cx1, y1))
+    return merged
 
 
 def build_stack(
@@ -229,9 +244,12 @@ def build_stack(
         return v / 1000
 
     # ── Drops ────────────────────────────────────────────────────────────────
+    m4_cache: dict[str, list[Shape]] = {}
     obstacles: list[Shape] = []
     for col, y in zip(columns, ys, strict=True):
-        obstacles += [Shape(s.x0, s.y0 + y, s.x1, s.y1 + y) for s in _io_m4(col, width)]
+        if col.name not in m4_cache:
+            m4_cache[col.name] = _io_m4(col, width)
+        obstacles += [Shape(s.x0, s.y0 + y, s.x1, s.y1 + y) for s in m4_cache[col.name]]
     x5 = {net: _riser_xs(entries[net]) for p in PORTS for net in column_lines(p)}
     dl = {i: _riser_xs(entries[f"DL<{i}>"])[0] for i in bits}
     placed = {}
@@ -247,6 +265,8 @@ def build_stack(
             targets["Q", j] = (pins["Q"][0], (w_nm - 6,))
         targets["oe", j] = (pins["oe"][0], (straps["VDD"],))
         targets["oeb", j] = (pins["oeb"][0], (straps["VSS"],))
+        lo_y, hi_y = y - 96, y + COLUMN + 96
+        col_obs = [s for s in obstacles if s.y1 >= lo_y and s.y0 <= hi_y]
         for group in GROUPS:
             wanted = []
             for pin in (p for p in group if (p, j) in targets):
@@ -256,7 +276,8 @@ def build_stack(
                 if pin == "Q":  # to the edge: its M4 ends there
                     hi = w_nm
                 wanted.append((f"{pin}@{j}", (lo, hi), y, (y0 + V3_PAD, y1 - V3_PAD)))
-            placed |= pack_on_tracks(wanted, [*obstacles, *(jog.shape for jog in placed.values())], tracks)
+            local_placed = [jog.shape for jog in placed.values() if jog.shape.y1 >= lo_y and jog.shape.y0 <= hi_y]
+            placed |= pack_on_tracks(wanted, [*col_obs, *local_placed], tracks)
     for (pin, j), (px, fars) in targets.items():
         jog = placed[f"{pin}@{j}"]
         hi = w_nm if pin == "Q" else jog.hi
@@ -311,7 +332,12 @@ def build_stack(
                 cell.add(gdstk.Label(lb.text, (lb.origin[0], lb.origin[1] + um(y)), layer=lb.layer, texttype=PIN_TEXTTYPE))
     ties = []
     for j, y in enumerate(ys):
-        taken = [*obstacles, *(jog.shape for jog in placed.values()), *(t.shape for t in ties)]
+        lo_y, hi_y = y - 96, y + COLUMN + 96
+        taken = [
+            *(s for s in obstacles if s.y1 >= lo_y and s.y0 <= hi_y),
+            *(jog.shape for jog in placed.values() if jog.shape.y1 >= lo_y and jog.shape.y0 <= hi_y),
+            *(t.shape for t in ties if t.shape.y1 >= lo_y and t.shape.y0 <= hi_y),
+        ]
         ties += _column_ties(supply, w_nm, y, tracks, taken, name)
     draw_ties(cell, library, ties)
     _tie_outer_vss(cell, width, um(height))

@@ -207,6 +207,7 @@ class GateRowSpec:
         at: each gate's first column; empty to place them one after another.
         span: the fewest columns the row has.
         tap: end the row in a well and substrate tap.
+        left_tap: start the row in a 2 CPP well and substrate tap.
         name: the cell's name.
         n_fins, p_fins: fins of every nFET and pFET.
         band_height: ``(n_band, p_band)`` in nm, the address-latch row's.
@@ -221,6 +222,7 @@ class GateRowSpec:
     at: tuple[int, ...] = ()
     span: int = 0
     tap: bool = False
+    left_tap: bool = False
     name: str = "gate_row"
     n_fins: int = 4
     p_fins: int = 4
@@ -251,7 +253,7 @@ class GateRowSpec:
         if self.at:
             if len(self.at) != len(self.gates):
                 raise ValueError("`at` needs one column per gate")
-            end = 1  # column 0 is the gap at the row's start
+            end = TAP_CPP if self.left_tap else 1  # column 0 (and left_tap if any) at the row's start
             for gate, column in zip(self.gates, self.at, strict=True):
                 if column < end:
                     raise ValueError(f"{gate.out} at column {column} overlaps")
@@ -304,13 +306,13 @@ class GateRowSpec:
             return self._placed()
         first: dict[str, int] = {}
         pins: dict[str, int] = {}
-        column = 0
+        column = TAP_CPP if self.left_tap else 0
         for gate in self.gates:
             for net in gate.ins:
                 if net in self.inputs and net not in pins and net not in self.edge_nets:
                     pins[net] = column
                     column += 1
-            column = max(column, 1)  # column 0 is the gap at the row's start
+            column = max(column, TAP_CPP if self.left_tap else 1)  # gap after any left tap or row start
             first[gate.out] = column
             column += gate.columns + 1
         for net in self.inputs:
@@ -332,14 +334,15 @@ class GateRowSpec:
         for gate in self.gates:
             for net in gate.ins:
                 uses.setdefault(net, first[gate.out])
+        low = TAP_CPP if self.left_tap else 0
         pins: dict[str, int] = {}
         for net in self.inputs:
             if net in self.edge_nets:
                 continue
             column = uses.get(net, self.span) - 1
-            while column >= 0 and column in taken:
+            while column >= low and column in taken:
                 column -= 1
-            if column < 0:
+            if column < low:
                 raise ValueError(f"no free column left of {net}'s first gate")
             pins[net] = column
             taken.add(column)
@@ -610,20 +613,23 @@ def build_gate_row(spec: GateRowSpec, *, name: str | None = None, lib: Any = Non
         else gdspy.Cell(cell_name, exclude_from_current=True)
     )
     lv = spec.levels
+    x0 = TAP_CPP * GATE_PITCH if spec.left_tap else 0
     logic = spec.width - (TAP_CPP * GATE_PITCH if spec.tap else 0)
-    draw_frame(cell, spec.stack, logic, spec.vt)
-    draw_rails(cell, spec.stack, logic)
-    if spec.tap:
+    draw_frame(cell, spec.stack, logic, spec.vt, x0=x0)
+    draw_rails(cell, spec.stack, logic, x0=x0)
+    if spec.left_tap or spec.tap:
         tap = build_row_support(
             RowSupportSpec(stack=spec.stack, kind="tap", width_cpp=TAP_CPP),
             draw_pin_labels=False,
         )
-        for (layer, datatype), shapes in tap.get_polygons(by_spec=True).items():
-            for points in shapes:
-                cell.add(
-                    gdspy.Polygon(points + (logic, 0), layer=layer, datatype=datatype)
-                )
-    assert spec.column_x(1) - ISLAND_OVERHANG >= SELECT_X_ENC
+        tap_xs = (*((0,) if spec.left_tap else ()), *((logic,) if spec.tap else ()))
+        for tap_x in tap_xs:
+            for (layer, datatype), shapes in tap.get_polygons(by_spec=True).items():
+                for points in shapes:
+                    cell.add(
+                        gdspy.Polygon(points + (tap_x, 0), layer=layer, datatype=datatype)
+                    )
+    assert spec.column_x(TAP_CPP if spec.left_tap else 1) - ISLAND_OVERHANG >= x0 + SELECT_X_ENC
     for gate in spec.gates:
         _draw_gate(cell, spec, gate)
     for net, (lo, hi) in spec.spans.items():
