@@ -15,8 +15,11 @@ pytest.importorskip("migen")
 two_port = pytest.importorskip("chipforge.memory.two_port")
 
 from chipforge_asap7.chipforge_backend.sram1r1w import (
+    DEFAULT_MAX_WORDS,
     MACRO_WORDS,
     Asap7TwoPortSram,
+    Asap7TwoPortSramProvider,
+    Plan,
     macro_views,
     plan,
 )
@@ -49,29 +52,59 @@ def test_plan_collapses_kv_metadata_bank_without_depth_mux():
         (512, 64, "sram1r1w_512x64"),
         (1024, 64, "sram1r1w_1024x64"),
     ):
-        g = plan(words, bits)
+        g = plan(words, bits, max_words=1024)
         assert g.words == words
         assert g.banks == 1
         assert g.slices == (bits,)
         assert g.macro_names == [expected_name]
 
-    kv_head = plan(1024, 128)
+    kv_head = plan(1024, 128, max_words=1024)
     assert kv_head.words == 1024
     assert kv_head.banks == 1
     assert kv_head.slices == (64, 64)
     assert kv_head.macro_names == ["sram1r1w_1024x64"]
 
-    kv_deep = plan(2048, 128)
+    kv_deep = plan(2048, 128, max_words=1024)
     assert kv_deep.words == 1024
     assert kv_deep.banks == 2
     assert kv_deep.slices == (64, 64)
     assert kv_deep.macro_names == ["sram1r1w_1024x64"]
+
+    # By default the same KV head is two banks of 512-word macros.
+    assert plan(1024, 128) == Plan(512, (64, 64), 2)
 
     capped = plan(128, 64)
     assert capped.words == 128
     assert capped.banks == 1
     assert capped.slices == (32, 32)
     assert capped.macro_names == ["sram1r1w_128x32"]
+
+
+def test_plan_stops_at_512_words_unless_asked():
+    from chipforge_asap7.sram1r1w.periphery import MacroSpec
+    from chipforge_asap7.sram1r1w.views import estimate_timing
+
+    assert DEFAULT_MAX_WORDS == 512
+    assert plan(1024, 64) == Plan(512, (64,), 2)
+    assert plan(1025, 64) == Plan(512, (64,), 3)
+    assert plan(1024, 64, max_words=1024) == Plan(1024, (64,), 1)
+    assert plan(100, 8, max_words=64) == Plan(64, (8,), 2)
+    with pytest.raises(ValueError, match="max_words"):
+        plan(64, 8, max_words=300)
+    with pytest.raises(ValueError, match="max_words"):
+        Asap7TwoPortSramProvider(max_words=2048)
+    assert Asap7TwoPortSramProvider().create_1r1w_sram(1024, 64).macro_names == [
+        "sram1r1w_512x64"
+    ]
+    deep = Asap7TwoPortSramProvider(max_words=1024).create_1r1w_sram(1024, 64)
+    assert deep.macro_names == ["sram1r1w_1024x64"]
+    # Why: at ss the deepest macros do not fit a 500 MHz clock, the default does.
+    widest = {
+        w: estimate_timing(MacroSpec(w // 4, MAX_BITS_BY_WORDS[w]), "ss")
+        for w in (512, 1024)
+    }
+    assert widest[DEFAULT_MAX_WORDS].min_period_ps < 1500
+    assert widest[1024].min_period_ps > 2000
 
 
 def test_importing_the_package_registers_the_provider():

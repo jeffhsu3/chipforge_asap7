@@ -471,14 +471,22 @@ of the word written at the same edge is undefined.
 Importing `chipforge_asap7` with that chipforge registers the `"asap7"`
 provider, so `get_two_port_provider("asap7").create_1r1w_sram(depth, bits)`
 returns a grid of these macros (`plan`):
-- each macro holds `32`, `64`, `128`, `256`, `512`, or `1024` words (`MACRO_WORDS`);
+- each macro holds `32`, `64`, `128`, `256` or `512` words, or `1024` when
+  asked (`MACRO_WORDS`; the provider's and `plan`'s `max_words`, default
+  `DEFAULT_MAX_WORDS` = 512). At ss a 1024-word macro's estimated minimum
+  period is 1.80 to 2.07 ns and its CLK to `DOUT` 1.02 to 1.20 ns, close to or
+  over a 500 MHz clock's 2 ns. A 512-word macro's are 1.14 to 1.38 ns and 0.66
+  to 0.82 ns, for about 10% more area per bit (0.109 against 0.099 µm² at 64
+  bits);
 - per-depth widths cap at `MAX_BITS_BY_WORDS` (`32` bits through 128 words and
   `64` bits from 256 to 1024 words); wider words split evenly into minimum
   slices (for example, a Llama-3.2-3B / Llama-3.1-8B KV head `1024x128` plans
-  as `1 bank` of two `sram1r1w_1024x64` slices, while `512x64`, `1024x32`, and
-  `1024x64` fit in single macros);
-- deeper memories are banks of 1024-word macros, picked by the high address
-  bits through `WEB` or `REB`; `dat_r` takes the bank of the last read;
+  as `2 banks` of two `sram1r1w_512x64` slices, or `1 bank` of two
+  `sram1r1w_1024x64` with `max_words=1024`, while `512x32` and `512x64` fit
+  in single macros);
+- deeper memories are banks of the deepest macro allowed, picked by the high
+  address bits through `WEB` or `REB`; `dat_r` takes the bank of the last
+  read;
 - a one-bit memory uses a two-bit macro.
 
 Elaboration only names the macros (`macro_names`). `macro_views(name)` draws
