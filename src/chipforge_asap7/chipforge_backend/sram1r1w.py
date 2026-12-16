@@ -3,7 +3,8 @@
 
 One macro holds 32, 64, 128, 256, 512, or 1024 words (8, 16, 32, 64, 128, or
 256 wordlines) of up to 32 bits at 32 to 128 words and 64 bits at 256 to 1024
-words (`MAX_BITS_BY_WORDS`).  A memory is a grid of them:
+words (`MAX_BITS_BY_WORDS`).  A memory is a grid of them, of macros no
+deeper than ``max_words`` (`DEFAULT_MAX_WORDS`, 512, unless asked):
 
 - its word is cut into ``ceil(bits / max_bits)`` slices as even as can be,
   side by side on the same addresses;
@@ -46,6 +47,7 @@ from .paths import rom_macros_dir
 
 __all__ = [
     "ASAP7_1R1W_BACKEND",
+    "DEFAULT_MAX_WORDS",
     "MACRO_WORDS",
     "MAX_BITS",
     "MAX_BITS_BY_WORDS",
@@ -60,6 +62,11 @@ __all__ = [
 ASAP7_1R1W_BACKEND = "asap7"
 #: The narrowest macro: one bit per half word.
 MIN_BITS = 2
+#: The deepest macro `plan` picks unless told otherwise.  At ss a 1024-word
+#: macro's estimated minimum period is 1.80 to 2.07 ns and its CLK to DOUT
+#: 1.02 to 1.20 ns, close to or over a 500 MHz clock's 2 ns; a 512-word one's
+#: are 1.14 to 1.38 and 0.66 to 0.82 ns, for about 10% more area per bit.
+DEFAULT_MAX_WORDS = 512
 
 
 @dataclass(frozen=True)
@@ -83,11 +90,15 @@ class Plan:
         return list(dict.fromkeys(self.macro_name(b) for b in self.slices))
 
 
-def plan(depth: int, bits: int) -> Plan:
-    """The grid of macros holding `depth` words of `bits` bits."""
+def plan(depth: int, bits: int, max_words: int = DEFAULT_MAX_WORDS) -> Plan:
+    """The grid of macros holding `depth` words of `bits` bits, in macros of
+    at most `max_words` words (one of `MACRO_WORDS`)."""
     if depth < 1 or bits < 1:
         raise ValueError(f"a 1R1W memory needs words and bits, got {depth}x{bits}")
-    words = next((w for w in MACRO_WORDS if depth <= w), MACRO_WORDS[-1])
+    if max_words not in MACRO_WORDS:
+        raise ValueError(f"max_words must be one of {MACRO_WORDS}, got {max_words}")
+    sizes = [w for w in MACRO_WORDS if w <= max_words]
+    words = next((w for w in sizes if depth <= w), sizes[-1])
     max_bits = MAX_BITS_BY_WORDS[words]
     n = ceil(bits / max_bits)
     base, extra = divmod(bits, n)
@@ -123,8 +134,14 @@ class Asap7TwoPortSram(Module):
     read_latency = READ_LATENCY
     read_during_write = READ_DURING_WRITE
 
-    def __init__(self, depth: int, total_bits: int, behavioral: bool = False):
-        grid = plan(depth, total_bits)
+    def __init__(
+        self,
+        depth: int,
+        total_bits: int,
+        behavioral: bool = False,
+        max_words: int = DEFAULT_MAX_WORDS,
+    ):
+        grid = plan(depth, total_bits, max_words)
         self.plan = grid
         self.depth = grid.depth
         self.width = total_bits
@@ -184,10 +201,16 @@ class Asap7TwoPortSram(Module):
 
 
 class Asap7TwoPortSramProvider:
+    """Grids of macros at most `max_words` deep (`plan`)."""
+
+    def __init__(self, max_words: int = DEFAULT_MAX_WORDS):
+        plan(1, 1, max_words)  # refuses a depth the compiler does not build
+        self.max_words = max_words
+
     def create_1r1w_sram(
         self, depth: int, total_bits: int, behavioral: bool = False
     ) -> Asap7TwoPortSram:
-        return Asap7TwoPortSram(depth, total_bits, behavioral)
+        return Asap7TwoPortSram(depth, total_bits, behavioral, self.max_words)
 
     def owns_macro(self, name: str) -> bool:
         return parse_macro_name(name) is not None
@@ -249,6 +272,7 @@ def macro_views(
     return paths
 
 
-def register_asap7_1r1w_backend() -> None:
-    """Register the ``"asap7"`` 1R1W provider."""
-    register_two_port_provider(ASAP7_1R1W_BACKEND, Asap7TwoPortSramProvider())
+def register_asap7_1r1w_backend(max_words: int = DEFAULT_MAX_WORDS) -> None:
+    """Register the ``"asap7"`` 1R1W provider, with macros at most
+    `max_words` deep."""
+    register_two_port_provider(ASAP7_1R1W_BACKEND, Asap7TwoPortSramProvider(max_words))
