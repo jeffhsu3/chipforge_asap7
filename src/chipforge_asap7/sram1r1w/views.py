@@ -62,11 +62,13 @@ __all__ = [
     "CORNERS",
     "MARGIN",
     "CornerTiming",
+    "analytical_min_period_ps",
     "estimate_timing",
     "flow_name",
     "macro_lef",
     "macro_liberty",
     "macro_verilog",
+    "minimum_period_ps",
     "write_views",
 ]
 
@@ -273,7 +275,10 @@ _IO_READ_FINS = 252
 _CAP_M4_FF_PER_UM = 0.159
 
 #: Typical wires, 2 ns, 20 ps ramps, 2 fF. CLK to DOUT in ps, read, write
-#: and simultaneous read/write energies in pJ. See docs/sram_1r1w.md.
+#: and simultaneous read/write energies in pJ. See docs/sram_1r1w.md.  The
+#: 64-bit runs had one ``rprechn`` line; they carry what three changed on the
+#: characterizer's benches at 16 and 32 wordlines (4 ps more CLK to DOUT at
+#: typical, 11 at slow; at fast, a quarter less read energy).
 _Run = tuple[float, float, float, float]
 _ANCHOR_BITS = (2, 4, 8, 16, 18, 20, 28, 32, 64)
 _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
@@ -287,7 +292,7 @@ _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
             (296.79, 0.20355, 0.15933, 0.35435),
             (305.47, 0.26402, 0.21145, 0.4608),
             (308.21, 0.30603, 0.24206, 0.53126),
-            (335.49, 0.62968, 0.51109, 1.10346),
+            (339.83, 0.59191, 0.51146, 1.06599),
         ),
         32: (
             (256.24, 0.06235, 0.05577, 0.12056),
@@ -298,7 +303,7 @@ _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
             (309.9, 0.23615, 0.19384, 0.42244),
             (318.69, 0.30586, 0.25651, 0.54879),
             (320.63, 0.35405, 0.29293, 0.63147),
-            (350.67, 0.71345, 0.61118, 1.28886),
+            (355.13, 0.68127, 0.61137, 1.25729),
         ),
     },
     "ff": {
@@ -311,7 +316,7 @@ _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
             (213.8, 0.27597, 0.21525, 0.47716),
             (221.59, 0.35885, 0.28897, 0.62447),
             (224.86, 0.41968, 0.33791, 0.72871),
-            (267.26, 1.16352, 0.77603, 1.87762),
+            (266.72, 0.87514, 0.77537, 1.58798),
         ),
         32: (
             (186.47, 0.08645, 0.07654, 0.16651),
@@ -322,7 +327,7 @@ _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
             (223.18, 0.31817, 0.25926, 0.56521),
             (231.11, 0.41401, 0.34557, 0.73752),
             (233.87, 0.47893, 0.40127, 0.85348),
-            (277.87, 1.25797, 0.89401, 2.0923),
+            (277.6, 0.98583, 0.89365, 1.81936),
         ),
     },
     "ss": {
@@ -335,7 +340,7 @@ _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
             (434.04, 0.15298, 0.11991, 0.26692),
             (449.19, 0.19211, 0.15902, 0.33917),
             (453.37, 0.23184, 0.18158, 0.40251),
-            (458.83, 0.38019, 0.3737, 0.72989),
+            (469.91, 0.37389, 0.37369, 0.72377),
         ),
         32: (
             (369.96, 0.04625, 0.04144, 0.08941),
@@ -346,44 +351,204 @@ _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
             (453.53, 0.17799, 0.14647, 0.31917),
             (468.76, 0.22441, 0.19412, 0.40709),
             (471.41, 0.2689, 0.22123, 0.48009),
-            (480.66, 0.44795, 0.45228, 0.87701),
+            (491.81, 0.44426, 0.45167, 0.8726),
         ),
     },
 }
 
 
-def _interp_bits(rows: tuple[_Run, ...], bits: int) -> _Run:
-    i = next(i for i, width in enumerate(_ANCHOR_BITS) if bits <= width)
-    if bits == _ANCHOR_BITS[i]:
+#: The deepest macros' wordlines (1024 words), and the widths `_DEPTH_RUNS`
+#: and `_DEPTH_PERIODS` were measured at.
+_DEEP_WORDLINES = 256
+_DEPTH_BITS = (2, 32, 64)
+#: The characterizer at 32, 128 and 256 wordlines (128, 512 and 1024 words),
+#: typical wires, `_DEPTH_BITS` wide: CLK to DOUT, the larger of rise and fall
+#: at 20 ps and 2 fF (`characterize.measure_2d_delay_slew`), and the read,
+#: write and simultaneous read/write energies
+#: (`characterize.measure_mode_energies`), as `_Run`.  64 bits with three
+#: ``rprechn`` lines (`MacroSpec.rprechn_m5_tracks`).  What these benches gain
+#: past 32 wordlines is what `_simulated` adds to `_RUNS` (`_depth_gain`).
+_DEPTH_RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
+    "tt": {
+        32: (
+            (254.02, 0.053342, 0.058285, 0.111476),
+            (319.02, 0.288583, 0.323051, 0.61105),
+            (354.09, 0.572351, 0.657536, 1.228021),
+        ),
+        128: (
+            (319.82, 0.098144, 0.091613, 0.189527),
+            (387.62, 0.567896, 0.562214, 1.12975),
+            (424.28, 1.11982, 1.248473, 2.366601),
+        ),
+        256: (
+            (403.61, 0.15224, 0.152778, 0.304669),
+            (470.55, 0.914919, 0.838164, 1.751931),
+            (509.57, 1.747321, 1.812004, 3.546992),
+        ),
+    },
+    "ff": {
+        32: (
+            (185.02, 0.073874, 0.080048, 0.153523),
+            (232.68, 0.387238, 0.438817, 0.825437),
+            (275.88, 0.777525, 0.945685, 1.722789),
+        ),
+        128: (
+            (231.50, 0.134293, 0.128026, 0.261848),
+            (281.93, 0.742419, 0.751689, 1.493416),
+            (325.71, 1.491754, 1.702189, 3.193522),
+        ),
+        256: (
+            (291.11, 0.207495, 0.213434, 0.420419),
+            (340.77, 1.189393, 1.132007, 2.320461),
+            (387.24, 2.298086, 2.496219, 4.795209),
+        ),
+    },
+    "ss": {
+        32: (
+            (368.06, 0.03963, 0.043498, 0.082922),
+            (470.18, 0.2201, 0.245656, 0.465149),
+            (491.02, 0.403789, 0.467865, 0.871365),
+        ),
+        128: (
+            (464.85, 0.073121, 0.067236, 0.14009),
+            (570.50, 0.433474, 0.422917, 0.855763),
+            (594.05, 0.775527, 0.834062, 1.60373),
+        ),
+        256: (
+            (588.93, 0.113036, 0.11152, 0.224273),
+            (693.70, 0.682833, 0.604977, 1.27935),
+            (718.55, 1.259834, 1.039583, 2.369472),
+        ),
+    },
+}
+#: The characterizer's minimum period (`characterize.measure_mpw_min_period`),
+#: raw ps, typical wires, at 64 and 256 wordlines (256 and 1024 words),
+#: `_DEPTH_BITS` wide.
+_DEPTH_PERIODS: dict[str, dict[int, tuple[float, ...]]] = {
+    "tt": {64: (343.39, 462.37, 573.51), 256: (470.24, 559.32, 664.48)},
+    "ff": {64: (257.6, 326.02, 435.69), 256: (345.83, 401.29, 486.05)},
+    "ss": {64: (490.88, 695.75, 811.6), 256: (684.13, 835.26, 959.01)},
+}
+
+
+def _interp_bits(rows: Sequence[Any], bits: int, widths: Sequence[int] = _ANCHOR_BITS) -> Any:
+    """`rows` (one per width in `widths`, a number or a tuple) at `bits`, linear
+    between the widths either side."""
+    i = next(i for i, width in enumerate(widths) if bits <= width)
+    if bits == widths[i]:
         return rows[i]
-    lo, hi = _ANCHOR_BITS[i - 1 : i + 1]
+    lo, hi = widths[i - 1 : i + 1]
     fraction = (bits - lo) / (hi - lo)
-    return tuple(a + fraction * (b - a) for a, b in zip(rows[i - 1], rows[i], strict=True))  # type: ignore[return-value]
+    if isinstance(rows[i], tuple):
+        return tuple(a + fraction * (b - a) for a, b in zip(rows[i - 1], rows[i], strict=True))
+    return rows[i - 1] + fraction * (rows[i] - rows[i - 1])
+
+
+def _depth_gain(corner: str, wordlines: int, bits: int) -> _Run:
+    """What the characterizer's benches gain from 32 wordlines to `wordlines`
+    at `bits` (`_DEPTH_RUNS`): linear in wordlines between the depths
+    measured, and in bits between `_DEPTH_BITS`."""
+    runs = _DEPTH_RUNS[corner]
+    depths = sorted(runs)
+    hi = next((d for d in depths[1:] if d >= wordlines), depths[-1])
+    lo = depths[depths.index(hi) - 1]
+    fraction = (wordlines - lo) / (hi - lo)
+    gains = tuple(
+        tuple(a + fraction * (b - a) - s for s, a, b in zip(shallow, below, above, strict=True))
+        for shallow, below, above in zip(runs[32], runs[lo], runs[hi], strict=True)
+    )
+    return _interp_bits(gains, bits, _DEPTH_BITS)  # type: ignore[no-any-return]
 
 
 def _simulated(spec: MacroSpec, corner: str) -> _Run:
-    """Interpolate within the RC-anchored 16/32 wordline tables and scale smoothly
-    for 8, 64, 128, and 256 wordlines (32..1024 words). An odd width takes the
-    next even upper stack."""
+    """CLK to DOUT (ps) and the read, write and simultaneous energies (pJ)
+    before the margin.
+
+    At 16 and 32 wordlines, the RC runs (`_RUNS`) interpolated in bits; an odd
+    width takes the next even upper stack.  Below 16, along their slope.  Past
+    32, the 32-wordline run plus what the characterizer's benches gain with
+    depth (`_depth_gain`)."""
     bits = min(_ANCHOR_BITS[-1], 2 * len(spec.halves["U"]))
     if spec.wordlines in (16, 32):
-        return _interp_bits(_RUNS[corner][spec.wordlines], bits)
+        return _interp_bits(_RUNS[corner][spec.wordlines], bits)  # type: ignore[no-any-return]
     v16 = _interp_bits(_RUNS[corner][16], bits)
     v32 = _interp_bits(_RUNS[corner][32], bits)
-    slope = tuple(b - a for a, b in zip(v16, v32, strict=True))
     if spec.wordlines < 16:
         step = (spec.wordlines - 16) / 16.0
-        return tuple(max(0.01, a + step * d) for a, d in zip(v16, slope, strict=True))  # type: ignore[return-value]
-    step = (spec.wordlines - 32) / 16.0
-    extra_wl_ps = (
-        9.0 * _CORNER_DELAY_SCALE[corner]
+        return tuple(max(0.01, a + step * (b - a)) for a, b in zip(v16, v32, strict=True))  # type: ignore[return-value]
+    return tuple(a + g for a, g in zip(v32, _depth_gain(corner, spec.wordlines, bits), strict=True))  # type: ignore[return-value]
+
+
+def _analytical_clk_q(spec: MacroSpec, corner: str) -> float:
+    """CLK to DOUT (ps, raw) as `analytical_min_period_ps` takes it:
+    `_simulated`'s up to 32 wordlines; past 32, the 16-to-32 wordline slope
+    and a term quadratic in the wordlines past 32, which overstates the
+    characterizer's CLK to DOUT at 1024 words by up to 45%."""
+    if spec.wordlines <= 32:
+        return _simulated(spec, corner)[0]
+    bits = min(_ANCHOR_BITS[-1], 2 * len(spec.halves["U"]))
+    v16 = _interp_bits(_RUNS[corner][16], bits)[0]
+    v32 = _interp_bits(_RUNS[corner][32], bits)[0]
+    return (
+        v32
+        + (spec.wordlines - 32) / 16.0 * (v32 - v16)
+        + 9.0 * _CORNER_DELAY_SCALE[corner]
         + 0.0025 * (spec.wordlines - 32) ** 2 * _CORNER_RC_SCALE[corner]
     )
-    return (
-        v32[0] + step * slope[0] + extra_wl_ps,
-        v32[1] + step * slope[1],
-        v32[2] + step * slope[2],
-        v32[3] + step * slope[3],
+
+
+def analytical_min_period_ps(spec: MacroSpec, corner: str = "tt") -> float:
+    """The analytical minimum period, ps before the margin: a read's CLK to
+    DOUT (`_analytical_clk_q`) and the read bitlines' precharge, or a write
+    and half that precharge, or 360 ps at typical, whichever is longest.
+
+    The Liberty takes it up to 32 wordlines (`minimum_period_ps`), where it is
+    up to 27% over the characterizer's searches and at most 2.2% under them
+    (64x32, slow).  The characterizer's benches stretch by it
+    (`characterize._bench_stretch`)."""
+    c_key = normalize_corner(corner)
+    d_scale = _CORNER_DELAY_SCALE[c_key]
+    h = len(spec.halves["U"])
+    rwl_um = (h + 1) * COLUMN_UM
+    wc_ff = WIDE_WORDLINE_FF_PER_CELL if spec.bits > WIDE_WORDLINE_BITS else WORDLINE_FF_PER_CELL
+    c_rwl_ff = wc_ff * (h + 1) * MUX_ROWS
+    # Write wordline (WWL) runs on M3 across (h + 1) columns (36 nm past 32 bits).
+    wwl_rc_ps = (
+        0.5
+        * wire_ohm_per_um("M3", spec.wordline_m3)
+        * rwl_um
+        * c_rwl_ff
+        / 1000.0
+        * _CORNER_RC_SCALE[c_key]
+    )
+    prech_recover = (72.0 + 1.10 * spec.wordlines + 0.50 * spec.bits) * d_scale
+    write_cycle = (265.0 + 1.25 * spec.wordlines + 0.75 * spec.bits) * d_scale + wwl_rc_ps
+    return max(
+        _analytical_clk_q(spec, c_key) * 1.15 + prech_recover,
+        write_cycle + 0.5 * prech_recover,
+        360.0 * d_scale,
+    )
+
+
+def minimum_period_ps(spec: MacroSpec, corner: str = "tt") -> float:
+    """The Liberty's minimum period, ps before the margin.
+
+    Up to 32 wordlines (128 words), `analytical_min_period_ps`.  Past 32 it
+    goes from that at 32 wordlines to the characterizer's searches at 256
+    (`_DEPTH_PERIODS`) in proportion to the wordlines, and is never shorter
+    than those searches (at 64 and 256 wordlines, linear between): at 512
+    words it is 3 to 13% over the searches there.  Between the widths of
+    `_DEPTH_BITS`, linear in bits, an odd width taking the next even upper
+    stack."""
+    c_key = normalize_corner(corner)
+    if spec.wordlines <= 32:
+        return analytical_min_period_ps(spec, c_key)
+    bits = min(_DEPTH_BITS[-1], 2 * len(spec.halves["U"]))
+    shallow = analytical_min_period_ps(MacroSpec(32, spec.bits), c_key)
+    near, deep = (_interp_bits(_DEPTH_PERIODS[c_key][w], bits, _DEPTH_BITS) for w in (64, _DEEP_WORDLINES))
+    return max(
+        shallow + (spec.wordlines - 32) / (_DEEP_WORDLINES - 32) * (deep - shallow),
+        near + (spec.wordlines - 64) / (_DEEP_WORDLINES - 64) * (deep - near),
     )
 
 
@@ -453,9 +618,6 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     c_fin = spec.model.c_fin_fF
 
     h = len(spec.halves["U"])
-    rwl_um = (h + 1) * COLUMN_UM
-    wc_ff = WIDE_WORDLINE_FF_PER_CELL if spec.bits > WIDE_WORDLINE_BITS else WORDLINE_FF_PER_CELL
-    c_rwl_ff = wc_ff * (h + 1) * MUX_ROWS
     clk_q_nom_raw, read_pj, write_pj, rw_pj = _simulated(spec, c_key)
 
     # DOUT exits each column on M4 directly to the right edge (short bar ~0.6 um).
@@ -518,18 +680,7 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     )
 
     # ── 4. Min period, min pulse widths, setup & hold ─────────────────────────
-    # Write wordline (WWL) runs on M3 across (h + 1) columns (36 nm past 32 bits).
-    wwl_rc_ps = (
-        0.5 * wire_ohm_per_um("M3", spec.wordline_m3) * rwl_um * c_rwl_ff / 1000.0 * rc_scale
-    )
-    prech_recover_raw = (72.0 + 1.10 * spec.wordlines + 0.50 * spec.bits) * d_scale
-    write_cycle_raw = (265.0 + 1.25 * spec.wordlines + 0.75 * spec.bits) * d_scale + wwl_rc_ps
-    min_period_raw = max(
-        clk_q_nom_raw * 1.15 + prech_recover_raw,
-        write_cycle_raw + 0.5 * prech_recover_raw,
-        360.0 * d_scale,
-    )
-    min_period_ps = round(MARGIN * min_period_raw, 2)
+    min_period_ps = round(MARGIN * minimum_period_ps(spec, c_key), 2)
     min_pulse_width_high_ps = round(
         min(0.35 * min_period_ps, max(65.0 * d_scale * MARGIN, 0.20 * min_period_ps)),
         2,

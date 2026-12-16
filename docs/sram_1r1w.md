@@ -37,9 +37,13 @@ is estimated (see [Pins and views](#pins-and-views)).
 The characterizer's benches were set on macros of 128 words. A deeper or
 wider macro's access, write pulse and precharge take longer, so each bench
 stretches its periods, stop times and search limits by `_bench_stretch`:
-how many times longer the macro's `estimate_timing` minimum period is than
-128x28's, at least 1. That is 1.3 to 1.7 at 512 words and 2.0 to 2.6 at
-1024 words; macros of 128 words up to 28 bits keep the old benches. At
+how many times longer the macro's analytical minimum period
+(`views.analytical_min_period_ps`) is than 128x28's, at least 1. That is
+1.3 to 1.7 at 512 words and 2.0 to 2.6 at 1024 words; macros of 128 words
+up to 28 bits keep the old benches. The analytical period overstates deep
+macros' (the Liberty takes theirs from this characterizer, see
+[Past 128 words](#past-128-words)), which leaves the benches the room they
+were tuned with. At
 1024×64, typical, the delay bench's CLK to `DOUT` (505 ps) is the same
 either way. On the old 1,100 ps period the energy bench gave 7% less read
 energy (1.64 pJ, not 1.77).
@@ -451,9 +455,76 @@ the same track.
 energy from RC transients at both depths. Read energy can exceed write
 energy because reads discharge the read port and drive the outputs.
 The Liberty interpolates within a depth and uses the same 1.25 delay
-margin as the split macro. Pin loads, setup, slew, leakage, idle energy
-and minimum period remain estimates; the hold is fitted to the RC bench
-(below).
+margin as the split macro; past 128 words it follows the characterizer
+(below). Pin loads, setup, slew, leakage and idle energy remain estimates,
+as does the minimum period up to 128 words; the hold is fitted to the RC
+bench (below).
+
+The 64-bit runs were made with one `rprechn` line. They now carry what
+three lines changed on the characterizer's benches at 64 and 128 words: 4 ps
+more CLK to `DOUT` at typical, 11 at slow and about the same at fast, and at
+fast a quarter less read energy. With one line, precharge and the read stack
+fought in the far columns.
+
+### Past 128 words
+
+Until 2026-12-16 the Liberty carried the 64- and 128-word runs to deeper
+macros along their slope, plus a wire term that grew with the square of the
+wordlines past 32. At 1024 words that put CLK to `DOUT` 29 to 45% over the
+characterizer's, and the minimum period 1.7 to 2.2 times over its search:
+2,065 ps at 1024×64, slow, against a 959 ps search (1,199 ps with the
+margin).
+
+Past 128 words the Liberty now follows the characterizer
+(`characterize.characterize_corner`, typical wires). It ran at 1024 words
+for 2, 32 and 64 bits, and its delay and energy benches ran at 128 and 512
+words for the same widths:
+- CLK to `DOUT` and the read, write and simultaneous energies are the
+  128-word run (`_RUNS`) plus what the characterizer's benches gained from
+  128 words (`_DEPTH_RUNS`). The gain is linear in wordlines between 128,
+  512 and 1024 words, and in bits between the three widths. Only the gain
+  is taken: the benches use another stimulus, and at 128 words `_RUNS`'
+  reads cost 10 to 27% more than theirs and its writes 3 to 10% less.
+- The minimum period runs from the analytical one at 128 words
+  (`analytical_min_period_ps`, unchanged) to the search at 1024 words
+  (`_DEPTH_PERIODS`), linear in wordlines. It is never under the searches
+  at 256 and 1024 words, linear between them, so a deeper macro is never
+  faster than a shallower one of the same width. Narrow macros keep part of
+  the analytical period's surplus: at 512×2 the Liberty is 12 to 13% over
+  the searches, at 512×64 3 to 4%.
+- The minimum pulse widths stay fractions of the period: past 128 words
+  they are at least 1.5 times the searches before the margin.
+
+At 1024 words, before the margin (characterizer / Liberty / the Liberty
+before 2026-12-16):
+
+| Macro | Corner | CLK to `DOUT`, ps | Minimum period, ps | Read, write energy, pJ |
+|---|---|---:|---:|---:|
+| 1024×2 | ff | 291 / 293 / 423 | 346 / 346 / 748 | 0.21, 0.21 / 0.22, 0.21 / 0.30, 0.25 |
+| 1024×2 | tt | 404 / 406 / 579 | 470 / 470 / 1021 | 0.15, 0.15 / 0.16, 0.15 / 0.21, 0.19 |
+| 1024×2 | ss | 589 / 591 / 813 | 684 / 684 / 1443 | 0.11, 0.11 / 0.12, 0.11 / 0.16, 0.14 |
+| 1024×32 | ff | 341 / 342 / 473 | 401 / 401 / 817 | 1.19, 1.13 / 1.28, 1.09 / 1.31, 1.29 |
+| 1024×32 | tt | 471 / 472 / 629 | 559 / 559 / 1093 | 0.91, 0.84 / 0.98, 0.81 / 1.03, 1.01 |
+| 1024×32 | ss | 694 / 695 / 894 | 835 / 835 / 1558 | 0.68, 0.60 / 0.73, 0.58 / 0.79, 0.78 |
+| 1024×64 | ff | 387 / 389 / 540 | 486 / 486 / 906 | 2.30, 2.50 / 2.51, 2.44 / 2.58, 2.55 |
+| 1024×64 | tt | 510 / 511 / 698 | 664 / 664 / 1188 | 1.75, 1.81 / 1.86, 1.77 / 1.89, 2.01 |
+| 1024×64 | ss | 719 / 719 / 956 | 959 / 959 / 1652 | 1.26, 1.04 / 1.30, 1.02 / 1.40, 1.55 |
+
+Checks between the anchors:
+- The read probes' far `DOUT`, a separate bench, lies within 1.5% of the
+  Liberty's CLK to `DOUT` at 256, 512 and 1024 words, where the old Liberty
+  was 3 to 16% over at 256 and 512 words (`SRAM1R1W_DEPTH_CHECKS` in
+  `tests/test_sram_liberty.py`).
+- At 512 words the Liberty's period is 3 to 13% over the searches, typical
+  and slow.
+- The characterizer at 256 words (256×64 typical, 256×32 fast) lies
+  within 0.6% of the line through 128 and 512 words on CLK to `DOUT`, and
+  within 4.4% on energy.
+
+With the margin, the 1024-word macros' slow periods are 855 to 1,199 ps,
+inside a 500 MHz clock. Searched with maximum wires at slow, 1024×2 and
+×32 need 689 and 824 ps, and 1024×64 with one `rprechn` line 947 ps, all
+inside the typical-wire Liberty's margin.
 
 ### Access latch hold
 
