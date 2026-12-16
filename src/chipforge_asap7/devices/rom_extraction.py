@@ -136,6 +136,8 @@ _LAYER_WIDTH_UM: dict[str, float] = {
 #: - ``M5``: vertical bank bridge at 96 nm pitch over M4 (0.1350 fF/um)
 #: - ``M6``: decoder/lane rails at 64 nm pitch over M4 (0.1492 fF/um)
 #: - ``M6_isolated``: M6 at 64 nm pitch over M2 with no M4 beneath (0.1223 fF/um)
+#: These predate the stack's published via heights and a converged solve: see
+#: docs/verification.md#process-stack.
 DEFAULT_STACK_CAP_FF_PER_UM: dict[str, float] = {
     "Gate": 0.140,
     "Local": 0.135,

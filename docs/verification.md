@@ -164,12 +164,55 @@ uv run python -m chipforge_asap7.verification reference-inverter \
 for CI. Each run keeps every intermediate (LVS database, KPEX technology,
 FasterCap matrices, distributed-R CSV, post-layout SPICE) and a JSON report.
 
-The stack is labeled `research-grade_not_signoff`. Released xACT views
-calibrate Gate/LIG/M1/M2 sheet and V0/V1 resistance. Upper metals are
-extrapolated from public dimensions; dielectric constants and unpublished
-vertical gaps carry explicit uncertainty. On the reference run, topology
-matched, BSIM rise and fall delays were about 0.87x the nearest Liberty
-entries, and open A-Y field coupling was about 0.41x xACT.
+On the reference run, topology matched, BSIM rise and fall delays were about
+0.89x the nearest Liberty entries, total wire capacitance was 0.93x xACT and
+open A-Y field coupling 0.44x.
+
+### Process stack
+
+`verification/stack.py` is the stack the open flow solves, labeled
+`research-grade_not_signoff`. `verification/asap7.itf` is the same stack as an
+Interconnect Technology Format file, for extraction tools that read one, such as
+StarRC and OpenROAD's `read_itf`. Its header lists the sources.
+
+From M1 up, both have the ASAP7 authors' heights: a metal is twice as thick as
+its minimum width, and a via is 1.1 times as tall as the metal under it is
+thick. V0's height is not published; it has V1's. They differ in two things:
+
+| | `stack.py` | `asap7.itf` |
+| --- | --- | --- |
+| Wire resistance | What real 7 nm copper is expected to have: 133 Ω/µm on M1–M3 | The authors' table: 67 Ω/µm |
+| Dielectric | k = 2.7 | The authors' 2.9, with a hard mask of 4.2 on each metal |
+
+Five of the PDK's cells that route on M2 (`FAx1`, `DFFHQNx1`, `SDFHx1`,
+`DFFASRHQNx1`, `ICGx4`), solved in 3-D and compared with their released xACT
+netlists:
+
+| Stack | M2 to M2 coupling | M1 to M2 coupling |
+| --- | ---: | ---: |
+| `stack.py` | +2% | +10% |
+| `asap7.itf` | +14% | +24% |
+| `stack.py` with its earlier gaps of 18 to 48 nm | −6% | +73% |
+
+OpenROAD 26Q4 reads `asap7.itf` without a warning. Its own field solver gives
++11% and +31% on `FAx1`, where this solve gives +10% and +31%.
+
+Some wire capacitances in the macro models were solved on those earlier gaps, and
+coarsely. They stay, because the timing calibration was fitted with them. In
+fF/µm:
+
+| NOR ROM wire | In use | Converged on today's stack |
+| --- | ---: | ---: |
+| M2, 54 nm pitch | 0.116 | 0.109 |
+| M3, 81 nm pitch | 0.105 | 0.088 |
+| M3, 36 nm pitch | 0.118 | 0.157 |
+| M4, 48 nm pitch | 0.159 | 0.160 |
+| M5, 96 nm pitch | 0.135 | 0.092 |
+| M6, 64 nm pitch | 0.149 | 0.159 |
+
+With the right-hand column, a loaded read at the slow corner is 1.5% faster:
+1,240 ps instead of 1,260 for 2048 × 355, and 1,276 instead of 1,294 for
+4096 × 355.
 
 ## LVS of an assembled macro
 
