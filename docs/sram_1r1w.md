@@ -347,6 +347,36 @@ The jogs are packed on M4 tracks by `sram6t.jogs.pack_on_tracks`. A column
 is 49.5 tracks tall, so stacked columns alternate between two M4 phases
 (`ColumnSpec.m4_track`, `IoColumnSpec.m4_grid`).
 
+Past 32 bits `rprechn` takes three M5 lines up each stack
+(`MacroSpec.rprechn_m5_tracks`). With one line, the read precharge let go of
+the far column too late. At 256×64, fast corner, it released there 319 ps
+after `CLK`, against 60 ps at the near column, and `sae` had fired at 261 ps.
+The far bitline was still held high, and its sense amplifier saw a 62 mV
+split. On the reduced RC bench with typical wires a second line releases it
+at 203 ps, for a 407 mV split; a third gains only 30 mV more there, because
+the far read wordline's own 42 ps lag then sets the limit.
+
+With maximum wires the precharge still sets it at two lines: they let go of
+the far column at 256 ps, 72 ps after its wordline rose and 29 ps before
+`sae`, for a 216 mV split (one line: 39 mV). Three let go of it at 204 ps,
+20 ps after its wordline, for 377 mV. Reads that every other cell on the
+bitlines leaks against (2 ns, maximum wires, fast corner at −40 and 125 °C)
+split the far column by at least 311 mV at 256×64, 304 at 512×64
+and 312 at 1024×64 with three lines; two lines gave 147, 205 and 274,
+and one 44 to 88. Every read and write was right. The lines cost every read
+a little: the read controller raises `EVAL` only once `PRECHN` is high at
+its output, which now drives three lines, so the third adds 6.5 ps to CLK
+to `DOUT` at slow (about 1%), 2.5 at typical and 1.2 at fast.
+
+Past 512 words the band has no M5 track to spare for a second riser: its
+predecode lines fill them. Those lines stay in the band, so their tracks are
+free in the stacks. The band hands over one `rprechn` riser, and
+`macro._rprechn_parallel` puts the other two lines on the nearest free
+tracks, at least two tracks from it and from each other, since the drop in
+each column puts a V4 on every line (`V4.S.2`). The lines start below the
+first column's drop, clear of the band, and every column's drop joins them to
+the riser's line.
+
 ### Supplies
 
 Four M5 straps run the macro's full height, VSS outside VDD at each side

@@ -1082,7 +1082,7 @@ def reduced_macro_netlist(
             n_tracks = (
                 spec.sae_m5_tracks
                 if net == "sae"
-                else (spec.wprechn_m5_tracks if net == "wprechn" else 1)
+                else {"wprechn": spec.wprechn_m5_tracks, "rprechn": spec.rprechn_m5_tracks}.get(net, 1)
             )
             r_net = r_m5 / n_tracks
             c_net = c_m5 * n_tracks
@@ -3707,6 +3707,7 @@ def characterize_corner(
                 "control_fingers": spec.control_fingers,
                 "sae_fingers": list(spec.sae_fingers),
                 "sae_m5_tracks": spec.sae_m5_tracks,
+                "rprechn_m5_tracks": spec.rprechn_m5_tracks,
                 "wire_model": red.wire_model,
                 "active_slots": list(red.active_slots),
                 "full_devices": red.full_devices,

@@ -791,6 +791,37 @@ def test_the_macro_matches_its_netlist(tmp_path: Path, require_klayout):
     assert result.matched, result.failing
 
 
+@pytest.mark.parametrize(("wordlines", "bits"), [(64, 64), (256, 33), (32, 32)])
+def test_rprechn_runs_on_three_lines_up_the_stacks_past_32_bits(wordlines, bits):
+    """Past 32 bits one ``rprechn`` line let go of the far column's precharge
+    after ``sae`` had fired there.  The band hands over one riser; each stack
+    adds two parallel lines, two tracks or more off it and off each other,
+    joined to it by every column's drop."""
+    from chipforge_asap7.layout.layers import LAYERS
+    from chipforge_asap7.sram1r1w.macro import _rprechn_parallel, build_macro
+    from chipforge_asap7.sram1r1w.periphery import MacroSpec
+
+    spec = MacroSpec(wordlines, bits)
+    macro = build_macro(spec, load_cell_library())
+    entries: dict[str, tuple[float, ...]] = {}
+    for t, x in macro.band.control.risers:
+        entries[t.net] = (*entries.get(t.net, ()), x)
+    extra = _rprechn_parallel(spec, entries, macro.band.straps)
+    assert len(extra) == spec.rprechn_m5_tracks - 1 == (2 if bits > 32 else 0)
+    if not extra:
+        return
+    xs = sorted((*entries["rprechn"], *extra))
+    assert min(round((b - a) * 1000) for a, b in zip(xs, xs[1:])) >= 96  # their V4s keep clear of each other
+    for stack in macro.stacks.values():
+        m5 = [p.bounding_box() for p in stack.cell.get_polygons(depth=0) if p.layer == LAYERS["M5"]["layer"]]
+        for x in extra:
+            line = [b for b in m5 if abs((b[0][0] + b[1][0]) / 2 - x) < 0.002]
+            assert len(line) == 1 and line[0][0][1] > 0.04  # it starts above the band, clear of its risers
+            assert line[0][1][1] - line[0][0][1] > 0.9 * stack.height
+            v4 = [r for r in stack.cell.references if r.cell.name.endswith("via45") and abs(r.origin[0] - x) < 0.002]
+            assert len(v4) == len(stack.bits) + (1 if stack.half == "U" else 0)  # a drop in every column
+
+
 def test_a_word_wider_than_the_write_io_has_tracks_for_is_refused():
     from chipforge_asap7.sram1r1w.macro import MAX_BITS, build_macro
     from chipforge_asap7.sram1r1w.periphery import MacroSpec
@@ -857,6 +888,7 @@ def test_macro_spec_auto_sizing_taper_and_explicit_overrides():
         assert spec.sae_m5_tracks == tracks
         assert spec.wordline_m3 == wl_m3
         assert spec.wprechn_m5_tracks == wp_tracks
+        assert spec.rprechn_m5_tracks == (3 if bits > 32 else 1)
 
     # Small macros keep the exact legacy read controller name & single SAMPLE inverter.
     assert "_s" not in MacroSpec(16, 2).controllers["R"].name

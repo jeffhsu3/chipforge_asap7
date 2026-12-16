@@ -206,6 +206,7 @@ def _io_m4(column: Any, width: float) -> list[Shape]:
 def build_stack(
     cells: CellLibrary, spec: MacroSpec, half: str, entries: Mapping[str, float | Sequence[float]],
     supply: dict[str, dict[str, int]], tracks: int = 12,
+    parallel: Mapping[str, Sequence[float]] | None = None,
 ) -> Stack:  # fmt: skip
     """`half`'s stack, drawn upward from y = 0 (the band's edge).
 
@@ -213,6 +214,9 @@ def build_stack(
     line the band hands over (the IO controls and this half's ``DL<i>``);
     `supply` the macro's supply straps (`sram6t.supply.straps`).  The macro's
     M4 tracks are `tracks` nm past a multiple of 48 in the stack's frame.
+    `parallel` adds M5 lines (x, um) to an IO control that the band does not
+    hand over: each starts at the first column's drop, and every column's
+    drop joins it to the net's other lines.
     """
     gdstk = require_gdstk()
     library = cells.library
@@ -251,13 +255,19 @@ def build_stack(
             m4_cache[col.name] = _io_m4(col, width)
         obstacles += [Shape(s.x0, s.y0 + y, s.x1, s.y1 + y) for s in m4_cache[col.name]]
     x5 = {net: _riser_xs(entries[net]) for p in PORTS for net in column_lines(p)}
+    extra = {net: _riser_xs(tuple(xs)) for net, xs in (parallel or {}).items() if xs}
+    for net, xs in extra.items():
+        if net not in x5:
+            raise ValueError(f"{net} is not an IO control the stack carries")
+        if set(xs) & {x for v in x5.values() for x in v}:
+            raise ValueError(f"{net}'s parallel lines sit on another line's track")
     dl = {i: _riser_xs(entries[f"DL<{i}>"])[0] for i in bits}
     placed = {}
     targets: dict[tuple[str, int], tuple[int, tuple[int, ...]]] = {}  # (pin, column) -> (pin x, far xs)
     for j, (i, y) in enumerate(zip(slots, ys, strict=True)):
         for pin in pins:
             if pin in x5:
-                targets[pin, j] = (pins[pin][0], x5[pin])
+                targets[pin, j] = (pins[pin][0], tuple(sorted((*x5[pin], *extra.get(pin, ())))))
         # The replica's D is on VSS (it writes the 0 its replica row holds),
         # and its Q goes nowhere.
         targets["D", j] = (pins["D"][0], (supply["left"]["VSS"] if i is None else dl[i],))
@@ -300,6 +310,10 @@ def build_stack(
         y_top = lattice_up(placed[f"{net}@{n - 1}"].y + 23, n - 1)
         for x in xs:
             lines.append((x, 0, y_top))
+        # A parallel line starts below the first column's drop, clear of the band.
+        y_first = lattice_up(placed[f"{net}@0"].y - 23 - LATTICE, 0)
+        for x in extra.get(net, ()):
+            lines.append((x, y_first, y_top))
     for j, i in enumerate(slots):
         if i is not None:
             lines.append((dl[i], 0, lattice_up(placed[f"D@{j}"].y + 23, j)))
