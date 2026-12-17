@@ -537,3 +537,58 @@ def test_run_gdsbend_passes_and_records_the_budget(
     assert cmd[cmd.index("--budget") + 1] == "160000"
     assert doc["budget"] == 160_000
 
+
+def test_summarize_pairs_gdsbend_ranked_imbalances(tmp_path: Path) -> None:
+    def device(name: str, gate: str, nfin: int, **at: float) -> dict[str, object]:
+        pins = {"d": "VDD", "g": gate, "s": "n869", "b": "VSS"}
+        return {"name": name, "model": "nmos_sram", "nfin": nfin, "pins": pins, **at}
+
+    layout_rwl3 = device("sp1", "RWL[3]", 2, x_nm=2025, y_nm=94.5)
+    report = tmp_path / "layout.gdsbend.json"
+    report.write_text(
+        json.dumps(
+            {
+                "format": lvs_engine.REPORT_FORMAT,
+                "status": "mismatch",
+                "matched": False,
+                "reason": "flat_mismatch",
+                "top": "COL",
+                "subckt": "COL",
+                "extracted_pins": [],
+                "renamed_pins": [],
+                "counts": {},
+                "diagnostics": {
+                    "stage": "flat",
+                    "cell": "COL",
+                    "diff_kind": "device_count",
+                    "counts": {"gds_devices": 10, "cdl_devices": 10, "gds_nets": 5, "cdl_nets": 5},
+                    "ports": {},
+                    "supply_shorts": [],
+                    "device_diffs": [],
+                    "inst_diffs": [],
+                    "imbalance": {"kind": "device", "gds_count": 1, "cdl_count": 0,
+                                  "gds_examples": [layout_rwl3], "cdl_examples": []},
+                    "imbalances": [
+                        {"kind": "device", "gds_count": 1, "cdl_count": 0,
+                         "gds_examples": [layout_rwl3], "cdl_examples": []},
+                        {"kind": "device", "gds_count": 1, "cdl_count": 0,
+                         "gds_examples": [device("sp2", "RWL[4]", 2, x_nm=2079, y_nm=94.5)],
+                         "cdl_examples": []},
+                        {"kind": "device", "gds_count": 0, "cdl_count": 1,
+                         "gds_examples": [], "cdl_examples": [device("sp9", "RWL[4]", 4)]},
+                        {"kind": "net", "gds_count": 0, "cdl_count": 1, "gds_examples": [],
+                         "cdl_examples": [{"name": "n286", "degree": 130, "incident": []}]},
+                    ],
+                },
+            }
+        )
+    )  # fmt: skip
+    c = lvs_engine.summarize_gdsbend_report(report)["circuits"][0]
+    # Each class holds one side's excess; the summary sets the sides side by side.
+    layout, reference = c["examples"]["devices"][0]
+    assert "g=RWL[3]" in layout and "@(2025nm,94.5nm)" in layout
+    assert "g=RWL[4]" in reference and "nfin=4" in reference
+    assert "g=RWL[4]" in c["examples"]["devices"][1][0]
+    assert c["counts"]["devices"]["imbalanced_layout"] == 2
+    assert c["counts"]["devices"]["imbalanced_reference"] == 1
+    assert c["examples"]["nets"] == [("(none)", "n286 deg=130")]

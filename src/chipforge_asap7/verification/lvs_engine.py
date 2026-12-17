@@ -149,6 +149,34 @@ def _zip_diag_examples(
     return pairs
 
 
+def _imbalance_by_kind(diag: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """gdsbend's unmatched color classes, merged per kind (device, inst, net).
+
+    Newer gdsbend lists its most specific classes, most specific first, as
+    ``imbalances``.  A class there usually holds one side's excess only, so the
+    layout's and the reference's examples come from different classes; merging
+    them shows the two sides next to each other.  Older reports have only the
+    single ``imbalance``.
+    """
+    classes = diag.get("imbalances")
+    if not isinstance(classes, list) or not classes:
+        single = diag.get("imbalance")
+        classes = [single] if isinstance(single, dict) else []
+    merged: dict[str, dict[str, Any]] = {}
+    for imb in classes:
+        if not isinstance(imb, dict):
+            continue
+        entry = merged.setdefault(
+            str(imb.get("kind")),
+            {"gds_count": 0, "cdl_count": 0, "gds_examples": [], "cdl_examples": []},
+        )
+        entry["gds_count"] += int(imb.get("gds_count", 0))
+        entry["cdl_count"] += int(imb.get("cdl_count", 0))
+        entry["gds_examples"].extend(imb.get("gds_examples") or [])
+        entry["cdl_examples"].extend(imb.get("cdl_examples") or [])
+    return merged
+
+
 def summarize_gdsbend_report(report: str | Path) -> dict[str, Any]:
     """Translate a ``gdsbend.asap7_lvs_report.v1`` JSON report into ``summarize_lvsdb`` shape."""
     doc = json.loads(Path(report).read_text())
@@ -200,14 +228,13 @@ def summarize_gdsbend_report(report: str | Path) -> dict[str, Any]:
             if pin_ex:
                 examples["pins"] = pin_ex[:4]
 
-        imb = diag.get("imbalance") if isinstance(diag.get("imbalance"), dict) else None
+        by_kind = _imbalance_by_kind(diag)
+        dev_imb = by_kind.get("device")
         dev_diffs = diag.get("device_diffs") or []
         dev_ex: list[tuple[str, str]] = []
-        if imb and imb.get("kind") == "device":
+        if dev_imb:
             dev_ex.extend(
-                _zip_diag_examples(
-                    "device", imb.get("gds_examples") or [], imb.get("cdl_examples") or []
-                )
+                _zip_diag_examples("device", dev_imb["gds_examples"], dev_imb["cdl_examples"])
             )
         for d in dev_diffs:
             w = f"nfin={d['nfin']}" if d.get("nfin") is not None else f"w={d.get('width_nm', '?')}nm"
@@ -218,20 +245,19 @@ def summarize_gdsbend_report(report: str | Path) -> dict[str, Any]:
                 "layout": int(dc.get("gds_devices", 0)),
                 "reference": int(dc.get("cdl_devices", 0)),
             }
-            if imb and imb.get("kind") == "device":
-                dev_tally["imbalanced_layout"] = int(imb.get("gds_count", 0))
-                dev_tally["imbalanced_reference"] = int(imb.get("cdl_count", 0))
+            if dev_imb:
+                dev_tally["imbalanced_layout"] = dev_imb["gds_count"]
+                dev_tally["imbalanced_reference"] = dev_imb["cdl_count"]
             counts["devices"] = dev_tally
             if dev_ex:
                 examples["devices"] = dev_ex[:4]
 
+        inst_imb = by_kind.get("inst")
         inst_diffs = diag.get("inst_diffs") or []
         inst_ex: list[tuple[str, str]] = []
-        if imb and imb.get("kind") == "inst":
+        if inst_imb:
             inst_ex.extend(
-                _zip_diag_examples(
-                    "inst", imb.get("gds_examples") or [], imb.get("cdl_examples") or []
-                )
+                _zip_diag_examples("inst", inst_imb["gds_examples"], inst_imb["cdl_examples"])
             )
         for d in inst_diffs:
             inst_ex.append(
@@ -242,28 +268,27 @@ def summarize_gdsbend_report(report: str | Path) -> dict[str, Any]:
                 "layout": int(dc.get("gds_insts", 0)),
                 "reference": int(dc.get("cdl_insts", 0)),
             }
-            if imb and imb.get("kind") == "inst":
-                inst_tally["imbalanced_layout"] = int(imb.get("gds_count", 0))
-                inst_tally["imbalanced_reference"] = int(imb.get("cdl_count", 0))
+            if inst_imb:
+                inst_tally["imbalanced_layout"] = inst_imb["gds_count"]
+                inst_tally["imbalanced_reference"] = inst_imb["cdl_count"]
             counts["subcircuits"] = inst_tally
             if inst_ex:
                 examples["subcircuits"] = inst_ex[:4]
 
+        net_imb = by_kind.get("net")
         net_ex: list[tuple[str, str]] = []
-        if imb and imb.get("kind") == "net":
+        if net_imb:
             net_ex.extend(
-                _zip_diag_examples(
-                    "net", imb.get("gds_examples") or [], imb.get("cdl_examples") or []
-                )
+                _zip_diag_examples("net", net_imb["gds_examples"], net_imb["cdl_examples"])
             )
         if net_ex or dc.get("gds_nets") != dc.get("cdl_nets"):
             net_tally: dict[str, int] = {
                 "layout": int(dc.get("gds_nets", 0)),
                 "reference": int(dc.get("cdl_nets", 0)),
             }
-            if imb and imb.get("kind") == "net":
-                net_tally["imbalanced_layout"] = int(imb.get("gds_count", 0))
-                net_tally["imbalanced_reference"] = int(imb.get("cdl_count", 0))
+            if net_imb:
+                net_tally["imbalanced_layout"] = net_imb["gds_count"]
+                net_tally["imbalanced_reference"] = net_imb["cdl_count"]
             counts["nets"] = net_tally
             if net_ex:
                 examples["nets"] = net_ex[:4]
