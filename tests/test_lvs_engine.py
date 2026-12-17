@@ -446,3 +446,94 @@ def test_summarize_gdsbend_report_diagnostics_and_describe(tmp_path: Path) -> No
     assert "@(120.5nm,54nm)" in desc
     assert "VDD <- INVX1.pin1 x2" in desc
     assert "VSS <- TOP_TILE.Y x1" in desc
+
+
+def test_schematic_devices_counts_through_the_hierarchy(tmp_path: Path) -> None:
+    cdl = tmp_path / "macro.cdl"
+    cdl.write_text(
+        "* leaf\n"
+        ".SUBCKT inv A Y VDD VSS\n"
+        "M0 Y A VSS VSS nmos_rvt nfin=2 l=20n\n"
+        "M1 Y A VDD VDD pmos_rvt\n"
+        "+ nfin=2 l=20n\n"
+        ".ENDS inv\n"
+        ".subckt ROW A Y VDD VSS\n"
+        "X0 A N VDD VSS INV\n"
+        "X1 N Y VDD VSS inv / \n"
+        "Xpad Y VSS decap_not_in_this_file\n"
+        "Mk Y A VSS VSS nmos_rvt nfin=1 l=20n\n"
+        ".ends\n"
+        ".SUBCKT top A Y VDD VSS\n"
+        "Xr0 A M VDD VSS row\n"
+        "Xr1 M Y VDD VSS row nf=1\n"
+        ".ENDS\n"
+    )
+    # A row is two inverters and a keeper; the top is two rows.
+    assert lvs_engine.schematic_devices(cdl, "row") == 5
+    assert lvs_engine.schematic_devices(cdl, "TOP") == 10
+    assert lvs_engine.schematic_devices(cdl) == 10  # the last subcircuit
+    assert lvs_engine.schematic_devices(cdl, "missing") is None
+    assert lvs_engine.schematic_devices(tmp_path / "absent.cdl") is None
+
+
+def test_search_budget_scales_with_the_schematic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CHIPFORGE_GDSBEND_BUDGET", raising=False)
+    leaf = "".join(f"M{i} Y A VSS VSS nmos_rvt nfin=2 l=20n\n" for i in range(10))
+    rows = "".join(f"X{i} A Y VDD VSS leaf\n" for i in range(3000))
+    cdl = tmp_path / "big.cdl"
+    cdl.write_text(
+        f".SUBCKT leaf A Y VDD VSS\n{leaf}.ENDS\n"
+        f".SUBCKT big A Y VDD VSS\n{rows}.ENDS\n"
+    )
+    assert lvs_engine.schematic_devices(cdl, "big") == 30_000
+    assert lvs_engine.search_budget(cdl, "big") == lvs_engine.BUDGET_PER_DEVICE * 30_000
+    # A small cell keeps gdsbend's own default as the floor.
+    assert lvs_engine.search_budget(cdl, "leaf") == lvs_engine.GDSBEND_DEFAULT_BUDGET
+    # An unreadable schematic leaves the budget to gdsbend.
+    assert lvs_engine.search_budget(tmp_path / "absent.cdl", "big") is None
+
+    monkeypatch.setenv("CHIPFORGE_GDSBEND_BUDGET", "5000")
+    assert lvs_engine.search_budget(cdl, "big") == 5000
+    monkeypatch.setenv("CHIPFORGE_GDSBEND_BUDGET", "0")
+    with pytest.raises(ValueError, match="CHIPFORGE_GDSBEND_BUDGET"):
+        lvs_engine.search_budget(cdl, "big")
+
+
+def test_run_gdsbend_passes_and_records_the_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "gdsbend"
+    (root / "tools").mkdir(parents=True)
+    (root / "tools/asap7_lvs.py").write_text("# stand-in\n")
+    monkeypatch.setenv("CHIPFORGE_GDSBEND", str(root))
+    monkeypatch.delenv("CHIPFORGE_GDSBEND_BUDGET", raising=False)
+    gds = tmp_path / "a.gds"
+    gds.write_bytes(b"gds")
+    devices = "".join(f"M{i} Y A VSS VSS nmos_rvt nfin=2 l=20n\n" for i in range(40_000))
+    cdl = tmp_path / "a.cdl"
+    cdl.write_text(f".SUBCKT TOP A Y VDD VSS\n{devices}.ENDS\n")
+    seen: list[list[str]] = []
+
+    def fake_run(command: list[str], **_: object) -> object:
+        seen.append(command)
+        report = Path(command[command.index("--report") + 1])
+        report.write_text(json.dumps({"format": lvs_engine.REPORT_FORMAT, "matched": True}))
+
+        class Done:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        return Done()
+
+    monkeypatch.setattr(lvs_engine.subprocess, "run", fake_run)
+    status, doc, _, _, cmd = lvs_engine.run_gdsbend(
+        gds, cdl, tmp_path / "out", cell_name="TOP", mode="sp", hier=True,
+        tie_bodies=True, timeout=60,
+    )  # fmt: skip
+    assert status == "match"
+    assert cmd[cmd.index("--budget") + 1] == "160000"
+    assert doc["budget"] == 160_000
+
