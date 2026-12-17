@@ -4,7 +4,7 @@
 One macro holds 32, 64, 128, 256, 512, or 1024 words (8, 16, 32, 64, 128, or
 256 wordlines) of up to 32 bits at 32 to 128 words and 64 bits at 256 to 1024
 words (`MAX_BITS_BY_WORDS`).  A memory is a grid of them, of macros no
-deeper than ``max_words`` (`DEFAULT_MAX_WORDS`, 512, unless asked):
+deeper than ``max_words`` (`DEFAULT_MAX_WORDS`, 1024, unless asked):
 
 - its word is cut into ``ceil(bits / max_bits)`` slices as even as can be,
   side by side on the same addresses;
@@ -62,11 +62,12 @@ __all__ = [
 ASAP7_1R1W_BACKEND = "asap7"
 #: The narrowest macro: one bit per half word.
 MIN_BITS = 2
-#: The deepest macro `plan` picks unless told otherwise.  At ss a 1024-word
-#: macro's estimated minimum period is 1.80 to 2.07 ns and its CLK to DOUT
-#: 1.02 to 1.20 ns, close to or over a 500 MHz clock's 2 ns; a 512-word one's
-#: are 1.14 to 1.38 and 0.66 to 0.82 ns, for about 10% more area per bit.
-DEFAULT_MAX_WORDS = 512
+#: The deepest macro `plan` picks unless told otherwise: the deepest built.
+#: At ss the 1024-word macros' Liberty period, from the characterizer
+#: (`views.minimum_period_ps`), is 855 to 1,199 ps with its margin, inside a
+#: 500 MHz clock's 2 ns.  A smaller ``max_words`` banks a memory in faster
+#: macros (512 words: 781 to 1,076 ps) for about 10% more area per bit.
+DEFAULT_MAX_WORDS = 1024
 
 
 @dataclass(frozen=True)

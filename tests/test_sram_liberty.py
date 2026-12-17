@@ -262,6 +262,96 @@ def test_sram1r1w_delay_and_energy_are_the_simulated_ones():
                 assert tuple(timing.mode_energy_pj[k] for k in ("read", "write", "rw")) == (read, write, rw)
 
 
+def test_sram1r1w_deep_macros_gain_what_the_characterizer_measured():
+    """At 512 and 1024 words each 128-word run gains what the characterizer's
+    benches gained from 128 words, and at 1024 words the minimum period is
+    its search, which also bounds the period at 256 words."""
+    from chipforge_asap7.sram1r1w import views
+
+    for corner, depths in views._DEPTH_RUNS.items():
+        for wl in sorted(depths)[1:]:
+            for bits, shallow, deep in zip(views._DEPTH_BITS, depths[32], depths[wl], strict=True):
+                run = views._interp_bits(views._RUNS[corner][32], bits)
+                want = tuple(r + d - s for r, s, d in zip(run, shallow, deep, strict=True))
+                timing = estimate_1r1w(Sram1r1wSpec(wl, bits), corner)
+                assert _nominal_delay(timing) == pytest.approx((want[0], want[0]), abs=0.02)
+                energies = tuple(timing.mode_energy_pj[k] for k in ("read", "write", "rw"))
+                assert energies == pytest.approx(want[1:], abs=1e-9), (corner, wl, bits)
+    for corner, depths in views._DEPTH_PERIODS.items():
+        for wl, periods in depths.items():
+            for bits, ps in zip(views._DEPTH_BITS, periods, strict=True):
+                raw = estimate_1r1w(Sram1r1wSpec(wl, bits), corner).min_period_ps / views.MARGIN
+                if wl == views._DEEP_WORDLINES:
+                    assert raw == pytest.approx(ps, abs=0.01), (corner, bits)
+                else:
+                    assert raw >= ps - 0.01, (corner, wl, bits)
+
+
+#: Between the depth anchors, typical wires: the read probe's far ``DOUT``
+#: after ``CLK`` (ps, 20 ps ramps, 2 fF) and the characterizer's period search
+#: (raw ps, ``None`` where not run), ``(wordlines, bits)``.  See
+#: ``docs/sram_1r1w.md``, "Past 128 words".
+SRAM1R1W_DEPTH_CHECKS: dict[str, dict[tuple[int, int], tuple[float, float | None]]] = {
+    "tt": {
+        (64, 2): (274.4, None),
+        (64, 32): (342.0, None),
+        (64, 64): (377.6, None),
+        (128, 2): (317.8, 387.01),
+        (128, 32): (386.0, 476.3),
+        (128, 64): (422.5, 580.72),
+    },
+    "ff": {
+        (64, 2): (199.0, None),
+        (64, 32): (248.9, None),
+        (64, 64): (292.3, None),
+        (128, 2): (229.8, None),
+        (128, 32): (280.2, None),
+        (128, 64): (323.9, None),
+    },
+    "ss": {
+        (64, 2): (398.8, None),
+        (64, 32): (503.9, None),
+        (64, 64): (525.9, None),
+        (128, 2): (462.7, 554.63),
+        (128, 32): (568.6, 710.94),
+        (128, 64): (592.3, 835.69),
+    },
+}  # fmt: skip
+
+
+#: The characterizer at 256 words, which no anchor measured: CLK to ``DOUT``
+#: (ps) and the read, write and simultaneous energies (pJ), as
+#: ``views._DEPTH_RUNS`` records them.
+SRAM1R1W_DEPTH_BENCH_CHECKS: dict[str, dict[tuple[int, int], tuple[float, float, float, float]]] = {
+    "tt": {(64, 64): (379.35, 0.758273, 0.861406, 1.618036)},
+    "ff": {(64, 32): (250.63, 0.507019, 0.568142, 1.07475)},
+}  # fmt: skip
+
+
+def test_sram1r1w_between_the_depth_anchors():
+    """The read probes, a bench apart from the characterizer's, put CLK to
+    ``DOUT`` within 2% of the Liberty's at 256 and 512 words; at 512 words,
+    which no period anchor measured, the minimum period is never under the
+    searches and at most 15% over them, before the margin; and at 256 words
+    the characterizer lies on the line `_depth_gain` draws."""
+    from chipforge_asap7.sram1r1w import views
+
+    for corner, checks in SRAM1R1W_DEPTH_CHECKS.items():
+        for (wl, bits), (dout, period) in checks.items():
+            timing = estimate_1r1w(Sram1r1wSpec(wl, bits), corner)
+            assert _nominal_delay(timing)[0] == pytest.approx(dout, rel=0.02), (corner, wl, bits)
+            if period is not None:
+                assert period <= timing.min_period_ps / views.MARGIN <= 1.15 * period, (corner, wl, bits)
+    # On the characterizer's own benches the gain with depth is linear
+    # enough between 128 and 512 words: within 1% on delay, 5% on energy.
+    for corner, checks in SRAM1R1W_DEPTH_BENCH_CHECKS.items():
+        for (wl, bits), run in checks.items():
+            shallow = views._DEPTH_RUNS[corner][32][views._DEPTH_BITS.index(bits)]
+            line = [s + g for s, g in zip(shallow, views._depth_gain(corner, wl, bits), strict=True)]
+            assert line[0] == pytest.approx(run[0], rel=0.01), (corner, wl, bits)
+            assert line[1:] == pytest.approx(run[1:], rel=0.05), (corner, wl, bits)
+
+
 def test_sram6t_delay_and_energy_are_the_simulated_ones():
     """At every shape `views._RUNS` holds, the model is the run; the Liberty
     is its delay with the margin, and its energies."""

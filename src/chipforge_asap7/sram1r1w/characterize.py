@@ -112,9 +112,9 @@ from .periphery import (
     replica_nets,
 )
 from .views import (
+    analytical_min_period_ps,
     clk_bar_um,
     control_end_height_um,
-    estimate_timing,
     latch_clock_bus_um,
     macro_liberty,
 )
@@ -1082,7 +1082,7 @@ def reduced_macro_netlist(
             n_tracks = (
                 spec.sae_m5_tracks
                 if net == "sae"
-                else (spec.wprechn_m5_tracks if net == "wprechn" else 1)
+                else {"wprechn": spec.wprechn_m5_tracks, "rprechn": spec.rprechn_m5_tracks}.get(net, 1)
             )
             r_net = r_m5 / n_tracks
             c_net = c_m5 * n_tracks
@@ -1538,14 +1538,19 @@ _TUNED_SPEC = MacroSpec(32, 28)
 @cache
 def _bench_stretch(spec: MacroSpec, corner: str) -> float:
     """How many times longer `spec`'s cycle is than the 128x28 macro's at
-    `corner`, by `estimate_timing`'s minimum period, and at least 1.
+    `corner`, by the analytical minimum period (`analytical_min_period_ps`),
+    and at least 1.
 
     The benches' periods, stop times and search limits were set at 128 words.
     A 256- to 1024-word macro's access, write pulse and precharge take
     longer, and its wider control end closes the access latches later, so
-    each bench stretches them by this factor to keep the slack it had there."""
-    ref = estimate_timing(_TUNED_SPEC, corner).min_period_ps
-    return max(1.0, estimate_timing(spec, corner).min_period_ps / ref)
+    each bench stretches them by this factor to keep the slack it had there.
+    The analytical period overstates deep macros' (by up to 2.2 times at
+    1024 words, so the Liberty takes theirs from this characterizer), which
+    leaves the benches the room they were tuned with: an energy bench too
+    near the minimum period reads low."""
+    ref = analytical_min_period_ps(_TUNED_SPEC, corner)
+    return max(1.0, analytical_min_period_ps(spec, corner) / ref)
 
 
 # ── Parallel Batched Binary Search ────────────────────────────────────────────
@@ -3707,6 +3712,7 @@ def characterize_corner(
                 "control_fingers": spec.control_fingers,
                 "sae_fingers": list(spec.sae_fingers),
                 "sae_m5_tracks": spec.sae_m5_tracks,
+                "rprechn_m5_tracks": spec.rprechn_m5_tracks,
                 "wire_model": red.wire_model,
                 "active_slots": list(red.active_slots),
                 "full_devices": red.full_devices,

@@ -139,6 +139,8 @@ WIDE_WORDLINE_BITS = 32
 WIDE_WORDLINE_FF_PER_CELL = 0.207
 #: Tapered controller stages and feedback inverter sizing past `WIDE_WORDLINE_BITS`.
 WIDE_CTRL_CHAIN = (3, 8, 24)
+#: M5 risers for ``rprechn`` past `WIDE_WORDLINE_BITS` (`MacroSpec.rprechn_m5_tracks`).
+RPRECHN_TRACKS_WIDE = 3
 WIDE_PN_FINGERS = 4
 
 #: The column's fixed widths, nm: the write IO, the edge cap, the read IO;
@@ -422,6 +424,17 @@ class MacroSpec:
     def wprechn_m5_tracks(self) -> int:
         """Parallel M5 risers carrying ``wprechn`` up each column stack."""
         return 2 if self.bits > WIDE_WORDLINE_BITS else 1
+
+    @property
+    def rprechn_m5_tracks(self) -> int:
+        """Parallel M5 risers carrying ``rprechn`` up each column stack.
+
+        Past 32 bits one riser is too slow: at 256x64, fast corner, precharge
+        let go of the far column 259 ps after the near one, after ``sae`` had
+        fired there, so the far column sensed a bitline still held high.  With
+        maximum wires two still let go of it 72 ps after its read wordline
+        rose; three, 20 ps after."""
+        return RPRECHN_TRACKS_WIDE if self.bits > WIDE_WORDLINE_BITS else 1
 
     # ── Rows ──────────────────────────────────────────────────────────────────
     @property

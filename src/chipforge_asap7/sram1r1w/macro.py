@@ -24,6 +24,7 @@ Units are um.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,8 +33,8 @@ from ..layout.transform import edge_boundary, rect, require_gdstk
 from ..sram6t.stack import _cdl_blocks
 from ..sram6t.supply import draw_straps
 from .cells import CellLibrary
-from .centre import CentreBand, build_centre_band
-from .periphery import MAX_BITS, MAX_BITS_BY_WORDS, MacroSpec, macro_pins
+from .centre import CentreBand, build_centre_band, column_lines
+from .periphery import MAX_BITS, MAX_BITS_BY_WORDS, PORTS, MacroSpec, macro_pins
 from .stack import Stack, build_stack
 
 __all__ = ["MAX_BITS", "MAX_BITS_BY_WORDS", "Macro", "build_macro", "macro_layout_pins"]
@@ -43,6 +44,12 @@ M4 = LAYERS["M4"]["layer"]
 PIN_TEXTTYPE = 251
 #: The boundary's margin past each stack's end, um.
 END_MARGIN = 0.048
+#: The M5 track pitch over the IO blocks, nm (the band's risers' lattice).
+RISER_PITCH = 48
+#: How far (nm) a parallel line keeps from a supply strap's centre.
+STRAP_CLEAR = 4 * RISER_PITCH
+#: Two of a net's lines carry V4s at the same height: two tracks apart at least.
+VIA_PITCH = 2 * RISER_PITCH
 
 
 @dataclass(frozen=True)
@@ -61,6 +68,39 @@ def macro_layout_pins(spec: MacroSpec) -> list[str]:
     return list(macro_pins(spec))
 
 
+def _rprechn_parallel(
+    spec: MacroSpec, entries: Mapping[str, tuple[float, ...]], straps: Mapping[str, Mapping[str, int]]
+) -> tuple[float, ...]:
+    """The stacks' extra ``rprechn`` lines (`MacroSpec.rprechn_m5_tracks`), um:
+    the free M5 tracks nearest the band's ``rprechn`` riser among the read IO's
+    lines.  The band's predecode lines take those tracks only inside the band,
+    so in the stacks they are free; the band hands over one riser."""
+    want = spec.rprechn_m5_tracks - 1
+    if want <= 0:
+        return ()
+    stack_nets = {*(n for p in PORTS for n in column_lines(p)), "RBLR"} | {f"DL<{i}>" for i in range(spec.bits)}
+    used = {round(x * 1000) for net, xs in entries.items() if net in stack_nets for x in xs}
+    strap_xs = [x for side in straps.values() for x in side.values()]
+    read = [round(x * 1000) for net in column_lines("R") for x in entries[net]]
+    lo, hi = min(read), max(read)
+    home = round(entries["rprechn"][0] * 1000)
+    free = [
+        x for x in range(lo, hi + 1, RISER_PITCH)
+        if x not in used and all(abs(x - s) >= STRAP_CLEAR for s in strap_xs)
+    ]
+    # Every column's drop puts a V4 on each of the net's lines: two lines on
+    # neighbouring tracks would put two V4s 48 nm apart (V4.S.2).
+    chosen: list[int] = []
+    for x in sorted(free, key=lambda x: (abs(x - home), x)):
+        if len(chosen) == want:
+            break
+        if all(abs(x - y) >= VIA_PITCH for y in (home, *chosen)):
+            chosen.append(x)
+    if len(chosen) < want:
+        raise ValueError(f"{spec.name}: {len(chosen)} free M5 tracks over the read IO for rprechn, needs {want}")
+    return tuple(x / 1000 for x in chosen)
+
+
 def build_macro(spec: MacroSpec, cells: CellLibrary) -> Macro:
     """The band and both stacks, placed, labelled and netlisted."""
     gdstk = require_gdstk()
@@ -74,7 +114,9 @@ def build_macro(spec: MacroSpec, cells: CellLibrary) -> Macro:
     # bottom turned over.
     top, bottom = round(band.top * 1000), round(band.bottom * 1000)
     tracks = {"U": (12 - top) % 48, "L": (bottom - 12) % 48}
-    stacks = {h: build_stack(cells, spec, h, entries, band.straps, tracks[h]) for h in "UL" if spec.halves[h]}
+    parallel = {"rprechn": _rprechn_parallel(spec, entries, band.straps)}
+    stacks = {h: build_stack(cells, spec, h, entries, band.straps, tracks[h], parallel)
+              for h in "UL" if spec.halves[h]}  # fmt: skip
     name = spec.name
     cell = library.new_cell(name)
     cell.add(gdstk.Reference(band.cell))
