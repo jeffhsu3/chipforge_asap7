@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 from test_rom_decoder import _settle
 
-from chipforge_asap7.devices import RowSupportSpec, build_row_support
+from chipforge_asap7.devices import RowSupportSpec, build_row_support, delay_cell
 from chipforge_asap7.devices.rom_control import (
     RomControlSpec,
     assign_levels,
@@ -1437,8 +1437,10 @@ def test_stacked_timers_narrow_the_sequential_controller():
     }
     assert "_sdds_" in STACKED.cell_name and "_sd" not in plain.cell_name
     assert STACKED.columns < plain.columns
-    with pytest.raises(ValueError, match="sequential"):
-        RomControlSpec(edge=True, stacked_done=True)
+    with pytest.raises(ValueError, match="P2DONE timer needs a sequential"):
+        RomControlSpec(edge=True, stacked_shift=True)
+    with pytest.raises(ValueError, match="DONE timer needs an edge"):
+        RomControlSpec(edge=False, stacked_done=True)
 
 
 @pytest.mark.parametrize(("out", "src", "inverting"), [("DONE", "SN", True), ("P2DONE", "S2", False)])
@@ -1463,6 +1465,61 @@ def test_stacked_controller_matches_its_unit_fin_reference(tmp_path: Path, requi
     result = run_lvs(
         gds, reference, tmp_path / "lvs", cell_name=STACKED.cell_name, tie_bodies=True
     )
+    assert result.matched
+
+
+# ── A stacked DONE timer in an address-decoded controller ────────────────────
+
+
+def _addressed(**options) -> RomControlSpec:
+    # The address latches' rows: 4-fin devices in 243 nm bands.
+    return RomControlSpec(
+        edge=True, n_fins=4, p_fins=4, band_height=(243, 243), mux=2,
+        sample_feedback=True, **options,
+    )  # fmt: skip
+
+
+ADDRESSED_STACKED = _addressed(stacked_done=True)
+
+
+def test_an_address_decoded_controller_stacks_its_done_timer_in_its_own_rows():
+    plain = _addressed()
+    done = next(g for g in ADDRESSED_STACKED.gates if g.out == "DONE")
+    assert done.kind == "dly" and done.ins == ("SAMPLE_ACKB",) and done.delay == 15
+    # Drawn in the 243 nm rows, not the sequential controller's 270 nm ones.
+    assert done.frame == delay_cell.ADDRESSED_FRAME == ADDRESSED_STACKED.delay_frame(0)
+    assert done.chain.columns < 2 * done.delay
+    assert ADDRESSED_STACKED.columns < plain.columns
+    assert "_sdd_" in ADDRESSED_STACKED.cell_name and "_sd" not in plain.cell_name
+    # The plain timer is the inverters it always was.
+    assert [g.out for g in plain.gates if g.out.startswith(("DL", "DONE"))] == [
+        *(f"DL{i}" for i in range(14)), "DONE",
+    ]
+
+
+def test_an_address_decoded_stacked_done_switches_like_its_inverters():
+    devices = [
+        {"terminals": (d, s), "gate": g, "pmos": flavor == "p"}
+        for name, d, g, s, flavor, _ in ADDRESSED_STACKED.devices
+        if name.startswith(("MP_DONE_", "MN_DONE_"))
+    ]
+    for a in (0, 1):
+        value = _settle(devices, _Controller.NET, {"VDD": 1, "VSS": 0, "SAMPLE_ACKB": a}, {})
+        assert value["DONE"] == 1 - a
+
+
+@pytest.mark.parametrize("rows", [1, 2])
+def test_an_address_decoded_stacked_controller_matches_its_unit_fin_reference(
+    tmp_path: Path, require_klayout, rows
+):
+    spec = replace(ADDRESSED_STACKED, rows=rows)
+    library = _library()
+    build_rom_control_row(spec, lib=library)
+    gds = tmp_path / "row.gds"
+    library.write_gds(str(gds))
+    reference = tmp_path / "reference.spice"
+    reference.write_text(spec.lvs_reference())
+    result = run_lvs(gds, reference, tmp_path / "lvs", cell_name=spec.cell_name, tie_bodies=True)
     assert result.matched
 
 

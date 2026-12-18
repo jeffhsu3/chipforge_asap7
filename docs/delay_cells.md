@@ -92,14 +92,20 @@ The solved chains are in `src/chipforge_asap7/devices/delay_cells.json`, so
 building a ROM needs neither OR-tools nor CPCell. The table holds even
 targets 2 to 24 (non-inverting, for `P2DONE` at `s2`) and odd targets 3 to
 51 (inverting, for `DONE` at `sn` and at `ack`), for the 270/270 band the
-sequential controller uses. A key names the target, the site and the band,
-for example `15i@d2.5L0.75@90,270,450,540,127,407`.
+sequential controller uses. It also holds the odd `DONE` targets 3 to 51 at
+`sn` and `ack` for the 243/243 band the address-decoded controller shares
+with the address latches (`ADDRESSED_FRAME`). A key names the target, the
+site and the band, for example `15i@d2.5L0.75@90,270,450,540,127,407` and
+`15i@d2.5L0.75@63,243,396,486,100,344`. The address-decoded chains were
+solved with OR-tools 9.15.6755, the locked version. They have the same
+stages and widths as the sequential band's.
 To solve them again, which needs the `cpcell` extra:
 
 ```bash
 uv sync --extra cpcell
 uv run python -m chipforge_asap7.devices.delay_cell              # every default target
 uv run python -m chipforge_asap7.devices.delay_cell --units 26 --site s2   # one more
+uv run python -m chipforge_asap7.devices.delay_cell --units 17 --inverting --site sn --frame addressed
 ```
 
 A geometry-sized read timer outside the table uses the corresponding plain
@@ -112,7 +118,11 @@ default. A single-inverter read timer uses one plain inverter.
 `RomControlSpec(stacked_done=..., stacked_shift=...)` draws each timer as one
 gate of kind `"dly"` (cell name tag `_sdd`, `_sds` or `_sdds`). A chain is
 used only where it is narrower than its inverters. `RomDecoderSpec.stacked_delay`
-(`--stacked-delay`) is on by default for sequential macros. The decoder tries
+(`--stacked-delay`) is on by default for sequential and flow-through macros.
+An address-decoded controller stacks only its `DONE` timer, in its own rows'
+frame; its choice is part of the latch and controller fold
+([folding](rom.md#folding-the-address-latches-and-controller)). For a
+sequential macro, the decoder tries
 the available combinations and keeps the narrowest controller at the selected
 row count. Its width depends on where M2 tracks cross between rows. A
 4096x148 mux-4 controller with a fixed read target of 15 stacked both, in

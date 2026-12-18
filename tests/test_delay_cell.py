@@ -99,3 +99,28 @@ def test_route_wires_a_checked_in_placement():
     routed = dc.route(c.stages, c.flipped, FRAME)
     assert routed.status == "OPTIMAL"
     dc._check_same_net(routed.shapes)
+
+
+ADDRESSED = [
+    pytest.param(units, inverting, site, id=f"{units}{'i' if inverting else 'n'}@{site}")
+    for units, inverting, site in dc.ADDRESSED_TARGETS
+]
+
+
+@pytest.mark.parametrize(("units", "inverting", "site"), ADDRESSED)
+def test_checked_in_address_decoded_chain_meets_its_target_in_its_rows(units, inverting, site):
+    frame = dc.ADDRESSED_FRAME
+    c = dc.chain(units, inverting, site, frame)
+    assert c.units >= dc.plain_units(units, c.site) * (1 + dc.DELAY_MARGIN) - 1e-3
+    assert c.status in ("OPTIMAL", "FEASIBLE")
+    assert len(c.stages) % 2 == int(inverting) and len(c.stages) <= dc.MAX_STAGES
+    assert c.stages[0] >= 2 and not c.flipped[0] and c.stages[-1] <= dc.OUT_STACK
+    internal = {f"Y{k}" for k in range(len(c.stages) - 1)}
+    assert {net for net, *_ in c.shapes} == internal
+    span = dc.GATE_PITCH * (c.columns - 1)
+    for _, layer, x0, y0, x1, y1 in c.shapes:
+        assert layer in ("LIG", "V0", "M1")
+        assert 0 <= x0 < x1 <= span
+        assert frame.lo_via - dc.CAP <= y0 < y1 <= frame.hi_via + dc.CAP
+    dc._check_same_net(c.shapes)
+

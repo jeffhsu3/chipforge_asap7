@@ -250,8 +250,9 @@ def test_sequential_timers_are_stacked_where_that_narrows_the_controller():
     assert two.columns < replace(two, stacked_done=False, stacked_shift=False).columns
     # The default follows `sequential` through a replace, too.
     assert replace(nor_rom_spec(64, 32, column_mux=1), sequential=True).stacked_timers
-    with pytest.raises(ValueError, match="stacked_delay needs a sequential"):
-        replace(nor_rom_spec(64, 32, column_mux=1), stacked_delay=True)
+    # An address-decoded read has a DONE timer only with flow-through.
+    with pytest.raises(ValueError, match="stacked_delay needs a sequential or flow-through"):
+        replace(nor_rom_spec(64, 32, column_mux=1, read_mode="two_phase"), stacked_delay=True)
 
 
 def test_sequential_done_uses_the_sample_path_for_its_geometry():

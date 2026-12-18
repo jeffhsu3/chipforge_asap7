@@ -143,7 +143,8 @@ class GateSpec:
     ``dly`` targets the delay of `delay` plain inverters at its modeled site.
     An odd target inverts its one input. Its stages, columns and
     internal wiring come from `chipforge_asap7.devices.delay_cell`, and its
-    internal nets (`internal_nets`) stay off the controller's tracks.
+    internal nets (`internal_nets`) stay off the controller's tracks. It is
+    drawn in `frame`'s rows, the sequential controller's when ``None``.
     """
 
     out: str
@@ -152,13 +153,15 @@ class GateSpec:
     fingers: int = 1
     vt: Literal["rvt", "lvt", "slvt", "sram"] | None = None
     delay: int = 0
+    frame: DelayFrame | None = None
 
     @property
     def chain(self) -> DelayChain:
         if self.kind != "dly":
             raise ValueError(f"{self.out} is not a delay chain")
         site = _DELAY_SITES.get(self.ins[0], "fo1")
-        return delay_chain(self.delay, self.delay % 2 == 1, site)
+        frame = DelayFrame() if self.frame is None else self.frame
+        return delay_chain(self.delay, self.delay % 2 == 1, site, frame)
 
     def _chain_net(self, net: str | None) -> str | None:
         if net in (None, "S", "Y", "-"):
@@ -836,11 +839,13 @@ def _delay_gates(
     *,
     stacked: bool,
     vt: Literal["rvt", "lvt", "slvt", "sram"] | None = None,
+    frame: DelayFrame | None = None,
 ) -> tuple[GateSpec, ...]:
     """`stages` inverters from `src` to `out` (inner nets ``<prefix><i>``), or
-    with `stacked` a narrower ``dly`` chain sized for that target."""
+    with `stacked` a narrower ``dly`` chain sized for that target, drawn in
+    `frame`'s rows."""
     if stacked and stages > 1:
-        dly = GateSpec(out, "dly", (src,), vt=vt, delay=stages)
+        dly = GateSpec(out, "dly", (src,), vt=vt, delay=stages, frame=frame)
         if dly.chain.columns < 2 * stages:
             return (dly,)
     chain = [f"{prefix}{i}" for i in range(stages - 1)] + [out]
@@ -941,6 +946,7 @@ def controller_gates(
     shift_delay: int = 8,
     stacked_done: bool = False,
     stacked_shift: bool = False,
+    delay_frame: DelayFrame | None = None,
 ) -> tuple[GateSpec, ...]:
     """The controller's gates in row order; the output drivers have `fingers` stripes
     (``SAMPLE`` and global ``PRECHN`` use `sample_fingers` / `precharge_fingers` when given).
@@ -956,13 +962,16 @@ def controller_gates(
     `edge` is False) so mid-phase ``CE`` transitions can neither false-trigger
     an inhibited cycle nor abort an active read.
     With `mux > 1`, appends the 1-of-`mux` ``YSEL<0..mux-1>`` decoder from ``AMUX<0..mux_bits-1>``.
-    With `stacked_done` and `stacked_shift` (sequential only), the ``DONE``
-    and ``P2DONE`` timers are stacked delay chains
-    (`chipforge_asap7.devices.delay_cell`) sized for targets of `done_delay`
-    and `shift_delay` inverters."""
+    With `stacked_done` (any `edge` controller) and `stacked_shift`
+    (sequential only), the ``DONE`` and ``P2DONE`` timers are stacked delay
+    chains (`chipforge_asap7.devices.delay_cell`) sized for targets of
+    `done_delay` and `shift_delay` inverters. An address-decoded controller's
+    ``DONE`` chain is drawn in `delay_frame`, its rows."""
     s_fingers = fingers if sample_fingers is None else sample_fingers
-    if (stacked_done or stacked_shift) and not sequential:
-        raise ValueError("stacked delay chains need a sequential controller")
+    if stacked_shift and not sequential:
+        raise ValueError("a stacked P2DONE timer needs a sequential controller")
+    if stacked_done and not edge:
+        raise ValueError("a stacked DONE timer needs an edge controller")
     if sequential:
         start = "SAMPLE_ACKB" if sample_feedback else "SN"
         drain = (
@@ -1014,7 +1023,9 @@ def controller_gates(
     )
     if edge:
         start = "SAMPLE_ACKB" if sample_feedback else "SN"
-        chain = [f"DL{i}" for i in range(done_delay - 1)] + ["DONE"]
+        done = _delay_gates(
+            start, "DONE", done_delay, "DL", stacked=stacked_done, frame=delay_frame
+        )
         if chip_enable:
             return (
                 GateSpec("RN", "inv", ("RESETN",)),
@@ -1030,10 +1041,7 @@ def controller_gates(
                 GateSpec("REQB", "nor2", ("SET", "REQ")),
                 GateSpec("REQ", "nor3", ("RN", "DONE", "REQB")),
                 *drain,
-                *(
-                    GateSpec(out, "inv", (src,))
-                    for src, out in zip([start, *chain], chain, strict=False)
-                ),
+                *done,
                 *mux_tail,
             )
         return (
@@ -1045,10 +1053,7 @@ def controller_gates(
             GateSpec("REQB", "nor2", ("SET", "REQ")),
             GateSpec("REQ", "nor3", ("RN", "DONE", "REQB")),
             *drain,
-            *(
-                GateSpec(out, "inv", (src,))
-                for src, out in zip([start, *chain], chain, strict=False)
-            ),
+            *done,
             *mux_tail,
         )
     if chip_enable:
@@ -1238,8 +1243,10 @@ class RomControlSpec:
         for name in ("stacked_done", "stacked_shift"):
             if not isinstance(getattr(self, name), bool):
                 raise TypeError(f"{name} must be a bool, got {getattr(self, name)!r}")
-        if self.stacked and not self.sequential:
-            raise ValueError("stacked delay chains need a sequential controller")
+        if self.stacked_shift and not self.sequential:
+            raise ValueError("a stacked P2DONE timer needs a sequential controller")
+        if self.stacked_done and not self.edge:
+            raise ValueError("a stacked DONE timer needs an edge controller")
         if not isinstance(self.sequential, bool):
             raise TypeError(f"sequential must be a bool, got {self.sequential!r}")
         if self.sequential:
@@ -1314,10 +1321,13 @@ class RomControlSpec:
         if self.rows < 1:
             raise ValueError(f"rows must be >= 1, got {self.rows}")
         if self.stacked:
+            # A chain is drawn in one frame. The sequential controller's are
+            # solved for its 270 nm rows; an address-decoded one takes its own.
+            frame = DelayFrame() if self.sequential else self.delay_frame(0)
             for r in range(self.rows):
-                if self.delay_frame(r) != DelayFrame():
+                if self.delay_frame(r) != frame:
                     raise ValueError(
-                        f"stacked delay chains are solved for {DelayFrame()}, "
+                        f"stacked delay chains are drawn in {frame}, "
                         f"not row {r}'s {self.delay_frame(r)}"
                     )
         lv = self.levels
@@ -1516,6 +1526,9 @@ class RomControlSpec:
             shift_delay=self.shift_delay,
             stacked_done=self.stacked_done,
             stacked_shift=self.stacked_shift,
+            delay_frame=(
+                self.delay_frame(0) if self.stacked_done and not self.sequential else None
+            ),
         )
 
     @property

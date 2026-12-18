@@ -224,7 +224,8 @@ def test_independent_precharge_fingers_in_control_and_decoder():
 
 
 def test_folded_addressed_latches_and_controller_shrink_flux_macros():
-    # One latch row and a one-row controller: the layout before the fold was searched.
+    # One latch row, a one-row controller and inverter timers: the layout
+    # before the fold was searched. The folded one keeps inverter timers too.
     base_512 = RomDecoderSpec(
         RomArraySpec(words=512, bits=532, strap_every=64, bitcell=RomBitcellSpec(fins=1)),
         flow_through=True,
@@ -234,6 +235,7 @@ def test_folded_addressed_latches_and_controller_shrink_flux_macros():
         ce_paced=True,
         latch_rows=1,
         control_rows=1,
+        stacked_delay=False,
     )
     unfolded_480 = RomDecoderSpec(
         RomArraySpec(words=480, bits=532, strap_every=64, bitcell=RomBitcellSpec(fins=1)),
@@ -244,6 +246,7 @@ def test_folded_addressed_latches_and_controller_shrink_flux_macros():
         ce_paced=True,
         latch_rows=1,
         control_rows=1,
+        stacked_delay=False,
     )
     folded_480 = RomDecoderSpec(
         RomArraySpec(words=480, bits=532, strap_every=64, bitcell=RomBitcellSpec(fins=1)),
@@ -254,6 +257,7 @@ def test_folded_addressed_latches_and_controller_shrink_flux_macros():
         ce_paced=True,
         latch_rows=2,
         skew_sense=True,
+        stacked_delay=False,
     )
     assert folded_480.latch_row.rows == 2
     assert folded_480.control_row.rows == 2
@@ -328,9 +332,10 @@ def _flow_through(words: int, bits: int, **options) -> RomDecoderSpec:
 
 
 def test_address_decoded_macros_fold_where_that_is_smaller():
-    # 64x32 mux 2: two latch rows narrow the band the latches and controller share.
-    folded = _flow_through(64, 32, mux=2)
-    unfolded = _flow_through(64, 32, mux=2, latch_rows=1)
+    # Folding alone, with inverter timers. At 64x32 mux 2 two latch rows
+    # narrow the band the latches and controller share.
+    folded = _flow_through(64, 32, mux=2, stacked_delay=False)
+    unfolded = _flow_through(64, 32, mux=2, latch_rows=1, stacked_delay=False)
     assert folded.latch_rows is None and folded.latch_fold == (2, 2)
     assert unfolded.latch_fold == (1, 1) and not unfolded.fold_moved
     assert folded.latch_row.rows == 2 and folded.control_row.rows == 2
@@ -345,25 +350,54 @@ def test_address_decoded_macros_fold_where_that_is_smaller():
     # The fold is judged with the edge pins, so the core without them matches.
     assert replace(folded, edge_pins=False).latch_fold == (2, 2)
     # 64x16 mux 2 with chip enable keeps one latch row and folds the controller.
-    ce = _flow_through(64, 16, mux=2, chip_enable=True)
+    ce = _flow_through(64, 16, mux=2, chip_enable=True, stacked_delay=False)
     assert ce.latch_fold == (1, 2)
     assert "_cr2" in ce.cell_name and "_lr" not in ce.cell_name
     # Where folding is not smaller, the default keeps its layout and its name.
-    plain = _flow_through(32, 8)
+    plain = _flow_through(32, 8, stacked_delay=False)
     assert plain.latch_fold == (1, 1) and not plain.fold_moved
-    assert plain.cell_name == _flow_through(32, 8, latch_rows=1).cell_name
+    assert plain.cell_name == _flow_through(32, 8, latch_rows=1, stacked_delay=False).cell_name
     # A given latch row count takes the controller's first fold that builds.
-    assert _flow_through(64, 32, mux=2, latch_rows=2).control_row.rows == 2
+    folded2 = _flow_through(64, 32, mux=2, latch_rows=2, stacked_delay=False)
+    assert folded2.control_row.rows == 2
 
 
-def test_a_default_folded_macro_is_drc_and_lvs_clean(tmp_path):
+def test_address_decoded_macros_stack_their_done_timer_where_that_is_narrower():
+    spec = _flow_through(64, 32, mux=2)
+    ctrl = spec.control_row
+    done = next(g for g in ctrl.gates if g.out == "DONE")
+    assert ctrl.stacked_done and done.kind == "dly" and done.frame == ctrl.delay_frame(0)
+    assert done.chain.columns < 2 * spec.done_delay and "_sd" in spec.cell_name
+    plain = _flow_through(64, 32, mux=2, stacked_delay=False)
+    assert rom_metrics(spec).area_um2 < rom_metrics(plain).area_um2
+    # The narrower controller leaves the latches in one row here.
+    assert spec.latch_fold == (1, 1) and plain.latch_fold == (2, 2)
+    # Given its choices, the spec builds the same macro without a search.
+    again = replace(spec, latch_rows=1, control_rows=1, stacked_delay=True)
+    assert again.cell_name == spec.cell_name
+    # Without flow-through there is no DONE timer to stack.
+    with pytest.raises(ValueError, match="stacked_delay needs"):
+        RomDecoderSpec(RomArraySpec(64, 32), mux=2, register=True, stacked_delay=True)
+
+
+@pytest.mark.parametrize(
+    ("words", "bits", "options", "layout"),
+    [
+        (64, 32, {"mux": 2}, (1, 1, True)),
+        (64, 32, {"mux": 2, "stacked_delay": False}, (2, 2, False)),
+        (128, 32, {"mux": 4}, (2, 2, True)),
+    ],
+    ids=["stacked", "folded", "folded-and-stacked"],
+)
+def test_an_address_decoded_macro_is_drc_and_lvs_clean(tmp_path, words, bits, options, layout):
     if not all(shutil.which(tool) for tool in ("gdscheck", "klayout")):
         pytest.skip("gdscheck and KLayout are required")
-    spec = _flow_through(64, 32, mux=2)
-    assert spec.latch_fold == (2, 2)
-    sites = sites_from_words([w * 131 + 17 for w in range(64)], spec)
+    spec = _flow_through(words, bits, **options)
+    assert (*spec.latch_fold, spec.control_row.stacked_done) == layout
+    sites = sites_from_words([(w * 131 + 17) % (1 << bits) for w in range(words)], spec)
     assert not write_rom_package(spec, sites, tmp_path, drc=True, lvs=True)
     manifest = json.loads((tmp_path / "manifest.json").read_text())
-    assert (manifest["spec"]["latch_rows"], manifest["spec"]["control_rows"]) == (2, 2)
+    built = manifest["spec"]
+    assert (built["latch_rows"], built["control_rows"], built["stacked_delay"]) == layout
     result = manifest["artifacts"]["macro"]
     assert result["drc"] == {} and result["lvs"] == "passed"

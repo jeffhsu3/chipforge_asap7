@@ -623,17 +623,22 @@ def _narrow_band(
 
 
 @pytest.mark.parametrize(
-    "words, bits, mux, fins, chip_enable, strap",
-    [(128, 64, 2, 1, True, 64), (64, 4, 1, 1, False, 16)],
+    "words, bits, mux, fins, chip_enable, strap, stacked",
+    [
+        (128, 64, 2, 1, True, 64, False),
+        (64, 4, 1, 1, False, 16, False),
+        (16, 6, 1, 2, False, 4, None),
+    ],
 )
 def test_latch_row_vdd_strap_clears_the_lanes_vss_strap(
-    words, bits, mux, fins, chip_enable, strap
+    words, bits, mux, fins, chip_enable, strap, stacked
 ):
     """The latch row's VDD strap comes down to the VDD stripe beside the lane's
     VSS strap. Where the latch row and controller ended 18 nm short of it, the
-    two touched and shorted VDD to VSS: 128x64 mux 2 with one latch row, and
-    64x4 with two."""
-    spec = _narrow_band(words, bits, mux, fins, chip_enable, strap)
+    two touched and shorted VDD to VSS: 128x64 mux 2 with one latch row, 64x4
+    with two, and 16x6 with a stacked DONE timer."""
+    spec = _narrow_band(words, bits, mux, fins, chip_enable, strap, stacked_delay=stacked)
+    assert spec.control_row.stacked_done == (stacked is None)
     assert spec.latch_tap_shift >= 1
     lane = spec.sense_lane.strap_xs
     assert abs(spec.latch_strap_xs["VDD"] - lane["VSS"]) >= 54

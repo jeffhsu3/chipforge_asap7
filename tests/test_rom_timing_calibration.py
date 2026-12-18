@@ -191,8 +191,9 @@ def test_the_default_calibration_is_the_modules(ft, monkeypatch):
 
 
 def test_a_fit_covers_its_anchors_and_reads_back(ft):
-    # An anchor that does not give --latch-rows was measured with one latch row.
-    ft = replace(ft, latch_rows=1)
+    # An anchor that gives neither --latch-rows nor --stacked-delay was
+    # measured with one latch row and an inverter DONE timer.
+    ft = replace(ft, latch_rows=1, stacked_delay=False)
     raw = raw_limits(ft)
     anchors = [
         {
