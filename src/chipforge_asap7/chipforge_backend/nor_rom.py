@@ -211,8 +211,19 @@ def _validate_nor_rom_options(
         )
 
 
-def nor_rom_depth(depth: int, column_mux: int = 1) -> int:
-    """Words in the NOR ROM bank holding ``depth`` words: the next power of two."""
+def nor_rom_depth(
+    depth: int,
+    column_mux: int = 1,
+    *,
+    exact: bool = False,
+    interleave: int = 8,
+) -> int:
+    """Words in the NOR ROM bank holding ``depth`` words.
+
+    By default rounds up to the next power of two.  With ``exact=True`` and
+    ``column_mux == 1``, rounds up to the next multiple of ``2 * interleave``
+    so mux-1 addressed banks omit unused wordline slots.
+    """
     _validate_nor_rom_options(
         column_mux, NOR_ROM_DEFAULT_FINS, NOR_ROM_DEFAULT_STRAP_EVERY
     )
@@ -223,6 +234,15 @@ def nor_rom_depth(depth: int, column_mux: int = 1) -> int:
             f"{depth} words do not fit one NOR ROM macro of at most "
             f"{NOR_ROM_MAX_WORDS} words"
         )
+    if exact and column_mux == 1:
+        step = 2 * interleave
+        rounded = -(-words // step) * step
+        if rounded > NOR_ROM_MAX_WORDS:
+            raise ValueError(
+                f"{depth} words do not fit one NOR ROM macro of at most "
+                f"{NOR_ROM_MAX_WORDS} words"
+            )
+        return rounded
     return 1 << (words - 1).bit_length()
 
 
@@ -246,6 +266,9 @@ def nor_rom_lunit_name(
     output_reg: bool = NOR_ROM_DEFAULT_OUTPUT_REG,
     ce_paced: bool = NOR_ROM_DEFAULT_CE_PACED,
     sequential: bool = NOR_ROM_DEFAULT_SEQUENTIAL,
+    precharge_fingers: int | None = None,
+    latch_rows: int | None = None,
+    control_rows: int | None = None,
 ) -> str:
     """The name of the L-Unit macro hardened on a NOR ROM bank.
 
@@ -301,6 +324,12 @@ def nor_rom_lunit_name(
         name += f"_p{periph_vt}"
     if skew_sense:
         name += "_sk"
+    if precharge_fingers is not None:
+        name += f"_pre{precharge_fingers}"
+    if latch_rows is not None and latch_rows != 1:
+        name += f"_lr{latch_rows}"
+    if control_rows is not None:
+        name += f"_cr{control_rows}"
     if output_reg:
         name += "_oreg"
     return name + (f"_x{lanes}" if lanes > 1 else "")
@@ -327,6 +356,9 @@ def nor_rom_spec(
     control_inset_cpp: int | Literal["auto"] | None = None,
     wordline_m3: int = 18,
     sample_m3: int = 18,
+    precharge_fingers: int | None = None,
+    latch_rows: int | None = None,
+    control_rows: int | None = None,
 ) -> RomDecoderSpec:
     """Build the edge-pinned `RomDecoderSpec` for one bank slice.
 
@@ -338,6 +370,10 @@ def nor_rom_spec(
     sequential-wordline streaming NOR ROM (edge flow-through, chip-enabled,
     no address bus, synchronous ``REWIND``). For a sequential macro,
     ``control_inset_cpp="auto"`` searches for a smaller controller floorplan.
+    An address-decoded macro folds its address latches and controller into
+    the rows that make it smallest without slowing its read
+    (`RomDecoderSpec.latch_fold`) unless ``latch_rows`` and ``control_rows``
+    are given.
     """
     _validate_nor_rom_options(
         column_mux,
@@ -398,6 +434,9 @@ def nor_rom_spec(
         sequential=sequential,
         selective_precharge=selective_precharge,
         control_inset_cpp=control_inset_cpp,
+        precharge_fingers=precharge_fingers,
+        latch_rows=latch_rows,
+        control_rows=control_rows,
         m5_mesh=m5_mesh,
         periph_vt=periph_vt,
         skew_sense=skew_sense,
@@ -458,6 +497,12 @@ def _plan_geometry(spec: RomDecoderSpec) -> tuple[dict[str, Any], dict[str, Any]
         geometry["periph-vt"] = vt
     if spec.skew_sense:
         geometry["skew-sense"] = True
+    if spec.precharge_fingers is not None:
+        geometry["precharge-fingers"] = spec.precharge_fingers
+    if spec.latch_rows is not None:
+        geometry["latch-rows"] = spec.latch_rows
+    if spec.control_rows is not None:
+        geometry["control-rows"] = spec.control_rows
     if spec.m5_mesh:
         geometry["m5-mesh"] = True
     kwargs = {
@@ -472,6 +517,12 @@ def _plan_geometry(spec: RomDecoderSpec) -> tuple[dict[str, Any], dict[str, Any]
         "periph_vt": None if vt == "rvt" else vt,
         "skew_sense": spec.skew_sense,
     }
+    if spec.precharge_fingers is not None:
+        kwargs["precharge_fingers"] = spec.precharge_fingers
+    if spec.latch_rows is not None:
+        kwargs["latch_rows"] = spec.latch_rows
+    if spec.control_rows is not None:
+        kwargs["control_rows"] = spec.control_rows
     if spec.ce_paced:
         kwargs["ce_paced"] = True
     if spec.sequential:
@@ -502,6 +553,9 @@ def plan_nor_rom(
     sequential: bool = NOR_ROM_DEFAULT_SEQUENTIAL,
     carry_spacing_cycles: int | None = None,
     carry_period: int | None = None,
+    precharge_fingers: int | None = None,
+    latch_rows: int | None = None,
+    control_rows: int | None = None,
 ) -> NorRomPlan:
     """The smallest `words` x `bits` bank whose Liberty meets `target_period_ps`
     at `corner` (`chipforge_asap7.devices.rom_search.plan_rom_target`).
@@ -519,10 +573,16 @@ def plan_nor_rom(
 
     # Any legal shape will do as the start; the fewest wordlines is cheapest to
     # build at depth.
+    if sequential and words % (2 * interleave) == 0:
+        start_mux = max(m for m in NOR_ROM_WAYS if words % (2 * interleave * m) == 0)
+    elif words & (words - 1):
+        start_mux = 1
+    else:
+        start_mux = max(1, min(8, words // 2048, words // NOR_ROM_MIN_WORDS))
     base = nor_rom_spec(
         words,
         bits,
-        column_mux=max(1, min(8, words // 2048, words // NOR_ROM_MIN_WORDS)),
+        column_mux=start_mux,
         fins=fins,
         strap_every=strap_every,
         interleave=interleave,
@@ -534,6 +594,9 @@ def plan_nor_rom(
         skew_sense=skew_sense,
         ce_paced=ce_paced,
         sequential=sequential,
+        precharge_fingers=precharge_fingers,
+        latch_rows=latch_rows,
+        control_rows=control_rows,
     )
     try:
         plan = plan_rom_target(

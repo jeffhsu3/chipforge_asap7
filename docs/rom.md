@@ -362,6 +362,37 @@ in every row. `lane=False` puts the predecoders at the rows' left end and the
 bitlines `BL<b>` out of the array's left edge, with `_edge` in the cell name.
 It is the only floorplan at 8 words.
 
+### Folding the address latches and controller
+
+An address-decoded macro's address latches and controller share one band
+above the lane, side by side. Two latch rows (`--latch-rows 2`) and a
+controller in two or three rows (`--control-rows`) narrow that band and
+make it taller. By default (`latch_rows=None`) the generator lays out each
+legal pair, one or two latch rows with each controller fold that builds
+beside them. It keeps the smallest macro if its typical read is no slower
+than the unfolded one's, the rule the sequential controller's fold follows.
+The cell name gains `_lr2` for folded latches and `_cr<n>` for a controller
+fold other than the first that builds. `--latch-rows 1` keeps the unfolded
+layout; with the latch rows given, the controller takes its first fold that
+builds. The manifest records the rows a macro was built with.
+
+Folding pays only where that band sets the width:
+
+| Macro | Unfolded µm² | Chosen | µm² | Change |
+|---|---:|---|---:|---:|
+| 64x32, 2 fins, mux 2 | 113.68 | 2 latch, 2 controller rows | 109.78 | −3.4% |
+| 512x532, 1 fin, 2 banks, paced | 1,959.45 | 2 latch, 2 controller rows | 1,865.41 | −4.8% |
+| 480x532, 1 fin, 2 banks, paced | 1,861.22 | 1 latch, 2 controller rows | 1,765.03 | −5.2% |
+| 1024x148, 1 fin, mux 4 | 1,358.48 | 2 latch, 2 controller rows | 1,356.71 | −0.1% |
+| 4096x148, 1 fin, mux 4 | 4,064.93 | 2 latch, 2 controller rows | 4,052.10 | −0.3% |
+| 256x148, 1 fin, mux 1 | 425.86 | unfolded | 425.86 | 0 |
+| 512x64, 2 fins, mux 1 | 534.39 | unfolded | 534.39 | 0 |
+
+Folded, 256x148 would be 2.7% larger and 512x64 3.5%. Each pair is judged
+on the macro with its edge pins, so the same spec without them has the same
+fold. The timing calibration's anchors were measured with one latch row, and
+an anchor that does not give `--latch-rows` is read that way.
+
 ### Placing the sequential controller inside the decoder
 
 In the side-by-side floorplan, the FINE ring, optional YSEL ring and read

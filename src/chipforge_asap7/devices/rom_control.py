@@ -936,13 +936,14 @@ def controller_gates(
     prech_delay: int = 4,
     chip_enable: bool = False,
     sample_fingers: int | None = None,
+    precharge_fingers: int | None = None,
     sequential: bool = False,
     shift_delay: int = 8,
     stacked_done: bool = False,
     stacked_shift: bool = False,
 ) -> tuple[GateSpec, ...]:
     """The controller's gates in row order; the output drivers have `fingers` stripes
-    (and ``SAMPLE`` uses `sample_fingers` when given).
+    (``SAMPLE`` and global ``PRECHN`` use `sample_fingers` / `precharge_fingers` when given).
 
     With `edge`, ``REQ`` is latched from CLK's rising edge and reset by
     ``DONE``, `done_delay` inverters after ``SN`` or the far-row ``SAMPLE_ACKB``.
@@ -967,7 +968,12 @@ def controller_gates(
         drain = (
             _selective_drain_gates(fingers, prech_delay, sample_fingers=s_fingers)
             if selective_precharge
-            else _drain_gates(fingers, sample_fingers=s_fingers, block_eval_by_phi2=True)
+            else _drain_gates(
+                fingers,
+                sample_fingers=s_fingers,
+                precharge_fingers=precharge_fingers,
+                block_eval_by_phi2=True,
+            )
         )
         return (
             GateSpec("RN", "inv", ("RESETN",)),
@@ -1000,7 +1006,11 @@ def controller_gates(
     drain = (
         _selective_drain_gates(fingers, prech_delay, sample_fingers=s_fingers)
         if selective_precharge
-        else _drain_gates(fingers, sample_fingers=s_fingers)
+        else _drain_gates(
+            fingers,
+            sample_fingers=s_fingers,
+            precharge_fingers=precharge_fingers,
+        )
     )
     if edge:
         start = "SAMPLE_ACKB" if sample_feedback else "SN"
@@ -1066,10 +1076,12 @@ def _drain_gates(
     fingers: int,
     *,
     sample_fingers: int | None = None,
+    precharge_fingers: int | None = None,
     block_eval_by_phi2: bool = False,
 ) -> tuple[GateSpec, ...]:
     """``PRECHN``, ``EVAL`` and ``SAMPLE`` from ``REQ`` and ``READY``."""
     s_fingers = fingers if sample_fingers is None else sample_fingers
+    p_fingers = fingers if precharge_fingers is None else precharge_fingers
     sn_fingers = 2 if s_fingers >= 8 else 1
     ev0 = (
         GateSpec("EV0", "nor3", ("ERN", "PN", "PHI2"))
@@ -1078,7 +1090,7 @@ def _drain_gates(
     )
     return (
         GateSpec("EN", "nor2", ("REQ", "EVAL")),
-        GateSpec("PRECHN", "inv", ("EN",), fingers),
+        GateSpec("PRECHN", "inv", ("EN",), p_fingers),
         GateSpec("PN", "inv", ("PRECHN",)),
         GateSpec("ERN", "nor2", ("REQ", "SAMPLE")),
         ev0,
@@ -1193,6 +1205,8 @@ class RomControlSpec:
             ``CE`` toggles cannot false-trigger or abort a read.
         sample_fingers: stripes of the ``SAMPLE`` output driver; ``None`` uses
             ``max(fingers, 8)`` when ``mux >= 4`` else ``fingers``.
+        precharge_fingers: stripes of the global ``PRECHN`` output driver
+            (``selective_precharge=False``); ``None`` uses ``fingers``.
         stacked_done: draw the sequential controller's ``DONE`` timer as a
             stacked delay chain sized for `done_delay` inverters
             (`chipforge_asap7.devices.delay_cell`).
@@ -1213,6 +1227,7 @@ class RomControlSpec:
     prech_delay: int = 4
     chip_enable: bool = False
     sample_fingers: int | None = None
+    precharge_fingers: int | None = None
     sequential: bool = False
     shift_delay: int = 8
     stacked_done: bool = False
@@ -1279,6 +1294,21 @@ class RomControlSpec:
                 raise ValueError(
                     f"sample_fingers must be >= 1, got {self.sample_fingers}"
                 )
+        if self.precharge_fingers is not None:
+            if isinstance(self.precharge_fingers, bool) or not isinstance(
+                self.precharge_fingers, int
+            ):
+                raise TypeError(
+                    f"precharge_fingers must be an integer, got {self.precharge_fingers!r}"
+                )
+            if self.precharge_fingers < 1:
+                raise ValueError(
+                    f"precharge_fingers must be >= 1, got {self.precharge_fingers}"
+                )
+            if self.selective_precharge:
+                raise ValueError(
+                    "precharge_fingers requires global precharge (selective_precharge=False)"
+                )
         if isinstance(self.rows, bool) or not isinstance(self.rows, int):
             raise TypeError(f"rows must be an integer, got {self.rows!r}")
         if self.rows < 1:
@@ -1330,6 +1360,13 @@ class RomControlSpec:
         if self.sample_fingers is not None:
             return self.sample_fingers
         return max(self.fingers, 8) if self.mux >= 4 else self.fingers
+
+    @property
+    def effective_precharge_fingers(self) -> int:
+        """Resolved finger count for the global ``PRECHN`` output driver."""
+        if self.precharge_fingers is not None:
+            return self.precharge_fingers
+        return self.fingers
 
     @property
     def mux_bits(self) -> int:
@@ -1452,9 +1489,11 @@ class RomControlSpec:
             seq_tag += "_ysel_first"
         sf = self.effective_sample_fingers
         sf_tag = "" if sf == self.fingers else f"_sf{sf}"
+        pf = self.effective_precharge_fingers
+        pf_tag = "" if pf == self.fingers else f"_pre{pf}"
         return (
             f"rom_control{f'_edge{self.done_delay}' if self.edge else ''}{mux_tag}"
-            f"{'_ack' if self.sample_feedback else ''}{sp_tag}{ce_tag}{seq_tag}_f{self.fingers}{sf_tag}"
+            f"{'_ack' if self.sample_feedback else ''}{sp_tag}{ce_tag}{seq_tag}_f{self.fingers}{sf_tag}{pf_tag}"
             f"_{self.n_fins}n{self.p_fins}p"
             f"_h{self.band_height[0]}x{self.band_height[1]}{vt_tag}{row_tag}"
         )
@@ -1472,6 +1511,7 @@ class RomControlSpec:
             prech_delay=self.prech_delay,
             chip_enable=self.chip_enable,
             sample_fingers=self.effective_sample_fingers,
+            precharge_fingers=self.precharge_fingers,
             sequential=self.sequential,
             shift_delay=self.shift_delay,
             stacked_done=self.stacked_done,

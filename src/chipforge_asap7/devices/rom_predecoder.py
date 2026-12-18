@@ -97,10 +97,15 @@ def network(
     row_bits: int,
     enable: str | None = None,
     address: str = "A",
+    *,
+    pb_count: int | None = None,
 ) -> dict[str, Gate]:
     """Every predecoder gate by the line it drives, inputs ``A<i>`` first.
 
     `pa_bits` low bits make ``PA``, the rest ``PB``; neither may be empty.
+    With `pb_count`, only ``PB<0..pb_count-1>`` and the intermediate gates
+    that feed them are built (for non-power-of-two array depths; any address
+    past ``pb_count`` drives no ``PB`` line).
     With `enable`, the top address bit's two literals are ANDed with that
     line (``EA<n>`` and ``EAN<n>``) before they reach the ``PB`` tree: every
     ``PB`` line has one of them, so no ``PB`` line, and no wordline, rises
@@ -114,6 +119,15 @@ def network(
             f"PA needs 1..{address_bits - 1} of the {address_bits} address bits; "
             f"got {pa_bits}"
         )
+    max_pb = 2 ** (address_bits - pa_bits)
+    if pb_count is None:
+        pb_limit = max_pb
+    else:
+        if isinstance(pb_count, bool) or not isinstance(pb_count, int):
+            raise TypeError(f"pb_count must be an integer, got {pb_count!r}")
+        if not 1 <= pb_count <= max_pb:
+            raise ValueError(f"pb_count must be in 1..{max_pb}, got {pb_count}")
+        pb_limit = pb_count
     gates: dict[str, Gate] = {}
 
     def literal(bit: int, value: int) -> str:
@@ -154,7 +168,7 @@ def network(
     split = row_bits if 0 < row_bits < pa_bits else 0
     for value in range(2**pa_bits):
         decode(0, pa_bits, value, f"PA<{value}>", split)
-    for value in range(2 ** (address_bits - pa_bits)):
+    for value in range(pb_limit):
         decode(pa_bits, address_bits, value, f"PB<{value}>")
     return gates
 
