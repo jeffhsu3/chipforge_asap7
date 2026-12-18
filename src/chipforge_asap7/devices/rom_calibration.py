@@ -79,11 +79,21 @@ def _family(spec: RomDecoderSpec) -> str:
 
 def anchor_spec(argv: Sequence[str]) -> RomDecoderSpec:
     """The spec ``asap7-rom argv --characterize ...`` simulates: its pins at
-    the edge."""
+    the edge.
+
+    An address-decoded macro chooses how its latches fold
+    (`RomDecoderSpec.latch_fold`), and the shipped anchors were measured with
+    them in one row, before it did. An anchor that does not give
+    ``--latch-rows`` is that layout; one measured on a folded macro names
+    its rows.
+    """
     from .cli import parse_spec
 
+    argv = list(argv)
+    if "--latch-rows" not in argv:
+        argv += ["--latch-rows", "1"]
     args = parse_spec(
-        RomDecoderSpec, list(argv), description="ROM timing anchor", derived=CLI_DERIVED
+        RomDecoderSpec, argv, description="ROM timing anchor", derived=CLI_DERIVED
     )
     return replace(args.spec, edge_pins=True)
 

@@ -637,6 +637,11 @@ def rom_macro_verilog(
         ]
     else:
         lines.append("  wire REQ = RESETN & ~CLK;")
+    mem_read = (
+        f"((addr < {ab}'d{words}) ? mem[addr] : {bits}'b0)"
+        if words < (1 << ab)
+        else "mem[addr]"
+    )
     lines += [
         "  assign PRECHN = REQ | EVAL;",
         "  assign EVAL = (REQ | SAMPLE) & PRECHN;",
@@ -651,7 +656,7 @@ def rom_macro_verilog(
         f"      data = {bits}'b0;",
         "      READY = 1'b0;",
         "    end else if (EVAL) begin",
-        "      data = data | mem[addr];",
+        f"      data = data | {mem_read};",
         "      READY = 1'b1;",
         "    end",
         "  end",
@@ -694,6 +699,11 @@ def _flow_through_verilog(spec: RomDecoderSpec, memory: list[int], name: str) ->
     )
     port_list = "A, CLK, RESETN, CE, Q" if spec.chip_enable else "A, CLK, RESETN, Q"
     read_guard = "RESETN && CE" if spec.chip_enable else "RESETN"
+    mem_expr = (
+        f"(A < {ab}'d{words}) ? mem[A] : {bits}'b0"
+        if words < (1 << ab)
+        else "mem[A]"
+    )
     lines = [
         (
             f"// Behavioral model of {name}: {words} x {bits} NOR ROM, self-timed, "
@@ -715,9 +725,9 @@ def _flow_through_verilog(spec: RomDecoderSpec, memory: list[int], name: str) ->
         "  // until the next read's arrives. Q is unknown until the first read.",
         f"  reg [{bits - 1}:0] sampled;",
         *(
-            _paced_reads(bits, read_guard)
+            _paced_reads(bits, read_guard, mem_expr)
             if spec.ce_paced
-            else (f"  always @(posedge CLK) if ({read_guard}) sampled <= mem[A];",)
+            else (f"  always @(posedge CLK) if ({read_guard}) sampled <= {mem_expr};",)
         ),
         "  assign Q = sampled;",
         "`endif",
@@ -743,6 +753,11 @@ def _sequential_verilog(spec: RomDecoderSpec, memory: list[int], name: str) -> s
         f"selective-precharge (mux={spec.mux}, prech_delay={spec.prech_delay}), "
         if spec.selective_precharge
         else ""
+    )
+    next_ptr = (
+        f"(ptr == {ab}'d{words - 1}) ? {ab}'d0 : ptr + {ab}'d1"
+        if words < (1 << ab)
+        else f"ptr + {ab}'d1"
     )
     lines = [
         (
@@ -770,7 +785,7 @@ def _sequential_verilog(spec: RomDecoderSpec, memory: list[int], name: str) -> s
         f"      ptr <= {ab}'d0;",
         "    end else if (CE) begin",
         "      sampled <= mem[ptr];",
-        f"      ptr <= ptr + {ab}'d1;",
+        f"      ptr <= {next_ptr};",
         "    end",
         "  end",
         "  assign Q = sampled;",
@@ -781,7 +796,9 @@ def _sequential_verilog(spec: RomDecoderSpec, memory: list[int], name: str) -> s
     return "\n".join(lines)
 
 
-def _paced_reads(bits: int, read_guard: str) -> tuple[str, ...]:
+def _paced_reads(
+    bits: int, read_guard: str, mem_expr: str = "mem[A]"
+) -> tuple[str, ...]:
     """A paced model's reads, checked against ``ROM_READ_EDGES`` if defined."""
     return (
         "  // Paced: CE may be high only on edges a read interval apart. Define",
@@ -797,12 +814,12 @@ def _paced_reads(bits: int, read_guard: str) -> tuple[str, ...]:
         "                 edge_count - last_read, `ROM_READ_EDGES);",
         f"        sampled <= {{{bits}{{1'bx}}}};",
         "      end else",
-        "        sampled <= mem[A];",
+        f"        sampled <= {mem_expr};",
         "      last_read = edge_count;",
         "    end",
         "  end",
         "`else",
-        f"  always @(posedge CLK) if ({read_guard}) sampled <= mem[A];",
+        f"  always @(posedge CLK) if ({read_guard}) sampled <= {mem_expr};",
         "`endif",
     )
 

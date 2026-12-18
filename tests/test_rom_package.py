@@ -17,7 +17,7 @@ from pathlib import Path
 import gdspy
 import pytest
 
-from chipforge_asap7.devices.rom_bitcell import RomArraySpec
+from chipforge_asap7.devices.rom_bitcell import RomArraySpec, RomBitcellSpec
 from chipforge_asap7.devices.rom_decoder import RomDecoderSpec, build_rom, main
 from chipforge_asap7.devices.rom_netlist import rom_macro_ports
 from chipforge_asap7.devices.rom_package import (
@@ -606,6 +606,45 @@ def test_macro_with_a_moved_latch_tap_is_clean(tmp_path: Path, require_klayout):
     )
     assert spec.latch_tap_shift >= 1
     sites = [(w, b) for w in range(16) for b in range(4) if (w + b) % 2]
+    assert not write_rom_package(spec, sites, tmp_path, drc=True, lvs=True)
+
+
+def _narrow_band(
+    words: int, bits: int, mux: int, fins: int, chip_enable: bool, strap: int, **options
+):
+    return RomDecoderSpec(
+        RomArraySpec(words, bits, RomBitcellSpec(fins=fins), strap_every=strap),
+        mux=mux,
+        flow_through=True,
+        chip_enable=chip_enable,
+        edge_pins=True,
+        **{"stacked_delay": False, **options},
+    )
+
+
+@pytest.mark.parametrize(
+    "words, bits, mux, fins, chip_enable, strap",
+    [(128, 64, 2, 1, True, 64), (64, 4, 1, 1, False, 16)],
+)
+def test_latch_row_vdd_strap_clears_the_lanes_vss_strap(
+    words, bits, mux, fins, chip_enable, strap
+):
+    """The latch row's VDD strap comes down to the VDD stripe beside the lane's
+    VSS strap. Where the latch row and controller ended 18 nm short of it, the
+    two touched and shorted VDD to VSS: 128x64 mux 2 with one latch row, and
+    64x4 with two."""
+    spec = _narrow_band(words, bits, mux, fins, chip_enable, strap)
+    assert spec.latch_tap_shift >= 1
+    lane = spec.sense_lane.strap_xs
+    assert abs(spec.latch_strap_xs["VDD"] - lane["VSS"]) >= 54
+    assert abs(spec.latch_strap_xs["VSS"] - lane["VDD"]) >= 54
+
+
+def test_macro_with_a_latch_vdd_strap_moved_off_the_lanes_vss_strap_is_clean(
+    tmp_path: Path, require_klayout
+):
+    spec = _narrow_band(128, 64, 2, 1, True, 64)
+    sites = [(w, b) for w in range(128) for b in range(64) if (w * 5 + b * 3) % 7 < 3]
     assert not write_rom_package(spec, sites, tmp_path, drc=True, lvs=True)
 
 

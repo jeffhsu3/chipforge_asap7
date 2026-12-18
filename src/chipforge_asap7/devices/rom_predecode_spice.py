@@ -176,7 +176,7 @@ def predecode_network(
         raise ValueError("the decoder spec has no predecoders")
     full = spec.wl_words - 1
     if previous is None:
-        previous = word ^ full
+        previous = full - word
     if not (0 <= word <= full and 0 <= previous <= full) or previous == word:
         raise ValueError(
             f"an address step needs two different addresses in 0..{full}; "
