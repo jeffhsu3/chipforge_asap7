@@ -599,6 +599,15 @@ class RomDecoderSpec:
             edge. The controller pins then face down towards the shift rings.
             Use ``"auto"`` to search offsets within the original spine and keep
             the smaller routed envelope. Omit for side-by-side placement.
+        precharge_fingers: independent finger count for the controller's global
+            ``PRECHN`` driver (``selective_precharge=False``); ``None`` uses
+            ``control_fingers``.
+        latch_rows: abutting standard-cell rows in the addressed macro's address
+            latch row (``1`` default, or ``2`` to fold the latches vertically and
+            shrink center-lane width).
+        control_rows: explicit abutting row count (``1``, ``2``, or ``3``) for
+            the controller; ``None`` chooses automatically (starting at
+            ``latch_rows`` for addressed macros).
     """
 
     array: RomArraySpec = field(default_factory=RomArraySpec)
@@ -625,6 +634,9 @@ class RomDecoderSpec:
     keeper: bool = False
     control: bool = False
     control_fingers: int = _AutoCount(4)
+    precharge_fingers: int | None = None
+    latch_rows: int = 1
+    control_rows: int | None = None
     flow_through: bool = False
     done_delay: int | None = _ResolvedDoneDelay(15)
     edge_pins: bool = False
@@ -789,13 +801,27 @@ class RomDecoderSpec:
         if k < 2 or k & (k - 1):
             raise ValueError(f"interleave must be a power of two >= 2, got {k}")
         words = self.array.words
-        if words & (words - 1) or words < self.mux:
-            raise ValueError(
-                f"the decoder needs a power-of-two word count >= mux {self.mux}; "
-                f"got {words}"
-            )
+        if self.sequential:
+            step = 2 * k * self.mux
+            if words < step or words % step:
+                raise ValueError(
+                    f"sequential depth must be a positive multiple of {step}; got {words}"
+                )
+        elif self.mux == 1:
+            step = 2 * k if self.lane else k
+            if words < step or words % step:
+                raise ValueError(
+                    f"the mux-1 decoder needs a positive multiple of {step} words; "
+                    f"got {words}"
+                )
+        else:
+            if words & (words - 1) or words < self.mux:
+                raise ValueError(
+                    f"the decoder needs a power-of-two word count >= mux {self.mux}; "
+                    f"got {words}"
+                )
         wl_words = self.wl_words
-        if wl_words & (wl_words - 1) or wl_words < k:
+        if not self.sequential and self.mux > 1 and (wl_words & (wl_words - 1) or wl_words < k):
             raise ValueError(
                 f"the decoder needs a power-of-two wordline count >= interleave "
                 f"{k}; got {wl_words} ({words} words / mux {self.mux})"
@@ -839,6 +865,49 @@ class RomDecoderSpec:
             raise ValueError(
                 "the address latches feed the predecoders: latch needs predecode"
             )
+        if isinstance(self.latch_rows, bool) or not isinstance(self.latch_rows, int):
+            raise TypeError(f"latch_rows must be an integer, got {self.latch_rows!r}")
+        if self.latch_rows not in (1, 2):
+            raise ValueError(f"latch_rows must be 1 or 2, got {self.latch_rows}")
+        if self.latch_rows > 1:
+            if self.sequential or not self.latch:
+                raise ValueError("latch_rows=2 requires an addressed macro with latch=True")
+            if self.address_bits < self.latch_rows:
+                raise ValueError(
+                    f"cannot fold {self.address_bits} address latches across {self.latch_rows} rows"
+                )
+        if self.control_rows is not None:
+            if isinstance(self.control_rows, bool) or not isinstance(
+                self.control_rows, int
+            ):
+                raise TypeError(
+                    f"control_rows must be an integer, got {self.control_rows!r}"
+                )
+            if self.control_rows not in (1, 2, 3):
+                raise ValueError(
+                    f"control_rows must be 1, 2, or 3, got {self.control_rows}"
+                )
+            if not self.control:
+                raise ValueError("control_rows requires control=True")
+            if not self.sequential and self.control_rows < self.latch_rows:
+                raise ValueError(
+                    f"control_rows ({self.control_rows}) must be >= latch_rows ({self.latch_rows})"
+                )
+        if self.precharge_fingers is not None:
+            if isinstance(self.precharge_fingers, bool) or not isinstance(
+                self.precharge_fingers, int
+            ):
+                raise TypeError(
+                    f"precharge_fingers must be an integer, got {self.precharge_fingers!r}"
+                )
+            if self.precharge_fingers < 1:
+                raise ValueError(
+                    f"precharge_fingers must be >= 1, got {self.precharge_fingers}"
+                )
+            if self.selective_precharge:
+                raise ValueError(
+                    "precharge_fingers requires global precharge (selective_precharge=False)"
+                )
         if self.sequential and self.shift_delay is None:
             object.__setattr__(self, "shift_delay", auto_shift_delay(self))
         # ``None`` is auto: an explicit finger count, even 2, is kept as given.
@@ -929,6 +998,7 @@ class RomDecoderSpec:
                     self.row_bits,
                     self.enable_line,
                     address=self.address_line,
+                    pb_count=self.pb_count,
                 ),
                 self.interleave,
                 self.predecoder_placement,
@@ -1018,12 +1088,12 @@ class RomDecoderSpec:
 
     @cached_property
     def address_bits(self) -> int:
-        return self.array.words.bit_length() - 1
+        return (self.array.words - 1).bit_length()
 
     @cached_property
     def wl_address_bits(self) -> int:
-        """Address bits decoded into wordlines (``log2(wl_words)``)."""
-        return self.wl_words.bit_length() - 1
+        """Bits needed to index all physical wordlines."""
+        return (self.wl_words - 1).bit_length()
 
     @cached_property
     def bot_bits(self) -> int:
@@ -1055,6 +1125,9 @@ class RomDecoderSpec:
         if self.sequential:
             wl = word >> self.mux_bits
             way = word & (self.mux - 1)
+        elif self.mux == 1:
+            wl = word
+            way = 0
         else:
             wl = word & (self.wl_words - 1)
             way = word >> self.wl_address_bits
@@ -1111,9 +1184,18 @@ class RomDecoderSpec:
         """All the wordline address bits, or with predecoders all but one for PB."""
         return self.wl_address_bits - (1 if self.predecode else 0)
 
+    def _pb_count(self, pa_bits: int) -> int:
+        """Number of ``PB`` lines needed to cover `wl_words` with `pa_bits` PA bits."""
+        return (self.wl_words + (1 << pa_bits) - 1) >> pa_bits
+
+    @cached_property
+    def pb_count(self) -> int:
+        """Number of ``PB`` lines in this decoder."""
+        return self._pb_count(self.pa_bits)
+
     def _pair_rails(self, pa_bits: int) -> int:
         share = 2 ** (pa_bits - self.row_bits)
-        return 2 * share + 2 ** (self.wl_address_bits - pa_bits)
+        return 2 * share + self._pb_count(pa_bits)
 
     @cached_property
     def pair_rails(self) -> int:
@@ -1146,7 +1228,7 @@ class RomDecoderSpec:
             return ([f"FE<{lower}>"], [], [f"FE<{upper}>"])
         return (
             [f"PA<{i}>" for i in range(lower, 2**self.pa_bits, k)],
-            [f"PB<{j}>" for j in range(2 ** (self.wl_address_bits - self.pa_bits))],
+            [f"PB<{j}>" for j in range(self.pb_count)],
             [f"PA<{i}>" for i in range(upper, 2**self.pa_bits, k)],
         )
 
@@ -1773,6 +1855,7 @@ class RomDecoderSpec:
             self.row_bits,
             self.enable_line,
             address=self.address_line,
+            pb_count=self.pb_count,
         )
         return place_gates(gates, self.interleave)
 
@@ -2173,7 +2256,23 @@ class RomDecoderSpec:
         if self.lane_tap_x is not None:
             # The tap and the filler after it, before the right half's slots.
             end = max(end, self.lane_tap_x + 2 * END_CPP * GATE_PITCH)
-        return self._right_x_past(end)
+        right = self._right_x_past(end)
+        if self.banks == 2 and self.sense:
+            for _ in range(2):
+                snap = set(self.__dict__)
+                self.__dict__["right_x"] = right
+                top_need = self._top_lane_of(
+                    self.top_half,
+                    None,
+                    y_origin=self.top_array_y + 2 * FIN_PITCH,
+                    array_y=self.top_array_y,
+                ).min_right_x
+                if top_need <= right:
+                    break
+                for k in set(self.__dict__) - snap:
+                    del self.__dict__[k]
+                right = top_need
+        return right
 
     @cached_property
     def _base_well_taps(self) -> tuple[int, ...]:
@@ -2515,7 +2614,9 @@ class RomDecoderSpec:
     @cached_property
     def latch_row(self) -> RomAddressLatchRowSpec:
         return RomAddressLatchRowSpec(
-            latches=self.address_bits, vt=self.effective_periph_vt
+            latches=self.address_bits,
+            vt=self.effective_periph_vt,
+            rows=self.latch_rows,
         )
 
     @cached_property
@@ -2770,7 +2871,11 @@ class RomDecoderSpec:
 
     def _channel_first_track(self) -> int:
         """Y of the lowest M4 track over the latch/controller row(s)."""
-        row_h = self.control_row.height if self.control else self.latch_row.height
+        row_h = (
+            max(self.control_row.height, self.latch_row.height)
+            if self.control and not self.sequential
+            else (self.control_row.height if self.control else self.latch_row.height)
+        )
         if self.inset_cpp is not None:
             row_h = self.fine_row.height
         y = self.latch_y + row_h + LATCH_CHANNEL_CLEAR
@@ -2953,7 +3058,11 @@ class RomDecoderSpec:
                     max_under_t = max(max_under_t, t_br)
         min_line_t = max_under_t + 1
 
-        row_h = self.control_row.height if self.control else self.latch_row.height
+        row_h = (
+            max(self.control_row.height, self.latch_row.height)
+            if self.control
+            else self.latch_row.height
+        )
         strap_top = self.latch_y + row_h + CAP
         strap_xs = tuple(self.latch_strap_xs.values())
         for b in order:
@@ -3172,8 +3281,8 @@ class RomDecoderSpec:
             **q_pts,
             **{
                 names[f"A<{i}>"]: (
-                    self.latch_x + rs.d_x(i),
-                    self.latch_y + rs.levels["X"],
+                    self.latch_x + rs.d_pin(i)[0],
+                    self.latch_y + rs.d_pin(i)[1],
                 )
                 for i in range(self.address_bits)
             },
@@ -3243,7 +3352,15 @@ class RomDecoderSpec:
         latch/shift row's."""
         rails = [y for y, net in self.supply_rails if net == "VSS"]
         rows = (min(rails) + max(rails)) // 2
-        row_h = self.fine_row.height if self.sequential else self.latch_row.height
+        row_h = (
+            self.fine_row.height
+            if self.sequential
+            else (
+                max(self.control_row.height, self.latch_row.height)
+                if self.control
+                else self.latch_row.height
+            )
+        )
         return [
             *((x, rows) for x in self.strap_xs["VSS"]),
             (self.sense_lane.strap_xs["VSS"], self.sense_lane.height // 2),
@@ -3438,6 +3555,8 @@ class RomDecoderSpec:
     @property
     def _sequential_control_rows(self) -> tuple[int, ...]:
         """Legal row counts in the original routing preference order."""
+        if self.control_rows is not None:
+            return (self.control_rows,)
         return (3,) if self.mux >= 4 or self.selective_precharge else (2, 3)
 
     @property
@@ -3464,6 +3583,7 @@ class RomDecoderSpec:
             prech_delay=self.prech_delay or 4,
             chip_enable=True,
             sample_fingers=self.effective_sample_fingers,
+            precharge_fingers=self.precharge_fingers,
             sequential=True,
             shift_delay=self.shift_delay,
             stacked_done=stacked_done,
@@ -3474,11 +3594,16 @@ class RomDecoderSpec:
     def _plain_control_row(self) -> RomControlSpec:
         rs = self.latch_row
         if not self.selective_precharge:
-            row_choices = (
-                ((2, 3) if self.mux >= 4 else (1, 2))
-                if self.chip_enable
-                else ((2,) if self.mux >= 4 else (1,))
-            )
+            if self.control_rows is not None:
+                row_choices: tuple[int, ...] = (self.control_rows,)
+            elif self.latch_rows > 1:
+                row_choices = (2, 3)
+            else:
+                row_choices = (
+                    ((2, 3) if self.mux >= 4 else (1, 2))
+                    if self.chip_enable
+                    else ((2,) if self.mux >= 4 else (1,))
+                )
             last_err: ValueError | None = None
             for ctrl_rows in row_choices:
                 try:
@@ -3495,13 +3620,18 @@ class RomDecoderSpec:
                         mux=self.mux,
                         chip_enable=self.chip_enable,
                         sample_fingers=self.effective_sample_fingers,
+                        precharge_fingers=self.precharge_fingers,
                     )
                 except ValueError as exc:
                     last_err = exc
             assert last_err is not None
             raise last_err
         assert self.prech_delay is not None
-        row_choices = (3,) if self.mux == 8 and self.prech_delay > 14 else (2, 3)
+        if self.control_rows is not None:
+            row_choices = (self.control_rows,)
+        else:
+            row_choices = (3,) if self.mux == 8 and self.prech_delay > 14 else (2, 3)
+            row_choices = tuple(r for r in row_choices if r >= self.latch_rows)
         last_err = None
         for ctrl_rows in row_choices:
             try:
@@ -3952,6 +4082,21 @@ class RomDecoderSpec:
             seq_tag += f"_r{self.control_row.rows}"
         if self.inset_cpp is not None:
             seq_tag += f"_inset{self.inset_cpp}"
+        pre_tag = (
+            f"_pre{self.precharge_fingers}"
+            if self.control
+            and self.precharge_fingers is not None
+            and self.precharge_fingers != self.control_fingers
+            else ""
+        )
+        fold_tag = (
+            (f"_lr{self.latch_rows}" if self.latch and self.latch_rows != 1 else "")
+            + (
+                f"_cr{self.control_rows}"
+                if self.control and not self.sequential and self.control_rows is not None
+                else ""
+            )
+        )
         return (
             f"rom_decoder_{self.array.cell_name.removeprefix('rom_array_')}"
             f"{'' if self.mux == 1 else f'_m{self.mux}'}"
@@ -3961,7 +4106,7 @@ class RomDecoderSpec:
             f"{'_l' if self.latch else ''}"
             f"{'_s' if self.sense else ''}{'_q' if self.sample else ''}"
             f"{'r' if self.register else ''}{'k' if self.keeper else ''}"
-            f"{f'_c{self.control_fingers}' if self.control else ''}"
+            f"{f'_c{self.control_fingers}' if self.control else ''}{pre_tag}{fold_tag}"
             f"{f'_ft{self.done_delay}' if self.flow_through else ''}{'_ack' if self.sample_feedback else ''}"
             f"{f'_sp{self.prech_delay}' if self.selective_precharge else ''}"
             f"{'_ce' if self.chip_enable else ''}{'_cp' if self.ce_paced else ''}"
@@ -5177,7 +5322,22 @@ def _draw_address_latches(spec: RomDecoderSpec, cell: Any, lib: Any) -> None:
         if ref is row and spec.control:
             x += spec.control_row.width  # the controller's cell stands here
 
-    if spec.control and spec.control_row.rows > 1:
+    if spec.control and spec.control_row.rows > rs.rows:
+        one_row_stack = (
+            rs.stack
+            if rs.rows == 1
+            else RowStack(
+                rows=((rs.n_fins, rs.p_fins),),
+                vt=rs.vt,
+                band_height=rs.band_height,
+            )
+        )
+        one_row_h = one_row_stack.height
+
+        def support_1r(kind: str, cpp: int) -> Any:
+            s = RowSupportSpec(stack=one_row_stack, kind=kind, width_cpp=cpp)  # type: ignore[arg-type]
+            return _shared(lib, s.cell_name, lambda: build_row_support(s, lib=lib))
+
         left_cpp = END_CPP + rs.width // GATE_PITCH
         right_x = spec.control_x + spec.control_row.width
         right_fills = (
@@ -5185,12 +5345,12 @@ def _draw_address_latches(spec: RomDecoderSpec, cell: Any, lib: Any) -> None:
             ("tap", END_CPP),
             ("filler", END_CPP),
         )
-        for r in range(1, spec.control_row.rows):
+        for r in range(rs.rows, spec.control_row.rows):
             flip = bool(r % 2)
-            y_r = y + r * rs.height + (rs.height if flip else 0)
+            y_r = y + r * one_row_h + (one_row_h if flip else 0)
             cell.add(
                 gdspy.CellReference(
-                    support("filler", left_cpp),
+                    support_1r("filler", left_cpp),
                     (spec.latch_ends[0], y_r),
                     x_reflection=flip,
                 )
@@ -5199,14 +5359,19 @@ def _draw_address_latches(spec: RomDecoderSpec, cell: Any, lib: Any) -> None:
             for kind, cpp in right_fills:
                 cell.add(
                     gdspy.CellReference(
-                        support(kind, cpp), (xr, y_r), x_reflection=flip
+                        support_1r(kind, cpp), (xr, y_r), x_reflection=flip
                     )
                 )
                 xr += cpp * GATE_PITCH
 
     top = spec.cells.height
-    row_rails = spec.control_row.rails if spec.control else rs.rails
-    strap_hi = y + (spec.control_row.height if spec.control else rs.height) + CAP
+    row_rails = (
+        spec.control_row.rails
+        if (spec.control and spec.control_row.rows >= rs.rows)
+        else rs.rails
+    )
+    row_h = max(spec.control_row.height, rs.height) if spec.control else rs.height
+    strap_hi = y + row_h + CAP
     for net, xs in spec.latch_strap_xs.items():
         net_rails = [y + ry for ry, rn in row_rails if rn == net]
         lo = top - CAP if net == "VSS" else spec.vdd_stripe_y - V3_CAP
@@ -5226,9 +5391,7 @@ def _draw_address_latches(spec: RomDecoderSpec, cell: Any, lib: Any) -> None:
         box(cell, "M3", x_pre - HALF, spec.sense_lane.height, x_pre + HALF, y)
 
     q_top = y + rs.height - M3_EDGE_LATCH
-    ctrl_top = (
-        y + (spec.control_row.height if spec.control else rs.height) - M3_EDGE_LATCH
-    )
+    ctrl_top = y + row_h - M3_EDGE_LATCH
     if spec.control:
         _draw_controller(spec, cell, lib, ctrl_top, q_top)
     if spec.banks == 2 and spec.sense and not spec.selective_precharge:
@@ -5264,11 +5427,12 @@ def _draw_address_latches(spec: RomDecoderSpec, cell: Any, lib: Any) -> None:
             box(cell, "V3", xv - HALF, track - _HALF_M4, xv + HALF, track + _HALF_M4)
     if not spec.edge_pins:
         for bit in range(spec.address_bits):
+            dx, dy = rs.d_pin(bit)
             _label(
                 cell,
                 f"A<{bit}>",
                 "M3",
-                (spec.latch_x + rs.d_x(bit), y + rs.levels["X"]),
+                (spec.latch_x + dx, y + dy),
             )
 
 
@@ -5293,7 +5457,7 @@ def _draw_controller(
     )
     cell.add(gdspy.CellReference(row, (spec.control_x, y)))
     y_pre = y + rs.levels["CKB"]
-    x_last = spec.latch_x + rs.gate_x(rs.latches - 1, 3)
+    x_last = spec.latch_x + rs.gate_x(rs.latches_per_row - 1, 3)
     box(cell, "M2", x_last, y_pre - HALF, spec.control_x + PAD, y_pre + HALF)
     lane = spec.sense_lane
     tracks = spec.channel_track_y

@@ -343,6 +343,7 @@ def optimize_rom_packing(
         spec.row_bits,
         spec.enable_line,
         address=spec.address_line,
+        pb_count=spec.pb_count,
     )
     fanout = Counter(line for gate in gates.values() for line in set(gate.ins))
     groups: list[list[str]] = [[] for _ in range(spec.pairs)]
@@ -716,7 +717,7 @@ class RomTargetPlan:
 
 def target_geometry(spec: RomDecoderSpec) -> dict[str, Any]:
     """The knobs `plan_rom_target` chooses, by their ``asap7-rom`` flag name."""
-    return {
+    out: dict[str, Any] = {
         "mux": spec.mux,
         "banks": spec.banks,
         "array.bitcell.fins": spec.array.bitcell.fins,
@@ -724,6 +725,13 @@ def target_geometry(spec: RomDecoderSpec) -> dict[str, Any]:
         "skew-sense": spec.skew_sense,
         "selective-precharge": spec.selective_precharge,
     }
+    if spec.precharge_fingers is not None:
+        out["precharge-fingers"] = spec.precharge_fingers
+    if spec.latch_rows != 1:
+        out["latch-rows"] = spec.latch_rows
+    if spec.control_rows is not None:
+        out["control-rows"] = spec.control_rows
+    return out
 
 
 def _label(spec: RomDecoderSpec) -> str:

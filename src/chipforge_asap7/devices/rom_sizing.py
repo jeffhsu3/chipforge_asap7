@@ -429,6 +429,7 @@ def _build_sizing_report(
             current.row_bits,
             current.enable_line,
             address=current.address_line,
+            pb_count=current.pb_count,
         )
 
         def time(line: str) -> float:
@@ -586,6 +587,7 @@ def _size_routed_rc(
             base.row_bits,
             base.enable_line,
             address=base.address_line,
+            pb_count=base.pb_count,
         )
         if base.predecode
         else {}

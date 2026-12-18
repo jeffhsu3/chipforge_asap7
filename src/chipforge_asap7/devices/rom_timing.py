@@ -2134,10 +2134,10 @@ def _energy_sites(spec: RomDecoderSpec) -> list[tuple[int, int]]:
                 sites.extend((w, bit) for bit in range(start, bits, 2))
         return sites
     a, b = read_words(spec)
-    wl_mask = spec.wl_words - 1
-    wl_a, wl_b = a & wl_mask, b & wl_mask
+    wl_a = spec.map_site(a, 0)[0]
+    wl_b = spec.map_site(b, 0)[0]
     for w in range(words):
-        wl = w & wl_mask
+        wl = spec.map_site(w, 0)[0]
         if wl == wl_a:
             continue
         if wl == wl_b:
