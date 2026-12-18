@@ -597,8 +597,11 @@ class RomDecoderSpec:
         control_inset_cpp: place the sequential controller in the wordline
             decoder, this many 54 nm gate pitches from the left array's inner
             edge. The controller pins then face down towards the shift rings.
-            Use ``"auto"`` to search offsets within the original spine and keep
-            the smaller routed envelope. Omit for side-by-side placement.
+            ``"auto"`` searches offsets within the original spine and keeps
+            the smaller routed envelope, or the side-by-side placement when no
+            offset is smaller. ``0`` keeps the controller beside the decoder.
+            ``None`` (the default) is ``"auto"`` for a sequential macro and
+            ``0`` otherwise.
     """
 
     array: RomArraySpec = field(default_factory=RomArraySpec)
@@ -663,15 +666,13 @@ class RomDecoderSpec:
         return lane.feedback_y + 54, lane.height - 54
 
     def __post_init__(self) -> None:
-        if self.control_inset_cpp is not None:
-            if self.control_inset_cpp != "auto" and (
-                isinstance(self.control_inset_cpp, bool)
-                or not isinstance(self.control_inset_cpp, int)
-                or self.control_inset_cpp <= 0
-            ):
-                raise ValueError("control_inset_cpp must be a positive integer or auto")
-            if not self.sequential:
-                raise ValueError("control_inset_cpp requires a sequential ROM")
+        inset = self._inset_choice
+        if inset != "auto" and (
+            isinstance(inset, bool) or not isinstance(inset, int) or inset < 0
+        ):
+            raise ValueError("control_inset_cpp must be a nonnegative integer or auto")
+        if inset != 0 and not self.sequential:
+            raise ValueError("control_inset_cpp requires a sequential ROM")
         if not isinstance(self.sequential, bool):
             raise TypeError(f"sequential must be a bool, got {self.sequential!r}")
         if self.stacked_delay is not None and not isinstance(self.stacked_delay, bool):
@@ -2105,14 +2106,24 @@ class RomDecoderSpec:
             end = max(end, last_r + JOIN_MARGIN)
         return end
 
+    @property
+    def _inset_choice(self) -> int | Literal["auto"]:
+        """``control_inset_cpp`` with its default read: ``"auto"`` for a
+        sequential macro, ``0`` (beside the decoder) otherwise. It is read here
+        rather than stored, so a spec rebuilt with ``replace`` follows its own
+        ``sequential``."""
+        if self.control_inset_cpp is None:
+            return "auto" if self.sequential else 0
+        return self.control_inset_cpp
+
     @cached_property
     def inset_cpp(self) -> int | None:
         """Selected controller offset in gate pitches, or None for side-by-side."""
-        if self.control_inset_cpp == "auto":
+        if self._inset_choice == "auto":
             from .rom_search import _choose_control_inset
 
             return _choose_control_inset(self)
-        return self.control_inset_cpp
+        return self._inset_choice or None
 
     def _right_x_past(self, end: int) -> int:
         """The first whole tile's x whose slots clear `end` and the lane's rows.
@@ -3391,9 +3402,9 @@ class RomDecoderSpec:
 
     @cached_property
     def control_row(self) -> RomControlSpec:
-        if self.control_inset_cpp is not None:
+        if self._inset_choice != 0:
             # Relocate the same gates, timers and controller fold as the ordinary layout.
-            return replace(self, control_inset_cpp=None).control_row
+            return replace(self, control_inset_cpp=0).control_row
         if self.sequential:
             assert self.shift_delay is not None and self.done_delay is not None
             row_choices = self._sequential_control_rows

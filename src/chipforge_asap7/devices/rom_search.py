@@ -171,7 +171,7 @@ _CONTROL_INSETS_KEPT = 64
 
 def _choose_control_inset(spec: RomDecoderSpec) -> int | None:
     """Find a smaller sequential layout that fits within the ordinary spine."""
-    ordinary = replace(spec, control_inset_cpp=None)
+    ordinary = replace(spec, control_inset_cpp=0)
     key = (*(getattr(spec, f.name) for f in fields(spec)), ordinary.control_row)
     if key in _CONTROL_INSETS:
         _CONTROL_INSETS.move_to_end(key)

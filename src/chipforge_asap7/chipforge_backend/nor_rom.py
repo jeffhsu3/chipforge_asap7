@@ -336,8 +336,10 @@ def nor_rom_spec(
     ``ce_paced=True`` needs the flow-through read, turns on chip enable and
     allows up to `NOR_ROM_MAX_PACED_BITS` bits.  ``sequential=True`` builds a
     sequential-wordline streaming NOR ROM (edge flow-through, chip-enabled,
-    no address bus, synchronous ``REWIND``). For a sequential macro,
-    ``control_inset_cpp="auto"`` searches for a smaller controller floorplan.
+    no address bus, synchronous ``REWIND``). A sequential macro places its
+    controller in the wordline decoder where that is smaller
+    (``control_inset_cpp="auto"``, its default); ``control_inset_cpp=0`` keeps
+    the controller beside the decoder.
     """
     _validate_nor_rom_options(
         column_mux,
