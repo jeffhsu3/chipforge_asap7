@@ -3820,12 +3820,14 @@ class RomDecoderSpec:
 
     @cached_property
     def latch_tap_shift(self) -> int:
-        """Columns added before the latch row's tap to clear the lane's VDD strap.
+        """Columns added before the latch row's tap to clear the lane's straps.
 
-        That strap climbs past the array's top edge to the VDD stripe, and the
-        latch row's VSS strap comes down to the same edge, so the two run side
-        by side wherever their x are close.  Moving the row's tap and last
-        filler moves its straps.
+        The lane's VDD strap climbs past the array's top edge to the VDD
+        stripe, and the latch row's VSS strap comes down to the same edge, so
+        the two run side by side wherever their x are close. The latch row's
+        VDD strap comes down to that stripe beside the lane's VSS strap in the
+        same way: a narrow latch row and controller can end with the two
+        touching. Moving the row's tap and last filler moves its straps.
         """
         vss = (
             self.latch_x
@@ -3833,9 +3835,12 @@ class RomDecoderSpec:
             + 2 * END_CPP * GATE_PITCH
             + TRACK_PITCH
         )
-        vdd = self._lane().strap_xs["VDD"]
+        lane = self._lane().strap_xs
         shift = 0
-        while abs(vss + shift * GATE_PITCH - vdd) < LATCH_STRAP_SPACE:
+        while (
+            abs(vss + shift * GATE_PITCH - lane["VDD"]) < LATCH_STRAP_SPACE
+            or abs(vss + TRACK_PITCH + shift * GATE_PITCH - lane["VSS"]) < LATCH_STRAP_SPACE
+        ):
             shift += 1
         return shift
 
