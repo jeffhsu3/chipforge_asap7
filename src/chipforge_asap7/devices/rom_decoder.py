@@ -602,12 +602,15 @@ class RomDecoderSpec:
         precharge_fingers: independent finger count for the controller's global
             ``PRECHN`` driver (``selective_precharge=False``); ``None`` uses
             ``control_fingers``.
-        latch_rows: abutting standard-cell rows in the addressed macro's address
-            latch row (``1`` default, or ``2`` to fold the latches vertically and
-            shrink center-lane width).
-        control_rows: explicit abutting row count (``1``, ``2``, or ``3``) for
-            the controller; ``None`` chooses automatically (starting at
-            ``latch_rows`` for addressed macros).
+        latch_rows: rows of an address-decoded macro's address latches: ``1``,
+            or ``2`` to fold them and narrow the latch and controller band.
+            ``None`` (the default) picks the fold with `control_rows`
+            (`latch_fold`). A macro without latches and a controller, or a
+            sequential one, has one row.
+        control_rows: the controller's rows (``1``, ``2`` or ``3``). ``None``
+            chooses them: a sequential macro by its own fold search, an
+            address-decoded one with `latch_rows` (`latch_fold`), or the first
+            fold that builds when `latch_rows` is given.
     """
 
     array: RomArraySpec = field(default_factory=RomArraySpec)
@@ -635,7 +638,7 @@ class RomDecoderSpec:
     control: bool = False
     control_fingers: int = _AutoCount(4)
     precharge_fingers: int | None = None
-    latch_rows: int = 1
+    latch_rows: int | None = None
     control_rows: int | None = None
     flow_through: bool = False
     done_delay: int | None = _ResolvedDoneDelay(15)
@@ -865,17 +868,25 @@ class RomDecoderSpec:
             raise ValueError(
                 "the address latches feed the predecoders: latch needs predecode"
             )
-        if isinstance(self.latch_rows, bool) or not isinstance(self.latch_rows, int):
-            raise TypeError(f"latch_rows must be an integer, got {self.latch_rows!r}")
-        if self.latch_rows not in (1, 2):
-            raise ValueError(f"latch_rows must be 1 or 2, got {self.latch_rows}")
-        if self.latch_rows > 1:
-            if self.sequential or not self.latch:
-                raise ValueError("latch_rows=2 requires an addressed macro with latch=True")
-            if self.address_bits < self.latch_rows:
-                raise ValueError(
-                    f"cannot fold {self.address_bits} address latches across {self.latch_rows} rows"
+        if self.latch_rows is not None:
+            if isinstance(self.latch_rows, bool) or not isinstance(
+                self.latch_rows, int
+            ):
+                raise TypeError(
+                    f"latch_rows must be an integer, got {self.latch_rows!r}"
                 )
+            if self.latch_rows not in (1, 2):
+                raise ValueError(f"latch_rows must be 1 or 2, got {self.latch_rows}")
+            if self.latch_rows > 1:
+                if self.sequential or not self.latch:
+                    raise ValueError(
+                        "latch_rows=2 requires an addressed macro with latch=True"
+                    )
+                if self.address_bits < self.latch_rows:
+                    raise ValueError(
+                        f"cannot fold {self.address_bits} address latches across "
+                        f"{self.latch_rows} rows"
+                    )
         if self.control_rows is not None:
             if isinstance(self.control_rows, bool) or not isinstance(
                 self.control_rows, int
@@ -889,7 +900,11 @@ class RomDecoderSpec:
                 )
             if not self.control:
                 raise ValueError("control_rows requires control=True")
-            if not self.sequential and self.control_rows < self.latch_rows:
+            if (
+                not self.sequential
+                and self.latch_rows is not None
+                and self.control_rows < self.latch_rows
+            ):
                 raise ValueError(
                     f"control_rows ({self.control_rows}) must be >= latch_rows ({self.latch_rows})"
                 )
@@ -2616,8 +2631,58 @@ class RomDecoderSpec:
         return RomAddressLatchRowSpec(
             latches=self.address_bits,
             vt=self.effective_periph_vt,
-            rows=self.latch_rows,
+            rows=self.effective_latch_rows,
         )
+
+    @property
+    def _searches_fold(self) -> bool:
+        """Whether `latch_fold` chooses this macro's latch rows (and, with
+        `control_rows` ``None``, its controller rows): an address-decoded macro
+        with latches and a controller, and `latch_rows` ``None``."""
+        return (
+            not self.sequential
+            and self.latch
+            and self.control
+            and self.latch_rows is None
+        )
+
+    @cached_property
+    def latch_fold(self) -> tuple[int, int]:
+        """``(latch rows, controller rows)`` of an address-decoded macro.
+
+        With `latch_rows` ``None``, each legal pair is laid out: one or two
+        latch rows, and each controller fold that builds beside them (or the
+        given `control_rows`). The smallest macro is kept if its typical read
+        is no slower than the default's, one latch row and the first
+        controller fold that builds (`rom_search._choose_addressed_fold`, the
+        sequential fold's rule). Folding narrows the band the latches and
+        controller share and adds a row to it, so it pays only where that band
+        sets the macro's width. With `latch_rows` given, the controller takes
+        the first fold that builds, as before.
+        """
+        if not self._searches_fold:
+            return (self.effective_latch_rows, self.control_row.rows)
+        from .rom_search import _choose_addressed_fold
+
+        return _choose_addressed_fold(self)
+
+    @property
+    def effective_latch_rows(self) -> int:
+        """The address latches' rows: `latch_rows`, or with ``None`` the fold's."""
+        if self.latch_rows is not None:
+            return self.latch_rows
+        if self._searches_fold:
+            return self.latch_fold[0]
+        return 1
+
+    @property
+    def fold_moved(self) -> bool:
+        """Whether an address-decoded macro's latches or controller sit in
+        other rows than the unfolded default's."""
+        if self.sequential or not self.control:
+            return False
+        latch_rows = self.effective_latch_rows
+        return latch_rows != 1 or self.control_row.rows != self._default_control_rows(1)
 
     @cached_property
     def latch_y(self) -> int:
@@ -3592,69 +3657,101 @@ class RomDecoderSpec:
 
     @property
     def _plain_control_row(self) -> RomControlSpec:
-        rs = self.latch_row
-        if not self.selective_precharge:
-            if self.control_rows is not None:
-                row_choices: tuple[int, ...] = (self.control_rows,)
-            elif self.latch_rows > 1:
-                row_choices = (2, 3)
-            else:
-                row_choices = (
-                    ((2, 3) if self.mux >= 4 else (1, 2))
-                    if self.chip_enable
-                    else ((2,) if self.mux >= 4 else (1,))
-                )
-            last_err: ValueError | None = None
-            for ctrl_rows in row_choices:
-                try:
-                    return RomControlSpec(
-                        fingers=self.control_fingers,
-                        edge=self.flow_through,
-                        sample_feedback=self.sample_feedback,
-                        done_delay=self.done_delay,
-                        n_fins=rs.n_fins,
-                        p_fins=rs.p_fins,
-                        band_height=rs.band_height,
-                        vt=rs.vt,
-                        rows=ctrl_rows,
-                        mux=self.mux,
-                        chip_enable=self.chip_enable,
-                        sample_fingers=self.effective_sample_fingers,
-                        precharge_fingers=self.precharge_fingers,
-                    )
-                except ValueError as exc:
-                    last_err = exc
-            assert last_err is not None
-            raise last_err
-        assert self.prech_delay is not None
         if self.control_rows is not None:
-            row_choices = (self.control_rows,)
+            choices: tuple[int, ...] = (self.control_rows,)
+        elif self._searches_fold:
+            choices = (self.latch_fold[1],)
         else:
-            row_choices = (3,) if self.mux == 8 and self.prech_delay > 14 else (2, 3)
-            row_choices = tuple(r for r in row_choices if r >= self.latch_rows)
-        last_err = None
-        for ctrl_rows in row_choices:
+            choices = self._plain_control_row_choices(self.effective_latch_rows)
+        last_err: ValueError | None = None
+        for ctrl_rows in choices:
             try:
-                return RomControlSpec(
-                    fingers=self.control_fingers,
-                    edge=self.flow_through,
-                    sample_feedback=self.sample_feedback,
-                    done_delay=self.done_delay,
-                    n_fins=rs.n_fins,
-                    p_fins=rs.p_fins,
-                    band_height=rs.band_height,
-                    vt=rs.vt,
-                    rows=ctrl_rows,
-                    mux=self.mux,
-                    selective_precharge=True,
-                    prech_delay=self.prech_delay,
-                    chip_enable=self.chip_enable,
-                    sample_fingers=self.effective_sample_fingers,
-                )
+                return self._plain_control(ctrl_rows)
             except ValueError as exc:
                 last_err = exc
         assert last_err is not None
         raise last_err
+
+    def _plain_control_row_choices(self, latch_rows: int) -> tuple[int, ...]:
+        """An address-decoded controller's row counts beside `latch_rows`
+        latch rows, in the original preference order."""
+        if not self.selective_precharge:
+            if latch_rows > 1:
+                return (2, 3)
+            if self.chip_enable:
+                return (2, 3) if self.mux >= 4 else (1, 2)
+            return (2,) if self.mux >= 4 else (1,)
+        assert self.prech_delay is not None
+        choices = (3,) if self.mux == 8 and self.prech_delay > 14 else (2, 3)
+        return tuple(r for r in choices if r >= latch_rows)
+
+    def _default_control_rows(self, latch_rows: int) -> int:
+        """The first of `_plain_control_row_choices` whose controller builds:
+        the rows an address-decoded macro used before the fold was searched."""
+        known = self._default_control_rows_known
+        if latch_rows in known:
+            return known[latch_rows]
+        last_err: ValueError | None = None
+        for ctrl_rows in self._plain_control_row_choices(latch_rows):
+            try:
+                self._plain_control(ctrl_rows)
+            except ValueError as exc:
+                last_err = exc
+                continue
+            known[latch_rows] = ctrl_rows
+            return ctrl_rows
+        assert last_err is not None
+        raise last_err
+
+    @cached_property
+    def _default_control_rows_known(self) -> dict[int, int]:
+        """`_default_control_rows` by latch rows, as found: the cell name asks often."""
+        return {}
+
+    def _plain_control(self, ctrl_rows: int) -> RomControlSpec:
+        """The address-decoded controller folded into `ctrl_rows` rows."""
+        rs = self.latch_row if self.latch_rows is not None else self._unfolded_latch_row
+        if not self.selective_precharge:
+            return RomControlSpec(
+                fingers=self.control_fingers,
+                edge=self.flow_through,
+                sample_feedback=self.sample_feedback,
+                done_delay=self.done_delay,
+                n_fins=rs.n_fins,
+                p_fins=rs.p_fins,
+                band_height=rs.band_height,
+                vt=rs.vt,
+                rows=ctrl_rows,
+                mux=self.mux,
+                chip_enable=self.chip_enable,
+                sample_fingers=self.effective_sample_fingers,
+                precharge_fingers=self.precharge_fingers,
+            )
+        assert self.prech_delay is not None
+        return RomControlSpec(
+            fingers=self.control_fingers,
+            edge=self.flow_through,
+            sample_feedback=self.sample_feedback,
+            done_delay=self.done_delay,
+            n_fins=rs.n_fins,
+            p_fins=rs.p_fins,
+            band_height=rs.band_height,
+            vt=rs.vt,
+            rows=ctrl_rows,
+            mux=self.mux,
+            selective_precharge=True,
+            prech_delay=self.prech_delay,
+            chip_enable=self.chip_enable,
+            sample_fingers=self.effective_sample_fingers,
+        )
+
+    @property
+    def _unfolded_latch_row(self) -> RomAddressLatchRowSpec:
+        """The latch row with one row: its fins, bands and flavour are the
+        folded row's, without resolving the fold."""
+        return RomAddressLatchRowSpec(
+            latches=self.address_bits, vt=self.effective_periph_vt, rows=1
+        )
 
     @property
     def control_x(self) -> int:
@@ -4089,14 +4186,16 @@ class RomDecoderSpec:
             and self.precharge_fingers != self.control_fingers
             else ""
         )
-        fold_tag = (
-            (f"_lr{self.latch_rows}" if self.latch and self.latch_rows != 1 else "")
-            + (
-                f"_cr{self.control_rows}"
-                if self.control and not self.sequential and self.control_rows is not None
-                else ""
-            )
-        )
+        fold_tag = ""
+        if not self.sequential and self.control:
+            # Tag the rows a default build would not use, as given or chosen.
+            latch_rows = self.effective_latch_rows if self.latch else 1
+            if latch_rows != 1:
+                fold_tag += f"_lr{latch_rows}"
+            if self.control_row.rows != self._default_control_rows(latch_rows):
+                fold_tag += f"_cr{self.control_row.rows}"
+        elif self.latch and self.effective_latch_rows != 1:
+            fold_tag = f"_lr{self.effective_latch_rows}"
         return (
             f"rom_decoder_{self.array.cell_name.removeprefix('rom_array_')}"
             f"{'' if self.mux == 1 else f'_m{self.mux}'}"

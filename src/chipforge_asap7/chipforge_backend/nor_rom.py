@@ -267,7 +267,7 @@ def nor_rom_lunit_name(
     ce_paced: bool = NOR_ROM_DEFAULT_CE_PACED,
     sequential: bool = NOR_ROM_DEFAULT_SEQUENTIAL,
     precharge_fingers: int | None = None,
-    latch_rows: int = 1,
+    latch_rows: int | None = None,
     control_rows: int | None = None,
 ) -> str:
     """The name of the L-Unit macro hardened on a NOR ROM bank.
@@ -326,7 +326,7 @@ def nor_rom_lunit_name(
         name += "_sk"
     if precharge_fingers is not None:
         name += f"_pre{precharge_fingers}"
-    if latch_rows != 1:
+    if latch_rows is not None and latch_rows != 1:
         name += f"_lr{latch_rows}"
     if control_rows is not None:
         name += f"_cr{control_rows}"
@@ -357,7 +357,7 @@ def nor_rom_spec(
     wordline_m3: int = 18,
     sample_m3: int = 18,
     precharge_fingers: int | None = None,
-    latch_rows: int = 1,
+    latch_rows: int | None = None,
     control_rows: int | None = None,
 ) -> RomDecoderSpec:
     """Build the edge-pinned `RomDecoderSpec` for one bank slice.
@@ -370,6 +370,10 @@ def nor_rom_spec(
     sequential-wordline streaming NOR ROM (edge flow-through, chip-enabled,
     no address bus, synchronous ``REWIND``). For a sequential macro,
     ``control_inset_cpp="auto"`` searches for a smaller controller floorplan.
+    An address-decoded macro folds its address latches and controller into
+    the rows that make it smallest without slowing its read
+    (`RomDecoderSpec.latch_fold`) unless ``latch_rows`` and ``control_rows``
+    are given.
     """
     _validate_nor_rom_options(
         column_mux,
@@ -495,7 +499,7 @@ def _plan_geometry(spec: RomDecoderSpec) -> tuple[dict[str, Any], dict[str, Any]
         geometry["skew-sense"] = True
     if spec.precharge_fingers is not None:
         geometry["precharge-fingers"] = spec.precharge_fingers
-    if spec.latch_rows != 1:
+    if spec.latch_rows is not None:
         geometry["latch-rows"] = spec.latch_rows
     if spec.control_rows is not None:
         geometry["control-rows"] = spec.control_rows
@@ -515,7 +519,7 @@ def _plan_geometry(spec: RomDecoderSpec) -> tuple[dict[str, Any], dict[str, Any]
     }
     if spec.precharge_fingers is not None:
         kwargs["precharge_fingers"] = spec.precharge_fingers
-    if spec.latch_rows != 1:
+    if spec.latch_rows is not None:
         kwargs["latch_rows"] = spec.latch_rows
     if spec.control_rows is not None:
         kwargs["control_rows"] = spec.control_rows
@@ -550,7 +554,7 @@ def plan_nor_rom(
     carry_spacing_cycles: int | None = None,
     carry_period: int | None = None,
     precharge_fingers: int | None = None,
-    latch_rows: int = 1,
+    latch_rows: int | None = None,
     control_rows: int | None = None,
 ) -> NorRomPlan:
     """The smallest `words` x `bits` bank whose Liberty meets `target_period_ps`

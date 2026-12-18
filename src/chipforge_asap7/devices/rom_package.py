@@ -534,6 +534,15 @@ def _run_lvs(
     return not matched
 
 
+def _resolved_fold(spec: RomDecoderSpec) -> dict[str, int]:
+    """The address latches' and controller's rows an address-decoded macro was
+    built with, so the manifest's spec rebuilds it without a search."""
+    if spec.sequential or not (spec.latch and spec.control):
+        return {}
+    latch_rows, control_rows = spec.latch_fold
+    return {"latch_rows": latch_rows, "control_rows": control_rows}
+
+
 def write_rom_package(
     spec: RomDecoderSpec,
     programmed: Iterable[tuple[int, int]],
@@ -763,7 +772,11 @@ def write_rom_package(
         }
 
     report = {
-        "spec": {**asdict(spec), "control_inset_cpp": spec.inset_cpp},
+        "spec": {
+            **asdict(spec),
+            "control_inset_cpp": spec.inset_cpp,
+            **_resolved_fold(spec),
+        },
         "top_cell": name,
         "programming": {
             "digest": programming_digest(sites),

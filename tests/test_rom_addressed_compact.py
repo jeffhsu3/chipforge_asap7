@@ -3,7 +3,10 @@ and folded addressed latches/controller."""
 
 from __future__ import annotations
 
+import json
 import random
+import shutil
+from dataclasses import replace
 
 import gdspy
 import pytest
@@ -15,9 +18,10 @@ from chipforge_asap7.devices import (
     build_rom,
 )
 from chipforge_asap7.devices.rom_control import RomControlSpec
+from chipforge_asap7.devices.rom_package import sites_from_words, write_rom_package
 from chipforge_asap7.devices.rom_predecode_spice import predecode_network
 from chipforge_asap7.devices.rom_search import rom_metrics
-from chipforge_asap7.devices.rom_timing import _energy_sites
+from chipforge_asap7.devices.rom_timing import _energy_sites, circuit_digest
 from chipforge_asap7.devices.rom_views import (
     estimate_timing,
     estimated_pin_columns,
@@ -97,7 +101,7 @@ def test_non_pow2_addressed_decode_is_exact_with_no_out_of_range_wordlines(words
         addrs = list(range(1 << ab))
     else:
         addrs = [
-            *range(0, 64),
+            *range(64),
             *range(words // 2 - 32, words // 2 + 32),
             *range(words - 64, 1 << ab),
         ]
@@ -220,6 +224,7 @@ def test_independent_precharge_fingers_in_control_and_decoder():
 
 
 def test_folded_addressed_latches_and_controller_shrink_flux_macros():
+    # One latch row and a one-row controller: the layout before the fold was searched.
     base_512 = RomDecoderSpec(
         RomArraySpec(words=512, bits=532, strap_every=64, bitcell=RomBitcellSpec(fins=1)),
         flow_through=True,
@@ -227,6 +232,8 @@ def test_folded_addressed_latches_and_controller_shrink_flux_macros():
         banks=2,
         chip_enable=True,
         ce_paced=True,
+        latch_rows=1,
+        control_rows=1,
     )
     unfolded_480 = RomDecoderSpec(
         RomArraySpec(words=480, bits=532, strap_every=64, bitcell=RomBitcellSpec(fins=1)),
@@ -235,6 +242,8 @@ def test_folded_addressed_latches_and_controller_shrink_flux_macros():
         banks=2,
         chip_enable=True,
         ce_paced=True,
+        latch_rows=1,
+        control_rows=1,
     )
     folded_480 = RomDecoderSpec(
         RomArraySpec(words=480, bits=532, strap_every=64, bitcell=RomBitcellSpec(fins=1)),
@@ -310,3 +319,51 @@ def test_non_pow2_folded_pre8_skew_macro_is_drc_clean(
     lib = _library()
     top = build_rom(spec, sites, lib=lib)
     assert asap7_drc(lib, top, tag=f"addr_{words}x{bits}_b{banks}") == []
+
+
+def _flow_through(words: int, bits: int, **options) -> RomDecoderSpec:
+    return RomDecoderSpec(
+        RomArraySpec(words, bits), flow_through=True, edge_pins=True, **options
+    )
+
+
+def test_address_decoded_macros_fold_where_that_is_smaller():
+    # 64x32 mux 2: two latch rows narrow the band the latches and controller share.
+    folded = _flow_through(64, 32, mux=2)
+    unfolded = _flow_through(64, 32, mux=2, latch_rows=1)
+    assert folded.latch_rows is None and folded.latch_fold == (2, 2)
+    assert unfolded.latch_fold == (1, 1) and not unfolded.fold_moved
+    assert folded.latch_row.rows == 2 and folded.control_row.rows == 2
+    assert rom_metrics(folded).area_um2 < rom_metrics(unfolded).area_um2
+    assert "_lr2" in folded.cell_name and "_lr" not in unfolded.cell_name
+    # The same transistors in other rows load other wires.
+    assert circuit_digest(folded) != circuit_digest(unfolded)
+    # The fold is read when needed, so a spec rebuilt by replace() searches again.
+    assert replace(folded, done_delay=folded.done_delay).latch_fold == (2, 2)
+    # Given the rows it chose, the spec builds the same macro without a search.
+    assert replace(folded, latch_rows=2, control_rows=2).cell_name == folded.cell_name
+    # The fold is judged with the edge pins, so the core without them matches.
+    assert replace(folded, edge_pins=False).latch_fold == (2, 2)
+    # 64x16 mux 2 with chip enable keeps one latch row and folds the controller.
+    ce = _flow_through(64, 16, mux=2, chip_enable=True)
+    assert ce.latch_fold == (1, 2)
+    assert "_cr2" in ce.cell_name and "_lr" not in ce.cell_name
+    # Where folding is not smaller, the default keeps its layout and its name.
+    plain = _flow_through(32, 8)
+    assert plain.latch_fold == (1, 1) and not plain.fold_moved
+    assert plain.cell_name == _flow_through(32, 8, latch_rows=1).cell_name
+    # A given latch row count takes the controller's first fold that builds.
+    assert _flow_through(64, 32, mux=2, latch_rows=2).control_row.rows == 2
+
+
+def test_a_default_folded_macro_is_drc_and_lvs_clean(tmp_path):
+    if not all(shutil.which(tool) for tool in ("gdscheck", "klayout")):
+        pytest.skip("gdscheck and KLayout are required")
+    spec = _flow_through(64, 32, mux=2)
+    assert spec.latch_fold == (2, 2)
+    sites = sites_from_words([w * 131 + 17 for w in range(64)], spec)
+    assert not write_rom_package(spec, sites, tmp_path, drc=True, lvs=True)
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert (manifest["spec"]["latch_rows"], manifest["spec"]["control_rows"]) == (2, 2)
+    result = manifest["artifacts"]["macro"]
+    assert result["drc"] == {} and result["lvs"] == "passed"

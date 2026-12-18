@@ -267,6 +267,75 @@ def _select_sequential_control(
     return baseline.control_row
 
 
+# Address-decoded folds, keyed by the spec's field values. Specs rebuilt by
+# replace() without a geometry change, such as the CLI's timer pass, reuse them.
+_ADDRESSED_FOLDS: OrderedDict[tuple[Any, ...], tuple[int, int]] = OrderedDict()
+_ADDRESSED_FOLDS_KEPT = 64
+
+
+def _choose_addressed_fold(spec: RomDecoderSpec) -> tuple[int, int]:
+    """``(latch rows, controller rows)`` for an address-decoded macro whose
+    `latch_rows` is ``None`` (`RomDecoderSpec.latch_fold`).
+
+    Every legal pair is laid out: one or two latch rows (two needs two
+    latches) and each controller fold that builds beside them, or the given
+    `control_rows`. The smallest routed macro is kept if its typical read is
+    no slower than the default's, which is the first pair: one latch row and
+    the first controller fold that builds. Ties keep the default. This is
+    `_select_sequential_control`'s rule. Each pair is judged on the macro
+    with its edge pins, the one that ships, so a twin without them (built to
+    check the core or to plan its pins) has the same fold.
+    """
+    key = tuple(
+        True if f.name == "edge_pins" else getattr(spec, f.name) for f in fields(spec)
+    )
+    if key in _ADDRESSED_FOLDS:
+        _ADDRESSED_FOLDS.move_to_end(key)
+        return _ADDRESSED_FOLDS[key]
+    latch_choices = (1, 2) if spec.address_bits >= 2 else (1,)
+    layouts: list[tuple[int, tuple[int, int], RomDecoderSpec]] = []
+    last_error: ValueError | None = None
+    for latch_rows in latch_choices:
+        rows = (
+            (spec.control_rows,)
+            if spec.control_rows is not None
+            else spec._plain_control_row_choices(latch_rows)
+        )
+        for ctrl_rows in rows:
+            if ctrl_rows < latch_rows:
+                continue
+            try:
+                trial = replace(
+                    spec, latch_rows=latch_rows, control_rows=ctrl_rows, edge_pins=True
+                )
+                width, height = _macro_dimensions(trial)
+            except ValueError as exc:
+                last_error = exc
+                continue
+            layouts.append((width * height, (latch_rows, ctrl_rows), trial))
+    if not layouts:
+        assert last_error is not None
+        raise last_error
+    _, fold, baseline = layouts[0]
+    _, compact_fold, compact = min(layouts, key=lambda layout: layout[0])
+    if compact is not baseline:
+
+        def read_period(layout: RomDecoderSpec) -> float:
+            try:
+                timing = rom_timing(layout, "typical")
+            except ValueError:
+                return math.inf
+            return max(timing.min_period, timing.edge_period)
+
+        compact_period = read_period(compact)
+        if math.isfinite(compact_period) and compact_period <= read_period(baseline):
+            fold = compact_fold
+    _ADDRESSED_FOLDS[key] = fold
+    if len(_ADDRESSED_FOLDS) > _ADDRESSED_FOLDS_KEPT:
+        _ADDRESSED_FOLDS.popitem(last=False)
+    return fold
+
+
 @dataclass(frozen=True)
 class RomCandidate:
     spec: RomDecoderSpec
@@ -727,7 +796,7 @@ def target_geometry(spec: RomDecoderSpec) -> dict[str, Any]:
     }
     if spec.precharge_fingers is not None:
         out["precharge-fingers"] = spec.precharge_fingers
-    if spec.latch_rows != 1:
+    if spec.latch_rows is not None:
         out["latch-rows"] = spec.latch_rows
     if spec.control_rows is not None:
         out["control-rows"] = spec.control_rows

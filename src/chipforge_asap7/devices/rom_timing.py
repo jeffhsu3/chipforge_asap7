@@ -3741,6 +3741,11 @@ def circuit_digest(spec: RomDecoderSpec) -> str:
         placed = spec.control_row.placed_gates
         locations = sorted((net, gate.row, gate.column) for net, gate in placed.items())
         digest.update(repr(locations).encode())
+    if spec.fold_moved:
+        # So does folding an address-decoded macro's latches or controller.
+        placed = spec.control_row.placed_gates
+        locations = sorted((net, gate.row, gate.column) for net, gate in placed.items())
+        digest.update(repr((spec.effective_latch_rows, locations)).encode())
     if spec.inset_cpp is not None:
         routing = (spec.control_x, spec.control_terminal_y, sorted(spec.channel_track_y.items()))
         digest.update(repr(routing).encode())
