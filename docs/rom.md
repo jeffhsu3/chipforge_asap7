@@ -400,17 +400,18 @@ controller sit end to end above the bit arrays. The right array must clear
 their row ends so its wordlines can reach the decoder on M3. This sets the
 spine width even when the sense rows and bitline connections need less room.
 
-For a sequential ROM with one or two banks, `--control-inset-cpp` moves the controller
-into the filler between the left and right wordline drivers in the first
-three decoder row pairs. Its value locates the controller's left edge in
-54 nm gate pitches from the inner edge of the left array. The FINE and YSEL
+For a sequential ROM with one or two banks, the generator moves the
+controller into the filler between the left and right wordline drivers in
+the first three decoder row pairs, where that makes the macro smaller. This
+is the default (`--control-inset-cpp auto`); `--control-inset-cpp 0` keeps
+the controller beside the decoder. An integer places the controller's left edge
+that many 54 nm gate pitches from the inner edge of the left array. The FINE and YSEL
 rings stay next to the array. Mirroring the controller vertically brings
 its pins down to the rings. The band above the arrays then accommodates
 the rings and their M4 channel. A dual-bank macro carries the coarse clocks
 and sense controls across the upper array on its M5 bridges.
 
-Use `--control-inset-cpp auto` to pick the offset for a new size. The
-generator tries gate columns between the decoder risers and the first
+With `auto`, the generator tries gate columns between the decoder risers and the first
 right-hand wordline slot. It checks the channel, row ends and well taps,
 then picks the smallest estimated area that fits within the estimated
 width and height of the side-by-side layout. A tie keeps that layout. The

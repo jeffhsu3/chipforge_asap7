@@ -313,7 +313,8 @@ def test_mux2_buffer_placement_uses_the_narrower_routable_order():
 )
 def test_sequential_fold_minimizes_macro_footprint(monkeypatch, words, bits, mux, rows):
     def spec():
-        return nor_rom_spec(words, bits, column_mux=mux, sequential=True)
+        # The fold is chosen on the side-by-side layout; the inset moves that fold.
+        return nor_rom_spec(words, bits, column_mux=mux, sequential=True, control_inset_cpp=0)
 
     selected = spec()
     areas = {}
@@ -365,7 +366,7 @@ def test_sequential_fold_timing_with_local_output_pins():
 
 @pytest.mark.parametrize(("words", "bits", "mux", "offset"), [(64, 32, 2, 36), (1024, 192, 1, 50)])
 def test_inset_controller_fits_inside_the_decoder_and_shrinks_both_axes(words, bits, mux, offset):
-    ordinary = nor_rom_spec(words, bits, column_mux=mux, sequential=True)
+    ordinary = nor_rom_spec(words, bits, column_mux=mux, sequential=True, control_inset_cpp=0)
     inset = nor_rom_spec(words, bits, column_mux=mux, sequential=True, control_inset_cpp=offset)
     assert inset.control_row == ordinary.control_row
     assert inset.macro_name != ordinary.macro_name
@@ -390,6 +391,19 @@ def test_inset_control_rejects_a_clock_riser_in_the_window():
         nor_rom_spec(64, 32, control_inset_cpp=36)
 
 
+def test_sequential_macros_place_the_controller_inset_by_default():
+    spec = nor_rom_spec(64, 32, column_mux=2, sequential=True)
+    assert spec.control_inset_cpp is None and spec.inset_cpp is not None
+    assert replace(spec, done_delay=spec.done_delay).inset_cpp == spec.inset_cpp
+    side = nor_rom_spec(64, 32, column_mux=2, sequential=True, control_inset_cpp=0)
+    assert side.inset_cpp is None and side.macro_name != spec.macro_name
+    assert "_inset" in spec.macro_name and "_inset" not in side.macro_name
+    addressed = nor_rom_spec(64, 32, column_mux=2)
+    assert addressed.inset_cpp is None
+    with pytest.raises(ValueError, match="nonnegative integer or auto"):
+        nor_rom_spec(64, 32, column_mux=2, sequential=True, control_inset_cpp=-1)
+
+
 @pytest.mark.parametrize(
     ("words", "bits", "mux", "banks", "selective", "paced"),
     [
@@ -404,7 +418,7 @@ def test_inset_control_rejects_a_clock_riser_in_the_window():
 def test_auto_controller_inset_scales_to_weight_roms(words, bits, mux, banks, selective, paced):
     ordinary = nor_rom_spec(
         words, bits, column_mux=mux, banks=banks, fins=1, strap_every=64,
-        sequential=True, ce_paced=paced, selective_precharge=False,
+        sequential=True, ce_paced=paced, selective_precharge=False, control_inset_cpp=0,
     )
     if selective:
         # Preserve this placement regression with an explicit timer. The
@@ -450,7 +464,7 @@ def test_auto_controller_inset_is_searched_once_per_layout(monkeypatch):
     assert searches == [16, 16]
 
 
-@pytest.mark.parametrize("offset", [None, 36])
+@pytest.mark.parametrize("offset", [0, 36])
 def test_coarse_clock_channel_run_counts_in_both_floorplans(monkeypatch, offset):
     # Both floorplans route CPHI1, CPHI2 and PTR_RSTN along the M4 channel from
     # the controller to their risers, so both models must see that wire.
@@ -471,7 +485,7 @@ def test_coarse_clock_channel_run_counts_in_both_floorplans(monkeypatch, offset)
 
 
 def test_auto_controller_keeps_ordinary_layout_when_the_envelope_is_tied():
-    ordinary = nor_rom_spec(32, 52, fins=1, strap_every=64, sequential=True)
+    ordinary = nor_rom_spec(32, 52, fins=1, strap_every=64, sequential=True, control_inset_cpp=0)
     compact = replace(ordinary, control_inset_cpp="auto")
     assert compact.inset_cpp is not None
     with_gap = replace(compact, gap=8100)
@@ -479,7 +493,7 @@ def test_auto_controller_keeps_ordinary_layout_when_the_envelope_is_tied():
     assert with_gap.macro_name == replace(ordinary, gap=8100).macro_name
 
 
-@pytest.mark.parametrize("offset", [None, "auto"])
+@pytest.mark.parametrize("offset", [0, "auto"])
 def test_wide_dual_bank_coarse_routes_clear_upper_bitline_landings(offset):
     spec = RomDecoderSpec(
         RomArraySpec(1024, 592, RomBitcellSpec(fins=1), strap_every=64),
@@ -515,7 +529,7 @@ def test_inset_controller_programmed_macro_drc_and_lvs(tmp_path, words, bits, op
     if not all(_has_tool(tool) for tool in ("gdscheck", "klayout")):
         pytest.skip("gdscheck and KLayout are required")
     spec = nor_rom_spec(words, bits, sequential=True, **options)
-    assert rom_timing.circuit_digest(spec) != rom_timing.circuit_digest(replace(spec, control_inset_cpp=None))
+    assert rom_timing.circuit_digest(spec) != rom_timing.circuit_digest(replace(spec, control_inset_cpp=0))
     sites = sites_from_words([w * 131 + 17 for w in range(words)], spec)
     assert not write_rom_package(spec, sites, tmp_path, drc=True, lvs=True)
     manifest = json.loads((tmp_path / "manifest.json").read_text())
