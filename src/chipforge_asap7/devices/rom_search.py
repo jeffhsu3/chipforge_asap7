@@ -269,22 +269,25 @@ def _select_sequential_control(
 
 # Address-decoded folds, keyed by the spec's field values. Specs rebuilt by
 # replace() without a geometry change, such as the CLI's timer pass, reuse them.
-_ADDRESSED_FOLDS: OrderedDict[tuple[Any, ...], tuple[int, int]] = OrderedDict()
+_ADDRESSED_FOLDS: OrderedDict[tuple[Any, ...], tuple[int, int, bool]] = OrderedDict()
 _ADDRESSED_FOLDS_KEPT = 64
 
 
-def _choose_addressed_fold(spec: RomDecoderSpec) -> tuple[int, int]:
-    """``(latch rows, controller rows)`` for an address-decoded macro whose
-    `latch_rows` is ``None`` (`RomDecoderSpec.latch_fold`).
+def _choose_addressed_fold(spec: RomDecoderSpec) -> tuple[int, int, bool]:
+    """``(latch rows, controller rows, stacked DONE)`` for an address-decoded
+    macro whose `latch_rows` is ``None`` (`RomDecoderSpec.latch_fold`).
 
     Every legal pair is laid out: one or two latch rows (two needs two
     latches) and each controller fold that builds beside them, or the given
-    `control_rows`. The smallest routed macro is kept if its typical read is
-    no slower than the default's, which is the first pair: one latch row and
-    the first controller fold that builds. Ties keep the default. This is
-    `_select_sequential_control`'s rule. Each pair is judged on the macro
-    with its edge pins, the one that ships, so a twin without them (built to
-    check the core or to plan its pins) has the same fold.
+    `control_rows`. A fold takes its narrowest controller that routes, with
+    the ``DONE`` timer a stacked chain where that narrows it and
+    `stacked_delay` allows. The smallest routed macro is kept if its typical
+    read is no slower than the default's, which is the first pair: one latch
+    row and the first controller fold that builds. Ties keep the default.
+    This is the sequential fold's rule (`_select_sequential_control`). Each
+    pair is judged on the macro with its edge pins, the one that ships, so a
+    twin without them (built to check the core or to plan its pins) has the
+    same fold.
     """
     key = tuple(
         True if f.name == "edge_pins" else getattr(spec, f.name) for f in fields(spec)
@@ -293,7 +296,7 @@ def _choose_addressed_fold(spec: RomDecoderSpec) -> tuple[int, int]:
         _ADDRESSED_FOLDS.move_to_end(key)
         return _ADDRESSED_FOLDS[key]
     latch_choices = (1, 2) if spec.address_bits >= 2 else (1,)
-    layouts: list[tuple[int, tuple[int, int], RomDecoderSpec]] = []
+    layouts: list[tuple[int, tuple[int, int, bool], RomDecoderSpec]] = []
     last_error: ValueError | None = None
     for latch_rows in latch_choices:
         rows = (
@@ -304,15 +307,31 @@ def _choose_addressed_fold(spec: RomDecoderSpec) -> tuple[int, int]:
         for ctrl_rows in rows:
             if ctrl_rows < latch_rows:
                 continue
-            try:
-                trial = replace(
-                    spec, latch_rows=latch_rows, control_rows=ctrl_rows, edge_pins=True
+            variants: list[tuple[int, bool, RomDecoderSpec]] = []
+            for stacked in spec._done_stack_choices:
+                try:
+                    trial = replace(
+                        spec,
+                        latch_rows=latch_rows,
+                        control_rows=ctrl_rows,
+                        stacked_delay=stacked,
+                        edge_pins=True,
+                    )
+                    variants.append((trial.control_row.columns, stacked, trial))
+                except ValueError as exc:
+                    last_error = exc
+            # The narrowest controller of this fold that routes in the macro;
+            # an equal width keeps the inverters.
+            for _, stacked, trial in sorted(variants, key=lambda v: (v[0], v[1])):
+                try:
+                    width, height = _macro_dimensions(trial)
+                except ValueError as exc:
+                    last_error = exc
+                    continue
+                layouts.append(
+                    (width * height, (latch_rows, ctrl_rows, trial.control_row.stacked_done), trial)
                 )
-                width, height = _macro_dimensions(trial)
-            except ValueError as exc:
-                last_error = exc
-                continue
-            layouts.append((width * height, (latch_rows, ctrl_rows), trial))
+                break
     if not layouts:
         assert last_error is not None
         raise last_error

@@ -761,8 +761,12 @@ def test_registered_droop_uses_selected_mux_way_and_first_threshold_crossing(
     assert limit == pytest.approx(1000 + (0.6 - 0.7 * 2 / 3) * 10000)
 
 
-def test_done_waits_for_far_sample_even_when_only_a_near_bit_is_probed():
-    spec = RomDecoderSpec(RomArraySpec(64, 32), mux=4, flow_through=True, edge_pins=True)
+@pytest.mark.parametrize("stacked", [None, False], ids=["stacked", "inverters"])
+def test_done_waits_for_far_sample_even_when_only_a_near_bit_is_probed(stacked):
+    spec = RomDecoderSpec(
+        RomArraySpec(64, 32), mux=4, flow_through=True, edge_pins=True, stacked_delay=stacked
+    )
+    assert spec.control_row.stacked_done == (stacked is None)
     lane = spec.sense_lane
     near = max(lane.data_bits, key=lambda bit: lane.leaf_plan[bit].row)
     assert lane.leaf_plan[near].row > lane.feedback_row
@@ -773,8 +777,11 @@ def test_done_waits_for_far_sample_even_when_only_a_near_bit_is_probed():
     assert any(
         d.gate.startswith("SAMPLE@") and d.drain == lane.feedback_net for d in devices
     )
+    # The DONE timer's first stage, an inverter or a stacked chain's, takes
+    # the far end of the feedback ladder.
+    first = ("MC_MP_DONE_", "MC_MN_DONE_") if stacked is None else ("MC_MP_DL0_", "MC_MN_DL0_")
     assert {
-        d.gate for d in devices if d.name.startswith(("MC_MP_DL0_", "MC_MN_DL0_"))
+        d.gate for d in devices if d.name.startswith(first) and d.gate.startswith("SAMPLE_ACKB")
     } == {feedback[-1][2]}
 
 

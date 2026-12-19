@@ -81,21 +81,26 @@ def anchor_spec(argv: Sequence[str]) -> RomDecoderSpec:
     """The spec ``asap7-rom argv --characterize ...`` simulates: its pins at
     the edge.
 
-    An address-decoded macro chooses how its latches fold
-    (`RomDecoderSpec.latch_fold`), and the shipped anchors were measured with
-    them in one row, before it did. An anchor that does not give
-    ``--latch-rows`` is that layout; one measured on a folded macro names
-    its rows.
+    An address-decoded macro chooses how its latches fold and whether its
+    ``DONE`` timer is a stacked chain (`RomDecoderSpec.latch_fold`). The
+    shipped anchors were measured before it did, with one latch row and an
+    inverter chain: an anchor that gives neither ``--latch-rows`` nor
+    ``--stacked-delay`` is that layout, and one measured on a newer macro
+    names its choices.
     """
     from .cli import parse_spec
 
-    argv = list(argv)
-    if "--latch-rows" not in argv:
-        argv += ["--latch-rows", "1"]
     args = parse_spec(
-        RomDecoderSpec, argv, description="ROM timing anchor", derived=CLI_DERIVED
+        RomDecoderSpec, list(argv), description="ROM timing anchor", derived=CLI_DERIVED
     )
-    return replace(args.spec, edge_pins=True)
+    spec = args.spec
+    measured: dict[str, Any] = {}
+    if not spec.sequential:
+        if spec.latch_rows is None:
+            measured["latch_rows"] = 1
+        if spec.stacked_delay is None:
+            measured["stacked_delay"] = False
+    return replace(spec, edge_pins=True, **measured)
 
 
 def measured_limits(corner: dict[str, Any]) -> dict[str, float]:

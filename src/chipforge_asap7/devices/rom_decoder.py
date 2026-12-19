@@ -589,11 +589,11 @@ class RomDecoderSpec:
             is ``"lvt"`` or ``"slvt"`` to raise the sense trip point.
         sample_m3: width in nm (18 or 36) between SAMPLE taps and on the
             feedback riser of a muxed sequential macro.
-        stacked_delay: in a sequential macro, draw the controller's ``DONE``
-            and ``P2DONE`` timers as stacked delay chains
+        stacked_delay: draw the controller's ``DONE`` timer, and a sequential
+            macro's ``P2DONE`` timer, as stacked delay chains
             (`chipforge_asap7.devices.delay_cell`) sized for their inverter
             targets wherever that narrows the controller. ``None``
-            (the default) is on for sequential macros.
+            (the default) is on for sequential and flow-through macros.
         control_inset_cpp: place the sequential controller in the wordline
             decoder, this many 54 nm gate pitches from the left array's inner
             edge. The controller pins then face down towards the shift rings.
@@ -692,8 +692,8 @@ class RomDecoderSpec:
             raise TypeError(f"sequential must be a bool, got {self.sequential!r}")
         if self.stacked_delay is not None and not isinstance(self.stacked_delay, bool):
             raise TypeError(f"stacked_delay must be a bool, got {self.stacked_delay!r}")
-        if self.stacked_delay and not self.sequential:
-            raise ValueError("stacked_delay needs a sequential macro")
+        if self.stacked_delay and not (self.sequential or self.flow_through):
+            raise ValueError("stacked_delay needs a sequential or flow-through macro")
         if self.shift_delay is not None:
             if isinstance(self.shift_delay, bool) or not isinstance(
                 self.shift_delay, int
@@ -2673,6 +2673,11 @@ class RomDecoderSpec:
         """
         if not self._searches_fold:
             return (self.effective_latch_rows, self.control_row.rows)
+        return self._addressed_layout[:2]
+
+    @cached_property
+    def _addressed_layout(self) -> tuple[int, int, bool]:
+        """`latch_fold`'s search, with whether the ``DONE`` timer is stacked."""
         from .rom_search import _choose_addressed_fold
 
         return _choose_addressed_fold(self)
@@ -3638,7 +3643,9 @@ class RomDecoderSpec:
     @property
     def stacked_timers(self) -> bool:
         """Whether the controller's timers may be stacked delay chains."""
-        return self.sequential if self.stacked_delay is None else self.stacked_delay
+        if self.stacked_delay is None:
+            return self.sequential or self.flow_through
+        return self.stacked_delay
 
     def _sequential_control(
         self, ctrl_rows: int, stacked_done: bool, stacked_shift: bool
@@ -3668,20 +3675,51 @@ class RomDecoderSpec:
 
     @property
     def _plain_control_row(self) -> RomControlSpec:
+        if self._searches_fold:
+            _, ctrl_rows, stacked = self._addressed_layout
+            return self._plain_control(ctrl_rows, stacked=stacked)
         if self.control_rows is not None:
             choices: tuple[int, ...] = (self.control_rows,)
-        elif self._searches_fold:
-            choices = (self.latch_fold[1],)
         else:
             choices = self._plain_control_row_choices(self.effective_latch_rows)
         last_err: ValueError | None = None
         for ctrl_rows in choices:
-            try:
-                return self._plain_control(ctrl_rows)
-            except ValueError as exc:
-                last_err = exc
+            built = []
+            for stacked in self._done_stack_choices:
+                try:
+                    built.append(self._plain_control(ctrl_rows, stacked=stacked))
+                except ValueError as exc:
+                    last_err = exc
+            if built:
+                # The DONE chain is stacked only where that narrows the controller.
+                return min(built, key=lambda c: (c.columns, c.stacked_done))
         assert last_err is not None
         raise last_err
+
+    @cached_property
+    def _done_stack_choices(self) -> tuple[bool, ...]:
+        """Whether an address-decoded controller may try a stacked ``DONE``
+        chain: allowed (`stacked_timers`), more than one stage, and a chain
+        checked in for its rows that is narrower than the inverters."""
+        if not (self.stacked_timers and self.flow_through) or self.sequential:
+            return (False,)
+        assert self.done_delay is not None
+        if self.done_delay < 2:
+            return (False,)
+        frame = None
+        for rows in (1, 2, 3):
+            try:
+                frame = self._plain_control(rows).delay_frame(0)
+            except ValueError:
+                continue
+            break
+        if frame is None:
+            return (False,)
+        site = "ack" if self.sample_feedback else "sn"
+        routed = checked_in_chain(self.done_delay, self.done_delay % 2 == 1, site, frame)
+        if routed is None or routed.columns >= 2 * self.done_delay:
+            return (False,)
+        return (True, False)
 
     def _plain_control_row_choices(self, latch_rows: int) -> tuple[int, ...]:
         """An address-decoded controller's row counts beside `latch_rows`
@@ -3719,8 +3757,9 @@ class RomDecoderSpec:
         """`_default_control_rows` by latch rows, as found: the cell name asks often."""
         return {}
 
-    def _plain_control(self, ctrl_rows: int) -> RomControlSpec:
-        """The address-decoded controller folded into `ctrl_rows` rows."""
+    def _plain_control(self, ctrl_rows: int, *, stacked: bool = False) -> RomControlSpec:
+        """The address-decoded controller folded into `ctrl_rows` rows, its
+        ``DONE`` timer a stacked chain with `stacked`."""
         rs = self.latch_row if self.latch_rows is not None else self._unfolded_latch_row
         if not self.selective_precharge:
             return RomControlSpec(
@@ -3737,6 +3776,7 @@ class RomDecoderSpec:
                 chip_enable=self.chip_enable,
                 sample_fingers=self.effective_sample_fingers,
                 precharge_fingers=self.precharge_fingers,
+                stacked_done=stacked,
             )
         assert self.prech_delay is not None
         return RomControlSpec(
@@ -3754,6 +3794,7 @@ class RomDecoderSpec:
             prech_delay=self.prech_delay,
             chip_enable=self.chip_enable,
             sample_fingers=self.effective_sample_fingers,
+            stacked_done=stacked,
         )
 
     @property
@@ -4187,7 +4228,7 @@ class RomDecoderSpec:
         seq_tag = f"_seq{self.shift_delay}" if self.sequential else ""
         if self.sample_m3 != 18:
             seq_tag += f"_smp{self.sample_m3}"
-        seq_tag += "_sd" if self.stacked_timers else ""
+        seq_tag += "_sd" if self.sequential and self.stacked_timers else ""
         if (
             self.sequential
             and self.control_row.rows != self._sequential_control_rows[0]
@@ -4210,6 +4251,8 @@ class RomDecoderSpec:
                 fold_tag += f"_lr{latch_rows}"
             if self.control_row.rows != self._default_control_rows(latch_rows):
                 fold_tag += f"_cr{self.control_row.rows}"
+            if self.control_row.stacked_done:
+                fold_tag += "_sd"
         elif self.latch and self.effective_latch_rows != 1:
             fold_tag = f"_lr{self.effective_latch_rows}"
         return (

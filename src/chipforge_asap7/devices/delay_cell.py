@@ -57,6 +57,9 @@ __all__ = [
     "BETA",
     "MAX_STACK",
     "OUT_STACK",
+    "ADDRESSED_FRAME",
+    "ADDRESSED_TARGETS",
+    "FRAMES",
     "SITES",
     "DelayChain",
     "MissingDelayChain",
@@ -120,6 +123,14 @@ class DelayFrame:
                 self.bar_hi,
             )
         )
+
+
+#: The address-decoded controller's rows, which share the address latches'
+#: 243 nm bands (`RomControlSpec.delay_frame`). `DelayFrame()` is the
+#: sequential controller's, on 270 nm bands.
+ADDRESSED_FRAME = DelayFrame(lo_via=63, seam=243, hi_via=396, height=486, bar_lo=100, bar_hi=344)
+#: The solver's frames by name (``--frame``).
+FRAMES: dict[str, DelayFrame] = {"sequential": DelayFrame(), "addressed": ADDRESSED_FRAME}
 
 
 class MissingDelayChain(LookupError):
@@ -616,6 +627,10 @@ DEFAULT_TARGETS: tuple[tuple[int, bool, str], ...] = (
     + tuple((u, True, "ack") for u in range(3, 52, 2))
     + tuple((u, False, "s2") for u in range(2, 25, 2))
 )
+#: The address-decoded controller's DONE timers, solved in `ADDRESSED_FRAME`.
+ADDRESSED_TARGETS: tuple[tuple[int, bool, str], ...] = tuple(
+    (u, True, site) for site in ("sn", "ack") for u in range(3, 52, 2)
+)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -623,21 +638,26 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--units", type=int, nargs="*", help="delays to solve, in inverters")
     parser.add_argument("--inverting", action="store_true")
     parser.add_argument("--site", choices=sorted(SITES), default="fo1")
+    parser.add_argument(
+        "--frame", choices=sorted(FRAMES), default="sequential",
+        help="the controller rows the chain is drawn in (with --units)",
+    )
     parser.add_argument("--out", type=Path, default=DATA)
     args = parser.parse_args(argv)
-    frame = DelayFrame()
     targets = (
-        [(u, args.inverting, args.site) for u in args.units]
+        [(u, args.inverting, args.site, FRAMES[args.frame]) for u in args.units]
         if args.units
-        else list(DEFAULT_TARGETS)
+        else [(*t, DelayFrame()) for t in DEFAULT_TARGETS]
+        + [(*t, ADDRESSED_FRAME) for t in ADDRESSED_TARGETS]
     )
     table = dict(_table()) if args.out == DATA and args.units else {}
-    for units, inverting, site in targets:
+    for units, inverting, site, frame in targets:
         where = SITES[site]
         c = _solve(units, inverting, where, frame)
         table[_key(units, inverting, where, frame)] = _to_json(c)
         print(
-            f"{units:3d} {'inv' if inverting else 'buf'} @{site}: stages {c.stages} "
+            f"{units:3d} {'inv' if inverting else 'buf'} @{site} in {frame.height} nm rows: "
+            f"stages {c.stages} "
             f"flipped {tuple(int(f) for f in c.flipped)} {c.columns} columns, "
             f"{c.units:.2f} against {plain_units(units, where):.2f}, route {c.status}"
         )

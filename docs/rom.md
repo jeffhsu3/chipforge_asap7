@@ -367,31 +367,50 @@ It is the only floorplan at 8 words.
 An address-decoded macro's address latches and controller share one band
 above the lane, side by side. Two latch rows (`--latch-rows 2`) and a
 controller in two or three rows (`--control-rows`) narrow that band and
-make it taller. By default (`latch_rows=None`) the generator lays out each
-legal pair, one or two latch rows with each controller fold that builds
-beside them. It keeps the smallest macro if its typical read is no slower
-than the unfolded one's, the rule the sequential controller's fold follows.
-The cell name gains `_lr2` for folded latches and `_cr<n>` for a controller
-fold other than the first that builds. `--latch-rows 1` keeps the unfolded
-layout; with the latch rows given, the controller takes its first fold that
-builds. The manifest records the rows a macro was built with.
+make it taller. A stacked `DONE` timer (`--stacked-delay`, see
+[delay cells](delay_cells.md)) narrows the controller itself: a
+15-inverter timer takes 10 columns instead of 30, and a 35-inverter one 19
+instead of 70.
 
-Folding pays only where that band sets the width:
+By default (`latch_rows=None`) the generator lays out each legal pair: one
+or two latch rows, with each controller fold that builds beside them. Each
+fold takes its narrowest controller that routes, so the `DONE` timer is
+stacked where that is narrower. The generator keeps the smallest macro if
+its typical read is no slower than the first pair's (one latch row and the
+first fold that builds). The sequential controller's fold follows the same
+rule. The cell name gains `_lr2` for folded latches, `_cr<n>` for a
+controller fold other than the first that builds, and `_sd` for a stacked
+timer. With the latch rows given (`--latch-rows 1` keeps one), the
+controller takes its first fold that builds. `--stacked-delay False` keeps
+the inverter timer. The manifest records the rows and the timer a macro was
+built with.
 
-| Macro | Unfolded µm² | Chosen | µm² | Change |
-|---|---:|---|---:|---:|
-| 64x32, 2 fins, mux 2 | 113.68 | 2 latch, 2 controller rows | 109.78 | −3.4% |
-| 512x532, 1 fin, 2 banks, paced | 1,959.45 | 2 latch, 2 controller rows | 1,865.41 | −4.8% |
-| 480x532, 1 fin, 2 banks, paced | 1,861.22 | 1 latch, 2 controller rows | 1,765.03 | −5.2% |
-| 1024x148, 1 fin, mux 4 | 1,358.48 | 2 latch, 2 controller rows | 1,356.71 | −0.1% |
-| 4096x148, 1 fin, mux 4 | 4,064.93 | 2 latch, 2 controller rows | 4,052.10 | −0.3% |
-| 256x148, 1 fin, mux 1 | 425.86 | unfolded | 425.86 | 0 |
-| 512x64, 2 fins, mux 1 | 534.39 | unfolded | 534.39 | 0 |
+Against the earlier layout (one latch row, the first fold that builds, an
+inverter timer):
 
-Folded, 256x148 would be 2.7% larger and 512x64 3.5%. Each pair is judged
-on the macro with its edge pins, so the same spec without them has the same
-fold. The timing calibration's anchors were measured with one latch row, and
-an anchor that does not give `--latch-rows` is read that way.
+| Macro | Earlier µm² | Chosen rows | µm² | Change | Typical period, ps |
+|---|---:|---|---:|---:|---:|
+| 64x32, 2 fins, mux 2 | 113.68 | 1 latch, 1 controller | 104.63 | −8.0% | 435 → 450 |
+| 64x16, 2 fins, mux 2, chip enable | 85.38 | 1 latch, 2 controller | 78.55 | −8.0% | 402 → 408 |
+| 512x532, 1 fin, 2 banks, paced | 1,959.45 | 1 latch, 2 controller | 1,862.58 | −4.9% | 1,337 → 1,309 |
+| 480x532, 1 fin, 2 banks, paced | 1,861.22 | 1 latch, 2 controller | 1,763.69 | −5.2% | 1,303 → 1,275 |
+| 1024x148, 1 fin, mux 4 | 1,358.48 | 2 latch, 2 controller | 1,356.71 | −0.1% | 1,121 → 1,125 |
+| 4096x148, 1 fin, mux 4 | 4,064.93 | 2 latch, 2 controller | 4,052.10 | −0.3% | 1,560 → 1,562 |
+| 256x148, 1 fin, mux 1 | 425.86 | 1 latch, 1 controller | 423.67 | −0.5% | 679 → 685 |
+| 512x64, 2 fins, mux 1 | 534.39 | 1 latch, 1 controller | 531.02 | −0.6% | 994 → 1,003 |
+
+Every chosen layout stacks its timer. A stacked chain is sized at least 3%
+over its inverters' delay, so `DONE` never comes early, and the typical
+read period grows by up to 3.4% unless the narrower macro shortens the
+wires: the two-bank macros read 2% faster. With inverter timers, folding
+alone makes 64x32 mux 2 3.4% smaller (two latch rows, two controller rows).
+It would make 256x148 2.7% larger and 512x64 3.5% larger, so they keep one
+row.
+
+Each choice is judged on the macro with its edge pins, so the same spec
+without them makes the same choice. The timing calibration's anchors were
+measured with one latch row and an inverter timer, and an anchor that gives
+neither `--latch-rows` nor `--stacked-delay` is read that way.
 
 ### Placing the sequential controller inside the decoder
 

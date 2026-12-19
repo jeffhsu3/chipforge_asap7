@@ -534,13 +534,18 @@ def _run_lvs(
     return not matched
 
 
-def _resolved_fold(spec: RomDecoderSpec) -> dict[str, int]:
+def _resolved_fold(spec: RomDecoderSpec) -> dict[str, int | bool]:
     """The address latches' and controller's rows an address-decoded macro was
-    built with, so the manifest's spec rebuilds it without a search."""
+    built with, and whether its ``DONE`` timer is stacked, so the manifest's
+    spec rebuilds it without a search."""
     if spec.sequential or not (spec.latch and spec.control):
         return {}
     latch_rows, control_rows = spec.latch_fold
-    return {"latch_rows": latch_rows, "control_rows": control_rows}
+    return {
+        "latch_rows": latch_rows,
+        "control_rows": control_rows,
+        "stacked_delay": spec.control_row.stacked_done,
+    }
 
 
 def write_rom_package(
