@@ -27,6 +27,12 @@ when ``CHIPFORGE_LVS_FALLBACK`` is ``klayout`` (default) and raise
 
 ``CHIPFORGE_LVS_RECORD=<dir>`` copies every dispatched call's inputs and
 results into ``<dir>`` for replay and benchmarking.
+
+gdsbend's compare stops after a budget of search steps and answers
+``undecided``.  Its own default, 100,000 steps, runs out at about as many
+transistors, so every call passes ``--budget``: ``CHIPFORGE_GDSBEND_BUDGET``
+when set, otherwise :data:`BUDGET_PER_DEVICE` steps per transistor of the
+schematic's top cell, never below gdsbend's default.
 """
 
 from __future__ import annotations
@@ -35,6 +41,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -55,6 +62,11 @@ CALIBRATED_DECK_SHA256 = (
     "18a34fc0efe2f841720b2c1f25b65a3e95aa0748d122395483d25c67ceb6e867"
 )
 EXIT = {0: "match", 1: "mismatch", 3: "undecided", 4: "unsupported"}
+# gdsbend's own compare budget, in search steps, when no --budget is given.
+GDSBEND_DEFAULT_BUDGET = 100_000
+# A regular SRAM array takes about one step per transistor (6T 256x32: 56,557
+# steps for 58,556); four leaves room for the search to backtrack.
+BUDGET_PER_DEVICE = 4
 
 
 class LvsEngineError(RuntimeError):
@@ -137,6 +149,34 @@ def _zip_diag_examples(
     return pairs
 
 
+def _imbalance_by_kind(diag: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """gdsbend's unmatched color classes, merged per kind (device, inst, net).
+
+    Newer gdsbend lists its most specific classes, most specific first, as
+    ``imbalances``.  A class there usually holds one side's excess only, so the
+    layout's and the reference's examples come from different classes; merging
+    them shows the two sides next to each other.  Older reports have only the
+    single ``imbalance``.
+    """
+    classes = diag.get("imbalances")
+    if not isinstance(classes, list) or not classes:
+        single = diag.get("imbalance")
+        classes = [single] if isinstance(single, dict) else []
+    merged: dict[str, dict[str, Any]] = {}
+    for imb in classes:
+        if not isinstance(imb, dict):
+            continue
+        entry = merged.setdefault(
+            str(imb.get("kind")),
+            {"gds_count": 0, "cdl_count": 0, "gds_examples": [], "cdl_examples": []},
+        )
+        entry["gds_count"] += int(imb.get("gds_count", 0))
+        entry["cdl_count"] += int(imb.get("cdl_count", 0))
+        entry["gds_examples"].extend(imb.get("gds_examples") or [])
+        entry["cdl_examples"].extend(imb.get("cdl_examples") or [])
+    return merged
+
+
 def summarize_gdsbend_report(report: str | Path) -> dict[str, Any]:
     """Translate a ``gdsbend.asap7_lvs_report.v1`` JSON report into ``summarize_lvsdb`` shape."""
     doc = json.loads(Path(report).read_text())
@@ -188,14 +228,13 @@ def summarize_gdsbend_report(report: str | Path) -> dict[str, Any]:
             if pin_ex:
                 examples["pins"] = pin_ex[:4]
 
-        imb = diag.get("imbalance") if isinstance(diag.get("imbalance"), dict) else None
+        by_kind = _imbalance_by_kind(diag)
+        dev_imb = by_kind.get("device")
         dev_diffs = diag.get("device_diffs") or []
         dev_ex: list[tuple[str, str]] = []
-        if imb and imb.get("kind") == "device":
+        if dev_imb:
             dev_ex.extend(
-                _zip_diag_examples(
-                    "device", imb.get("gds_examples") or [], imb.get("cdl_examples") or []
-                )
+                _zip_diag_examples("device", dev_imb["gds_examples"], dev_imb["cdl_examples"])
             )
         for d in dev_diffs:
             w = f"nfin={d['nfin']}" if d.get("nfin") is not None else f"w={d.get('width_nm', '?')}nm"
@@ -206,20 +245,19 @@ def summarize_gdsbend_report(report: str | Path) -> dict[str, Any]:
                 "layout": int(dc.get("gds_devices", 0)),
                 "reference": int(dc.get("cdl_devices", 0)),
             }
-            if imb and imb.get("kind") == "device":
-                dev_tally["imbalanced_layout"] = int(imb.get("gds_count", 0))
-                dev_tally["imbalanced_reference"] = int(imb.get("cdl_count", 0))
+            if dev_imb:
+                dev_tally["imbalanced_layout"] = dev_imb["gds_count"]
+                dev_tally["imbalanced_reference"] = dev_imb["cdl_count"]
             counts["devices"] = dev_tally
             if dev_ex:
                 examples["devices"] = dev_ex[:4]
 
+        inst_imb = by_kind.get("inst")
         inst_diffs = diag.get("inst_diffs") or []
         inst_ex: list[tuple[str, str]] = []
-        if imb and imb.get("kind") == "inst":
+        if inst_imb:
             inst_ex.extend(
-                _zip_diag_examples(
-                    "inst", imb.get("gds_examples") or [], imb.get("cdl_examples") or []
-                )
+                _zip_diag_examples("inst", inst_imb["gds_examples"], inst_imb["cdl_examples"])
             )
         for d in inst_diffs:
             inst_ex.append(
@@ -230,28 +268,27 @@ def summarize_gdsbend_report(report: str | Path) -> dict[str, Any]:
                 "layout": int(dc.get("gds_insts", 0)),
                 "reference": int(dc.get("cdl_insts", 0)),
             }
-            if imb and imb.get("kind") == "inst":
-                inst_tally["imbalanced_layout"] = int(imb.get("gds_count", 0))
-                inst_tally["imbalanced_reference"] = int(imb.get("cdl_count", 0))
+            if inst_imb:
+                inst_tally["imbalanced_layout"] = inst_imb["gds_count"]
+                inst_tally["imbalanced_reference"] = inst_imb["cdl_count"]
             counts["subcircuits"] = inst_tally
             if inst_ex:
                 examples["subcircuits"] = inst_ex[:4]
 
+        net_imb = by_kind.get("net")
         net_ex: list[tuple[str, str]] = []
-        if imb and imb.get("kind") == "net":
+        if net_imb:
             net_ex.extend(
-                _zip_diag_examples(
-                    "net", imb.get("gds_examples") or [], imb.get("cdl_examples") or []
-                )
+                _zip_diag_examples("net", net_imb["gds_examples"], net_imb["cdl_examples"])
             )
         if net_ex or dc.get("gds_nets") != dc.get("cdl_nets"):
             net_tally: dict[str, int] = {
                 "layout": int(dc.get("gds_nets", 0)),
                 "reference": int(dc.get("cdl_nets", 0)),
             }
-            if imb and imb.get("kind") == "net":
-                net_tally["imbalanced_layout"] = int(imb.get("gds_count", 0))
-                net_tally["imbalanced_reference"] = int(imb.get("cdl_count", 0))
+            if net_imb:
+                net_tally["imbalanced_layout"] = net_imb["gds_count"]
+                net_tally["imbalanced_reference"] = net_imb["cdl_count"]
             counts["nets"] = net_tally
             if net_ex:
                 examples["nets"] = net_ex[:4]
@@ -347,6 +384,74 @@ def route(
     }, "calibrated asap7 deck"
 
 
+def schematic_devices(schematic: str | Path, cell_name: str | None = None) -> int | None:
+    """Transistors under ``cell_name`` in a SPICE/CDL netlist, through its hierarchy.
+
+    ``cell_name`` defaults to the last subcircuit.  Names compare without case,
+    as SPICE's do; a subcircuit the file does not define counts as none.
+    Returns None when the file cannot be read or does not define the cell.
+    """
+    try:
+        text = Path(schematic).read_text(errors="replace")
+    except OSError:
+        return None
+    cells: dict[str, tuple[list[int], list[str]]] = {}
+    current: str | None = None
+    for line in re.sub(r"\n\+", " ", text).splitlines():
+        tokens = line.split()
+        if not tokens:
+            continue
+        head = tokens[0].upper()
+        if head == ".SUBCKT" and len(tokens) > 1:
+            current = tokens[1].upper()
+            cells[current] = ([0], [])
+        elif head == ".ENDS":
+            current = None
+        elif current is None:
+            continue
+        elif head[0] == "M":
+            cells[current][0][0] += 1
+        elif head[0] == "X":
+            plain = [t for t in tokens[1:] if "=" not in t and t != "/"]
+            if plain:
+                cells[current][1].append(plain[-1].upper())
+    if not cells:
+        return None
+    top = cell_name.upper() if cell_name else list(cells)[-1]
+    if top not in cells:
+        return None
+    memo: dict[str, int] = {}
+
+    def count(cell: str, path: frozenset[str]) -> int:
+        if cell not in cells or cell in path:
+            return 0
+        if cell not in memo:
+            own, children = cells[cell]
+            memo[cell] = own[0] + sum(count(c, path | {cell}) for c in children)
+        return memo[cell]
+
+    return count(top, frozenset())
+
+
+def search_budget(schematic: str | Path, cell_name: str | None) -> int | None:
+    """The ``--budget`` for one gdsbend compare, or None to leave gdsbend's default.
+
+    ``CHIPFORGE_GDSBEND_BUDGET`` when set; otherwise :data:`BUDGET_PER_DEVICE`
+    steps per transistor of the schematic's cell, at least
+    :data:`GDSBEND_DEFAULT_BUDGET`.
+    """
+    value = os.environ.get("CHIPFORGE_GDSBEND_BUDGET")
+    if value:
+        budget = int(value)
+        if budget <= 0:
+            raise ValueError(f"CHIPFORGE_GDSBEND_BUDGET must be positive, not {value!r}")
+        return budget
+    devices = schematic_devices(schematic, cell_name)
+    if devices is None:
+        return None
+    return max(GDSBEND_DEFAULT_BUDGET, BUDGET_PER_DEVICE * devices)
+
+
 def run_gdsbend(
     gds: str | Path,
     schematic: str | Path,
@@ -397,6 +502,9 @@ def run_gdsbend(
         command.append("--match-net-labels")
     if tie_bodies:
         command.append("--tie-bodies")
+    budget = search_budget(schematic, cell_name)
+    if budget is not None:
+        command.extend(["--budget", str(budget)])
 
     report.unlink(missing_ok=True)
     start = time.perf_counter()
@@ -414,7 +522,7 @@ def run_gdsbend(
         log.write_text(f"gdsbend timed out after {seconds:.2f}s\n")
         return (
             "undecided",
-            {"reason": f"timeout_after_{int(timeout)}s", "seconds": seconds},
+            {"reason": f"timeout_after_{int(timeout)}s", "seconds": seconds, "budget": budget},
             report,
             log,
             tuple(command),
@@ -436,6 +544,7 @@ def run_gdsbend(
         )
     doc = json.loads(report.read_text())
     doc["seconds"] = seconds
+    doc["budget"] = budget
     return status, doc, report, log, tuple(command)
 
 
