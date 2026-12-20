@@ -407,7 +407,7 @@ def _controller(spec: RomDecoderSpec) -> list[Transistor]:
         rename = {}
     else:
         rename = {
-            f"AMUX<{i}>": f"AL<{spec.wl_address_bits + i}>"
+            f"AMUX<{i}>": f"AL<{spec.mux_bit_offset + i}>"
             for i in range(spec.mux_bits)
         }
     if spec.sample_feedback:

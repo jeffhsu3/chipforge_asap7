@@ -472,7 +472,9 @@ def predecode_network(
         sources = buffered
 
     def bit(line: str, address: int) -> bool:
-        return line == "EVAL" or bool(address >> int(line.split("<")[1][:-1]) & 1)
+        return line == "EVAL" or bool(
+            address >> (int(line.split("<")[1][:-1]) - spec.wl_bit_offset) & 1
+        )
 
     edges = tuple(
         (node, bit(line, word))

@@ -1117,7 +1117,8 @@ def estimate_timing(
         hold = closing
         # The address has to get through its latch and the decoder's lines, which
         # EVAL starts on after the latch closes.
-        line = stage("AL<0>", across_um) + stage("LA_Y0") + stage("LA_X0")
+        wb = spec.wl_bit_offset
+        line = stage(f"AL<{wb}>", across_um) + stage(f"LA_Y{wb}") + stage(f"LA_X{wb}")
     evaluate = request + stage("C_EV0") + stage("C_EVB") + stage("EVAL", across_um)
     setup = line - evaluate
 
@@ -1371,6 +1372,7 @@ def estimate_timing(
             + 2.0 * load("C_REQ")
         )
     else:
+        wb = spec.wl_bit_offset
         trunk_cap_fF = (
             trunk_prech_cap_fF
             + load("SAMPLE", sample_load_um)
@@ -1378,7 +1380,12 @@ def estimate_timing(
             + load("DW0_N")
             + 0.5
             * spec.address_bits
-            * (load("A[0]") + load("AL<0>", across_um) + load("LA_X0") + load("LA_Y0"))
+            * (
+                load(f"A[{wb}]")
+                + load(f"AL<{wb}>", across_um)
+                + load(f"LA_X{wb}")
+                + load(f"LA_Y{wb}")
+            )
             + 2.0 * load("PA<0>", across_um)
             + 2.0 * load("PB<0>", across_um)
             + load("CLK")

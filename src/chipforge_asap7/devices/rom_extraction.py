@@ -1843,8 +1843,8 @@ def _sites_for_bit_way(
 ) -> tuple[list[tuple[int, int]], tuple[int, int, int], tuple[int, int, int]]:
     """Program worst-case bitline image for logical ``bit`` on mux ``way``."""
     wl_words = spec.wl_words
-    w_one = (way << spec.wl_address_bits) | 0
-    w_zero = (way << spec.wl_address_bits) | (wl_words - 1)
+    w_one = spec.word_for_wl_way(0, way)
+    w_zero = spec.word_for_wl_way(wl_words - 1, way)
     sites = [
         (w, b)
         for w in range(spec.array.words)

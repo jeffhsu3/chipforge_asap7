@@ -20,7 +20,12 @@ from chipforge_asap7.devices import (
 from chipforge_asap7.devices.rom_control import RomControlSpec
 from chipforge_asap7.devices.rom_package import sites_from_words, write_rom_package
 from chipforge_asap7.devices.rom_predecode_spice import predecode_network
-from chipforge_asap7.devices.rom_search import rom_metrics
+from chipforge_asap7.devices.rom_search import (
+    plan_rom_target,
+    rom_metrics,
+    search_rom_shapes,
+)
+from chipforge_asap7.devices.rom_sizing import size_rom_decoder
 from chipforge_asap7.devices.rom_timing import _energy_sites, circuit_digest
 from chipforge_asap7.devices.rom_views import (
     estimate_timing,
@@ -39,7 +44,8 @@ def _eval_decoder(spec: RomDecoderSpec, addr: int, *, eval_high: int = 1) -> lis
     """Evaluate the logical predecoder + postdecoder wordlines for `addr`."""
     vals: dict[str, int] = {}
     prefix = spec.address_line
-    for bit in range(spec.wl_address_bits):
+    for i in range(spec.wl_address_bits):
+        bit = spec.wl_bit_offset + i
         vals[f"{prefix}<{bit}>"] = (addr >> bit) & 1
     if spec.enable_line is not None:
         vals[spec.enable_line] = eval_high
@@ -116,11 +122,85 @@ def test_non_pow2_addressed_decode_is_exact_with_no_out_of_range_wordlines(words
     assert _eval_decoder(spec, words - 1, eval_high=0) == []
 
 
+@pytest.mark.parametrize(
+    ("words", "mux", "split"),
+    [
+        (96, 2, None),
+        (96, 2, 3),
+        (96, 2, 4),
+        (192, 4, None),
+        (192, 4, 3),
+        (192, 4, 4),
+        (384, 8, None),
+        (480, 2, None),
+        (768, 4, None),
+        (3072, 8, None),
+    ],
+)
+def test_non_pow2_muxed_addressed_decode_is_exact_with_no_out_of_range_wordlines(
+    words, mux, split
+):
+    """Non-pow2 column-muxed addressed decoders keep contiguous 0..words-1
+    addressing with low-bit AMUX and fire zero wordlines for A >= words."""
+    spec = RomDecoderSpec(
+        RomArraySpec(words=words, bits=16, strap_every=64, bitcell=RomBitcellSpec(fins=1)),
+        flow_through=True,
+        chip_enable=True,
+        mux=mux,
+        split=split,
+    )
+    assert spec.way_in_low_bits is True
+    assert spec.wl_bit_offset == spec.mux_bits
+    assert spec.mux_bit_offset == 0
+    ab = (words - 1).bit_length()
+    assert spec.address_bits == ab == spec.wl_address_bits + spec.mux_bits
+    expected_pb = (spec.wl_words + (1 << spec.pa_bits) - 1) >> spec.pa_bits
+    assert spec.pb_count == expected_pb
+    pb_gates = {p.gate.out for p in spec.predecoder if p.gate.out.startswith("PB<")}
+    assert pb_gates == {f"PB<{j}>" for j in range(expected_pb)}
+
+    if words <= 1024:
+        addrs = list(range(1 << ab))
+    else:
+        addrs = [
+            *range(128),
+            *range(words // 2 - 32, words // 2 + 32),
+            *range(words - 128, 1 << ab),
+        ]
+    for a in addrs:
+        fired = _eval_decoder(spec, a, eval_high=1)
+        if a < words:
+            wl, phys_bit = spec.map_site(a, 0)
+            way = a & (mux - 1)
+            assert wl == a >> spec.mux_bits
+            assert phys_bit == way
+            assert spec.word_for_wl_way(wl, way) == a
+            assert fired == [wl], f"addr={a} fired {fired} != [{wl}]"
+        else:
+            assert fired == [], f"out-of-range addr={a} unexpectedly fired {fired}"
+    assert _eval_decoder(spec, 0, eval_high=0) == []
+    assert _eval_decoder(spec, words - 1, eval_high=0) == []
+
+
 def test_non_pow2_depth_validation_and_aux_helpers():
     with pytest.raises(ValueError, match="multiple of 16"):
         RomDecoderSpec(RomArraySpec(words=50, bits=16))
-    with pytest.raises(ValueError, match="power-of-two"):
+    with pytest.raises(ValueError, match="multiple of 32"):
         RomDecoderSpec(RomArraySpec(words=48, bits=16), mux=2)
+    with pytest.raises(ValueError, match="multiple of 64"):
+        RomDecoderSpec(RomArraySpec(words=96, bits=16), mux=4)
+    with pytest.raises(ValueError, match="multiple of 128"):
+        RomDecoderSpec(RomArraySpec(words=192, bits=16), mux=8)
+
+    # Power-of-two muxed macros keep their historical high-bit AMUX mapping.
+    pow2_m4 = RomDecoderSpec(
+        RomArraySpec(words=256, bits=16, strap_every=64, bitcell=RomBitcellSpec(fins=1)),
+        flow_through=True,
+        mux=4,
+    )
+    assert pow2_m4.way_in_low_bits is False
+    assert pow2_m4.wl_bit_offset == 0
+    assert pow2_m4.mux_bit_offset == pow2_m4.wl_address_bits
 
     spec = RomDecoderSpec(
         RomArraySpec(words=48, bits=16, strap_every=64, bitcell=RomBitcellSpec(fins=1)),
@@ -139,6 +219,28 @@ def test_non_pow2_depth_validation_and_aux_helpers():
     wls_set = {w for w, _ in sites}
     assert 0 not in wls_set
     assert sum(1 for w, _ in sites if w == 47) == 16
+
+    # Non-pow2 muxed macro works across predecode_network, sizing, search, timing, and Verilog.
+    spec192 = RomDecoderSpec(
+        RomArraySpec(words=192, bits=32, strap_every=64, bitcell=RomBitcellSpec(fins=1)),
+        flow_through=True,
+        chip_enable=True,
+        edge_pins=True,
+        mux=4,
+    )
+    net192 = predecode_network(spec192, 0, nmos="n", pmos="p", wire_ff_per_um=0.2)
+    assert net192.previous == 47
+    assert len(net192.sources) == 5  # 47 = 0b101111 -> 5 bits toggle vs 0
+    assert len(net192.held) == 2     # AL<6> (0 in both) + EVAL (1 in both)
+    assert size_rom_decoder(spec192).spec.wl_words == 48
+    srch = search_rom_shapes(spec192, interleaves=(8,), muxes=(1, 2, 4), packing_evaluations=4)
+    assert {c.spec.mux for c in srch.candidates} == {1, 2, 4}
+    assert plan_rom_target(spec192, 2000.0, corner="slow").met
+    assert estimate_timing(spec192, column_um=estimated_pin_columns(spec192)).min_period > 0
+    assert "(A < 8'd192) ? mem[A] : 32'b0" in rom_macro_verilog(spec192, [(0, 0), (191, 31)], "rom192_m4")
+    e192 = _energy_sites(spec192)
+    assert all(spec192.map_site(w, 0)[0] != 0 for w, _ in e192)
+    assert sum(1 for w, _ in e192 if spec192.map_site(w, 0)[0] == 47) == 4 * 32
 
 
 def test_non_pow2_verilog_bounds_guards():
@@ -399,5 +501,35 @@ def test_an_address_decoded_macro_is_drc_and_lvs_clean(tmp_path, words, bits, op
     manifest = json.loads((tmp_path / "manifest.json").read_text())
     built = manifest["spec"]
     assert (built["latch_rows"], built["control_rows"], built["stacked_delay"]) == layout
+    result = manifest["artifacts"]["macro"]
+    assert result["drc"] == {} and result["lvs"] == "passed"
+
+
+@pytest.mark.parametrize(
+    ("words", "bits", "options"),
+    [
+        (96, 16, {"mux": 2, "flow_through": True}),
+        (96, 16, {"mux": 2, "flow_through": False, "register": True, "keeper": True}),
+        (192, 16, {"mux": 4, "flow_through": True, "selective_precharge": True, "chip_enable": True}),
+        (192, 32, {"mux": 4, "banks": 2, "flow_through": True, "chip_enable": True, "latch_rows": 2}),
+        (384, 16, {"mux": 8, "flow_through": True}),
+    ],
+    ids=["96x16-m2-ft", "96x16-m2-2p", "192x16-m4-sp-ce", "192x32-m4-b2-lr2", "384x16-m8-ft"],
+)
+def test_non_pow2_muxed_addressed_macros_are_drc_and_lvs_clean(
+    tmp_path, words, bits, options
+):
+    if not all(shutil.which(tool) for tool in ("gdscheck", "klayout")):
+        pytest.skip("gdscheck and KLayout are required")
+    spec = RomDecoderSpec(
+        RomArraySpec(words=words, bits=bits, strap_every=64, bitcell=RomBitcellSpec(fins=1)),
+        edge_pins=True,
+        **options,
+    )
+    sites = sites_from_words(
+        [(w * 131 + 17) & ((1 << bits) - 1) for w in range(words)], spec
+    )
+    assert not write_rom_package(spec, sites, tmp_path, drc=True, lvs=True)
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
     result = manifest["artifacts"]["macro"]
     assert result["drc"] == {} and result["lvs"] == "passed"

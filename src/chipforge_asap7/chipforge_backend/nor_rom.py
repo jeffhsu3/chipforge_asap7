@@ -31,9 +31,9 @@ burst adapter in core keeps (``burst_words``), and ``CLK`` has no
 ``min_period``.  A paced bank is up to `NOR_ROM_MAX_PACED_BITS` wide: it
 holds several words of a burst in one row.
 
-RESETN must be released before the first read. The compiler's decoder needs a
-power-of-two word count, so depth comes from `nor_rom_depth`, not the 1-1.5-2
-catalog.
+RESETN must be released before the first read. Depth comes from `nor_rom_depth`
+(power-of-two by default, or exact multiples of ``2 * interleave * column_mux``
+with ``exact=True``), not the 1-1.5-2 catalog.
 
 The Liberty is whatever the compiler wrote: estimated, or simulated if the bank was
 given a timing report (``asap7-rom --characterize``). Neither is sign-off.
@@ -220,9 +220,10 @@ def nor_rom_depth(
 ) -> int:
     """Words in the NOR ROM bank holding ``depth`` words.
 
-    By default rounds up to the next power of two.  With ``exact=True`` and
-    ``column_mux == 1``, rounds up to the next multiple of ``2 * interleave``
-    so mux-1 addressed banks omit unused wordline slots.
+    By default rounds up to the next power of two.  With ``exact=True``,
+    rounds up to the next multiple of ``2 * interleave * column_mux`` so
+    addressed and sequential banks omit unused wordline slots at every
+    column mux ratio.
     """
     _validate_nor_rom_options(
         column_mux, NOR_ROM_DEFAULT_FINS, NOR_ROM_DEFAULT_STRAP_EVERY
@@ -234,8 +235,8 @@ def nor_rom_depth(
             f"{depth} words do not fit one NOR ROM macro of at most "
             f"{NOR_ROM_MAX_WORDS} words"
         )
-    if exact and column_mux == 1:
-        step = 2 * interleave
+    if exact:
+        step = 2 * interleave * column_mux
         rounded = -(-words // step) * step
         if rounded > NOR_ROM_MAX_WORDS:
             raise ValueError(
@@ -572,14 +573,20 @@ def plan_nor_rom(
     """
     from ..devices.rom_search import RomTargetError, plan_rom_target
 
-    # Any legal shape will do as the start; the fewest wordlines is cheapest to
-    # build at depth.
+    # Any legal shape will do as the start; keep wordlines <= 2048 when
+    # possible so deep/wide bases stay cheap to construct.
     if sequential and words % (2 * interleave) == 0:
         start_mux = max(m for m in NOR_ROM_WAYS if words % (2 * interleave * m) == 0)
-    elif words & (words - 1):
-        start_mux = 1
     else:
-        start_mux = max(1, min(8, words // 2048, words // NOR_ROM_MIN_WORDS))
+        legal_muxes = [
+            m
+            for m in NOR_ROM_WAYS
+            if words >= 2 * interleave * m and words % (2 * interleave * m) == 0
+        ]
+        start_mux = next(
+            (m for m in legal_muxes if words // m <= 2048),
+            legal_muxes[-1] if legal_muxes else 1,
+        )
     base = nor_rom_spec(
         words,
         bits,
