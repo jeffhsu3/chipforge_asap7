@@ -37,8 +37,10 @@ if two_port_available():
 
 if sram_factory_available():
     from .chipforge_backend.sram6t import register_asap7_sram6t_backend
+    from .chipforge_backend.sram6t_hd import register_asap7_sram6t_hd_backend
 
     register_asap7_sram6t_backend()
+    register_asap7_sram6t_hd_backend()
 
 __all__ = ["devices", "layout"]
 __version__ = "0.1.0"
