@@ -100,6 +100,11 @@ FAMILY_MODES: dict[str, tuple[tuple[str, str], ...]] = {
         ("read", "!CEB & WEB"),
         ("write", "!CEB & !WEB"),
     ),
+    "sram6t_hd": (
+        ("idle", "CEB"),
+        ("read", "!CEB & WEB"),
+        ("write", "!CEB & !WEB"),
+    ),
     "sram1r1w": (
         ("idle", "REB & WEB"),
         ("read", "!REB & WEB"),
@@ -111,6 +116,7 @@ FAMILY_MODES: dict[str, tuple[tuple[str, str], ...]] = {
 #: Input pin classes (excluding ``CLK``) that carry setup/hold constraints & pin cap.
 FAMILY_INPUT_CLASSES: dict[str, tuple[str, ...]] = {
     "sram6t": ("CEB", "WEB", "ADDR", "DIN"),
+    "sram6t_hd": ("CEB", "WEB", "ADDR", "DIN"),
     "sram1r1w": ("WEB", "REB", "WADDR", "RADDR", "DIN"),
 }
 
@@ -460,7 +466,7 @@ def _require_class(mapping: Mapping[str, float], pin_class: str, field_name: str
 def render_sram_liberty(
     *,
     cell_name: str,
-    family: Literal["sram6t", "sram1r1w"],
+    family: Literal["sram6t", "sram6t_hd", "sram1r1w"],
     words: int,
     bits: int,
     address_bits: int,
@@ -481,7 +487,9 @@ def render_sram_liberty(
         comment: Optional extra banner description line.
     """
     if family not in FAMILY_MODES:
-        raise ValueError(f"unsupported SRAM family {family!r}; expected 'sram6t' or 'sram1r1w'")
+        raise ValueError(
+            f"unsupported SRAM family {family!r}; expected 'sram6t', 'sram6t_hd', or 'sram1r1w'"
+        )
     if words < 1 or bits < 1 or address_bits < 1:
         raise ValueError(f"invalid SRAM dimensions words={words}, bits={bits}, address_bits={address_bits}")
     area_val = _check_positive(area_um2, "area_um2")
@@ -499,7 +507,13 @@ def render_sram_liberty(
         _require_class(timing.hold_ps, cls_name, "hold_ps")
         _require_class(timing.input_caps_ff, cls_name, "input_caps_ff")
 
-    family_label = "ASAP7 6T 1RW SRAM" if family == "sram6t" else "ASAP7 8T 1R1W SRAM"
+    family_label = (
+        "ASAP7 6T 1:1:1 HD 1RW SRAM"
+        if family == "sram6t_hd"
+        else "ASAP7 6T 1RW SRAM"
+        if family == "sram6t"
+        else "ASAP7 8T 1R1W SRAM"
+    )
     if timing.source == "spice":
         status = (
             "SIMULATED (BSIM-CMG 107 SPICE), NOT FOUNDRY SIGNOFF:\n"
@@ -602,7 +616,7 @@ def render_sram_liberty(
         for i in range(bits)
     )
 
-    if family == "sram6t":
+    if family in ("sram6t", "sram6t_hd"):
         scalar_inputs = "".join(input_pin(p, p, "    ") for p in ("CEB", "WEB"))
         bus_inputs = (
             input_bus("ADDR", f"SRAM_A_{address_bits}", address_bits)
@@ -696,7 +710,7 @@ def save_sram_timing_report(
     path: Path,
     *,
     cell_name: str,
-    family: Literal["sram6t", "sram1r1w"],
+    family: Literal["sram6t", "sram6t_hd", "sram1r1w"],
     words: int,
     bits: int,
     corners: Mapping[str, SramCornerTiming],
@@ -790,7 +804,7 @@ def load_sram_timing_report(
 def build_sram_manifest(
     *,
     top_cell: str,
-    family: Literal["sram6t", "sram1r1w"],
+    family: Literal["sram6t", "sram6t_hd", "sram1r1w"],
     words: int,
     bits: int,
     address_bits: int,
@@ -867,7 +881,7 @@ def build_sram_manifest(
         "schema": MANIFEST_SCHEMA,
         "platform": "asap7",
         "family": family,
-        "ports": "1rw" if family == "sram6t" else "1r1w",
+        "ports": "1rw" if family in ("sram6t", "sram6t_hd") else "1r1w",
         "top_cell": top_cell,
         "words": int(words),
         "bits": int(bits),
