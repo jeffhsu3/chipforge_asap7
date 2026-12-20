@@ -811,25 +811,16 @@ class RomDecoderSpec:
                 raise ValueError(
                     f"sequential depth must be a positive multiple of {step}; got {words}"
                 )
-        elif self.mux == 1:
-            step = 2 * k if self.lane else k
+        else:
+            wl_step = 2 * k if self.lane else k
+            step = wl_step * self.mux
             if words < step or words % step:
                 raise ValueError(
-                    f"the mux-1 decoder needs a positive multiple of {step} words; "
-                    f"got {words}"
-                )
-        else:
-            if words & (words - 1) or words < self.mux:
-                raise ValueError(
-                    f"the decoder needs a power-of-two word count >= mux {self.mux}; "
+                    f"the decoder needs a positive multiple of {step} words "
+                    f"(wordline count a positive multiple of {wl_step} at mux {self.mux}); "
                     f"got {words}"
                 )
         wl_words = self.wl_words
-        if not self.sequential and self.mux > 1 and (wl_words & (wl_words - 1) or wl_words < k):
-            raise ValueError(
-                f"the decoder needs a power-of-two wordline count >= interleave "
-                f"{k}; got {wl_words} ({words} words / mux {self.mux})"
-            )
         if self.selective_precharge:
             half_words = max(1, wl_words // 2)
             if self.prech_delay is None or isinstance(self.prech_delay, _AutoCount):
@@ -1015,6 +1006,7 @@ class RomDecoderSpec:
                     self.enable_line,
                     address=self.address_line,
                     pb_count=self.pb_count,
+                    address_offset=self.wl_bit_offset,
                 ),
                 self.interleave,
                 self.predecoder_placement,
@@ -1112,6 +1104,40 @@ class RomDecoderSpec:
         return (self.wl_words - 1).bit_length()
 
     @cached_property
+    def way_in_low_bits(self) -> bool:
+        """Whether logical addresses place column-mux ways in the low bits.
+
+        Sequential macros step through ways on each wordline first.
+        Non-power-of-two addressed muxed macros also place ``AMUX`` in
+        ``A<0..mux_bits-1>`` and the wordline index in
+        ``A<mux_bits..address_bits-1>`` so addresses ``0..array.words-1`` stay
+        contiguous and out-of-range addresses ``>= array.words`` raise no
+        wordline.  Power-of-two addressed muxed macros keep their historical
+        high-bit ``AMUX`` mapping.
+        """
+        return self.sequential or (
+            self.mux > 1 and bool(self.wl_words & (self.wl_words - 1))
+        )
+
+    @cached_property
+    def wl_bit_offset(self) -> int:
+        """Lowest logical address bit feeding the wordline predecoder."""
+        return self.mux_bits if (not self.sequential and self.way_in_low_bits) else 0
+
+    @cached_property
+    def mux_bit_offset(self) -> int:
+        """Lowest logical address bit feeding ``AMUX<0..mux_bits-1>``."""
+        return 0 if self.way_in_low_bits else self.wl_address_bits
+
+    def word_for_wl_way(self, wl: int, way: int = 0) -> int:
+        """Logical word index for physical ``(wl, way)``."""
+        if self.mux == 1:
+            return wl
+        if self.way_in_low_bits:
+            return (wl << self.mux_bits) | way
+        return (way << self.wl_address_bits) | wl
+
+    @cached_property
     def bot_bits(self) -> int:
         """Logical data bits in the bottom bank (all bits when ``banks == 1``)."""
         return self.array.bits // 2 if self.banks == 2 else self.array.bits
@@ -1138,12 +1164,12 @@ class RomDecoderSpec:
 
     def map_bank_site(self, word: int, bit: int) -> tuple[int, int, int]:
         """Map logical ``(word, bit)`` to ``(bank, wl, phys_bit)``."""
-        if self.sequential:
-            wl = word >> self.mux_bits
-            way = word & (self.mux - 1)
-        elif self.mux == 1:
+        if self.mux == 1:
             wl = word
             way = 0
+        elif self.way_in_low_bits:
+            wl = word >> self.mux_bits
+            way = word & (self.mux - 1)
         else:
             wl = word & (self.wl_words - 1)
             way = word >> self.wl_address_bits
@@ -1872,6 +1898,7 @@ class RomDecoderSpec:
             self.enable_line,
             address=self.address_line,
             pb_count=self.pb_count,
+            address_offset=self.wl_bit_offset,
         )
         return place_gates(gates, self.interleave)
 
@@ -2738,7 +2765,9 @@ class RomDecoderSpec:
             return ("EVAL", *(f"FINE<{r}>" for r in range(self.interleave)))
         if not self.latch:
             return ()
-        lines = tuple(f"AL<{i}>" for i in range(self.wl_address_bits))
+        lines = tuple(
+            f"AL<{self.wl_bit_offset + i}>" for i in range(self.wl_address_bits)
+        )
         return (*lines, "EVAL") if self.control else lines
 
     @property
@@ -3025,7 +3054,7 @@ class RomDecoderSpec:
             x1 = max(xc, x_far) + SEGMENT_END
         elif net.startswith("AMUX<"):
             idx = int(net[5:-1])
-            xq = self.q_x(self.wl_address_bits + idx)
+            xq = self.q_x(self.mux_bit_offset + idx)
             xc = self.control_pin_x(net)
             x0 = min(xq, xc) - SEGMENT_END
             x1 = max(xq, xc) + SEGMENT_END
@@ -3121,7 +3150,7 @@ class RomDecoderSpec:
                     net = f"AMUX<{idx}>"
                     t_am = assign(net, 0)
                     under_xs[net] = (
-                        self.q_x(self.wl_address_bits + idx),
+                        self.q_x(self.mux_bit_offset + idx),
                         self.control_pin_x(net),
                     )
                     max_under_t = max(max_under_t, t_am)
@@ -5679,7 +5708,7 @@ def _draw_controller(
         for idx in range(spec.mux_bits):
             net = f"AMUX<{idx}>"
             track = tracks[net]
-            xq = spec.q_x(spec.wl_address_bits + idx)
+            xq = spec.q_x(spec.mux_bit_offset + idx)
             xc = spec.control_pin_x(net)
             box(cell, "M3", xq - HALF, q_top, xq + HALF, track + V3_CAP)
             box(cell, "M3", xc - HALF, top, xc + HALF, track + V3_CAP)

@@ -179,8 +179,19 @@ def test_nor_rom_limits_depth_and_lunit_names(monkeypatch, tmp_path):
     assert nor_rom.nor_rom_depth(16, column_mux=4) == 64
     assert nor_rom.nor_rom_depth(16, column_mux=8) == 128
     assert nor_rom.nor_rom_depth(3000, column_mux=4) == 4096
+    assert nor_rom.nor_rom_depth(48, column_mux=1, exact=True) == 48
+    assert nor_rom.nor_rom_depth(49, column_mux=1, exact=True) == 64
+    assert nor_rom.nor_rom_depth(96, column_mux=2, exact=True) == 96
+    assert nor_rom.nor_rom_depth(100, column_mux=2, exact=True) == 128
+    assert nor_rom.nor_rom_depth(192, column_mux=4, exact=True) == 192
+    assert nor_rom.nor_rom_depth(193, column_mux=4, exact=True) == 256
+    assert nor_rom.nor_rom_depth(384, column_mux=8, exact=True) == 384
+    assert nor_rom.nor_rom_depth(3072, column_mux=8, exact=True) == 3072
+    assert nor_rom.nor_rom_depth(16368, column_mux=8, exact=True) == 16384
     with pytest.raises(ValueError, match="16384"):
         nor_rom.nor_rom_depth(16385)
+    with pytest.raises(ValueError, match="16384"):
+        nor_rom.nor_rom_depth(16385, column_mux=8, exact=True)
     with pytest.raises(ValueError, match="column mux"):
         nor_rom.nor_rom_depth(64, column_mux=3)
 

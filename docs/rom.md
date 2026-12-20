@@ -362,6 +362,32 @@ in every row. `lane=False` puts the predecoders at the rows' left end and the
 bitlines `BL<b>` out of the array's left edge, with `_edge` in the cell name.
 It is the only floorplan at 8 words.
 
+### Non-power-of-two addressed depths (mux 1, 2, 4, 8)
+
+An addressed decoder's depth may be any positive multiple of
+`(2 * interleave if lane else interleave) * mux`, matching the sequential
+compiler's granularity (`2 * interleave * mux` with `lane=True`). Unused
+`PB` lines above `ceil(wl_words / 2^pa_bits)` and unused wordline slots above
+`wl_words` are omitted, so out-of-range addresses `A >= words` raise no
+wordline.
+
+For non-power-of-two `wl_words` with `mux > 1`, logical addresses place the
+`log2(mux)` column-select bits in the low bits `A[mux_bits-1:0]` (`AMUX`) and
+the physical wordline index in `A[address_bits-1:mux_bits]`
+(`wl = A >> mux_bits`, `way = A & (mux - 1)`). Because
+`address_bits == wl_address_bits + mux_bits` for every `wl_words` and power-of-two
+`mux`, logical addresses `0 .. words - 1` stay contiguous with zero holes while
+`A >= words` maps cleanly to `wl >= wl_words`. Power-of-two addressed muxed
+macros keep their existing high-bit `AMUX` layout unchanged. `nor_rom_depth(...,
+exact=True)` rounds up to `2 * interleave * column_mux` at all mux ratios.
+
+| Non-pow2 macro | µm² | Next pow2 macro | µm² | Area change |
+|---|---:|---|---:|---:|
+| 192×64, 1 fin, mux 4 | 285.94 | 256×64, 1 fin, mux 4 | 308.40 | −7.3% |
+| 480×128, 1 fin, mux 2 | 617.91 | 512×128, 1 fin, mux 2 | 654.12 | −5.5% |
+| 768×64, 1 fin, mux 4 | 507.10 | 1024×64, 1 fin, mux 4 | 626.34 | −19.0% |
+| 3072×64, 1 fin, mux 8 | 1,602.18 | 4096×64, 1 fin, mux 8 | 1,965.85 | −18.5% |
+
 ### Folding the address latches and controller
 
 An address-decoded macro's address latches and controller share one band

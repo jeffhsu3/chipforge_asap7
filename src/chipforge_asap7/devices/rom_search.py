@@ -432,6 +432,7 @@ def optimize_rom_packing(
         spec.enable_line,
         address=spec.address_line,
         pb_count=spec.pb_count,
+        address_offset=spec.wl_bit_offset,
     )
     fanout = Counter(line for gate in gates.values() for line in set(gate.ins))
     groups: list[list[str]] = [[] for _ in range(spec.pairs)]

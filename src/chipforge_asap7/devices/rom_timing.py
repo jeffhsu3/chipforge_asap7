@@ -709,12 +709,11 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
         for cnet in COARSE_RETURNS:
             decoder[re.escape(cnet)] = (t_r + r_r, t_c + r_c)
 
-    # Mux-select address latch outputs (AL<wl_bits..address_bits-1>) route from
-    # the address latches across the channel to the controller's YSEL decoder.
-    wl_bits = spec.address_bits - spec.mux_bits
+    # Mux-select address latch outputs route from the address latches across
+    # the channel to the controller's YSEL decoder.
     if not spec.sequential:
-        for b in range(wl_bits, spec.address_bits):
-            key_al = re.escape(f"AL<{b}>")
+        for i in range(spec.mux_bits):
+            key_al = re.escape(f"AL<{spec.mux_bit_offset + i}>")
             if key_al not in decoder:
                 decoder[key_al] = _stack_rc(
                     (
@@ -2705,7 +2704,7 @@ def measure_leakage(
                 ),
             }
             if spec.sequential
-            else {f"AL<{spec.wl_address_bits + i}>": 0.0 for i in range(spec.mux_bits)}
+            else {f"AL<{spec.mux_bit_offset + i}>": 0.0 for i in range(spec.mux_bits)}
         ),
     }
     if spec.chip_enable:

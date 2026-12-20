@@ -99,13 +99,16 @@ def network(
     address: str = "A",
     *,
     pb_count: int | None = None,
+    address_offset: int = 0,
 ) -> dict[str, Gate]:
     """Every predecoder gate by the line it drives, inputs ``A<i>`` first.
 
     `pa_bits` low bits make ``PA``, the rest ``PB``; neither may be empty.
     With `pb_count`, only ``PB<0..pb_count-1>`` and the intermediate gates
     that feed them are built (for non-power-of-two array depths; any address
-    past ``pb_count`` drives no ``PB`` line).
+    past ``pb_count`` drives no ``PB`` line).  With `address_offset`, logical
+    wordline bit ``b`` reads address pin ``{address}<b + address_offset>``
+    (used when low address bits select a column-mux way).
     With `enable`, the top address bit's two literals are ANDed with that
     line (``EA<n>`` and ``EAN<n>``) before they reach the ``PB`` tree: every
     ``PB`` line has one of them, so no ``PB`` line, and no wordline, rises
@@ -119,6 +122,14 @@ def network(
             f"PA needs 1..{address_bits - 1} of the {address_bits} address bits; "
             f"got {pa_bits}"
         )
+    if (
+        isinstance(address_offset, bool)
+        or not isinstance(address_offset, int)
+        or address_offset < 0
+    ):
+        raise ValueError(
+            f"address_offset must be a non-negative integer, got {address_offset!r}"
+        )
     max_pb = 2 ** (address_bits - pa_bits)
     if pb_count is None:
         pb_limit = max_pb
@@ -131,10 +142,11 @@ def network(
     gates: dict[str, Gate] = {}
 
     def literal(bit: int, value: int) -> str:
+        pin = bit + address_offset
         if value:
-            return f"{address}<{bit}>"
-        name = f"{address}N<{bit}>"
-        gates.setdefault(name, Gate(name, (f"{address}<{bit}>",)))
+            return f"{address}<{pin}>"
+        name = f"{address}N<{pin}>"
+        gates.setdefault(name, Gate(name, (f"{address}<{pin}>",)))
         return name
 
     top = address_bits - 1
