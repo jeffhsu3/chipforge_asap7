@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ..layout.grid import FIN_PITCH
 from ..layout.layers import LAYERS, PIN_LAYERS
-from ..verification.stack import WIRE_CORNER
+from ..verification.stack import FITTED_CORNER
 from . import rom_m3
 from .rom_decoder import RomDecoderSpec
 from .rom_netlist import (
@@ -48,7 +48,7 @@ from .rom_netlist import (
     _shift_rings,
     rom_macro_ports,
 )
-from .rom_wire import OHM_PER_UM, clock_track_rc, wire_rc
+from .rom_wire import FITTED_OHM_PER_UM, clock_track_rc, wire_rc
 from .sizing import LogicalEffortModel
 
 if TYPE_CHECKING:
@@ -261,7 +261,7 @@ _WALK_4096X532 = (
     "_ack_ce_cp_seq12_smp36_sd_r3_inset54_pins_e801f3c831ad"
 )
 _PACED_WALKS: dict[tuple[str, str], tuple[tuple[str, float, float, float], ...]] = {
-    (_WALK_4096X355, "typical"): (
+    (_WALK_4096X355, "roadmap"): (
         ("slow", 1291, 1500, 4500),
         ("typical", 1025, 1400, 4200),
         ("fast", 879, 1400, 4200),
@@ -270,7 +270,7 @@ _PACED_WALKS: dict[tuple[str, str], tuple[tuple[str, float, float, float], ...]]
         ("slow", 1363, 1500, 4500),
         ("fast", 981, 1800, 5400),
     ),
-    (_WALK_2048X355, "typical"): (
+    (_WALK_2048X355, "roadmap"): (
         ("slow", 1258, 1600, 3200),
         ("typical", 1024, 1350, 4050),
         ("fast", 893, 1200, 3600),
@@ -279,7 +279,7 @@ _PACED_WALKS: dict[tuple[str, str], tuple[tuple[str, float, float, float], ...]]
         ("slow", 1340, 1600, 3200),
         ("fast", 996, 1600, 4800),
     ),
-    (_WALK_4096X532, "typical"): (
+    (_WALK_4096X532, "roadmap"): (
         ("slow", 2137, 2700, 8100),
         ("typical", 1842, 3200, 12800),
         ("fast", 1686, 3200, 12800),
@@ -295,8 +295,8 @@ def _paced_walks(spec: RomDecoderSpec) -> tuple[tuple[str, float, float, float],
     """The general fit has no coarse ring. Match layout and wire corner exactly."""
     if not (spec.ce_paced and spec.sequential and spec.sample_m3 == 36):
         return ()
-    walks = _PACED_WALKS.get((spec.macro_name, WIRE_CORNER), ())
-    if walks and WIRE_CORNER == "maximum":
+    walks = _PACED_WALKS.get((spec.macro_name, FITTED_CORNER), ())
+    if walks and FITTED_CORNER == "maximum":
         # TT on maximum wires has no walk. Bound each field by the worse
         # endpoint: SS dominates discharge, FF can dominate pointer reset.
         q = max(row[1] for row in walks)
@@ -1080,7 +1080,7 @@ def estimate_timing(
         gates["SAMPLE"] * c_fin / spec.banks
         + (column + wide_column * (rom_m3.SAMPLE_CAP_RATIO - 1)) * model.wire_cap_fF_per_um
     )
-    sample_r = OHM_PER_UM["M3"] * column + rom_m3.R_DELTA * wide_column
+    sample_r = FITTED_OHM_PER_UM["M3"] * column + rom_m3.FITTED_R_DELTA * wide_column
     sample_col_rc = sample_r * sample_branch_cap / 2000
 
     q_um = max(
@@ -1146,7 +1146,7 @@ def estimate_timing(
     ) * skew_scale
     # The far word discharges a distributed half-bitline. The sense node
     # sees the wire's first moment in addition to the cell and mux delay.
-    bl_r = OHM_PER_UM["M2"] * spec.half.width / 1000
+    bl_r = FITTED_OHM_PER_UM["M2"] * spec.half.width / 1000
     discharge += bl_r * bitline_fF / 2000
     wl_cap_um = (
         spec.cells.height + (spec.top_cells.height if spec.banks == 2 else 0)
@@ -1155,7 +1155,7 @@ def estimate_timing(
     wl_cap_um += sum(map(rom_m3.wordline_um, arrays)) * (rom_m3.WL_CAP_RATIO - 1)
     wl_branch_cap = load("WL<0>", wl_cap_um) / spec.banks
     wl_r = max(
-        OHM_PER_UM["M3"] * (a.height / 1000) + rom_m3.R_DELTA * rom_m3.wordline_um(a)
+        FITTED_OHM_PER_UM["M3"] * (a.height / 1000) + rom_m3.FITTED_R_DELTA * rom_m3.wordline_um(a)
         for a in arrays
     )
     wl_rc = wl_r * wl_branch_cap / 2000
@@ -1275,11 +1275,11 @@ def estimate_timing(
             # wire plus the falling-edge round trip to `min_period`.
             segments = spec.sample_return_segments
             length = sum(um for _, um in segments)
-            ohms, ff = wire_rc(segments, model.wire_cap_fF_per_um)
+            ohms, ff = wire_rc(segments, model.wire_cap_fF_per_um, FITTED_OHM_PER_UM)
             wide_ack = rom_m3.ack_um(spec)
             extra_um = wide_ack * (rom_m3.ACK_CAP_RATIO - 1)
             length += extra_um
-            ohms += wide_ack * rom_m3.R_DELTA
+            ohms += wide_ack * rom_m3.FITTED_R_DELTA
             ff += extra_um * model.wire_cap_fF_per_um
             return_rc = ohms * ff / 2000
             receiver = stage(lane.feedback_net, lane_row_um + length)
@@ -1832,8 +1832,8 @@ def _carry_tail(
     rise_um = spec.coarse_riser_um
     arm_um = (cr.return_tap_xs["P1B"] - cr.p1_x) / 1000
     chan_um = abs(spec.coarse_clk_x("CRB1") - spec.control_pin_x("CRB1")) / 1000
-    track = clock_track_rc(arm_um, cr.clk_straps, cap)
-    back = wire_rc((*risers, ("M4", arm_um + chan_um)), cap)
+    track = clock_track_rc(arm_um, cr.clk_straps, cap, FITTED_OHM_PER_UM)
+    back = wire_rc((*risers, ("M4", arm_um + chan_um)), cap, FITTED_OHM_PER_UM)
 
     def rc(*parts: tuple[float, float], gates_fF: float = 0.0) -> float:
         ohms = sum(p[0] for p in parts)
@@ -1843,7 +1843,7 @@ def _carry_tail(
     def trip(nand: str, clk: str, ret: str, sense: str) -> float:
         # The clock crosses the M4 channel from the controller to its riser.
         out_um = abs(spec.coarse_clk_x(clk) - spec.control_pin_x(clk)) / 1000
-        rise = wire_rc((("M4", out_um), *risers), cap)
+        rise = wire_rc((("M4", out_um), *risers), cap, FITTED_OHM_PER_UM)
         return (
             stage(nand)
             + stage(clk, out_um + rise_um, track[1])

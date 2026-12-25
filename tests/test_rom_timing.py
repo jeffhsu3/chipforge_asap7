@@ -861,7 +861,7 @@ def test_dual_bank_mux8_read_path_and_parallel_wl_ladders():
     assert any(
         d.name.startswith("MAT") and "@T" in d.gate for d in devices
     )
-    # Branch WL resistance is ~half (and RC ~quarter) of banks=1.
+    # A branch's wire is ~half of banks=1's (and its RC ~quarter); its 150 ohm of vias stay.
     single = RomDecoderSpec(
         RomArraySpec(128, 16, RomBitcellSpec(fins=1), strap_every=64),
         mux=8,
@@ -871,7 +871,7 @@ def test_dual_bank_mux8_read_path_and_parallel_wl_ladders():
     )
     w_dual = wire_estimates(spec)[r"WL<\d+>"]
     w_single = wire_estimates(single)[r"WL<\d+>"]
-    assert w_dual[0] < w_single[0] * 0.65
+    assert w_dual[0] - 150 < (w_single[0] - 150) * 0.6
     # Phase 2B: banks=2 M5 bridges and mux>1 S_SAL/S_SAR RC are explicitly modeled.
     assert any(name.startswith("RBR") for name, _, _, _ in rc)
     assert any(name.startswith("CBR") for name, _, _, _ in rc)

@@ -112,10 +112,14 @@ manifest records the report's hash and each corner's source and `max_low_ps`.
 [Baseline and revised area, SS delays, carry gaps and energy](rom_wire_results.md)
 cover the seven layouts at both wire corners.
 
-The stack chooses wires once at import. Run each corner in a fresh process.
-Minimum-width M1–M3, M4–M5, M6–M7 and M8–M9 use respectively 133, 56,
-24 and 13.3 Ω/µm by default, or 188, 77, 32 and 17.7 Ω/µm with
-`ASAP7_WIRE_CORNER=maximum`. A 36 nm M3 segment uses 38 or 47 Ω/µm.
+The stack chooses [wires](verification.md#process-stack) once at import. Run each
+corner in a fresh process. The measurements in this document are on `roadmap` wires,
+which were called typical until 2026-12-25, and on `maximum` ones. Minimum-width M1–M3,
+M4–M5, M6–M7 and M8–M9 have respectively 133, 56, 24 and 13.3 Ω/µm in the first, and
+188, 77, 32 and 17.7 Ω/µm in the second. A 36 nm M3 segment has 38 or 47 Ω/µm.
+The Liberty estimates and the automatic timers keep the roadmap wires they were
+fitted on when the corner is `typical`. A `--timing` report has to be of the corner
+in use: load an earlier one with `ASAP7_WIRE_CORNER=roadmap`.
 The wire corner leaves capacitance and vias alone. Widening M3 still
 changes capacitance. The compiler charges the actual widened spans,
 including their extra SAMPLE load in the read energy estimate.
@@ -159,19 +163,19 @@ number of disabled edges. These simulations bound the spacing for the tested ima
 
 | Macro | Wires | PVT | CLK to Q | Ordinary | Carry |
 |---|---|---|---:|---:|---:|
-| 4096 × 355 | typical | SS | 1291 | 1500 | 4500 |
-| 4096 × 355 | typical | TT | 1025 | 1400 | 4200 |
-| 4096 × 355 | typical | FF | 879 | 1400 | 4200 |
+| 4096 × 355 | roadmap | SS | 1291 | 1500 | 4500 |
+| 4096 × 355 | roadmap | TT | 1025 | 1400 | 4200 |
+| 4096 × 355 | roadmap | FF | 879 | 1400 | 4200 |
 | 4096 × 355 | maximum | SS | 1363 | 1500 | 4500 |
 | 4096 × 355 | maximum | FF | 981 | 1800 | 5400 |
-| 2048 × 355 | typical | SS | 1258 | 1600 | 3200 |
-| 2048 × 355 | typical | TT | 1024 | 1350 | 4050 |
-| 2048 × 355 | typical | FF | 893 | 1200 | 3600 |
+| 2048 × 355 | roadmap | SS | 1258 | 1600 | 3200 |
+| 2048 × 355 | roadmap | TT | 1024 | 1350 | 4050 |
+| 2048 × 355 | roadmap | FF | 893 | 1200 | 3600 |
 | 2048 × 355 | maximum | SS | 1340 | 1600 | 3200 |
 | 2048 × 355 | maximum | FF | 996 | 1600 | 4800 |
-| 4096 × 532 | typical | SS | 2137 | 2700 | 8100 |
-| 4096 × 532 | typical | TT | 1842 | 3200 | 12800 |
-| 4096 × 532 | typical | FF | 1686 | 3200 | 12800 |
+| 4096 × 532 | roadmap | SS | 2137 | 2700 | 8100 |
+| 4096 × 532 | roadmap | TT | 1842 | 3200 | 12800 |
+| 4096 × 532 | roadmap | FF | 1686 | 3200 | 12800 |
 | 4096 × 532 | maximum | SS | 2379 | 3200 | 12800 |
 | 4096 × 532 | maximum | FF | 2000 | 4800 | 19200 |
 
@@ -204,7 +208,7 @@ transients were excluded. The geometry-based RC model omits coupling
 between switching nets. These are simulations on a predictive process.
 
 **Sizing.** SS trials on the 4096 × 355 two-bank design used 128-row
-strap pitch, typical wires and the dense load above. The last row
+strap pitch, roadmap wires and the dense load above. The last row
 comes from a carry walk. The other trials used three reads each.
 
 | WL / SAMPLE (nm) | WL fingers × fins | CLK to Q (ps) |
@@ -230,26 +234,28 @@ The muxed acknowledgement already traverses the far SAMPLE row before starting D
 streams. Keep eight SAMPLE fingers. A larger burst SAMPLE driver on its
 own did not repair the loss of a programmed bit at FF.
 
-**Selective precharge.** Use the corner's M2 resistance in the distributed
+**Selective precharge.** Use the fitted corner's M2 resistance in the distributed
 tail calculation. At one fin and 256 words per half, one and two banks
-take 10 and 14 stages on typical wires. At 512 words per half they take
-18 and 22 typical, or 22 and 26 maximum. Keep the dual-bank allowance
-for bridge skew and refuse automatic tails beyond 512 words per half or
-28 stages. The 40 µm sequential banks at 512 words per half require
-an additional guard. At both FF wire corners the automatic counts lost
-word 1 on both 355-bit streams with selective precharge, even when given
-3 ns. Automatic sizing refuses that combination. An explicit timer
-remains available for layout experiments.
+take 10 and 14 stages on roadmap wires. At 512 words per half they take
+18 and 22 roadmap, or 22 and 26 maximum. The typical corner keeps the roadmap
+counts: on its lighter wires the formula takes two stages off 22 of the 62
+shapes from 256 to 4096 words, when maximum wires call for longer timers.
+Keep the dual-bank allowance for bridge skew and refuse automatic tails
+beyond 512 words per half or 28 stages. The 40 µm sequential banks at 512
+words per half require an additional guard. At both FF wire corners the
+automatic counts lost word 1 on both 355-bit streams with selective
+precharge, even when given 3 ns. Automatic sizing refuses that combination.
+An explicit timer remains available for layout experiments.
 
 ### Addressed flow-through checks
 
 The 1-fin mux-1 layouts use 64-row straps. The first three use one bank
 and DONE 15. The burst uses the two-bank paced controller described
 [below](#wide-mux-1-banks). Each passed the sequence 0, last address, 0
-at SS, TT and FF with typical wires and at SS and FF with maximum wires.
+at SS, TT and FF with roadmap wires and at SS and FF with maximum wires.
 The two end bits carry complementary data. Times are bare ps.
 
-| Macro | Tested interval | SS CLK to Q typical / maximum |
+| Macro | Tested interval | SS CLK to Q roadmap / maximum |
 |---|---:|---:|
 | 256 × 148 | 1000 | 617 / 614 |
 | 512 × 148 | 1300 | 771 / 771 |
@@ -264,9 +270,9 @@ chip-enable constraints keep a 1.5 margin.
 
 Each scale is the smallest that puts every anchor's estimate at least 1.05
 times its measurement times 1.25. The anchors are in
-`tests/data/rom_timing_anchors.json`. The nine anchors use typical wires
+`tests/data/rom_timing_anchors.json`. The nine anchors use roadmap wires
 (133 Ω/µm M2 and M3). Their circuit digests include wire resistance.
-Run the fit in a process with the default wire corner. For the shipped
+Run the fit in a process with `ASAP7_WIRE_CORNER=roadmap`. For the shipped
 fit, the reduced decks ran dense 1–0–1 reads with 5 ps edges and a
 1 fF load. A bisection bracketed each limit within 8 ps. The flow-through
 SS searches used KLU with a 4 ps maximum step. TT used 2 ps, or 3 ps
@@ -378,9 +384,9 @@ reduced netlist, at 1024 words and 3 ns per read.
 **Precharge.** At mux 1 the controller's `PRECHN` drives every precharge pFET
 with no buffer. When its far end rises too late, the near replica ends the
 read while the far bitlines are still precharging. `estimate_timing` refuses a
-mux-1 macro whose `PRECHN` RC from `wire_estimates` exceeds 190 ps
+mux-1 macro whose `PRECHN` RC on the fitted corner's wires exceeds 190 ps
 (`rom_timing.MUX1_PRECHN_RC_LIMIT_PS`). At FF the 400-bit one-bank layout
-failed even at 205.9 ps on typical wires. The 280-bit two-fin layout with
+failed even at 205.9 ps on roadmap wires. The 280-bit two-fin layout with
 16-row straps read at 182.8 ps and failed on maximum wires at 254.7 ps.
 The 592-bit two-bank burst is at 130.8 and 181.8 ps respectively.
 
@@ -578,8 +584,8 @@ increased macro area from 2177.50 to 2181.15 µm².
 
 **M4 clock straps.** A coarse row with at least 16 stages adds M4 in
 parallel with each of its four M2 clock tracks (`RomShiftRowSpec.clk_straps`).
-The parallel path reduces track resistance from 133 to 39.4 Ω/µm typical
-and from 188 to 54.6 Ω/µm maximum.
+The parallel path reduces track resistance from 133 to 39.4 Ω/µm on roadmap
+wires and from 188 to 54.6 Ω/µm on maximum ones.
 
 - Row 0's two straps sit under its return tracks, and Row 1's under its ring
   tracks, so every M4 track in the row is two tracks from the next.

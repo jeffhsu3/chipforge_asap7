@@ -81,8 +81,8 @@ def _fit(args: argparse.Namespace) -> int:
     anchors = load_anchors(args.anchors)
     if anchors.get("wire_corner", WIRE_CORNER) != WIRE_CORNER:
         raise SystemExit("ASAP7_WIRE_CORNER must match the anchors being fitted")
-    if args.write and WIRE_CORNER != "typical":
-        raise SystemExit("the default calibration is fitted with typical wires")
+    if args.write and WIRE_CORNER != "roadmap":
+        raise SystemExit("the shipped calibration is for the roadmap wires (`stack.FITTED_CORNER`)")
     cal = fit_calibration(anchors)
     source = format_calibration(cal)
     print(source)

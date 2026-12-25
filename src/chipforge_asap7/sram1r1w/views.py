@@ -16,7 +16,7 @@ DEF name them; the layout and CDL keep the compiler's angle brackets
 
 `estimate_timing` and `macro_liberty` are 100% ``gdstk``-free: they emit
 OpenSTA-clean 2D NLDM timing + 4-mode dynamic/leakage power Liberty via
-:mod:`chipforge_asap7.sram_liberty`, either from typical-wire reduced RC
+:mod:`chipforge_asap7.sram_liberty`, either from roadmap-wire reduced RC
 runs with analytical constraints and slew/load scaling or from a measured
 ``chipforge_asap7.sram_timing.v1`` SPICE report (``--timing``).
 
@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from ..devices.rom_wire import OHM_PER_UM, wire_ohm_per_um
+from ..devices.rom_wire import FITTED_OHM_PER_UM
 from ..layout.layers import LAYERS
 from ..layout.transform import edge_boundary
 from ..sram_liberty import (
@@ -46,6 +46,7 @@ from ..sram_liberty import (
     save_sram_timing_report,
     write_sram_manifest,
 )
+from ..verification.stack import FITTED_CORNER, wire_ohm_per_um
 from .array import MUX_ROWS
 from .periphery import (
     COLUMN_UM,
@@ -362,7 +363,7 @@ _RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
 _DEEP_WORDLINES = 256
 _DEPTH_BITS = (2, 32, 64)
 #: The characterizer at 32, 128 and 256 wordlines (128, 512 and 1024 words),
-#: typical wires, `_DEPTH_BITS` wide: CLK to DOUT, the larger of rise and fall
+#: roadmap wires, `_DEPTH_BITS` wide: CLK to DOUT, the larger of rise and fall
 #: at 20 ps and 2 fF (`characterize.measure_2d_delay_slew`), and the read,
 #: write and simultaneous read/write energies
 #: (`characterize.measure_mode_energies`), as `_Run`.  64 bits with three
@@ -422,7 +423,7 @@ _DEPTH_RUNS: dict[str, dict[int, tuple[_Run, ...]]] = {
     },
 }
 #: The characterizer's minimum period (`characterize.measure_mpw_min_period`),
-#: raw ps, typical wires, at 64 and 256 wordlines (256 and 1024 words),
+#: raw ps, roadmap wires, at 64 and 256 wordlines (256 and 1024 words),
 #: `_DEPTH_BITS` wide.
 _DEPTH_PERIODS: dict[str, dict[int, tuple[float, ...]]] = {
     "tt": {64: (343.39, 462.37, 573.51), 256: (470.24, 559.32, 664.48)},
@@ -515,7 +516,7 @@ def analytical_min_period_ps(spec: MacroSpec, corner: str = "tt") -> float:
     # Write wordline (WWL) runs on M3 across (h + 1) columns (36 nm past 32 bits).
     wwl_rc_ps = (
         0.5
-        * wire_ohm_per_um("M3", spec.wordline_m3)
+        * wire_ohm_per_um("M3", spec.wordline_m3, FITTED_CORNER)
         * rwl_um
         * c_rwl_ff
         / 1000.0
@@ -622,7 +623,7 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
 
     # DOUT exits each column on M4 directly to the right edge (short bar ~0.6 um).
     dout_bar_um = 0.65
-    r_dout_ohm = OHM_PER_UM["M4"] * dout_bar_um
+    r_dout_ohm = FITTED_OHM_PER_UM["M4"] * dout_bar_um
     c_dout_wire_ff = dout_bar_um * _CAP_M4_FF_PER_UM
     # 2-finger 3-fin tristate output latch (2x wider than sram6t -> ~3.2 ps/fF at TT).
     r_out_rise = 3.2 * d_scale + 0.69 * r_dout_ohm / 1000.0 * rc_scale

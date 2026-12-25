@@ -177,12 +177,26 @@ StarRC and OpenROAD's `read_itf`. Its header lists the sources.
 
 From M1 up, both have the ASAP7 authors' heights: a metal is twice as thick as
 its minimum width, and a via is 1.1 times as tall as the metal under it is
-thick. V0's height is not published; it has V1's. They differ in two things:
+thick. V0's height is not published; it has V1's. They differ in the dielectric:
+k = 2.7 in `stack.py`, and the authors' 2.9 with a hard mask of 4.2 on each metal
+in `asap7.itf`.
 
-| | `stack.py` | `asap7.itf` |
-| --- | --- | --- |
-| Wire resistance | What real 7 nm copper is expected to have: 133 Ω/µm on M1–M3 | The authors' table: 67 Ω/µm |
-| Dielectric | k = 2.7 | The authors' 2.9, with a hard mask of 4.2 on each metal |
+`stack.py` has three sets of wire resistance, chosen once at import by
+`ASAP7_WIRE_CORNER`. In Ω/µm at minimum width:
+
+| Corner | M1–M3 | M4–M5 | M6–M7 | M8–M9 | What it is |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `typical` | 66.7 | 32.1 | 15.6 | 9.0 | The authors' sheet resistance, as in `asap7.itf` |
+| `roadmap` | 133 | 56 | 24 | 13.3 | The industry roadmaps' copper for a real 7 nm process |
+| `maximum` | 188 | 77 | 32 | 17.7 | The same copper 10% narrower and 10% thinner, to sign off setup on |
+
+`typical` and `maximum` are the PEX corners of our lambdapdk fork. `typical` was
+the `roadmap` table until 2026-12-25, and the SPICE runs stored in the package were
+made with it. What is fitted to those runs keeps those wires (`stack.FITTED_CORNER`):
+the Liberty estimates of every macro, and the NOR ROM's delay counts and `PRECHN`
+limit. So no layout or Liberty file changed with the table. New simulations and
+extractions use the corner's own wires. A NOR ROM timing report from before then loads
+only with `ASAP7_WIRE_CORNER=roadmap`.
 
 Five of the PDK's cells that route on M2 (`FAx1`, `DFFHQNx1`, `SDFHx1`,
 `DFFASRHQNx1`, `ICGx4`), solved in 3-D and compared with their released xACT

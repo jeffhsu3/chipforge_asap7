@@ -28,6 +28,7 @@ from chipforge_asap7.verification.pex import (
     run_open_pex,
 )
 from chipforge_asap7.verification.stack import (
+    FITTED_CORNER,
     STACK_CONDUCTORS,
     WIRE_CORNER,
     WIRE_OHM_PER_UM,
@@ -60,10 +61,21 @@ def test_wire_resistance_at_minimum_width():
                 assert sheet[layer] * 1000 / width == pytest.approx(wires[layer])
 
 
+def test_typical_wires_are_the_authors():
+    """``typical`` is ``asap7.itf``'s sheet resistance at any width; the stored SPICE runs,
+    and what is fitted to them, keep the roadmap's copper it replaced."""
+    itf = Path(stack.__file__).with_name("asap7.itf").read_text()
+    for layer in WIRE_OHM_PER_UM["typical"]:
+        (sheet,) = re.findall(rf"^CONDUCTOR\s+{layer}\s.*RPSQ=([\d.]+)", itf, re.MULTILINE)
+        for nm in (40, 54, 126):
+            assert wire_ohm_per_um(layer, nm, "typical") == pytest.approx(1000 * float(sheet) / nm, rel=0.003)
+    assert FITTED_CORNER == ("roadmap" if WIRE_CORNER == "typical" else WIRE_CORNER)
+
+
 def test_wire_resistance_by_width():
-    """Wide copper is less resistive, so a wire gains more than its width: 54 nm of M3
-    is 22 ohm/um typical, not 133 / 3.  The maximum corner is above typical at any width."""
-    assert wire_ohm_per_um("M3", 54, "typical") == pytest.approx(22.4, abs=0.1)
+    """Wide copper is less resistive, so a roadmap wire gains more than its width: 54 nm
+    of M3 is 22 ohm/um, not 133 / 3.  The maximum corner is above both at any width."""
+    assert wire_ohm_per_um("M3", 54, "roadmap") == pytest.approx(22.4, abs=0.1)
     assert wire_ohm_per_um("M3", 54, "maximum") == pytest.approx(27.4, abs=0.1)
     for layer in ("M1", "M3", "M4", "M6", "M8"):
         typical = [wire_ohm_per_um(layer, nm, "typical") for nm in range(12, 200)]

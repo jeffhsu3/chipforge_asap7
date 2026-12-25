@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from ..verification.stack import wire_ohm_per_um
+from ..verification.stack import FITTED_CORNER, WIRE_CORNER, wire_ohm_per_um
 
 if TYPE_CHECKING:
     from .rom_bitcell import RomArraySpec
@@ -16,7 +16,10 @@ if TYPE_CHECKING:
 WL_CAP_RATIO = 1.311
 SAMPLE_CAP_RATIO = 1.590
 ACK_CAP_RATIO = 1.412
-R_DELTA = wire_ohm_per_um("M3", 36) - wire_ohm_per_um("M3", 18)
+R_DELTA, FITTED_R_DELTA = (
+    wire_ohm_per_um("M3", 36, corner) - wire_ohm_per_um("M3", 18, corner)
+    for corner in (WIRE_CORNER, FITTED_CORNER)
+)
 
 
 def wordline_um(array: RomArraySpec) -> float:

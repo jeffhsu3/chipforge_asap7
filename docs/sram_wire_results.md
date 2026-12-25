@@ -27,10 +27,11 @@ These results use the centre-band and stack wiring in the reduced models,
 with unchanged capacitances and via resistances. They do not include
 full extracted transistor parasitics.
 
-Minimum-width M1–3, M4–5, M6–7 and M8–9 use 133, 56, 24 and 13.3 Ω/µm
-typical and 188, 77, 32 and 17.7 Ω/µm maximum. A 54 nm M3 line uses
-22.4 and 27.4 Ω/µm respectively. Start a fresh process with
-`ASAP7_WIRE_CORNER=maximum` for the latter. The original compiler used
+These runs are on `roadmap` wires, which were called typical until 2026-12-25,
+and on `maximum` ones ([corners](verification.md#process-stack)). Minimum-width M1–3,
+M4–5, M6–7 and M8–9 have 133, 56, 24 and 13.3 Ω/µm in the first and 188, 77, 32 and
+17.7 Ω/µm in the second. A 54 nm M3 line has 22.4 and 27.4 Ω/µm. Start a fresh process
+with `ASAP7_WIRE_CORNER` set to repeat either. The original compiler used
 233, 95, 53 and 34 Ω/µm at minimum width.
 
 The tables here include switching. The Liberty CLK mode energies remove
@@ -105,7 +106,7 @@ The largest SS maximum-wire delay relative to slow Liberty was 80.3% at 128×2 (
 - The 6T Liberty model uses 138 regular runs plus six delay anchors for
   the long replica trunk. Thirteen other shapes/corners test interpolation,
   with another three at 512×48. The 8T uses 42 runs. At 1024×128 FF,
-  6T typical wires, ngspice 45 needed a 1 GΩ shunt and 100 pA absolute
+  6T roadmap wires, ngspice 45 needed a 1 GΩ shunt and 100 pA absolute
   current tolerance at 2 ps steps. A second run at 0.5 ps and 10 pA gave
   440.01 ps against 440.16 ps.
 - At every size in both tables, whole-macro DRC found only the documented

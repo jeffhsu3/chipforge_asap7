@@ -1245,7 +1245,7 @@ def test_a_stack_past_32_bits_takes_a_wide_wordline():
     for wl, bits in ((64, 34), (64, 64), (256, 64), (64, 66), (128, 128), (256, 128)):
         spec = MacroSpec(wl, bits)
         assert spec.wordline_m3_nm == 54
-        expected = {133: 22.43, 188: 27.39}[OHM_PER_UM["M3"]]
+        expected = {66.7: 22.23, 133: 22.43, 188: 27.39}[OHM_PER_UM["M3"]]
         assert spec.wordline_ohm_per_um == pytest.approx(expected, abs=0.01)
         assert spec.wordline_wire_ff_per_um == pytest.approx(WIRE_FF_PER_UM * WIDE_WORDLINE_CAP_RATIO)
         per_cell = WORDLINE_FF_PER_CELL + 0.270 * WIRE_FF_PER_UM * (WIDE_WORDLINE_CAP_RATIO - 1)
@@ -1542,16 +1542,16 @@ def test_a_stack_past_16_bits_straps_its_precharge_and_drives_it_from_two_rows()
         assert set(spec.prechn_row_wiring) == {f"C_{link}", f"P0_PRECHN_T{stages - 2}", f"P1_PRECHN_T{stages - 2}"}
         from chipforge_asap7.verification.stack import WIRE_CORNER
 
-        maximum = WIRE_CORNER == "maximum"
-        pre_feed = (185, 150) if maximum else (145, 120)
-        sae_feed = (330, 260) if maximum else (245, 195)
+        corner = ("typical", "roadmap", "maximum").index(WIRE_CORNER)
+        pre_feed = ((100, 85), (145, 120), (185, 150))[corner]
+        sae_feed = ((150, 125), (245, 195), (330, 260))[corner]
         if bits == 18:
-            pre_feed = (230, 215) if maximum else (180, 170)
+            pre_feed = ((125, 120), (180, 170), (230, 215))[corner]
         if bits == 34:
-            pre_feed = (265, 150) if maximum else (200, 120)
-            sae_feed = (345, 200) if maximum else (260, 155)
+            pre_feed = ((130, 85), (200, 120), (265, 150))[corner]
+            sae_feed = ((160, 105), (260, 155), (345, 200))[corner]
         if bits > 64:
-            sae_feed = (245, 205) if maximum else (185, 155)
+            sae_feed = ((115, 95), (185, 155), (245, 205))[corner]
         assert spec.prechn_feed_ohm == pre_feed
         assert spec.sae_feed_ohm == sae_feed
 

@@ -70,7 +70,7 @@ from typing import Any, Literal
 from ..layout.grid import FIN_WIDTH, GATE_PITCH
 from ..layout.layers import box, require_gdspy
 from ..layout.rules import CONTACT_SIZE
-from ..verification.stack import wire_ohm_per_um
+from ..verification.stack import FITTED_CORNER, wire_ohm_per_um
 from .cli import parse_spec, write_gds
 from .delay_cell import DelayChain, DelayFrame, chain as delay_chain
 from .finfet import SELECT_X_ENC, VT_LAYERS
@@ -769,7 +769,7 @@ def auto_prech_delay(
     # M2 wire (~58 nm/word, 18 nm wide, 0.1163 fF/um) + bitcell drain cap
     # (~0.017 fF/fin/word) charged by a 6-fin PMOS (~2.6 kOhm effective triode).
     half_um = half_words * 0.058
-    r_bl_kohm = wire_ohm_per_um("M2", CONTACT_SIZE) / 1000 * half_um + 0.35
+    r_bl_kohm = wire_ohm_per_um("M2", CONTACT_SIZE, FITTED_CORNER) / 1000 * half_um + 0.35
     c_bl_ff = 0.1163 * half_um + 0.017 * fins * half_words + 1.5
     tail_ps = 2.0 * (2.6 + 0.50 * r_bl_kohm) * c_bl_ff
 

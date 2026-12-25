@@ -2,8 +2,8 @@
 
 The metals' and vias' heights from M1 up are the ASAP7 authors' (`STACK_CONDUCTORS`),
 and ``asap7.itf`` beside this module has the same stack as an ITF, with the authors' own
-resistances and dielectrics.  Resistances recovered from the released xACT3D
-standard-cell netlists are marked ``released_xact``, the metals' ``industry_roadmap`` or
+dielectrics.  Resistances recovered from the released xACT3D standard-cell netlists are
+marked ``released_xact``, the metals' ``asap7_authors``, ``industry_roadmap`` or
 ``roadmap_interpolation`` (`WIRE_OHM_PER_UM`).  The generated protobuf JSON
 intentionally contains only fields understood by KPEX.
 :func:`calibration_manifest` carries the provenance and uncertainty alongside it.
@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "FITTED_CORNER",
     "STACK_CONDUCTORS",
     "WIRE_CORNER",
     "WIRE_OHM_PER_UM",
@@ -53,13 +54,21 @@ class Conductor:
     via_resistance_ohm: float | None = None
 
 
-#: Wire resistance at minimum width by wire corner, ohm/um: the ASAP7 PEX corners of
-#: our lambdapdk fork, so macros and place-and-route share one set of wires.  ASAP7 was
-#: never made.  ``typical`` is the industry roadmaps' figure for a real 7 nm process and
-#: ``maximum`` the same wires 10% narrower and 10% thinner.  Sources:
+#: Wire resistance at minimum width by wire corner, ohm/um.  ASAP7 was never made.
+#: ``typical`` is what its authors published: 1.2, 0.77, 0.50 and 0.36 ohm/square on
+#: M1-M3, M4-M5, M6-M7 and M8-M9, as in ``asap7.itf``.  ``maximum``, to sign off setup
+#: on, is the industry roadmaps' copper for a real 7 nm process with its wires 10%
+#: narrower and 10% thinner.  Both are the ASAP7 PEX corners of our lambdapdk fork, so
+#: macros and place-and-route share one set of wires.  Sources:
 #: github.com/jeffhsu3/lambdapdk, lambdapdk/asap7/base/pex/openroad/README.md.
+#: ``roadmap`` is that copper at its drawn size: ``typical`` until 2026-12-25, and the
+#: wires of the SPICE runs stored in this package (`FITTED_CORNER`).
 WIRE_OHM_PER_UM = {
     "typical": {
+        "M1": 66.7, "M2": 66.7, "M3": 66.7, "M4": 32.1, "M5": 32.1,
+        "M6": 15.6, "M7": 15.6, "M8": 9.0, "M9": 9.0,
+    },
+    "roadmap": {
         "M1": 133.0, "M2": 133.0, "M3": 133.0, "M4": 56.0, "M5": 56.0,
         "M6": 24.0, "M7": 24.0, "M8": 13.3, "M9": 13.3,
     },
@@ -73,10 +82,19 @@ WIRE_OHM_PER_UM = {
 WIRE_CORNER = os.environ.get("ASAP7_WIRE_CORNER", "typical")
 if WIRE_CORNER not in WIRE_OHM_PER_UM:
     raise ValueError(f"ASAP7_WIRE_CORNER must be one of {sorted(WIRE_OHM_PER_UM)}, not {WIRE_CORNER!r}")
+#: The wires of the stored SPICE runs, and so of all that is fitted to them: the Liberty
+#: estimates and the NOR ROM's delay counts and ``PRECHN`` limit.  They predate
+#: ``typical``'s present table.  Evaluated on lighter wires a fit would promise what no
+#: run showed, and shorten a ROM's timers when ``maximum`` wires call for longer ones.
+FITTED_CORNER = "roadmap" if WIRE_CORNER == "typical" else WIRE_CORNER
 
 
 def _min_width_sheet_ohm(layer: str, width_um: float) -> float:
     return WIRE_OHM_PER_UM[WIRE_CORNER][layer] * width_um
+
+
+def _wire_provenance(roadmap: str) -> str:
+    return "asap7_authors" if WIRE_CORNER == "typical" else roadmap
 
 
 # A metal is twice as thick as its minimum width, and the via above it is a tenth taller
@@ -121,7 +139,7 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         0.2446,
         0.036,
         _min_width_sheet_ohm("M1", 0.018),
-        "industry_roadmap",
+        _wire_provenance("industry_roadmap"),
         0.45,
         "v1",
         21,
@@ -135,7 +153,7 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         0.3202,
         0.036,
         _min_width_sheet_ohm("M2", 0.018),
-        "industry_roadmap",
+        _wire_provenance("industry_roadmap"),
         0.45,
         "v2",
         25,
@@ -149,7 +167,7 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         0.3958,
         0.036,
         _min_width_sheet_ohm("M3", 0.018),
-        "industry_roadmap",
+        _wire_provenance("industry_roadmap"),
         0.45,
         "v3",
         35,
@@ -163,7 +181,7 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         0.4714,
         0.048,
         _min_width_sheet_ohm("M4", 0.024),
-        "roadmap_interpolation",
+        _wire_provenance("roadmap_interpolation"),
         0.40,
         "v4",
         45,
@@ -177,7 +195,7 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         0.5722,
         0.048,
         _min_width_sheet_ohm("M5", 0.024),
-        "roadmap_interpolation",
+        _wire_provenance("roadmap_interpolation"),
         0.40,
         "v5",
         55,
@@ -191,7 +209,7 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         0.6730,
         0.064,
         _min_width_sheet_ohm("M6", 0.032),
-        "roadmap_interpolation",
+        _wire_provenance("roadmap_interpolation"),
         0.45,
         "v6",
         65,
@@ -205,7 +223,7 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         0.8074,
         0.064,
         _min_width_sheet_ohm("M7", 0.032),
-        "roadmap_interpolation",
+        _wire_provenance("roadmap_interpolation"),
         0.45,
         "v7",
         75,
@@ -219,7 +237,7 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         0.9418,
         0.080,
         _min_width_sheet_ohm("M8", 0.040),
-        "industry_roadmap",
+        _wire_provenance("industry_roadmap"),
         0.50,
         "v8",
         85,
@@ -233,7 +251,7 @@ STACK_CONDUCTORS: tuple[Conductor, ...] = (
         1.1098,
         0.080,
         _min_width_sheet_ohm("M9", 0.040),
-        "industry_roadmap",
+        _wire_provenance("industry_roadmap"),
         0.50,
     ),
 )
@@ -258,12 +276,15 @@ def _copper_ohm_per_um(width_nm: float, thickness_nm: float) -> float:
 def wire_ohm_per_um(layer: str, width_nm: float, corner: str = WIRE_CORNER) -> float:
     """A wire's resistance by its drawn width.
 
-    `WIRE_OHM_PER_UM` at minimum width, falling with width as thin copper's does: faster
-    than the width, since the barrier's share and the scattering fall too.  A ``maximum``
-    wire of any width is a tenth of the layer's minimum width narrower.
+    `WIRE_OHM_PER_UM` at minimum width.  ``typical`` has the authors' sheet resistance at
+    every width.  The roadmaps' copper falls as thin copper does: faster than the width,
+    since the barrier's share and the scattering fall too.  A ``maximum`` wire of any
+    width is a tenth of the layer's minimum width narrower.
     """
     conductor = next(c for c in STACK_CONDUCTORS if c.name == layer)
     minimum, thickness = conductor.thickness_um * 500, conductor.thickness_um * 1000  # 2:1
+    if corner == "typical":
+        return WIRE_OHM_PER_UM[corner][layer] * minimum / width_nm
     lost, thin = (0.1 * minimum, 0.9) if corner == "maximum" else (0.0, 1.0)
     drawn, least = (_copper_ohm_per_um(w - lost, thin * thickness) for w in (width_nm, minimum))
     return WIRE_OHM_PER_UM[corner][layer] * drawn / least

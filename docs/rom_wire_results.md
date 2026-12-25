@@ -21,7 +21,10 @@ Revised sequential limits use the [dense SPICE walks](rom_timing.md#wire-corners
 The baseline burst failed maximum-wire FF, so its model timing does not
 describe a usable part at that corner.
 
-## Typical wires
+Roadmap wires were the `typical` corner until 2026-12-25
+([corners](verification.md#process-stack)).
+
+## Roadmap wires
 
 | Shape | Area | CLK to Q | Ordinary | Carry | Energy |
 |---|---:|---:|---:|---:|---:|

@@ -1,6 +1,6 @@
 {
   "format": "chipforge_asap7.rom_timing_anchors.v1",
-  "wire_corner": "typical",
+  "wire_corner": "roadmap",
   "anchors": [
     {
       "name": "ft_1024x592_m1_b2_dd25",

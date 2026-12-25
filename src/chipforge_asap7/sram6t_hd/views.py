@@ -28,7 +28,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ..devices.rom_wire import OHM_PER_UM
+from ..devices.rom_wire import FITTED_OHM_PER_UM
 from ..sram6t.views import (
     _CAP_M4_FF_PER_UM,
     _CAP_M5_FF_PER_UM,
@@ -174,7 +174,7 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     dh = h - 1
     stack_um = dh * COLUMN_UM
     dout_um = h * COLUMN_UM
-    r_dout_ohm = OHM_PER_UM["M5"] * dout_um
+    r_dout_ohm = FITTED_OHM_PER_UM["M5"] * dout_um
     c_dout_wire_ff = dout_um * _CAP_M5_FF_PER_UM
 
     riser = _DOUT_WIRE_FACTOR * r_dout_ohm / 1000.0 * max(1.0, rc_scale)
@@ -249,7 +249,7 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     prech_recover_raw = (64.0 + 1.05 * spec.wordlines + 0.30 * spec.bits) * d_scale
     c_wrena_stack_ff = stack_um * _CAP_M5_FF_PER_UM + dh * WRENAN_FINS_PER_BIT * c_fin
     wrena_rc_ps = (
-        0.5 * OHM_PER_UM["M5"] * stack_um * c_wrena_stack_ff / 1000.0 * rc_scale
+        0.5 * FITTED_OHM_PER_UM["M5"] * stack_um * c_wrena_stack_ff / 1000.0 * rc_scale
     )
     min_period_raw = max(
         clk_q_nom_raw * 1.18 + prech_recover_raw + 0.5 * wrena_rc_ps,
