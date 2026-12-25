@@ -100,7 +100,8 @@ from .array import (
     WORDLINE_M3_NM,
     default_tap_pitch,
 )
-from .column import BITCELL_NETLIST, ColumnSpec, _pin_name, column_pins
+from .cells import BITCELL_NETLIST
+from .column import ColumnSpec, _pin_name, column_pins
 from .column_bench import SLOT_UM, bitline_ff
 from .macro_bench import REPLICA_ROUTE_UM, Cycle, idle_state, initial_bit
 from .periphery import (
@@ -148,7 +149,7 @@ __all__ = [
     "run_reduced_cycles",
 ]
 
-#: Fixed bitline entry heights (nm from row bottom) of OpenFinRAM's ``sram_cell_8t``.
+#: Fixed bitline entry heights (nm from row bottom) of ``sram_cell_8t``.
 BITCELL_8T_BITLINE_ENTRIES: dict[str, tuple[float, float]] = {
     "A": (348.5, 245.5),
     "B": (510.0, 126.0),
@@ -291,8 +292,7 @@ def _subckts(text: str) -> dict[str, str]:
 def default_io_specs() -> dict[str, IoColumnSpec]:
     """Exact 8T 1R1W ``write`` and ``read`` :class:`IoColumnSpec` without ``gdstk``.
 
-    Matches :func:`chipforge_asap7.sram1r1w.column.io_specs` identically for
-    OpenFinRAM's ``sram_cell_8t``.
+    Matches :func:`chipforge_asap7.sram1r1w.column.io_specs` identically.
     """
     specs: dict[str, IoColumnSpec] = {}
     for role, port, layer in (("write", "A", "M2"), ("read", "B", "M4")):

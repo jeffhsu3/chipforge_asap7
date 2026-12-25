@@ -12,7 +12,7 @@ and mode-conditional dynamic power matching ``E_mode * f`` with
 idle below either access, simultaneous access highest for 1R1W).
 
 Full GDS/LEF/manifest ``write_views()`` + OpenROAD ``read_lef`` tests run when
-``gdstk`` and OpenFinRAM cell libraries are available.
+``gdstk`` is available, the 6T one also needing OpenFinRAM's released 6T bank.
 """
 
 from __future__ import annotations
@@ -993,12 +993,8 @@ def test_sram6t_write_views_manifest_openroad_and_spice_injection(tmp_path: Path
 
 def test_sram1r1w_write_views_manifest_openroad_and_spice_injection(tmp_path: Path, external_tool):
     pytest.importorskip("gdstk")
-    from chipforge_asap7.sram1r1w.cells import LIBRARIES, default_gds_dir
     from chipforge_asap7.sram1r1w.periphery import macro_pins
     from chipforge_asap7.sram1r1w.views import write_views
-
-    if not all((default_gds_dir() / f"{name}.gds").is_file() for name in LIBRARIES):
-        pytest.skip("OpenFinRAM 8T cell libraries are missing")
 
     spec = Sram1r1wSpec(16, 4)
     spice_corners = {

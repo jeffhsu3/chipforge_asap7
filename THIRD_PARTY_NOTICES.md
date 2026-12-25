@@ -5,7 +5,9 @@ This package uses ASAP7 layer definitions and geometry derived from the public
 is licensed under BSD 3-Clause, with copyright held by Lawrence T. Clark,
 Vinay Vashishtha, or Arizona State University. Some device layouts are based
 on the [ASAP7 SRAM release](https://github.com/The-OpenROAD-Project/asap7/tree/main/asap7_sram_0p0),
-which is also BSD 3-Clause and carries copyright (c) 2023, The OpenROAD Project.
+which is also BSD 3-Clause and carries copyright (c) 2023, The OpenROAD Project;
+the 1R1W SRAM's 8T bitcell (`sram1r1w/cells.py`) is its `sram_cell_6t_122` with
+two access transistors added.
 Their license notices are reproduced below. This package does not bundle the
 upstream PDK, standard-cell libraries, SRAM layouts, model cards, or DRC deck.
 

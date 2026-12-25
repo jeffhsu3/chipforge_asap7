@@ -44,28 +44,6 @@ from chipforge_asap7.sram_liberty import (
 )
 
 
-def _find_openfinram_gds_dir() -> Path | None:
-    from chipforge_asap7.sram1r1w.cells import LIBRARIES, default_gds_dir
-
-    cand = default_gds_dir()
-    if all((cand / f"{name}.gds").is_file() for name in LIBRARIES):
-        return cand
-    try:
-        common = subprocess.check_output(
-            ["git", "rev-parse", "--git-common-dir"],
-            cwd=Path(__file__).resolve().parent,
-            text=True,
-            stderr=subprocess.DEVNULL,
-        ).strip()
-        repos_parent = Path(common).resolve().parents[1]
-        cand2 = repos_parent / "OpenFinRAM" / "tech" / "gds"
-        if all((cand2 / f"{name}.gds").is_file() for name in LIBRARIES):
-            return cand2
-    except (OSError, subprocess.CalledProcessError, IndexError):
-        pass
-    return None
-
-
 def _find_sta() -> Path | None:
     candidate = shutil.which("sta")
     if candidate:
@@ -202,15 +180,11 @@ def _full_dc_op_leakage_nw(spec: MacroSpec, corner: str, osdi: Path, out: Path) 
 def test_gdstk_free_io_and_column_netlist_exact_equivalence():
     """Verify exact transistor-for-transistor identity against ``gdstk`` ``column_netlist``."""
     pytest.importorskip("gdstk")
-    from chipforge_asap7.sram1r1w.cells import load_cell_library
+    from chipforge_asap7.sram1r1w.cells import build_cell_library
     from chipforge_asap7.sram1r1w.column import column_netlist, io_specs
     from chipforge_asap7.sram1r1w.periphery import macro_cdl
 
-    gds_dir = _find_openfinram_gds_dir()
-    if gds_dir is None:
-        pytest.skip("OpenFinRAM 8T cell libraries are not available")
-
-    cells = load_cell_library(gds_dir)
+    cells = build_cell_library()
     assert default_io_specs() == io_specs(cells)
 
     for wl in (16, 32):
