@@ -84,10 +84,10 @@ def extract_macro(
     and run `run_open_pex` into `out`."""
     import gdstk
 
-    from .cells import load_cell_library
+    from .cells import build_cell_library
     from .macro import build_macro
 
-    cells = load_cell_library() if cells is None else cells
+    cells = build_cell_library() if cells is None else cells
     macro = build_macro(spec, cells)
     name = spec.name
     out = Path(out)

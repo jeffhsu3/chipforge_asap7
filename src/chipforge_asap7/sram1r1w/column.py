@@ -5,7 +5,7 @@
     write IO | edge cap | array, N wordlines ... tap | read IO
      (port A, mirrored)                                 (port B)
 
-The array is OpenFinRAM's 8T cell (`chipforge_asap7.sram1r1w.cells`): its
+The array is built of the 8T bitcell in `chipforge_asap7.sram1r1w.cells`: its
 port A is the write port, its port B the read port.  Each port's IO is an
 `IoColumnSpec` block at the bitcell's own bitline heights, as OpenFinRAM's
 2RW column builds it (``generate_asap7_8t_iocolumn.py``, which this
@@ -67,7 +67,7 @@ from .array import (
     _wide,
     build_array,
 )
-from .cells import FILLER, CellLibrary
+from .cells import BITCELL_NETLIST, FILLER, CellLibrary
 
 __all__ = [
     "ColumnSpec",
@@ -444,21 +444,6 @@ def build_column(cells: CellLibrary, spec: ColumnSpec | None = None) -> Any:
 
 
 # ── Netlist ───────────────────────────────────────────────────────────────────
-BITCELL_NETLIST = """\
-* OpenFinRAM's ASAP7 8T cell (tech/spice/sram_cell_8t.sp): port A writes, port B reads.
-.SUBCKT sram_cell_8t WLA WLB BLA BLAN BLB BLBN VDD VSS
-M0 Q  QB VSS VSS nmos_sram L=2e-08 W=5.4e-08 nfin=2
-M1 QB Q  VSS VSS nmos_sram L=2e-08 W=5.4e-08 nfin=2
-M2 Q  QB VDD VDD pmos_sram L=2e-08 W=2.7e-08 nfin=1
-M3 QB Q  VDD VDD pmos_sram L=2e-08 W=2.7e-08 nfin=1
-M4 Q  WLA BLA  VSS nmos_sram L=2e-08 W=5.4e-08 nfin=2
-M5 QB WLA BLAN VSS nmos_sram L=2e-08 W=5.4e-08 nfin=2
-M6 Q  WLB BLB  VSS nmos_sram L=2e-08 W=5.4e-08 nfin=2
-M7 QB WLB BLBN VSS nmos_sram L=2e-08 W=5.4e-08 nfin=2
-.ENDS sram_cell_8t
-"""
-
-
 def column_netlist(cells: CellLibrary, spec: ColumnSpec | None = None) -> str:
     """The column's CDL: the bitcell, both blocks, and the column of their instances."""
     spec = spec or ColumnSpec()

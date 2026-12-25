@@ -2,13 +2,14 @@
 
 `chipforge_asap7.sram1r1w` compiles a one-read, one-write SRAM macro,
 structured like GT2N's rd8t macro (`chipforge_gt2n/sram/rd8t_*`). Its cell
-is OpenFinRAM's ASAP7 8T cell `sram_cell_8t`, a true dual-port cell of 108 x
-594 nm. Port A of the cell is the write port and port B is the read port.
+is the ASAP7 8T cell `sram_cell_8t`, a true dual-port cell of 108 x 594 nm.
+Port A of the cell is the write port and port B is the read port.
 
-It builds one data bit's column (`column.py`), the periphery as a netlist
-and as layout (`periphery.py`, `strips.py`, `band.py`, `control_end.py`),
-the macro tile (`macro.py`), its views for a flow (`views.py`), and a
-provider for chipforge core's 1R1W contract (`chipforge_backend/sram1r1w.py`).
+It draws the cells (`cells.py`), one data bit's column of them (`column.py`),
+the periphery as a netlist and as layout (`periphery.py`, `strips.py`,
+`band.py`, `control_end.py`), the macro tile (`macro.py`), its views for a flow
+(`views.py`), and a provider for chipforge core's 1R1W contract
+(`chipforge_backend/sram1r1w.py`).
 
 ```
 write IO | edge cap | array: N wordlines x 4 mux rows, a tap every gcd(N,16) | read IO
@@ -76,12 +77,36 @@ angle brackets.
 
 ## The cell and the column
 
-OpenFinRAM builds the 8T cells, edge caps, filler and tap; git keeps only
-their geometry digests (`tech/gds/digests.json`). `load_cell_library()`
-reads them from `$OPENFINRAM_ROOT/tech/gds`, or from an OpenFinRAM checkout
-beside this repository, and refuses any library whose digest is not the
-recorded one. The cell uses SRAM-Vt devices: two-fin pull-downs, one-fin
-pull-ups, and two-fin access transistors on both ports.
+`build_cell_library()` (`cells.py`) draws every leaf cell from nanometre
+coordinates, as [`sram6t_hd`](sram_6t_hd.md) draws its own. It reads no GDS, so
+a macro needs no OpenFinRAM checkout and no `OPENFINRAM_ROOT`.
+
+| master | size, nm | where |
+|---|---|---|
+| `sram_cell_8t` | 108 x 594 | a row's even slots |
+| `sram_cell_8t_b` | 108 x 594 | its odd slots, mirrored in x; the `WLB` landings take other M4 tracks |
+| `sram_cell_8t_b_end` | 108 x 594 | the last slot of a row without taps |
+| `tapcell_sram_8t` | 216 x 594 | the well and substrate tap |
+| `dummy_topbot_8t_v1`, `_v2` | 108 x 594 | the edge cap of the upright rows and of the mirrored ones |
+| `FILLER_cgedge_8t` | 108 x 2376 | fins and poly outside the caps, four rows of `FILLER_BLANK_8t` |
+
+The cell uses SRAM-Vt devices: two-fin pull-downs, one-fin pull-ups, and
+two-fin access transistors on both ports. It is the published ASAP7 6T cell
+`sram_cell_6t_122` with a port-B access transistor added below it and above it.
+Its boundary runs from y = -162 to 432 nm, with the 6T cell at 0 to 270:
+
+| metal | tracks (centre, nm) |
+|---|---|
+| M2 | `VSS` 36, `BLAN` 83.5, `VDD` 135, `BLA` 186.5, `VSS` 234 |
+| M3 | `WLA` at x = 54 |
+| M4 | `BLBN` -36, `BLB` 348, and the `WLB` landings: -132 and 396, or 12 and 300 in `_b` |
+| M5 | `WLB` at x = 60 |
+
+The cells were OpenFinRAM's generated GDS until 2026-12-24. Drawing them here
+moved no shape, so the timing, DRC and LVS results below still hold.
+`tests/test_sram1r1w.py` pins each master's geometry (`CELL_DIGESTS`, taken from
+OpenFinRAM's), and checks its grids and its extracted circuit. A change that
+moves a digest needs the macros characterized again.
 
 `build_array(library, cells, wordlines)` tiles the cell as OpenFinRAM does:
 one cell per wordline, 108 nm apart, along each row's bitlines (`BLA`/`BLAN`,
@@ -115,7 +140,9 @@ OpenFinRAM's `build_colgrp` does. `column_netlist` is its CDL. Its pins:
 At 32 wordlines (7128 x 2376 nm), DRC (gdscheck v0.2.1) finds only the IO
 cells' known findings: `M1.S.2` (103) and `M2.S.2` (93), which the 297 nm
 rows have no room for; `M4.AUX.1/2` (25), the M4 grid; and 8 `GATE.S.3` on
-the column's open edges, which a macro's end rows close.
+the column's open edges, which a macro's end rows close. The 8T cells add only
+those `GATE.S.3`, at the taps: the bitcells, the edge caps and an array without
+taps are clean on their own.
 
 Whole columns match their CDL in LVS at 4 wordlines (12 s, in
 `tests/test_sram1r1w.py`) and 8 wordlines (4 min). KLayout's compare slows

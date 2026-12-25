@@ -42,7 +42,7 @@ import numpy as np
 from ..devices.rom_timing import CORNERS, RomCorner, default_osdi
 from ..devices.spice import _osdi_command_path, translate_asap7_model
 from .array import MUX_ROWS
-from .cells import load_cell_library
+from .cells import build_cell_library
 from .column_bench import bitline_ff
 from .periphery import REPLICA_ROW, MacroSpec, macro_cdl, macro_pins
 
@@ -307,7 +307,7 @@ def run_macro_bench(
             if a is not None and not 0 <= a < spec.words:
                 raise ValueError(f"address {a} is outside {spec.words} words")
     out.mkdir(parents=True, exist_ok=True)
-    netlist, models = _osdi_netlist(macro_cdl(spec, load_cell_library()))
+    netlist, models = _osdi_netlist(macro_cdl(spec, build_cell_library()))
     card = corner.model_card().read_text()
     (out / "models.pm").write_text(
         "\n".join(translate_asap7_model(card, m) for m in sorted(models))
@@ -429,7 +429,7 @@ def run_hold_bench(
     delays `step_ps` apart through `span_ps`; a port with fewer inputs than
     delays takes several runs.  `wire_ff` loads each ``LCK`` and ``PRECHN``."""
     a, edge = spec.address_bits, 0.5
-    cdl = "\n".join(line for line in macro_cdl(spec, load_cell_library()).splitlines() if not line.startswith("X"))
+    cdl = "\n".join(line for line in macro_cdl(spec, build_cell_library()).splitlines() if not line.startswith("X"))
     netlist, models = _osdi_netlist(cdl)
     ports = {
         "W": [*(f"DIN<{i}>" for i in range(spec.bits)), *(f"WADDR<{k}>" for k in range(a))],

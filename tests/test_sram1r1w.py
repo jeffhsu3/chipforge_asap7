@@ -1,12 +1,12 @@
-"""The 1R1W column: OpenFinRAM's 8T cell, its array, the role-cut IO blocks.
+"""The 1R1W column: its 8T cells, their array, the role-cut IO blocks.
 
-Needs gdstk and OpenFinRAM's generated cell libraries (``OPENFINRAM_ROOT``, or
-OpenFinRAM beside this repository); skips without them.  DRC, LVS and the
-transient bench also need gdscheck, KLayout and ngspice.
+Needs gdstk.  DRC, LVS and the transient bench also need gdscheck, KLayout and
+ngspice.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -30,9 +30,11 @@ from chipforge_asap7.sram1r1w.array import (
     slot_layout,
 )
 from chipforge_asap7.sram1r1w.cells import (
-    LIBRARIES,
-    default_gds_dir,
-    load_cell_library,
+    BITCELL,
+    BITCELL_MIRRORED,
+    BITCELL_MIRRORED_END,
+    TAP,
+    build_cell_library,
 )
 from chipforge_asap7.sram1r1w.column import (
     ColumnSpec,
@@ -48,34 +50,113 @@ from chipforge_asap7.sram1r1w.column_bench import (
     spice_netlist,
 )
 
-pytestmark = pytest.mark.skipif(
-    not all((default_gds_dir() / f"{name}.gds").is_file() for name in LIBRARIES),
-    reason="OpenFinRAM's 8T cell libraries are not built (set OPENFINRAM_ROOT)",
-)
-
 
 @pytest.fixture(scope="module")
 def cells():
-    return load_cell_library()
+    return build_cell_library()
 
 
 # ── Cells and array ──────────────────────────────────────────────────────────
-def test_the_cells_are_the_geometry_openfinram_recorded(cells):
+#: `_geometry_digest` of each master as OpenFinRAM generated it
+#: (``generate_asap7_8t_bitcell.py``, library digests 578ead3a, 81ce6ffc and
+#: 7c0b2710).  The macros' Liberty tables, DRC and LVS were taken on this
+#: geometry: a changed digest means they need taking again.
+CELL_DIGESTS = {
+    "sram_cell_8t": "be72909655f0393bc1691fce37e2e4c7f23e53465a0fd887dc5bc91960c05da8",
+    "sram_cell_8t_b": "400434889f8d4726d52a2322f02e9b20e90ed367ac7e9cd028ea36d6ff0b14e2",
+    "sram_cell_8t_b_end": "61294dfcb5dd650969b16474a1608ba9c0a7de99f22c69001dd4dd1cb02dbc68",
+    "tapcell_sram_8t": "0f8b15d698bcf29ab2f19aa5784150383fd5f87af0290ea593be14fc6a2033a3",
+    "dummy_topbot_8t_v1": "e2d4cc1cfa964632991bd899bd48ed8b153cae01d44da1f109770b92797dbd45",
+    "dummy_topbot_8t_v2": "d78667eceff20ffc268d39a1d2496f699e253b0665703cf22ab57b9056585d8c",
+    "FILLER_BLANK_8t": "c4a247acd2f38d2d2c747a4e73ee4637d10109f33118d0686e6152aa691f349e",
+    "FILLER_cgedge_8t": "28403187a5bc9a924d09642d10b0ea5d0d74551756eec2ee20c80884cc3444ef",
+}
+
+
+def _geometry_digest(cell) -> str:
+    """SHA-256 of a cell's own polygons, labels and references at 0.01 nm, in
+    any record order."""
+
+    def q(point) -> list[int]:
+        return [round(float(v) * 1e5) for v in point]
+
+    records = [
+        *(["P", p.layer, p.datatype, [q(xy) for xy in p.points]] for p in cell.polygons),
+        *(["L", lb.text, lb.layer, lb.texttype, q(lb.origin)] for lb in cell.labels),
+        *(["R", r.cell.name, q(r.origin), round(r.rotation, 9), bool(r.x_reflection)] for r in cell.references),
+    ]
+    return hashlib.sha256(json.dumps(sorted(records, key=json.dumps)).encode()).hexdigest()
+
+
+def test_the_cells_are_the_geometry_the_macros_were_characterized_on():
+    cells = build_cell_library()
     assert cells.width == pytest.approx(0.108)
     assert cells.height == pytest.approx(0.594)
-    recorded = json.loads((cells.source / "digests.json").read_text())
-    assert all(cells.digests[name] == recorded[name] for name in LIBRARIES)
+    assert {name: _geometry_digest(cell) for name, cell in cells.cells.items()} == CELL_DIGESTS
+    assert {cell.name for cell in cells.library.cells} == set(CELL_DIGESTS)
 
 
-def test_a_library_with_other_geometry_is_refused(tmp_path: Path):
-    source = default_gds_dir()
-    for name in LIBRARIES:
-        shutil.copy(source / f"{name}.gds", tmp_path)
-    recorded = json.loads((source / "digests.json").read_text())
-    recorded[LIBRARIES[0]] = "0" * 64
-    (tmp_path / "digests.json").write_text(json.dumps(recorded))
-    with pytest.raises(ValueError, match="not the one OpenFinRAM recorded"):
-        load_cell_library(tmp_path)
+def test_the_cells_are_drawn_without_reading_a_file(tmp_path: Path, monkeypatch):
+    """They used to come from an OpenFinRAM checkout's GDS (``OPENFINRAM_ROOT``)."""
+    monkeypatch.setenv("OPENFINRAM_ROOT", str(tmp_path / "missing"))
+    monkeypatch.setattr(gdstk, "read_gds", lambda *_, **__: pytest.fail("a GDS file was read"))
+    assert set(build_cell_library().cells) == set(CELL_DIGESTS)
+
+
+@pytest.mark.parametrize("name", [BITCELL, BITCELL_MIRRORED, BITCELL_MIRRORED_END])
+def test_each_bitcell_master_is_the_dual_port_8t_cell(cells, name):
+    """On the fin, gate and M4/M5 grids, and extracted: two cross-coupled
+    inverters and an access pair on each port, all of the netlist's fins."""
+    from chipforge_asap7.verification.connectivity import verify_rules
+    from chipforge_asap7.verification.sram import verify_topology
+
+    verify_rules(cells.cells[name])
+    verify_topology(cells.cells[name])
+
+
+def test_mirrored_neighbours_land_wlb_on_different_tracks(cells):
+    from chipforge_asap7.verification.sram import wlb_landing_tracks
+
+    upright, mirrored, end = (
+        wlb_landing_tracks(cells.cells[n]) for n in (BITCELL, BITCELL_MIRRORED, BITCELL_MIRRORED_END)
+    )
+    assert upright == {-0.132, 0.396} and mirrored == end == {0.012, 0.300}
+
+
+def test_the_tap_and_the_caps_hold_no_device_and_pass_the_row_through(cells):
+    from chipforge_asap7.layout.transform import topbot_name
+    from chipforge_asap7.verification.connectivity import verify_tap_rules
+    from chipforge_asap7.verification.sram import (
+        verify_cap_topology,
+        verify_tap_topology,
+    )
+
+    verify_tap_rules(cells.tap)
+    verify_tap_topology(cells.cells[TAP], cells.bitcell)
+    for mirror_y in (False, True):
+        verify_cap_topology(cells.cells[topbot_name(mirror_y=mirror_y)], "col")
+
+
+def test_the_cells_and_their_array_are_drc_clean(tmp_path: Path, external_tool):
+    """Bitcells, caps and an array without taps have no finding.  With taps,
+    the only ones are the taps' gate ends on the array's open top and bottom,
+    which a macro's band and its stacks' ends close."""
+    from conftest import find_gdscheck_or_none
+
+    from chipforge_asap7.layout.transform import topbot_name
+    from chipforge_asap7.verification.drc import drc_counts, run_drc
+
+    external_tool(find_gdscheck_or_none() is not None, "gdscheck is not installed")
+    cells = build_cell_library()
+    untapped, tapped = (build_array(cells.library, cells, 8, pitch).name for pitch in (0, 4))
+    gds = tmp_path / "cells.gds"
+    cells.library.write_gds(str(gds))
+    caps = (topbot_name(), topbot_name(mirror_y=True))
+    for name in (BITCELL, BITCELL_MIRRORED, BITCELL_MIRRORED_END, *caps, untapped):
+        findings = run_drc(gds, tmp_path / name, cell_name=name)
+        assert not findings, (name, dict(drc_counts(findings)))
+    findings = run_drc(gds, tmp_path / tapped, cell_name=tapped)
+    assert {(f.category, round(f.bbox[1], 1)) for f in findings} == {("GATE.S.3", -13.8), ("GATE.S.3", 2389.8)}
 
 
 @pytest.mark.parametrize(
@@ -263,7 +344,7 @@ def test_a_column_matches_its_netlist(tmp_path: Path, require_klayout, replica_r
     A replica row's cells match the bitcell with ``QB`` on VDD."""
     from chipforge_asap7.verification import run_hierarchical_lvs
 
-    cells = load_cell_library()
+    cells = build_cell_library()
     spec = ColumnSpec(4, replica_row=replica_row)
     column = build_column(cells, spec)
     gds = tmp_path / "column.gds"
@@ -363,7 +444,7 @@ def _stack(wordlines: int = 32):
     from chipforge_asap7.sram1r1w.periphery import MacroSpec
     from chipforge_asap7.sram1r1w.strips import build_strip_pair
 
-    cells = load_cell_library()
+    cells = build_cell_library()
     column = build_column(cells, ColumnSpec(wordlines))
     spec = MacroSpec(wordlines).slice
     pair = build_strip_pair(cells, column, spec)
@@ -454,7 +535,7 @@ def test_the_rank_lines_each_read_ps_under_its_slices_sel():
     from chipforge_asap7.sram1r1w.band import build_wordline_core
     from chipforge_asap7.sram1r1w.periphery import MacroSpec
 
-    core = build_wordline_core(MacroSpec(32, 2), load_cell_library())
+    core = build_wordline_core(MacroSpec(32, 2), build_cell_library())
     read = core.band.rows["R"]
     sel = sorted(
         float(lb.origin[0]) for lb in core.pair.labels if lb.text.startswith("SEL_B")
@@ -481,7 +562,7 @@ def test_the_wordline_core_matches_its_netlist(
     from chipforge_asap7.sram1r1w.periphery import MacroSpec
     from chipforge_asap7.verification import run_hierarchical_lvs
 
-    cells = load_cell_library()
+    cells = build_cell_library()
     core = build_wordline_core(MacroSpec(wordlines, bits), cells)
     gds, cdl = tmp_path / "core.gds", tmp_path / "core.cdl"
     cells.library.write_gds(str(gds))
@@ -507,7 +588,7 @@ def test_the_wordline_core_adds_no_drc_finding_between_two_columns(
     from chipforge_asap7.verification.drc import run_drc
 
     external_tool(find_gdscheck_or_none() is not None, "gdscheck is not installed")
-    cells = load_cell_library()
+    cells = build_cell_library()
     core = build_wordline_core(MacroSpec(wordlines, bits), cells)
     column = core.column
     _, bottom, _, top = edge_boundary(core.cell)
@@ -649,7 +730,7 @@ def macro32x4():
     from chipforge_asap7.sram1r1w.periphery import MacroSpec
 
     spec = MacroSpec(32, 4)
-    cells = load_cell_library()
+    cells = build_cell_library()
     return spec, cells, build_macro(spec, cells)
 
 
@@ -723,7 +804,7 @@ def test_the_macro_is_drc_clean_but_for_its_io_cells(tmp_path: Path, external_to
     from chipforge_asap7.verification.drc import run_drc
 
     external_tool(find_gdscheck_or_none() is not None, "gdscheck is not installed")
-    cells = load_cell_library()
+    cells = build_cell_library()
     macro = build_macro(MacroSpec(wordlines, bits), cells)
     gds = tmp_path / "macro.gds"
     cells.library.write_gds(str(gds))
@@ -776,7 +857,7 @@ def test_the_macro_matches_its_netlist(tmp_path: Path, require_klayout):
     from chipforge_asap7.verification import run_hierarchical_lvs
     from chipforge_asap7.verification.lvs import run_lvs
 
-    cells = load_cell_library()
+    cells = build_cell_library()
     macro = build_macro(MacroSpec(16, 2), cells)
     drawn, gds, cdl = tmp_path / "drawn.gds", tmp_path / "macro.gds", tmp_path / "macro.cdl"
     cells.library.write_gds(str(drawn))
@@ -802,7 +883,7 @@ def test_rprechn_runs_on_three_lines_up_the_stacks_past_32_bits(wordlines, bits)
     from chipforge_asap7.sram1r1w.periphery import MacroSpec
 
     spec = MacroSpec(wordlines, bits)
-    macro = build_macro(spec, load_cell_library())
+    macro = build_macro(spec, build_cell_library())
     entries: dict[str, tuple[float, ...]] = {}
     for t, x in macro.band.control.risers:
         entries[t.net] = (*entries.get(t.net, ()), x)
@@ -826,7 +907,7 @@ def test_a_word_wider_than_the_write_io_has_tracks_for_is_refused():
     from chipforge_asap7.sram1r1w.macro import MAX_BITS, build_macro
     from chipforge_asap7.sram1r1w.periphery import MacroSpec
 
-    cells = load_cell_library()
+    cells = build_cell_library()
     for wl, bits in ((32, 34), (64, MAX_BITS + 2)):
         with pytest.raises(ValueError, match="M5 tracks"):
             build_macro(MacroSpec(wl, bits), cells)
@@ -937,7 +1018,7 @@ def test_sram1r1w_128x28_has_dual_m5_sae_risers_joined_as_one_net():
         (3, 7, 17),
         2,
     )
-    macro = build_macro(spec, load_cell_library())
+    macro = build_macro(spec, build_cell_library())
     sae_xs = sorted(x for t, x in macro.band.control.risers if t.net == "sae")
     assert len(sae_xs) == 2
     assert round((sae_xs[1] - sae_xs[0]) * 1000) >= 96
@@ -969,7 +1050,7 @@ def test_sram1r1w_128x28_write_views_passes_openroad_read_lef(tmp_path: Path, ex
     from chipforge_asap7.sram1r1w.views import write_views
 
     spec = MacroSpec(32, 28)
-    paths = write_views(spec, tmp_path / "views", cells=load_cell_library())
+    paths = write_views(spec, tmp_path / "views", cells=build_cell_library())
     openroad, tech_lef = _find_openroad_and_tech_lef()
     external_tool(openroad is not None, "openroad is not installed")
     external_tool(tech_lef is not None, "ASAP7 tech LEF not found")
@@ -1025,7 +1106,7 @@ def test_extended_depths_and_wide_64w_build_with_disjoint_nets_and_lef(wordlines
     from chipforge_asap7.verification.connectivity import MetalGraph
 
     spec = MacroSpec(wordlines, bits)
-    cells = load_cell_library()
+    cells = build_cell_library()
     macro = build_macro(spec, cells)
     lef = macro_lef(spec, macro)
     assert re.findall(r"^  PIN (\S+)$", lef, re.MULTILINE) == [
@@ -1054,7 +1135,7 @@ def test_rank_refuses_depths_outside_supported_range(wordlines):
     with pytest.raises(NotImplementedError):
         rank_layout_row(spec, "W", [0.0], -1.0, 1.0)
     with pytest.raises((NotImplementedError, ValueError)):
-        build_macro(spec, load_cell_library())
+        build_macro(spec, build_cell_library())
 
 
 def test_sram1r1w_extraction_flattens_and_closes_column_edges(tmp_path: Path, require_klayout):
@@ -1066,7 +1147,7 @@ def test_sram1r1w_extraction_flattens_and_closes_column_edges(tmp_path: Path, re
     from chipforge_asap7.sram1r1w.periphery import MacroSpec, macro_cdl
 
     spec = MacroSpec(8, 2)
-    cells = load_cell_library()
+    cells = build_cell_library()
     macro = build_macro(spec, cells)
     drawn = tmp_path / "drawn.gds"
     cut = tmp_path / "cut.gds"

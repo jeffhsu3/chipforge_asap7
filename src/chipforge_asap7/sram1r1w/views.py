@@ -836,7 +836,7 @@ def write_views(
     ``manifest.json`` (plus ``<name>_timing.json`` when ``characterize=True``)."""
     import gdstk
 
-    from .cells import load_cell_library
+    from .cells import build_cell_library
     from .macro import build_macro
 
     if characterize and timing_report is not None:
@@ -877,7 +877,7 @@ def write_views(
         if timing_report is not None
         else {}
     )
-    cells = cells or load_cell_library()
+    cells = cells or build_cell_library()
     macro = build_macro(spec, cells)
     library = gdstk.Library(name, unit=cells.library.unit, precision=cells.library.precision)
     for c in [macro.cell, *macro.cell.dependencies(True)]:

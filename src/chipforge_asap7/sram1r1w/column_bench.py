@@ -41,7 +41,7 @@ import numpy as np
 from ..devices.rom_timing import CORNERS, WIRE_FF_PER_UM, RomCorner, default_osdi
 from ..devices.spice import _osdi_command_path, translate_asap7_model
 from .array import MUX_ROWS, TAP_SLOTS, default_tap_pitch
-from .cells import load_cell_library
+from .cells import build_cell_library
 from .column import ColumnSpec, column_netlist, column_pins
 
 __all__ = [
@@ -331,7 +331,7 @@ def run_bench(
                     f"{site} is outside a {spec.wordlines}-wordline column"
                 )
     out.mkdir(parents=True, exist_ok=True)
-    netlist, models = spice_netlist(column_netlist(load_cell_library(), spec))
+    netlist, models = spice_netlist(column_netlist(build_cell_library(), spec))
     card = corner.model_card().read_text()
     (out / "models.pm").write_text(
         "\n".join(translate_asap7_model(card, m) for m in sorted(models))
