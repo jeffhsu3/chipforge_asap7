@@ -68,7 +68,7 @@ flattened, device for device.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 
@@ -218,7 +218,7 @@ PRECHN_FANOUT = 8
 #: Fingers between gate contacts and output columns of long gates.
 GATE_TAPS = 8
 #: The longest gate left with one contact and one output column.  At 16
-#: fingers its strip and bar are 320 and 115 ohm at typical.
+#: fingers its strip and bar are 320 and 115 ohm on the roadmap wires.
 LONG_GATE_FINGERS = 16
 #: Fingers of a ``B`` line's last stage past which the line has four drivers,
 #: one by each strip (`MacroSpec.b_split`), not one in the gate rows.  The
@@ -229,9 +229,14 @@ B_SPLIT_FINGERS = 64
 B_SPLIT_WIDE_FINGERS, B_SPLIT_WIDE_BITS, B_SPLIT_WIDE_WORDLINES = 32, 26, 64
 #: Upper and lower driver feeds in ohms, including vias. Use the same
 #: import-time corner as the ladders. See scripts/sram6t_band_feed.py.
-PRECHN_FEED_OHM = {"typical": (145.0, 120.0), "maximum": (185.0, 150.0)}[WIRE_CORNER]
+PRECHN_FEED_OHM = {
+    "typical": (100.0, 85.0),
+    "roadmap": (145.0, 120.0),
+    "maximum": (185.0, 150.0),
+}[WIRE_CORNER]
 SAE_FEED_OHM = {
-    "typical": {2: (245.0, 195.0), 4: (185.0, 155.0)},
+    "typical": {2: (150.0, 125.0), 4: (115.0, 95.0)},
+    "roadmap": {2: (245.0, 195.0), 4: (185.0, 155.0)},
     "maximum": {2: (330.0, 260.0), 4: (245.0, 205.0)},
 }[WIRE_CORNER]
 #: Half the control end's height, um: the M5 from the controller's row to a
@@ -516,9 +521,9 @@ class MacroSpec:
         fingers = self.prechn_fingers[-1] // self.prechn_rows
         # Short output bars have fewer parallel taps into the risers.
         if fingers <= GATE_TAPS:
-            return {"typical": (180.0, 170.0), "maximum": (230.0, 215.0)}[WIRE_CORNER]
+            return {"typical": (125.0, 120.0), "roadmap": (180.0, 170.0), "maximum": (230.0, 215.0)}[WIRE_CORNER]
         if self.wordline_m3_nm == 54 and fingers <= 2 * GATE_TAPS:
-            return {"typical": (200.0, 120.0), "maximum": (265.0, 150.0)}[WIRE_CORNER]
+            return {"typical": (130.0, 85.0), "roadmap": (200.0, 120.0), "maximum": (265.0, 150.0)}[WIRE_CORNER]
         return PRECHN_FEED_OHM
 
     @property
@@ -528,11 +533,17 @@ class MacroSpec:
         if not self.sae_row_stages:
             return None
         if self.wordline_m3_nm == 54 and self.sae_fingers[-1] // self.prechn_rows <= 10:
-            return {"typical": (260.0, 155.0), "maximum": (345.0, 200.0)}[WIRE_CORNER]
+            return {"typical": (160.0, 105.0), "roadmap": (260.0, 155.0), "maximum": (345.0, 200.0)}[WIRE_CORNER]
         return SAE_FEED_OHM[self.sae_m5_tracks]
 
     @property
     def prechn_row_wiring(self) -> dict[str, tuple[str, float, float]] | None:
+        """`prechn_row_wiring_on` this process's wires."""
+        return self.prechn_row_wiring_on(OHM_PER_UM)
+
+    def prechn_row_wiring_on(
+        self, ohm_per_um: Mapping[str, float]
+    ) -> dict[str, tuple[str, float, float]] | None:
         """The driver rows' own wires the timing model keeps, by the macro's
         net: ``{net: (the gates behind it, ohm, fF)}``.
 
@@ -552,11 +563,11 @@ class MacroSpec:
         m5 = PRECHN_LINK_M5_UM / 2
         track = chain[-1] / rows * GATE_PITCH_NM / 1000
         wiring = {
-            f"C_{self.prechn_link}": ("rows", OHM_PER_UM["M4"] * trunk + OHM_PER_UM["M5"] * m5,
+            f"C_{self.prechn_link}": ("rows", ohm_per_um["M4"] * trunk + ohm_per_um["M5"] * m5,
                                       WIRE_FF_PER_UM * (trunk + 2 * PRECHN_LINK_M5_UM)),
         }  # fmt: skip
         for r in range(rows):
-            wiring[f"P{r}_PRECHN_T{len(chain) - 2}"] = ("gates", OHM_PER_UM["M2"] * track / 2, WIRE_FF_PER_UM * track)
+            wiring[f"P{r}_PRECHN_T{len(chain) - 2}"] = ("gates", ohm_per_um["M2"] * track / 2, WIRE_FF_PER_UM * track)
         return wiring
 
     @property
@@ -714,6 +725,10 @@ class MacroSpec:
 
     @property
     def lck_wire(self) -> tuple[float, float]:
+        """`lck_wire_on` this process's wires."""
+        return self.lck_wire_on(OHM_PER_UM)
+
+    def lck_wire_on(self, ohm_per_um: Mapping[str, float]) -> tuple[float, float]:
         """``LCK``'s wire from the controller's NAND to the latch rows'
         leads, ``(ohm, fF)``: an M4 trunk from the NAND's place in its row to
         the lead of the widest latch row, and `LCK_RISER_UM` of M5 between
@@ -722,7 +737,7 @@ class MacroSpec:
         nand = next(g for g in row.gates if g.out == "LCK")
         lead = max(self.latch_rows, key=lambda r: r.width)
         trunk_um = abs(lead.prechn_x - row.out_x(nand)) / 1000
-        ohm = OHM_PER_UM["M4"] * trunk_um + OHM_PER_UM["M5"] * LCK_RISER_UM
+        ohm = ohm_per_um["M4"] * trunk_um + ohm_per_um["M5"] * LCK_RISER_UM
         return ohm, WIRE_FF_PER_UM * (trunk_um + LCK_RISER_UM)
 
     @property
@@ -779,7 +794,9 @@ def access_latch_row(latches: int) -> RomAddressLatchRowSpec:
     return RomAddressLatchRowSpec(latches=latches, clock_fingers=(first + first % 2, second), lead_slot=latches // 2)
 
 
-def latch_track_rc(row: RomAddressLatchRowSpec) -> dict[str, tuple[float, float]]:
+def latch_track_rc(
+    row: RomAddressLatchRowSpec, ohm_per_um: Mapping[str, float] = OHM_PER_UM
+) -> dict[str, tuple[float, float]]:
     """Each side of one of `row`'s two clock tracks (18 nm M2), from its
     lead to the row's end: ``{"l" or "r": (ohm, fF)}``.  The resistance is
     half the side's, which with the side's whole load behind it is the delay
@@ -791,7 +808,7 @@ def latch_track_rc(row: RomAddressLatchRowSpec) -> dict[str, tuple[float, float]
     for side, latches in (("l", row.lead_slot), ("r", row.latches - row.lead_slot)):
         if latches:
             length = lead_um / 2 + latches * pitch_um
-            sides[side] = (OHM_PER_UM["M2"] * length / 2, WIRE_FF_PER_UM * length)
+            sides[side] = (ohm_per_um["M2"] * length / 2, WIRE_FF_PER_UM * length)
     return sides
 
 

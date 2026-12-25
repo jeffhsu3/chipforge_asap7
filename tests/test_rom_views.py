@@ -612,10 +612,10 @@ def test_an_unbuffered_prechn_too_slow_to_read_is_refused():
 
     from chipforge_asap7.verification.stack import WIRE_CORNER
 
-    # At 133 ohm/um the two-fin 280-bit shape is back under the RC limit.
+    # On the wires the limit was measured with the two-fin 280-bit shape is under it.
     rc = mux1_precharge_rc(wide(280, fins=2, strap=16))
-    assert rc == pytest.approx(182.8 if WIRE_CORNER == "typical" else 254.7, abs=0.1)
-    assert (rc <= MUX1_PRECHN_RC_LIMIT_PS) == (WIRE_CORNER == "typical")
+    assert rc == pytest.approx(254.7 if WIRE_CORNER == "maximum" else 182.8, abs=0.1)
+    assert (rc <= MUX1_PRECHN_RC_LIMIT_PS) == (WIRE_CORNER != "maximum")
     assert mux1_precharge_rc(wide(400)) > MUX1_PRECHN_RC_LIMIT_PS
     assert mux1_precharge_rc(wide(480)) > MUX1_PRECHN_RC_LIMIT_PS
     assert mux1_precharge_rc(wide(592, banks=2)) <= MUX1_PRECHN_RC_LIMIT_PS

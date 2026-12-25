@@ -34,6 +34,7 @@ from chipforge_asap7.devices.rom_signoff import (
 from chipforge_asap7.devices.rom_signoff import (
     main as signoff_main,
 )
+from chipforge_asap7.verification.stack import WIRE_CORNER, WIRE_OHM_PER_UM
 
 
 def _require_spice() -> Path:
@@ -174,18 +175,19 @@ def test_power_grid_mesh_topology_and_strap_scaling() -> None:
         < meshes[64].r_active_m1_strap_span_ohm
     )
     # Check sheet-resistance constants match ASAP7 stack
-    assert M1_OHM_PER_UM == pytest.approx(133.0)
-    assert M2_OHM_PER_UM == pytest.approx(133.0)
-    assert M5_OHM_PER_UM == pytest.approx(56.0)
+    wires = WIRE_OHM_PER_UM[WIRE_CORNER]
+    assert M1_OHM_PER_UM == pytest.approx(wires["M1"])
+    assert M2_OHM_PER_UM == pytest.approx(wires["M2"])
+    assert M5_OHM_PER_UM == pytest.approx(wires["M5"])
 
     # PDN tiers have strictly monotonic pin resistance: edge_pins >> m3_ring > m5_mesh
     spec16 = build_hero_spec(g.words, g.bits, g.mux, g.banks, fins=1, strap_every=16)
     m_edge = build_power_grid_mesh(spec16, geometry_name=g.name, pdn_tier="edge_pins")
     m_ring = build_power_grid_mesh(spec16, geometry_name=g.name, pdn_tier="m3_ring")
     m_m5 = build_power_grid_mesh(spec16, geometry_name=g.name, pdn_tier="m5_mesh")
-    assert m_edge.r_vss_pin_equiv_ohm > 500.0
-    assert m_edge.r_vdd_pin_equiv_ohm > 500.0
-    assert m_edge.r_vss_pin_equiv_ohm > m_ring.r_vss_pin_equiv_ohm > m_m5.r_vss_pin_equiv_ohm
+    assert m_edge.r_vss_pin_equiv_ohm > 1000 * m_ring.r_vss_pin_equiv_ohm
+    assert m_edge.r_vdd_pin_equiv_ohm > 1000 * m_ring.r_vdd_pin_equiv_ohm
+    assert m_ring.r_vss_pin_equiv_ohm > m_m5.r_vss_pin_equiv_ohm
 
     # IR deck renders unclamped NOFF_C NF (> 20000 on s=64) and decoupled NMP_D NF
     deck_s64 = render_ir_drop_deck(

@@ -30,6 +30,7 @@ import numpy as np
 import pytest
 
 from chipforge_asap7.devices.rom_timing import CORNERS, RomCorner
+from chipforge_asap7.devices.rom_wire import FITTED_OHM_PER_UM
 from chipforge_asap7.devices.spice import translate_asap7_model
 from chipforge_asap7.sram1r1w.macro_bench import _crossings, _node, _osdi_netlist
 from chipforge_asap7.sram6t import characterize as char_mod
@@ -1092,10 +1093,12 @@ def test_512x64_rc_default_passes_and_degraded_override_catches_sae_collapse(
     assert dout_fj > 0.5
 
     # 4. Honest regression guard: ``SAE`` on one riser from the mode row, 9 inverters long,
-    #    collapses at Xbit_far and fails the far-column read while the near column reads.  (With 11
-    #    inverters even the far column now reads at typical.)
+    #    collapses at Xbit_far and fails the far-column read while the near column reads.  That
+    #    takes the roadmap's copper: with 11 inverters the far column reads on it, and on the
+    #    typical wires even with 5.
     degraded_spec = MacroSpec(64, 64, done_delay=9, control_fingers=12)
     with monkeypatch.context() as mp:
+        mp.setattr(char_mod, "OHM_PER_UM", FITTED_OHM_PER_UM)
         mp.setattr(MacroSpec, "sae_m5_tracks", property(lambda _self: 1))
         mp.setattr(MacroSpec, "sae_row_stages", property(lambda _self: 0))  # driven from the mode row
         sae_drv_deg, sae_far_deg, _, near_deg, far_deg = _probe(

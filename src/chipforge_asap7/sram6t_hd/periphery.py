@@ -15,6 +15,7 @@ bitcell and its 4,050 x 864 nm two-sided column IO spine:
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 
@@ -329,9 +330,9 @@ class MacroSpec:
             return None
         fingers = self.prechn_fingers[-1] // self.prechn_rows
         if fingers <= GATE_TAPS:
-            return {"typical": (180.0, 170.0), "maximum": (230.0, 215.0)}[WIRE_CORNER]
+            return {"typical": (125.0, 120.0), "roadmap": (180.0, 170.0), "maximum": (230.0, 215.0)}[WIRE_CORNER]
         if self.wordline_m3_nm == 54 and fingers <= 2 * GATE_TAPS:
-            return {"typical": (200.0, 120.0), "maximum": (265.0, 150.0)}[WIRE_CORNER]
+            return {"typical": (130.0, 85.0), "roadmap": (200.0, 120.0), "maximum": (265.0, 150.0)}[WIRE_CORNER]
         return PRECHN_FEED_OHM
 
     @property
@@ -339,11 +340,16 @@ class MacroSpec:
         if not self.sae_row_stages:
             return None
         if self.wordline_m3_nm == 54 and self.sae_fingers[-1] // self.prechn_rows <= 10:
-            return {"typical": (260.0, 155.0), "maximum": (345.0, 200.0)}[WIRE_CORNER]
+            return {"typical": (160.0, 105.0), "roadmap": (260.0, 155.0), "maximum": (345.0, 200.0)}[WIRE_CORNER]
         return SAE_FEED_OHM[self.sae_m5_tracks]
 
     @property
     def prechn_row_wiring(self) -> dict[str, tuple[str, float, float]] | None:
+        return self.prechn_row_wiring_on(OHM_PER_UM)
+
+    def prechn_row_wiring_on(
+        self, ohm_per_um: Mapping[str, float]
+    ) -> dict[str, tuple[str, float, float]] | None:
         rows, chain = self.prechn_rows, self.prechn_fingers
         if not rows:
             return None
@@ -356,14 +362,14 @@ class MacroSpec:
         wiring = {
             f"C_{self.prechn_link}": (
                 "rows",
-                OHM_PER_UM["M4"] * trunk + OHM_PER_UM["M5"] * m5,
+                ohm_per_um["M4"] * trunk + ohm_per_um["M5"] * m5,
                 WIRE_FF_PER_UM * (trunk + 2 * PRECHN_LINK_M5_UM),
             ),
         }
         for r in range(rows):
             wiring[f"P{r}_PRECHN_T{len(chain) - 2}"] = (
                 "gates",
-                OHM_PER_UM["M2"] * track / 2,
+                ohm_per_um["M2"] * track / 2,
                 WIRE_FF_PER_UM * track,
             )
         return wiring
@@ -485,11 +491,14 @@ class MacroSpec:
 
     @property
     def lck_wire(self) -> tuple[float, float]:
+        return self.lck_wire_on(OHM_PER_UM)
+
+    def lck_wire_on(self, ohm_per_um: Mapping[str, float]) -> tuple[float, float]:
         row = self.controller
         nand = next(g for g in row.gates if g.out == "LCK")
         lead = max(self.latch_rows, key=lambda r: r.width)
         trunk_um = abs(lead.prechn_x - row.out_x(nand)) / 1000
-        ohm = OHM_PER_UM["M4"] * trunk_um + OHM_PER_UM["M5"] * LCK_RISER_UM
+        ohm = ohm_per_um["M4"] * trunk_um + ohm_per_um["M5"] * LCK_RISER_UM
         return ohm, WIRE_FF_PER_UM * (trunk_um + LCK_RISER_UM)
 
     @property

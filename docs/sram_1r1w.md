@@ -383,7 +383,7 @@ Past 32 bits `rprechn` takes three M5 lines up each stack
 the far column too late. At 256×64, fast corner, it released there 319 ps
 after `CLK`, against 60 ps at the near column, and `sae` had fired at 261 ps.
 The far bitline was still held high, and its sense amplifier saw a 62 mV
-split. On the reduced RC bench with typical wires a second line releases it
+split. On the reduced RC bench with roadmap wires a second line releases it
 at 203 ps, for a 407 mV split; a third gains only 30 mV more there, because
 the far read wordline's own 42 ps lag then sets the limit.
 
@@ -503,7 +503,7 @@ characterizer's, and the minimum period 1.7 to 2.2 times over its search:
 margin).
 
 Past 128 words the Liberty now follows the characterizer
-(`characterize.characterize_corner`, typical wires). It ran at 1024 words
+(`characterize.characterize_corner`, [roadmap wires](verification.md#process-stack)). It ran at 1024 words
 for 2, 32 and 64 bits, and its delay and energy benches ran at 128 and 512
 words for the same widths:
 - CLK to `DOUT` and the read, write and simultaneous energies are the
@@ -551,7 +551,7 @@ Checks between the anchors:
 With the margin, the 1024-word macros' slow periods are 855 to 1,199 ps,
 inside a 500 MHz clock. Searched with maximum wires at slow, 1024×2 and
 ×32 need 689 and 824 ps, and 1024×64 with one `rprechn` line 947 ps, all
-inside the typical-wire Liberty's margin.
+inside the roadmap-wire Liberty's margin.
 
 ### Access latch hold
 

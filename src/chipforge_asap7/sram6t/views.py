@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from ..devices.rom_wire import OHM_PER_UM
+from ..devices.rom_wire import FITTED_OHM_PER_UM
 from ..layout.layers import LAYERS
 from ..layout.transform import edge_boundary
 from ..sram_liberty import (
@@ -358,13 +358,13 @@ def latch_clock_wire_ps(spec: MacroSpec) -> float:
     latch rows' first inverters (`MacroSpec.lck_wire`), and the longest side
     of a row's clock track into its latches (`latch_track_rc`)."""
     c_fin = spec.model.c_fin_fF
-    ohm, ff = spec.lck_wire
+    ohm, ff = spec.lck_wire_on(FITTED_OHM_PER_UM)
     first = sum(row.clock_fingers[0] for row in spec.latch_rows)
     lck = ohm * (ff / 2 + FINGER_FINS * first * c_fin)
     track = 0.0
     for row in spec.latch_rows:
         latches = {"l": row.lead_slot, "r": row.latches - row.lead_slot}
-        for side, (side_ohm, side_ff) in latch_track_rc(row).items():
+        for side, (side_ohm, side_ff) in latch_track_rc(row, FITTED_OHM_PER_UM).items():
             track = max(track, side_ohm * (side_ff + LATCH_CLOCK_FINS * latches[side] * c_fin))
     return (lck + track) / 1000
 
@@ -380,7 +380,7 @@ def clk_to_pn_ps(spec: MacroSpec, corner: str = "tt") -> float:
     loads = [FINGER_FINS * f for f in chain[1:]] + [spec.prechn_load_fins]
     effort = sum(load / (FINGER_FINS * f) for f, load in zip(chain, loads, strict=True))
     wire = 0.0
-    wiring = spec.prechn_row_wiring
+    wiring = spec.prechn_row_wiring_on(FITTED_OHM_PER_UM)
     if wiring:
         _, ohm, ff = wiring[f"C_{spec.prechn_link}"]
         first = chain[len(chain) - spec.prechn_row_stages]
@@ -401,7 +401,7 @@ def _depth_metric(wordlines: int, c_fin: float) -> float:
     """Monotonic physical bitline + predecode depth proxy used to interpolate
     between the BSIM-CMG bench anchors (`_DEPTH_ANCHORS`)."""
     bl_um, c_bl_ff = _bitline_cap_ff(wordlines, c_fin)
-    bl_rc_ps = 0.5 * OHM_PER_UM["M2"] * bl_um * c_bl_ff / 1000.0
+    bl_rc_ps = 0.5 * FITTED_OHM_PER_UM["M2"] * bl_um * c_bl_ff / 1000.0
     b_stages = len(MacroSpec(wordlines, 2).b_fingers)
     predec_levels = max(0, (wordlines * 8).bit_length() - 1 - 7)
     return c_bl_ff * 3.0 + bl_rc_ps + 4.5 * (b_stages - 1) + 2.0 * predec_levels
@@ -559,7 +559,7 @@ def _simulated(wordlines: int, columns: int, c_key: str, c_fin: float) -> _Run:
 #: at 0.5 to 32 fF (512 x 16 and 1024 x 128).
 _DOUT_PS_PER_FF: dict[str, tuple[float, float]] = {"tt": (2.0, 1.6), "ff": (1.3, 1.1), "ss": (3.3, 2.4)}
 #: What of the far column's M5 riser, RC, a femtofarad adds besides, in the
-#: same runs, which take the typical wires at every corner.
+#: same runs, which take the roadmap wires at every corner.
 _DOUT_WIRE_FACTOR = 0.6
 #: The output driver's own switched capacitance, in fins, from ``DOUT``'s
 #: rising cycles.
@@ -590,7 +590,7 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     dh = h - 1
     stack_um = dh * COLUMN_UM  # M5 SAE/WRENA risers across the stack
     dout_um = h * COLUMN_UM  # the far column's DOUT riser
-    r_dout_ohm = OHM_PER_UM["M5"] * dout_um
+    r_dout_ohm = FITTED_OHM_PER_UM["M5"] * dout_um
     c_dout_wire_ff = dout_um * _CAP_M5_FF_PER_UM
 
     # Output driver's effective drive resistance, and the riser's (ps/fF).
@@ -659,7 +659,7 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     prech_recover_raw = (68.0 + 1.15 * spec.wordlines + 0.35 * spec.bits) * d_scale
     # Write pulse also scales with M5 WRENA riser RC across the stack.
     c_wrena_stack_ff = stack_um * _CAP_M5_FF_PER_UM + dh * WRENAN_FINS_PER_BIT * c_fin
-    wrena_rc_ps = 0.5 * OHM_PER_UM["M5"] * stack_um * c_wrena_stack_ff / 1000.0 * rc_scale
+    wrena_rc_ps = 0.5 * FITTED_OHM_PER_UM["M5"] * stack_um * c_wrena_stack_ff / 1000.0 * rc_scale
     min_period_raw = max(
         clk_q_nom_raw * 1.18 + prech_recover_raw + 0.5 * wrena_rc_ps,
         300.0 * d_scale,

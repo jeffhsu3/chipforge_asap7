@@ -19,7 +19,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Any
 
-from ..devices.rom_wire import OHM_PER_UM
+from ..devices.rom_wire import FITTED_OHM_PER_UM
 from ..devices.sizing import LogicalEffortModel
 from ..layout.layers import LAYERS
 from .compiler import BromSpec, selector_map, spec_feature_tags
@@ -883,7 +883,7 @@ def estimate_timing(
         + gate_cap(sense_p_fins + sense_n_fins)
         + bl_um * c_wire
     )
-    bl_rc_ps = OHM_PER_UM["M3"] * bl_um * bl_cap_ff / 2000.0
+    bl_rc_ps = FITTED_OHM_PER_UM["M3"] * bl_um * bl_cap_ff / 2000.0
     keeper_penalty = (
         1.0 / max(0.35, 1.0 - 0.35 * (k_fins / (fins * max(k_stack, 1))))
         if k_fins
@@ -904,7 +904,7 @@ def estimate_timing(
         + diff_cap(cgen_p_fins + cgen_n_fins)
         + half_um * c_wire
     )
-    cand_rc_ps = OHM_PER_UM["M2"] * half_um * cand_cap_ff / 2000.0
+    cand_rc_ps = FITTED_OHM_PER_UM["M2"] * half_um * cand_cap_ff / 2000.0
     cgen_stage = stage(cand_cap_ff, cgen_p_fins, g=1.35, p=1.5) + cand_rc_ps
 
     # Spine SEL<b> route from decoder to furthest block CGEN.
@@ -919,7 +919,7 @@ def estimate_timing(
         + diff_cap(spine_drive)
         + bl_um * c_wire
     )
-    sel_rc_ps = OHM_PER_UM["M5"] * bl_um * sel_cap_ff / 2000.0
+    sel_rc_ps = FITTED_OHM_PER_UM["M5"] * bl_um * sel_cap_ff / 2000.0
     sel_stage = (
         and2_stage(sel_cap_ff, max(fins, min(evh_drive, spine_drive))) + sel_rc_ps
     )
@@ -1050,7 +1050,7 @@ def estimate_timing(
             + gate_cap(sense_p_fins + sense_n_fins)
             + rep_bl_um * c_wire
         )
-        rep_bl_rc_ps = OHM_PER_UM["M3"] * rep_bl_um * rep_bl_cap_ff / 2000.0
+        rep_bl_rc_ps = FITTED_OHM_PER_UM["M3"] * rep_bl_um * rep_bl_cap_ff / 2000.0
         rep_discharge = (
             (tau * rep_bl_cap_ff / (2.0 * fins * array_drive * c_fin) + rep_bl_rc_ps)
             * keeper_penalty
@@ -1104,7 +1104,7 @@ def estimate_timing(
             + diff_cap(2 * reg_fins)
             + tile_span_um * c_wire
         )
-        reg_rc_ps = OHM_PER_UM["M4"] * tile_span_um * reg_tg_cap_ff / 2000.0
+        reg_rc_ps = FITTED_OHM_PER_UM["M4"] * tile_span_um * reg_tg_cap_ff / 2000.0
         reg_gate_overhead = (
             stage(inv_unit, fins, g=5.0 / 3.0, p=1.5)
             + stage(
@@ -1121,7 +1121,7 @@ def estimate_timing(
                 + diff_cap(2 * sz.reg_clk_buf_fins)
                 + bank_w_um * c_wire
             )
-            tree_rc_ps = OHM_PER_UM["M6"] * bank_w_um * tree_cap_ff / 2000.0
+            tree_rc_ps = FITTED_OHM_PER_UM["M6"] * bank_w_um * tree_cap_ff / 2000.0
             reg_tree_overhead = (
                 stage(gate_cap(2 * sz.reg_clk_buf_fins), 4)
                 + stage(tree_cap_ff, sz.reg_clk_buf_fins)
@@ -1148,7 +1148,7 @@ def estimate_timing(
             sz.q_driver_pre_fins if sz is not None else reg_l_fins,
         )
         q_out_stage = (
-            stage(q_load_ff, q_drv_fins) + OHM_PER_UM["M5"] * q_um * q_load_ff / 2000.0
+            stage(q_load_ff, q_drv_fins) + FITTED_OHM_PER_UM["M5"] * q_um * q_load_ff / 2000.0
         )
         clk_q_raw = (
             reg_gate_overhead
@@ -1166,7 +1166,7 @@ def estimate_timing(
         slew_raw = 2.0 * q_out_stage
     else:
         q_out_stage = (
-            stage(q_load_ff, q_drv_fins) + OHM_PER_UM["M5"] * q_um * q_load_ff / 2000.0
+            stage(q_load_ff, q_drv_fins) + FITTED_OHM_PER_UM["M5"] * q_um * q_load_ff / 2000.0
         )
         launch_raw = ft_launch_raw if is_ft else (clkb_stage + request_stage)
         clk_q_raw = (

@@ -24,7 +24,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from ..devices.rom_wire import OHM_PER_UM
+from ..devices.rom_wire import (
+    FITTED_OHM_PER_UM as OHM_PER_UM,  # what its SPICE checks had
+)
 from ..devices.sizing import LogicalEffortModel
 from .selector import array_height, default_selector_plan
 

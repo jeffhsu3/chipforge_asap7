@@ -1086,10 +1086,13 @@ def test_inset_llama_global_precharge_reads_through_carry_at_fast_corner(tmp_pat
 
 @pytest.mark.slow
 def test_a_reader_that_waits_after_the_carry_read_meets_a_faster_clock(tmp_path):
-    """A 128-stage coarse ring at the slow corner on an 800 ps clock.  Reads
+    """A 128-stage coarse ring at the slow corner on an 800 ps clock (700 ps
+    on the typical wires, on which the ring carries sooner).  Reads
     two edges apart: the carry holds the next read back past its capture and
     the one after is lost.  Four edges after the read that carries
     (`rom_timing.carry_gaps`): every word is read, and that read is on time."""
+    from chipforge_asap7.verification.stack import WIRE_CORNER
+
     if not _has_tool("ngspice"):
         pytest.skip("ngspice not installed")
     spec = nor_rom_spec(
@@ -1102,7 +1105,7 @@ def test_a_reader_that_waits_after_the_carry_read_meets_a_faster_clock(tmp_path)
     def walk(carry_every: int):
         return rom_timing.check_carry_pacing(
             spec, rom_timing.CORNERS["slow"], osdi, tmp_path / f"carry{carry_every}",
-            period=800.0, every=2, carry_every=carry_every,
+            period=700.0 if WIRE_CORNER == "typical" else 800.0, every=2, carry_every=carry_every,
         )  # fmt: skip
 
     paced = walk(4)

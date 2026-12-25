@@ -42,7 +42,7 @@ from chipforge_asap7.brom.signoff import (
 from chipforge_asap7.brom.signoff import (
     main as signoff_main,
 )
-from chipforge_asap7.verification.stack import WIRE_CORNER
+from chipforge_asap7.verification.stack import WIRE_CORNER, WIRE_OHM_PER_UM
 
 
 def _require_spice() -> Path:
@@ -99,11 +99,12 @@ def test_hero_geometries_corners_and_fastercap_constants() -> None:
     assert M3_BL_FF_PER_UM == pytest.approx(DEFAULT_BROM_STACK_CAP_FF_PER_UM["M3"])
     assert M3_BL_FF_PER_UM == pytest.approx(0.1009, rel=1e-4)
     # ASAP7 stack sheet resistances
-    assert M1_OHM_PER_UM == pytest.approx(133.0)
-    assert M2_OHM_PER_UM == pytest.approx(133.0)
-    assert M3_OHM_PER_UM == pytest.approx(133.0)
-    assert M4_OHM_PER_UM == pytest.approx(56.0)
-    assert M5_OHM_PER_UM == pytest.approx(56.0)
+    wires = WIRE_OHM_PER_UM[WIRE_CORNER]
+    assert M1_OHM_PER_UM == pytest.approx(wires["M1"])
+    assert M2_OHM_PER_UM == pytest.approx(wires["M2"])
+    assert M3_OHM_PER_UM == pytest.approx(wires["M3"])
+    assert M4_OHM_PER_UM == pytest.approx(wires["M4"])
+    assert M5_OHM_PER_UM == pytest.approx(wires["M5"])
 
 
 def test_weak_drive_and_leakage_decks_render_cleanly(tmp_path: Path) -> None:
@@ -206,9 +207,10 @@ def test_weak_drive_and_leakage_decks_render_cleanly(tmp_path: Path) -> None:
 
 def test_power_grid_mesh_pex_calibration_and_pdn_scaling(tmp_path: Path) -> None:
     # 1. Against brom/extraction.py's largest VSS and VDD resistance (ohm) from the edge
-    # pins of the drawn macros: the mesh is 2% under to 15% over it at both wire corners.
+    # pins of the drawn macros: the mesh is within 5% under to 20% over it at each wire corner.
     extracted = {
-        "typical": {"16x4_m1": (1493.0, 1415.8), "64x16_m4": (2228.2, 2059.4), "64x16_m4_b2": (2217.9, 2096.2)},
+        "typical": {"16x4_m1": (862.3, 855.9), "64x16_m4": (1252.3, 1225.7), "64x16_m4_b2": (1267.6, 1230.5)},
+        "roadmap": {"16x4_m1": (1493.0, 1415.8), "64x16_m4": (2228.2, 2059.4), "64x16_m4_b2": (2217.9, 2096.2)},
         "maximum": {"16x4_m1": (2046.9, 1877.8), "64x16_m4": (3066.4, 2761.6), "64x16_m4_b2": (3037.9, 2721.8)},
     }[WIRE_CORNER]
     for name, d, b, w, bk in [

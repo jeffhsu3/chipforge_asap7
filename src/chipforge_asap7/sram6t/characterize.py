@@ -1871,7 +1871,7 @@ def _run_transient(
         # The second attempt keeps the step and loosens the current tolerance:
         # past 16 bits a macro's operating point at -40C (its PRECHN chain and lines)
         # can fail to converge at 1e-12. Try 1e-10 with both shunts. In
-        # ngspice 45 the typical-wire 1024x128 needs 1e9 at 2 ps, while
+        # ngspice 45 the roadmap-wire 1024x128 needs 1e9 at 2 ps, while
         # maximum wires work at 1e8. The 1e9 run agreed within 0.2 ps
         # with a 0.5 ps step and 1e-11 current tolerance.
         attempts: list[tuple[float, str, str, bool]] = [

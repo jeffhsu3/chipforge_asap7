@@ -32,7 +32,7 @@ import re
 import shutil
 import subprocess
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from functools import cache
@@ -54,7 +54,7 @@ from .rom_netlist import (
     rom_macro_devices,
 )
 from .rom_views import LIBERTY_LOADS_FF, estimate_timing
-from .rom_wire import OHM_PER_UM, WIRE_FF_PER_UM, clock_track_rc
+from .rom_wire import FITTED_OHM_PER_UM, OHM_PER_UM, WIRE_FF_PER_UM, clock_track_rc
 from .spice import (
     _osdi_command_path,
     compile_bsimcmg107,
@@ -341,15 +341,42 @@ def _stack_rc(
     *,
     extra_ohms: float = 0.0,
     extra_ff: float = 0.0,
+    ohm_per_um: Mapping[str, float] = OHM_PER_UM,
 ) -> tuple[float, float]:
     """Resistance (ohms) and FasterCap-calibrated capacitance (fF) along segments."""
     ohms = extra_ohms
     ff = extra_ff
     for layer, um in segments:
         r_layer = "M3" if layer == "M3_dense" else layer
-        ohms += OHM_PER_UM[r_layer] * um
+        ohms += ohm_per_um[r_layer] * um
         ff += STACK_CAP_FF_PER_UM[layer] * um
     return ohms, ff
+
+
+def _prechn_trunk_rc(
+    spec: RomDecoderSpec, ohm_per_um: Mapping[str, float] = OHM_PER_UM
+) -> tuple[float, float]:
+    """The ``PRECHN`` a controller drives to the sense lane, without selective
+    precharge."""
+    lane = spec.sense_lane
+    dx_pre = abs(spec.control_pin_x("PRECHN") - lane.prechn_x) / 1000 if spec.control else 0.0
+    # The sequential controller reaches the lane through the M4 channel.
+    segments = [("M4" if spec.sequential else "M2", dx_pre), ("M3_dense", spec.cells.height / 1000)]
+    extra_ff = 0.35
+    if spec.mux == 1:
+        # Unbuffered mux=1 rows distribute PRECHN across every row on M2.
+        row_um = lane.row_spec(lane.leaves).width / 1000
+        segments.append(("M2", row_um))
+        extra_ff += max(0, lane.rows - 1) * row_um * STACK_CAP_FF_PER_UM["M2"]
+    if spec.inset_cpp is not None:
+        # From the lane column's top rail to the channel and the mirrored pin.
+        segments.append(("M3", (spec.control_terminal_y - lane.height) / 1000))
+    return _stack_rc(
+        segments,
+        extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3) + 90.0,
+        extra_ff=extra_ff,
+        ohm_per_um=ohm_per_um,
+    )
 
 
 def _coarse_riser_via_ohms(spec: RomDecoderSpec) -> float:
@@ -494,8 +521,9 @@ def _bridge_rc(spec: RomDecoderSpec) -> dict[str, tuple[float, float, float, flo
 #: finish before the far precharge devices release. With 133 ohm/um M3,
 #: 1024x280 (two fins, strap 16, 182.8 ps) reads but 1024x400 (one fin,
 #: strap 64, 205.9 ps) loses the far programmed bit even at a 2.5 ns clock.
-#: Wire RC alone misses the gate load. Keep the guard below that failure
-#: and check it again at the selected wire corner. Muxed rows buffer PRECHN.
+#: Wire RC alone misses the gate load. Keep the guard below that failure,
+#: on the wires those runs had (`FITTED_CORNER`), and check it again at the
+#: maximum wire corner. Muxed rows buffer PRECHN.
 MUX1_PRECHN_RC_LIMIT_PS = 190.0
 
 
@@ -505,7 +533,7 @@ def mux1_precharge_rc(spec: RomDecoderSpec) -> float | None:
     controller drives it."""
     if spec.mux != 1 or not spec.control:
         return None
-    ohms, ff = wire_estimates(spec)["PRECHN"]
+    ohms, ff = _prechn_trunk_rc(spec, FITTED_OHM_PER_UM)
     return ohms * ff / 1000
 
 
@@ -764,21 +792,7 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
             extra_ff=0.35,
         )
     else:
-        dx_pre = abs(spec.control_pin_x("PRECHN") - lane.prechn_x) / 1000 if spec.control else 0.0
-        # The sequential controller reaches the lane through the M4 channel.
-        horizontal = "M4" if spec.sequential else "M2"
-        pre_segs: list[tuple[str, float]] = [(horizontal, dx_pre), ("M3_dense", array_um)]
-        pre_extra_ff = 0.35
-        if spec.mux == 1:
-            # Unbuffered mux=1 rows distribute PRECHN across every row on M2.
-            row_w_m1 = lane.row_spec(lane.leaves).width / 1000
-            pre_segs.append(("M2", row_w_m1))
-            pre_extra_ff += max(0, lane.rows - 1) * row_w_m1 * STACK_CAP_FF_PER_UM["M2"]
-        ctrl_nets["PRECHN"] = _stack_rc(
-            pre_segs,
-            extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3) + 90.0,
-            extra_ff=pre_extra_ff,
-        )
+        ctrl_nets["PRECHN"] = _prechn_trunk_rc(spec)
     if spec.sample:
         dx_smp = (
             abs(spec.control_pin_x("SAMPLE") - lane.sample_x) / 1000
@@ -825,7 +839,8 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
         # The lane column ends at its top rail. The remaining M3 runs from
         # that rail to the channel and from the channel to the mirrored pin.
         um = (spec.control_terminal_y - lane.height) / 1000
-        controls = [spec.lane_prech_net, "SAMPLE"]
+        # `_prechn_trunk_rc` has PRECHN's.
+        controls = [net for net in (spec.lane_prech_net, "SAMPLE") if net != "PRECHN"]
         if spec.mux > 1:
             controls.extend(f"YSEL<{way}>" for way in range(spec.mux))
         for net in controls:

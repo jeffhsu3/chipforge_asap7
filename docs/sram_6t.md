@@ -523,11 +523,11 @@ contacts every eight fingers.
 
 `scripts/sram6t_band_feed.py` solves the drawn metal and vias. We used
 the upper and lower means separately and rounded toward the high end of
-each group. For example at 512×64 the PRECHN means were 118/84 Ω typical
-and 152/106 Ω maximum, and SAE 240/172 and 322/228 Ω. Short output bars
+each group. For example at 512×64 the PRECHN means were 79/60 Ω typical,
+118/84 Ω roadmap and 152/106 Ω maximum, and SAE 146/106, 240/172 and 322/228 Ω. Short output bars
 need separate estimates because there are fewer parallel taps. At 512×18
-PRECHN was 177/168 and 225/214 Ω. At 512×34 it was 197/114 and 261/144 Ω,
-and SAE was 256/151 and 344/198 Ω. The driver feeds follow the same
+PRECHN was 122/116, 177/168 and 225/214 Ω. At 512×34 it was 124/78, 197/114 and
+261/144 Ω, and SAE was 154/98, 256/151 and 344/198 Ω. The driver feeds follow the same
 import-time wire corner as the distributed ladders.
 
 ### The sense pulse
@@ -558,7 +558,8 @@ has already latched.
 ### The wide wordline
 
 Keep 18 nm through 32 bits and 54 nm above. At 64 columns a 69.12 µm
-line drops from 9.19 to 1.55 kΩ typical or 13.0 to 1.89 kΩ maximum.
+line drops from 4.61 to 1.54 kΩ typical, 9.19 to 1.55 kΩ roadmap or 13.0 to
+1.89 kΩ maximum.
 The wider line costs 1.55 times the wire capacitance. The 512×64
 fast maximum-wire experiment with a narrow line reduced the far-column
 split from 666 to 163 mV and write margin from 189 to 57 ps. The wide
@@ -568,7 +569,7 @@ line stays on the same pitch.
 
 [The comparison](sram_wire_results.md) gives the stimulus, measured
 delays, margins, energies and estimated periods. `views._RUNS` uses
-typical wires at each device corner. The 1.25 timing margin covers the
+roadmap wires at each device corner. The 1.25 timing margin covers the
 maximum-wire slow runs separately checked at the nominal load and ramp.
 The delay and energy tests include independent samples between anchors.
 The slow 64×16 PN crossing exceeded the old unguarded clock-high estimate

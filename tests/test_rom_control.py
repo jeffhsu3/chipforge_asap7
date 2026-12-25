@@ -448,7 +448,7 @@ def test_auto_prech_delay_is_even_and_calibrated_to_geometry():
     assert mid_b2_f2 > mid_b2
     from chipforge_asap7.verification.stack import WIRE_CORNER
 
-    assert big_b2 == (22 if WIRE_CORNER == "typical" else 26)
+    assert big_b2 == (26 if WIRE_CORNER == "maximum" else 22)
 
     # 16K (half_words=1024 > 512) exceeds the 28-stage cap and is guarded cleanly.
     with pytest.raises(ValueError, match="28-stage cap"):

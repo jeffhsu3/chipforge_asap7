@@ -220,7 +220,7 @@ def _nominal_delay(timing: SramCornerTiming) -> tuple[float, float]:
 
 
 def test_sram_wire_runs_fit_slow_liberty():
-    """Keep the maximum-wire check independent of the typical-wire anchors."""
+    """Keep the maximum-wire check independent of the roadmap-wire anchors."""
     seen = set()
     with (Path(__file__).parents[1] / "docs/sram_wire_results.csv").open() as stream:
         for row in csv.DictReader(stream):
@@ -287,7 +287,7 @@ def test_sram1r1w_deep_macros_gain_what_the_characterizer_measured():
                     assert raw >= ps - 0.01, (corner, wl, bits)
 
 
-#: Between the depth anchors, typical wires: the read probe's far ``DOUT``
+#: Between the depth anchors, roadmap wires: the read probe's far ``DOUT``
 #: after ``CLK`` (ps, 20 ps ramps, 2 fF) and the characterizer's period search
 #: (raw ps, ``None`` where not run), ``(wordlines, bits)``.  See
 #: ``docs/sram_1r1w.md``, "Past 128 words".

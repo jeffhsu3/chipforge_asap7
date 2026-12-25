@@ -44,7 +44,7 @@ from .rom_decoder import (
     _stub_span,
 )
 from .rom_predecoder import network
-from .rom_wire import OHM_PER_UM
+from .rom_wire import FITTED_OHM_PER_UM as OHM_PER_UM  # what its SPICE checks had
 from .row import RowStack
 from .sizing import LogicalEffortModel, Stage
 
