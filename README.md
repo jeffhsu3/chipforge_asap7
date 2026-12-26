@@ -147,7 +147,7 @@ DRC is gdscheck.
 [docs/verification.md](https://github.com/jeffhsu3/chipforge_asap7/blob/main/docs/verification.md)
 covers the other open flows: SPICE benches on BSIM-CMG 107 through OpenVAF
 (one FinFET, OpenFinRAM's sense amplifier, a 6T SRAM read from clock to Q, a
-NOR-ROM bitline read); KLayout LVS with FasterCap and KPEX extraction,
+NOR-ROM bitline read); LVS with gdsbend or KLayout; FasterCap and KPEX extraction,
 correlated against the released inverter and research grade, not sign-off;
 hierarchical LVS of macros built from released standard cells, hard IP and
 an SRAM array; and layout reduction, which deletes and shrinks what LVS, DRC

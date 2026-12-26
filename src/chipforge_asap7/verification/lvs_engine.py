@@ -1,12 +1,15 @@
-"""Optional gdsbend ASAP7 LVS engine with KLayout fallback and shadow mode.
+"""Choose the ASAP7 LVS engine: gdsbend with KLayout as fallback, or KLayout.
 
-Mirrors ``chipforge_gt2n.verify.lvs_engine``:
+Mirrors ``chipforge_gt2n.verify.lvs_engine``.
 
-``CHIPFORGE_LVS_ENGINE`` selects the engine for verification ``run_lvs`` and
-``run_hierarchical_lvs`` calls:
+What needs a verdict only asks for ``auto``, which is ``gdsbend`` if a checkout is
+found and ``klayout`` if not: `run_hierarchical_lvs`, ``asap7 verify lvs`` and the
+ROM and BROM packages.  A ``run_lvs`` call that names no engine runs in KLayout,
+since its caller may read the ``.lvsdb`` or the extracted netlist.
+``CHIPFORGE_LVS_ENGINE`` selects the engine for both kinds of call:
 
-``klayout`` (default)
-    KLayout with ``asap7.lvs``, unchanged.
+``klayout``
+    KLayout with ``asap7.lvs``.
 ``gdsbend``
     gdsbend's native ASAP7 LVS (``tools/asap7_lvs.py engine`` in the checkout
     named by ``CHIPFORGE_GDSBEND`` or sibling ``../gdsbend``) for calls whose
@@ -23,7 +26,9 @@ Mirrors ``chipforge_gt2n.verify.lvs_engine``:
 gdsbend answers ``match``, ``mismatch``, ``undecided``, or ``unsupported``.  A
 mismatch is a verdict.  ``undecided`` and ``unsupported`` fall back to KLayout
 when ``CHIPFORGE_LVS_FALLBACK`` is ``klayout`` (default) and raise
-:class:`LvsEngineError` when it is ``fail``.
+:class:`LvsEngineError` when it is ``fail``.  Under ``auto`` so does a mismatch in
+which the port names differ: gdsbend pairs ports by the labels of the layout's top
+cell, KLayout by structure.
 
 ``CHIPFORGE_LVS_RECORD=<dir>`` copies every dispatched call's inputs and
 results into ``<dir>`` for replay and benchmarking.
@@ -78,7 +83,13 @@ def digest(path: str | Path) -> str:
 
 
 def selected(engine: str | None = None) -> str:
-    value = engine or os.environ.get("CHIPFORGE_LVS_ENGINE") or "klayout"
+    """The engine of a call: the one it names, else ``CHIPFORGE_LVS_ENGINE``, else
+    KLayout, or for ``auto`` gdsbend where a checkout is found."""
+    named = None if engine == "auto" else engine
+    value = named or os.environ.get("CHIPFORGE_LVS_ENGINE")
+    if not value:
+        found = engine == "auto" and gdsbend_root() is not None
+        value = "gdsbend" if found else "klayout"
     if value not in ENGINES:
         raise ValueError(
             f"CHIPFORGE_LVS_ENGINE must be one of {ENGINES}, not {value!r}"
@@ -452,6 +463,33 @@ def search_budget(schematic: str | Path, cell_name: str | None) -> int | None:
     return max(GDSBEND_DEFAULT_BUDGET, BUDGET_PER_DEVICE * devices)
 
 
+def port_names_differ(
+    status: str, doc: dict[str, Any], engine: str | None
+) -> str | None:
+    """Why a mismatch is no verdict for an ``auto`` call, if it is none.
+
+    gdsbend pairs ports by name, from the labels of the layout's top cell; KLayout
+    pairs them by structure, and callers that care about the names check them.
+    Where the names differ, such a call gets KLayout's answer.
+    """
+    if (
+        status != "mismatch"
+        or engine != "auto"
+        or os.environ.get("CHIPFORGE_LVS_ENGINE")
+    ):
+        return None
+    ports = (doc.get("diagnostics") or {}).get("ports") or {}
+    parts = [
+        f"{what} {', '.join(ports[key])}"
+        for key, what in (
+            ("only_cdl", "the top cell has no label for"),
+            ("only_gds", "the netlist has no port for"),
+        )
+        if ports.get(key)
+    ]
+    return "; ".join(parts) or None
+
+
 def run_gdsbend(
     gds: str | Path,
     schematic: str | Path,
@@ -651,6 +689,8 @@ def dispatch_lvs(
             tie_bodies=spec["tie_bodies"],
             timeout=timeout,
         )
+        if names := port_names_differ(status, doc, engine):
+            status, doc["reason"] = "undecided", names
         record.update(
             gdsbend_status=status,
             gdsbend_matched=(status == "match")

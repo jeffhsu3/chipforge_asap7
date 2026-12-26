@@ -129,6 +129,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             cell_name=args.cell,
             klayout=args.klayout,
             asap7_standard_cell=args.standard_cell,
+            engine="auto",
         )
         print(
             json.dumps(

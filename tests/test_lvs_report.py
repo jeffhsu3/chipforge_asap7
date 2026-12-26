@@ -29,6 +29,12 @@ def _isolated_library():
     gdspy.current_library = gdspy.GdsLibrary()
 
 
+@pytest.fixture(autouse=True)
+def _klayout_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These are ways past KLayout's compare, read from its report database."""
+    monkeypatch.setenv("CHIPFORGE_LVS_ENGINE", "klayout")
+
+
 def _write(make, path: Path):
     library = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
     gdspy.current_library = library

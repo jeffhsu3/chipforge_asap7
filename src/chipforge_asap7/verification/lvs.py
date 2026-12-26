@@ -722,6 +722,9 @@ def run_lvs(
 ) -> LVSResult:
     """Run ASAP7 KLayout LVS and retain the LVSDB needed by KPEX.
 
+    A caller that needs the verdict alone passes ``engine="auto"`` and gets it from
+    gdsbend where that is found (`lvs_engine`), with neither of KLayout's files.
+
     ``compare=False`` prepares connectivity and an LVSDB even when no trusted
     schematic is available.  Normal verification should keep comparison on.
 

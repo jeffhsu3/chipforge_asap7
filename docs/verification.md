@@ -2,15 +2,16 @@
 
 The checks the generators and macros are held to, and how to run each one.
 DRC is gdscheck (`chipforge_asap7.verification.drc.run_drc`, found through
-`GDSCHECK`, `PATH` or the usual checkouts). LVS is KLayout. The SPICE benches
-are compact-model tests, not post-layout proofs, and the extraction flow is
-research grade, not sign-off.
+`GDSCHECK`, `PATH` or the usual checkouts). LVS is gdsbend where a checkout is
+found and KLayout elsewhere ([below](#lvs-engine)). The SPICE benches are
+compact-model tests, not post-layout proofs, and the extraction flow is research
+grade, not sign-off.
 
 `asap7 verify` (also `asap7-verify`) runs `chipforge_asap7.verification`:
 
 | Subcommand | What it does |
 | --- | --- |
-| `lvs` | KLayout LVS of one cell against a schematic |
+| `lvs` | LVS of one cell against a schematic |
 | `pex` | LVS, KPEX resistance and FasterCap capacitance |
 | `validate` | Compare an extracted `INVxp33` to the released views |
 | `reference-inverter` | Extract and correlate the released `INVxp33` end to end |
@@ -227,6 +228,25 @@ fF/µm:
 With the right-hand column, a loaded read at the slow corner is 1.5% faster:
 1,240 ps instead of 1,260 for 2048 × 355, and 1,276 instead of 1,294 for
 4096 × 355.
+
+## LVS engine
+
+`run_hierarchical_lvs`, `asap7 verify lvs` and the ROM and BROM packages run in
+gdsbend, a separate engine that is not public, if `CHIPFORGE_GDSBEND` names a
+checkout or one lies beside this repository as `../gdsbend`, and in KLayout if
+not. gdsbend compares a 512 x 64 SRAM in about 16 s.
+
+A plain `run_lvs` call runs in KLayout, since its caller may read the `.lvsdb` or
+the extracted netlist. `engine="auto"` asks for the choice above and returns the
+verdict, the pins and gdsbend's report. `CHIPFORGE_LVS_ENGINE` set to `klayout`,
+`gdsbend` or `shadow` (both, with a log of the differences) decides for every call
+that does not name an engine itself.
+
+KLayout still does what gdsbend cannot decide: references that name the inside of
+a stack once per fin, custom decks, `blank_circuits` and extraction without a
+comparison. Under `auto` it also decides where the port names differ, since
+gdsbend pairs ports by the labels of the layout's top cell and KLayout by
+structure. `lvs_engine.py` documents the other settings.
 
 ## LVS of an assembled macro
 

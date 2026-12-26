@@ -5,7 +5,7 @@ writes deterministic ``macro.gds``, data-site-V2/V3-stripped ``abstract.gds``,
 ``macro.lef``, ``abstract.lef``, ``macro.v``, ``macro_{tt,ff,ss}.lib``,
 ``macro.cdl``, and ``manifest.json`` (including ``read`` contract, per-corner
 ``timing`` & ``power``, ``artifacts.macro.liberty``, and data-site-scoped
-``frozen_geometry_sha256``), running ``flat=True`` KLayout LVS by default.
+``frozen_geometry_sha256``), running ``flat=True`` LVS by default.
 """
 
 from __future__ import annotations
@@ -400,6 +400,7 @@ def _run_lvs(
             merge_fin_diffusion=True,
             flat=flat,
             timeout=_LVS_TIMEOUT_S,
+            engine="auto",
         )
     except subprocess.TimeoutExpired:
         record["lvs"] = "timed_out"
@@ -456,7 +457,7 @@ def write_brom_package(
     ``spec.registered_output`` is True), ``macro.cdl``, ``macro.lvs.spice``,
     and ``manifest.json``.
 
-    KLayout LVS runs with ``flat=True`` by default (matching ``rom_package.py``).
+    LVS runs with ``flat=True`` by default (matching ``rom_package.py``).
     """
     if sum(bool(flag) for flag in (self_timed, clocked, pruned)) > 1:
         raise ValueError("choose at most one of self_timed, clocked, pruned")

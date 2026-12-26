@@ -505,6 +505,7 @@ def _run_lvs(
             merge_fin_diffusion=True,
             flat=True,
             timeout=_LVS_TIMEOUT_S,
+            engine="auto",
         )
     except subprocess.TimeoutExpired:
         record["lvs"] = "timed_out"
