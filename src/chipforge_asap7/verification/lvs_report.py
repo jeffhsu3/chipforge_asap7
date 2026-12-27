@@ -37,6 +37,7 @@ from .lvs_engine import (
     LvsEngineError,
     fallback as engine_fallback,
     is_gdsbend_report,
+    port_names_differ,
     route as engine_route,
     run_gdsbend,
     selected as selected_engine,
@@ -146,7 +147,7 @@ def run_hierarchical_lvs(
     double_implant_is_tap: bool = True,
     klayout: str | Path | None = None,
     timeout: float = 3600,
-    engine: str | None = None,
+    engine: str = "auto",
 ) -> HierarchicalLVSResult:
     """Transistor-level LVS of an assembled macro; see the module docstring.
 
@@ -271,6 +272,8 @@ def run_hierarchical_lvs(
         tie_bodies=spec["tie_bodies"],
         timeout=timeout,
     )
+    if names := port_names_differ(status, doc, engine):
+        status, doc["reason"] = "undecided", names
     if status in ("match", "mismatch"):
         pin_stub = out / "gdsbend" / "layout_extracted.gdsbend.pins"
         pin_stub.write_text(

@@ -1,4 +1,4 @@
-"""Tests for optional gdsbend ASAP7 LVS engine, KLayout fallback, and shadow mode."""
+"""Tests for the choice of the ASAP7 LVS engine, the KLayout fallback, and shadow mode."""
 
 from __future__ import annotations
 
@@ -219,6 +219,59 @@ def test_dispatch_fallback_and_shadow_log(
     rows = [json.loads(line) for line in log_path.read_text().splitlines()]
     assert len(rows) == 1
     assert rows[0]["gdsbend_status"] == "match" and rows[0]["agree"] is True
+
+
+def test_auto_is_gdsbend_where_it_is_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CHIPFORGE_LVS_ENGINE", raising=False)
+    monkeypatch.setattr(lvs_engine, "gdsbend_root", lambda: Path("somewhere"))
+    assert lvs_engine.selected("auto") == "gdsbend"
+    assert lvs_engine.selected("klayout") == "klayout"
+    # The caller of a plain run_lvs may read KLayout's files.
+    assert lvs_engine.selected() == "klayout"
+    monkeypatch.setenv("CHIPFORGE_LVS_ENGINE", "klayout")
+    assert lvs_engine.selected("auto") == "klayout"
+    monkeypatch.setenv("CHIPFORGE_LVS_ENGINE", "gdsbend")
+    assert lvs_engine.selected() == lvs_engine.selected("auto") == "gdsbend"
+    monkeypatch.delenv("CHIPFORGE_LVS_ENGINE")
+    monkeypatch.setattr(lvs_engine, "gdsbend_root", lambda: None)
+    assert lvs_engine.selected("auto") == "klayout"
+
+
+def test_auto_leaves_other_port_names_to_klayout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """gdsbend pairs ports by the labels of the top cell; a stand-in answers here."""
+    ports = {"only_cdl": ["A<0>", "CLK"], "only_gds": ["WL<7>"]}
+    doc = {"reason": "flat_port_mismatch", "diagnostics": {"ports": ports}}
+    monkeypatch.setattr(lvs_engine, "gdsbend_root", lambda: tmp_path)
+    monkeypatch.setattr(
+        lvs_engine,
+        "run_gdsbend",
+        lambda *a, **kw: ("mismatch", dict(doc), tmp_path / "r.json", tmp_path / "l.log", ()),
+    )
+    monkeypatch.delenv("CHIPFORGE_LVS_ENGINE", raising=False)
+    gds, cdl = tmp_path / "a.gds", tmp_path / "a.cdl"
+    gds.write_bytes(b"gds")
+    cdl.write_text(".SUBCKT TOP\n.ENDS\n")
+
+    def matched(engine: str) -> bool:
+        return lvs_engine.dispatch_lvs(
+            lambda: _fake_klayout(tmp_path, matched=True),
+            gds=gds, schematic=cdl, output_dir=tmp_path, cell_name="TOP", deck=None,
+            default_deck=lvs_deck_path(), compare=True, tie_bodies=False,
+            merge_fin_diffusion=True, double_implant_is_tap=True, blank_circuits=(),
+            timeout=60, engine=engine,
+        ).matched  # fmt: skip
+
+    assert matched("auto") is True
+    # Whoever asks for gdsbend gets its verdict.
+    assert matched("gdsbend") is False
+    monkeypatch.setenv("CHIPFORGE_LVS_FALLBACK", "fail")
+    why = "no label for A<0>, CLK; the netlist has no port for WL<7>"
+    with pytest.raises(LvsEngineError, match=why):
+        matched("auto")
+    ports["only_cdl"] = ports["only_gds"] = []
+    assert matched("auto") is False
 
 
 def test_gdsbend_end_to_end_on_brom_fixture(
