@@ -20,7 +20,7 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property
 
 from ..devices.driver_slice import RUNSET_ACTIVE_FINS, DriverSliceSpec
-from ..devices.gate_row import GateRowSpec
+from ..devices.gate_row import Gate, GateRowSpec
 from ..devices.rom_latch import RomAddressLatchRowSpec
 from ..devices.rom_netlist import Transistor
 from ..devices.rom_wire import OHM_PER_UM, WIRE_FF_PER_UM
@@ -67,6 +67,7 @@ from ..sram6t.periphery import (
     WORDLINE_M3_FF_PER_UM,
     WRENAN_FINS_PER_BIT,
     _b_unit_columns,
+    _tapped,
     access_latch_row,
     auto_control_fingers,
     auto_done_delay,
@@ -96,6 +97,8 @@ from .column import MUX, ColumnSpec, column_netlist, column_pins, io_spec
 
 __all__ = [
     "COLUMN_UM",
+    "DLCK_FANOUT",
+    "DLCK_FINS_PER_BIT",
     "PRECHN_FINS_PER_BIT",
     "SELECT_FINS_PER_BIT",
     "WORDLINE_FF_PER_CELL",
@@ -111,6 +114,7 @@ __all__ = [
     "decode_devices",
     "driver_row",
     "driver_row_nets",
+    "hd_mode_row",
     "latch_track_rc",
     "literal_row",
     "m3_line_ff_per_um",
@@ -136,6 +140,11 @@ WORDLINE_GATE_FF_PER_CELL = 0.5 * _WL_GATE_FF_122
 SELECT_FINS_PER_BIT = 4
 PRECHN_FINS_PER_BIT = 32
 PRECHN_FANOUT = 8
+#: 2-fin pitch-matched DIN latch clock loads (4 fins/bit on each of DLCK & DLCKB).
+DLCK_FINS_PER_BIT = 4
+DLCK_FANOUT = 8
+_DLCK_M5_FF_PER_UM = 0.135
+_DLCK_BAND_UM = 4.0
 
 
 def wordline_ff_per_cell(m3_nm: int = WORDLINE_M3_NM) -> float:
@@ -163,6 +172,8 @@ class MacroSpec:
     done_delay: int | None = None
     replica_cells: int = 2
     control_fingers: int | None = None
+    decap: bool = True
+    power_gate: bool = False
     model: LogicalEffortModel = field(default_factory=LogicalEffortModel, repr=False)
 
     def __post_init__(self) -> None:
@@ -392,6 +403,29 @@ class MacroSpec:
         discharge before WL rises even at FF + maximum-resistance wires."""
         return 2 if self.wordlines > TWO_TAP_WORDLINES and self.bits > WIDE_STACK_BITS else 1
 
+    @property
+    def dlck_m5_tracks(self) -> int:
+        """Parallel M5 risers per net for ``DLCK`` / ``DLCKB`` (2 past 64 bits, 1 to 64)."""
+        return 2 if self.bits > WIDE_STACK_BITS else 1
+
+    @property
+    def dlck_fingers(self) -> tuple[int, int]:
+        """``(f_dlckb, f_dlck)`` inverter fingers for ``DLCKB = NOT(LCK)`` and
+        ``DLCK = NOT(DLCKB)``, sized at ``DLCK_FANOUT = 8`` for both half-stacks'
+        pitch-matched 2-fin DIN latch clock gates plus M5 riser capacitance."""
+        c_fin = self.model.c_fin_fF
+        hu = len(self.halves["U"])
+        stack_um = max(0.5, hu - 1) * COLUMN_UM
+        c_wire_half = self.dlck_m5_tracks * (stack_um + _DLCK_BAND_UM) * _DLCK_M5_FF_PER_UM
+        c_gate_half = hu * DLCK_FINS_PER_BIT * c_fin
+        eq_fins = 2.0 * (c_wire_half + c_gate_half) / c_fin
+        f_dlck = max(1, math.ceil(eq_fins / (DLCK_FANOUT * FINGER_FINS)))
+        f_dlckb = max(
+            1,
+            math.ceil((eq_fins + FINGER_FINS * f_dlck) / (DLCK_FANOUT * FINGER_FINS)),
+        )
+        return (f_dlckb, f_dlck)
+
     # ── Rows ──────────────────────────────────────────────────────────────────
     @property
     def controller(self) -> GateRowSpec:
@@ -454,11 +488,11 @@ class MacroSpec:
 
     @property
     def mode(self) -> GateRowSpec:
-        return mode_row(self)  # type: ignore[arg-type]
+        return hd_mode_row(self)
 
     @property
     def control_width_nm(self) -> int:
-        """Control end width matching the 4,050 nm 216 nm spine."""
+        """Control end width matching the 4,482 nm 216 nm spine."""
         half = self.half_end_nm + (self.wordlines + 2) * BITCELL_NM
         return 2 * half + io_spec().width + 2 * STRIP_OVERHANG_NM - SUPPLY_MARGIN_NM
 
@@ -473,9 +507,10 @@ class MacroSpec:
 
     @property
     def access_latches(self) -> tuple[tuple[tuple[str, str], ...], ...]:
+        """Centre-band access latches: ``ADDR`` and ``WEB`` only (``DIN`` is
+        latched pitch-matched inside each column's 864 nm IO spine)."""
         a = self.address_bits
         access = [(f"ADDR<{k}>", f"AL<{k}>") for k in range(a)] + [("WEB", "RE")]
-        access += [(f"DIN<{i}>", f"DL<{i}>") for i in range(self.bits)]
         room = self.control_row_nm - LATCH_TAP_NM
         fit = 1
         while fit < len(access) and access_latch_row(fit + 1).width <= room:
@@ -499,7 +534,10 @@ class MacroSpec:
 
     @property
     def latch_clock_fingers(self) -> int:
-        return _fingers(FINGER_FINS * sum(row.clock_fingers[0] for row in self.latch_rows))
+        f_dlckb, _ = self.dlck_fingers
+        return _fingers(
+            FINGER_FINS * (sum(row.clock_fingers[0] for row in self.latch_rows) + f_dlckb)
+        )
 
     @property
     def lck_wire(self) -> tuple[float, float]:
@@ -532,6 +570,25 @@ class MacroSpec:
     @property
     def rank(self) -> GateRowSpec:
         return rank_row(self)  # type: ignore[arg-type]
+
+
+def hd_mode_row(spec: MacroSpec) -> GateRowSpec:
+    """Mode gates (``wrenan``, ``wrena``, ``SAEN``/``SAE``) plus the dual-phase
+    spine DIN-latch clock inverters ``DLCKB = NOT(LCK)`` and ``DLCK = NOT(DLCKB)``."""
+    base = mode_row(spec)  # type: ignore[arg-type]
+    f_dlckb, f_dlck = spec.dlck_fingers
+    dlck_gates = _tapped(
+        (
+            Gate("DLCKB", "inv", ("LCK",), f_dlckb),
+            Gate("DLCK", "inv", ("DLCKB",), f_dlck),
+        )
+    )
+    return GateRowSpec(
+        (*base.gates, *dlck_gates),
+        inputs=(*base.inputs, "LCK"),
+        outputs=(*base.outputs, "DLCKB", "DLCK"),
+        name=f"sram6t_hd_mode_{spec.words}x{spec.bits}",
+    )
 
 
 def macro_pins(spec: MacroSpec) -> tuple[str, ...]:
@@ -613,13 +670,30 @@ def macro_cdl(spec: MacroSpec) -> str:
             blocks.setdefault(key, text)
     for key, text in _cdl_blocks(replica_column_netlist(spec)).items():
         blocks.setdefault(key, text)
+    decap_instances: list[str] = []
+    if spec.decap:
+        try:
+            from .control_end import wing_decap_cdl  # type: ignore[import-not-found]
+        except ImportError:
+            wing_decap_cdl = None
+        if wing_decap_cdl is not None:
+            decap_text, decap_instances = wing_decap_cdl(spec)
+            for key, text in _cdl_blocks(decap_text).items():
+                blocks.setdefault(key, text)
     lines = list(blocks.values())
     lines.append(f".SUBCKT {spec.name} {' '.join(macro_pins(spec))}")
     lines += [d.cdl() for d in macro_devices(spec)]
-    shared = {"PRECHN_R": "PRECHN", "WRENA": "wrena", "WRENAN": "wrenan"}
+    lines += decap_instances
+    shared = {
+        "PRECHN_R": "PRECHN",
+        "WRENA": "wrena",
+        "WRENAN": "wrenan",
+        "DLCK": "DLCK",
+        "DLCKB": "DLCKB",
+    }
     for i in range(spec.bits):
         half = spec.half_of(i)
-        nets = {**shared, "D": f"DL<{i}>", "Q": f"DOUT<{i}>"}
+        nets = {**shared, "DIN": f"DIN<{i}>", "Q": f"DOUT<{i}>"}
         for w in range(spec.wordlines):
             nets[f"WL[{w}]"] = wordline_net(half, "L", w)
             nets[f"WL_R[{w}]"] = wordline_net(half, "R", w)
