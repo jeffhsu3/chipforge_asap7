@@ -434,7 +434,7 @@ def test_a_held_read_samples_later_than_the_reads_before_the_carry():
     assert held_back(()) is None
 
 
-def _carry_run(monkeypatch, spec: RomDecoderSpec, *, q, samples):
+def _carry_run(monkeypatch, spec: RomDecoderSpec, *, q, samples, ready_fall_ps=None):
     """`check_carry_pacing` over a transient that puts `q(stimulus)` on Q[0]
     and pulses SAMPLE `samples(stimulus)` times."""
     import chipforge_asap7.devices.rom_timing as rt
@@ -444,11 +444,15 @@ def _carry_run(monkeypatch, spec: RomDecoderSpec, *, q, samples):
     def fake(spec, path, stimulus, corner, osdi, watch, out, **kw):
         seen.update(stimulus=stimulus, watch=tuple(watch), kw=kw)
         time = np.arange(0.0, stimulus.stop + 1.0, 1.0)
-        return Waveforms(
-            time,
-            {"Q[0]": q(stimulus, time), "SAMPLE": samples(stimulus, time)},
-            0.7,
-        )
+        traces = {"Q[0]": q(stimulus, time), "SAMPLE": samples(stimulus, time)}
+        if ready_fall_ps is not None:
+            ready = np.zeros_like(time)
+            for k, enabled in enumerate(stimulus.ce_reads):
+                if enabled:
+                    start = stimulus.rise(k)
+                    ready[(time >= start + 40) & (time < start + ready_fall_ps)] = 0.7
+            traces[rt.qualified_ready_node(spec)] = ready
+        return Waveforms(time, traces, 0.7)
 
     monkeypatch.setattr(rt, "simulate", fake)
     result = check_carry_pacing(
@@ -524,6 +528,14 @@ def test_a_carry_walk_fails_on_a_late_word_or_a_read_ce_did_not_start(monkeypatc
     assert late.errors[0].startswith("read 0:")
     extra, _ = _carry_run(monkeypatch, spec, **_walked(spurious=True))
     assert extra.errors == () and extra.samples == 11 and not extra.passed
+    # The output can look correct and SAMPLE can pulse once per read
+    # while the delayed replica still overlaps the next enabled edge.
+    delayed = _sequential(
+        ce_paced=True, flow_through=True, far_replica=True, ready_delay=96
+    )
+    for fall, passed in ((780, True), (820, False)):
+        walk, _ = _carry_run(monkeypatch, delayed, **_walked(), ready_fall_ps=fall)
+        assert walk.samples == walk.reads and walk.passed is passed
     with pytest.raises(ValueError, match="sequential flow-through macro"):
         check_carry_pacing(
             _macro(), CORNERS["slow"], Path("x.osdi"), Path("unused"),

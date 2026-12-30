@@ -1641,6 +1641,57 @@ HELD_MV_PER_NS = 0.01
 LEVEL_TOLERANCE = 0.2
 
 
+def qualified_ready_node(spec: RomDecoderSpec) -> str:
+    """Replica net at the SAMPLE gate, including any added READY delay."""
+    src = next(g for g in spec.control_row.gates if g.out == "SN").ins[-1]
+    return _node("READY", LADDER) if src == "READY" else "C_" + src
+
+
+def ready_rearm_times(
+    w: Waveforms, node: str, edges: Sequence[float]
+) -> tuple[float | None, ...]:
+    """Last return to 20% of VDD after each read, in ps from its clock.
+
+    A stale delayed READY can trigger a second SAMPLE even when Q happens
+    to meet its deadline. Require one full pulse between enabled edges and
+    a saved low sample on either side. Never extrapolate a falling edge.
+    """
+    times = []
+    low = LEVEL_TOLERANCE * w.vdd
+    for start, stop in itertools.pairwise(edges):
+        left, right = np.searchsorted(w.time, (start, stop))
+        volts = w.traces[node][left:right]
+        above = np.flatnonzero(volts > low)
+        changes = np.diff((volts >= 0.5 * w.vdd).astype(int))
+        if (
+            not len(above)
+            or above[0] == 0
+            or above[-1] + 1 >= len(volts)
+            or not np.all(np.isfinite(volts))
+            or volts.max() < w.vdd - low
+            or tuple(changes[changes != 0]) != (1, -1)
+        ):
+            times.append(None)
+        else:
+            times.append(float(w.time[left + above[-1] + 1] - start))
+    return tuple(times)
+
+
+def _ready_rearmed(w: Waveforms, stimulus: Stimulus, watch: tuple[str, ...]) -> bool:
+    """Check the delayed replica only in interval searches and carry walks."""
+    if not watch:
+        return True
+    edges = [
+        stimulus.rise(i) + stimulus.slew / 2
+        for i in range(len(stimulus.reads))
+        if stimulus.ce_reads is None or stimulus.ce_reads[i]
+    ]
+    # Some searches extend the transient for Q measurements. That tail
+    # cannot count toward the last read's recovery budget.
+    edges.append(min(stimulus.stop, stimulus.rise(len(stimulus.reads))))
+    return all(t is not None for t in ready_rearm_times(w, watch[0], edges))
+
+
 @dataclass(frozen=True)
 class CornerTiming:
     """One corner's measurements in ps, with no margin added, plus optional
@@ -1919,13 +1970,15 @@ def find_read_interval(
         raise ValueError("a paced read needs a flow-through macro with chip_enable")
     a, b = read_words(spec)
     reads, others, expected = (a, b, a), (b, a, b), (1, 0, 1)
-    path = path or read_path(spec, read_sites(spec), (a, b), (0,))
+    path_words = (0, 1, 2) if spec.sequential else (a, b)
+    path = path or read_path(spec, read_sites(spec), path_words, (0,))
+    ready = (qualified_ready_node(spec),) if spec.ready_delay else ()
     numbers = itertools.count()
 
     def run(period: float) -> tuple[Stimulus, Waveforms]:
         stimulus = paced_stimulus(reads, others, every, period)
         w = simulate(
-            spec, path, stimulus, corner, osdi, ("Q[0]", "SAMPLE"),
+            spec, path, stimulus, corner, osdi, ("Q[0]", "SAMPLE", *ready),
             out / f"run{next(numbers):03d}", timeout_s=timeout_s,
         )  # fmt: skip
         return stimulus, w
@@ -1935,8 +1988,10 @@ def find_read_interval(
             stimulus, w = run(period)
         except (RuntimeError, subprocess.TimeoutExpired):
             return False
-        return not paced_read_errors(w, stimulus, expected, every) and (
-            rising_edges(w, "SAMPLE") == len(reads)
+        return (
+            not paced_read_errors(w, stimulus, expected, every)
+            and rising_edges(w, "SAMPLE") == len(reads)
+            and _ready_rearmed(w, stimulus, ready)
         )
 
     guess = estimate_timing(spec, calibration=None).at(corner.name).min_period
@@ -2114,13 +2169,16 @@ def check_carry_pacing(
     words = tuple(range(len(expected)))
     gaps = carry_gaps(spec, len(words), every, carry_every)
     stimulus = paced_stimulus(words, words, every, period, gaps=gaps)
+    ready = (qualified_ready_node(spec),) if spec.ready_delay else ()
     w = simulate(
-        spec, path, stimulus, corner, osdi, ("Q[0]", "SAMPLE"), out,
+        spec, path, stimulus, corner, osdi, ("Q[0]", "SAMPLE", *ready), out,
         timeout_s=None if timeout_s is None else timeout_s * len(words) / 3,
     )  # fmt: skip
     errors = paced_read_errors(
         w, stimulus, expected, every, gaps=gaps, capture=capture or every
     )
+    if not _ready_rearmed(w, stimulus, ready):
+        errors.append("qualified READY did not rearm between enabled reads")
     edges = [stimulus.rise(edge) for edge in itertools.accumulate(gaps, initial=0)]
     edges[-1] = stimulus.stop
     return CarryPacing(
@@ -3241,16 +3299,21 @@ def characterize_corner(
     numbers = itertools.count()
     normal_min_period: float | None = None
     carry_time: float | None = None
+    ready = (qualified_ready_node(spec),) if spec.ready_delay else ()
 
-    def run(stimulus: Stimulus) -> Waveforms:
+    def run(stimulus: Stimulus, extra: tuple[str, ...] = ()) -> Waveforms:
         return simulate(
-            spec, path, stimulus, corner, osdi, ("Q[0]",),
+            spec, path, stimulus, corner, osdi, ("Q[0]", *extra),
             out / f"run{next(numbers):03d}", timeout_s=timeout_s,
         )  # fmt: skip
 
-    def good(stimulus: Stimulus) -> bool:
+    def good(stimulus: Stimulus, *, interval: bool = False) -> bool:
         try:
-            return not read_errors(run(stimulus), stimulus, expected)
+            watch = ready if interval else ()
+            w = run(stimulus, watch)
+            return not read_errors(w, stimulus, expected) and _ready_rearmed(
+                w, stimulus, watch
+            )
         except (RuntimeError, subprocess.TimeoutExpired):
             aborted.append(stimulus)
             return False
@@ -3268,7 +3331,7 @@ def characterize_corner(
         low = max(400.0, round(guess.min_low))
         high = max(400.0, round(guess.min_high))
     for _ in range(4):
-        if good(Stimulus(reads, low=low, high=high, edge=edge)):
+        if good(Stimulus(reads, low=low, high=high, edge=edge), interval=True):
             break
         low, high = 2 * low, 2 * high
     else:
@@ -3284,9 +3347,13 @@ def characterize_corner(
 
     with ThreadPoolExecutor(max_workers=jobs) as sim_pool:
 
-        def many(make: Callable[[float], Stimulus]) -> Callable[..., list[bool]]:
+        def many(
+            make: Callable[[float], Stimulus], *, interval: bool = False
+        ) -> Callable[..., list[bool]]:
             def passes(values: Sequence[float]) -> list[bool]:
-                futs = [sim_pool.submit(good, make(v)) for v in values]
+                futs = [
+                    sim_pool.submit(good, make(v), interval=interval) for v in values
+                ]
                 return [f.result() for f in futs]
 
             return passes
@@ -3374,7 +3441,10 @@ def characterize_corner(
             if not edge:
                 return None
             return search_limit(
-                many(lambda v: replace(base, low=v / 2, high=v / 2, tail=high)),
+                many(
+                    lambda v: replace(base, low=v / 2, high=v / 2, tail=high),
+                    interval=True,
+                ),
                 2 * base.slew,
                 low + high,
                 points=search_points,
@@ -3402,11 +3472,13 @@ def characterize_corner(
             scale = carry_words / len(reads)
             try:
                 w = simulate(
-                    spec, carry_path, stimulus, corner, osdi, ("Q[0]", "SAMPLE"),
+                    spec, carry_path, stimulus, corner, osdi, ("Q[0]", "SAMPLE", *ready),
                     out / f"carry{next(numbers):03d}",
                     timeout_s=None if timeout_s is None else timeout_s * scale,
                 )  # fmt: skip
-                if read_errors(w, stimulus, carry_expected):
+                if read_errors(w, stimulus, carry_expected) or not _ready_rearmed(
+                    w, stimulus, ready
+                ):
                     return False
                 edges = [stimulus.rise(k) for k in range(carry_words)]
                 carry_held[period] = held_back(
@@ -3821,6 +3893,21 @@ def _droop(
     return rate * 1e6, min(limits, default=None)
 
 
+def _qualification_period(corners: Mapping[str, dict]) -> float:
+    """Longest measured read interval before adding the Liberty margin."""
+    return max(
+        (
+            max(
+                c["min_period"] or c["min_high"] + c["min_low"],
+                c.get("read_interval") or 0,
+                c.get("carry_time") or 0,
+            )
+            for c in corners.values()
+        ),
+        default=3333.333,
+    )
+
+
 def characterize(
     spec: RomDecoderSpec,
     corners: Sequence[str],
@@ -3865,13 +3952,15 @@ def characterize(
     if spec.sequential and spec.flow_through:
         from .rom_self_timed import check_self_timed
 
-        period = max(
-            (c["min_period"] or c["min_high"] + c["min_low"] for c in measured.values()),
-            default=3333.333,
-        )
         checks = check_self_timed(
-            spec, osdi, out / "self_timed", period=period, corners=corners,
-            jobs=jobs, timeout_s=timeout_s,
+            spec,
+            osdi,
+            out / "self_timed",
+            period=_qualification_period(measured),
+            corners=corners,
+            jobs=jobs,
+            timeout_s=timeout_s,
+            max_step=1.0,
         )
         for group in checks["groups"]:
             for case in group["cases"]:
@@ -3957,7 +4046,14 @@ def load_report(path: Path, spec: RomDecoderSpec) -> dict[str, CornerTiming]:
     if spec.sequential and spec.flow_through:
         from .rom_self_timed import require_self_timed
 
-        require_self_timed(spec, report.get("self_timed"), tuple(report["corners"]))
+        checks = report.get("self_timed")
+        require_self_timed(spec, checks, tuple(report["corners"]))
+        # A successful check with extra idle cycles cannot qualify a
+        # report generated for consecutive reads at a shorter interval.
+        if checks["every"] != 1 or checks["period_ps"] != _qualification_period(
+            report["corners"]
+        ):
+            raise ValueError("self-timed check used a different read interval")
     return {
         name: CornerTiming(
             **{

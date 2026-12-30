@@ -79,9 +79,7 @@ def _sample_nodes(spec):
     clock, inverse = (
         timing._node(f"S_SAMPLE{pol}_R{row}", timing.LADDER) for pol in ("L", "B")
     )
-    src = next(g for g in spec.control_row.gates if g.out == "SN").ins[-1]
-    ack = timing._node("READY", timing.LADDER) if src == "READY" else "C_" + src
-    return clock, inverse, ack
+    return clock, inverse, timing.qualified_ready_node(spec)
 
 
 def _open_plateau(w, start, stop, local, inverse):
@@ -107,8 +105,11 @@ def _measure(w, stim, gaps, every, capture, ack, local, inverse, guard_ps):
     )
     reads = (0, gaps[0], sum(gaps[:2]))
     edges = [stim.rise(i) + stim.slew / 2 for i in reads] + [stim.stop]
+    rearm = timing.ready_rearm_times(w, ack, edges)
     plateaus = []
     for i, expected in enumerate((1, 0, 1)):
+        if rearm[i] is None:
+            errors.append(f"read {i}: missing pulse or incomplete recovery on {ack}")
         # Check idle clocks too. A late spurious write followed by a
         # recovery before the next CE edge would evade endpoint checks.
         due = stim.rise(reads[i] + capture)
@@ -152,6 +153,7 @@ def _measure(w, stim, gaps, every, capture, ack, local, inverse, guard_ps):
         passed=not errors,
         errors=errors,
         first_read=races[0],
+        ready_rearm_ps=rearm,
         open_plateau_ps=plateaus,
         samples=int(np.count_nonzero(samples[1:] & ~samples[:-1])),
         **races[1],
@@ -504,6 +506,16 @@ def require_self_timed(spec, report, corners):
             raise ValueError("self-timed check used a different wire model")
         for run in group["cases"]:
             key = (wire, run["corner"], run["sigma"])
+            rearm = run.get("ready_rearm_ps")
+            if (
+                not rearm
+                or len(rearm) != 3
+                or not all(
+                    t is not None and math.isfinite(t) and 0 < t < period * gap
+                    for t, gap in zip(rearm, group["gaps"], strict=True)
+                )
+            ):
+                raise ValueError(f"missing or invalid READY recovery {key}")
             plateaus = run.get("open_plateau_ps")
             if (
                 not plateaus
@@ -529,7 +541,7 @@ def require_self_timed(spec, report, corners):
                 )
             ):
                 raise ValueError(f"invalid self-timed case {key}")
-            for event in (run.get("first_read"), run):
+            for i, event in ((0, run.get("first_read")), (2, run)):
                 if not event or not all(
                     event.get(k) is not None
                     and math.isfinite(event[k])
@@ -561,6 +573,8 @@ def require_self_timed(spec, report, corners):
                         )
                     ):
                         raise ValueError(f"inconsistent sampling time {key} {edge}")
+                if rearm[i] <= event["qualified_ready_ps"]:
+                    raise ValueError(f"inconsistent READY recovery {key}")
                 if event["local_close_ps"] <= event[
                     "local_open_ps"
                 ] or not math.isclose(

@@ -148,6 +148,14 @@ def test_sramvt_package_requires_closed_loop_fast_maximum(tmp_path):
     assert status == 0
     require_self_timed(spec, report, ("typical",))
     maximum = next(g for g in report["groups"] if g["wire_corner"] == "maximum")
+    # A correct final Q does not exclude a second, stale READY pulse.
+    # Recovery at the next enabled edge is already too late.
+    rearm = maximum["cases"][0]["ready_rearm_ps"]
+    measured = rearm[0]
+    rearm[0] = maximum["gaps"][0] * report["period_ps"]
+    with pytest.raises(ValueError, match="READY recovery"):
+        require_self_timed(spec, report, ("typical",))
+    rearm[0] = measured
     maximum["cases"] = [
         run for run in maximum["cases"] if (run["corner"], run["sigma"]) != ("fast", 6)
     ]

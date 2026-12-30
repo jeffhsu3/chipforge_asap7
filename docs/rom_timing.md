@@ -576,9 +576,20 @@ the local sample window, the pulses and Q across a rewind. The default
 lead requirement is 30 ps. An isolated weak-drive sweep with the
 latch open measures discharge and cannot establish capture margin.
 
-Sequential flow-through characterization records these checks.
-Importing measured Liberty data requires a matching, complete passing
-report. Recharacterize older reports that lack these cases. Timing
+For delayed replicas, the period search, paced reads and coarse carry
+walk also check the signal at the SAMPLE gate. A correct Q can hide an
+extra SAMPLE pulse when READY from the previous read is still high.
+Between enabled reads, qualified READY must start low, cross 50% once
+in each direction, reach 80% of VDD and return below 20%. Idle CE
+cycles count toward recovery. A simulation tail for observing Q does
+not extend the recovery window.
+
+Sequential flow-through characterization records the last return to
+20% for each read in `ready_rearm_ps`. The closed-loop check uses a
+1 ps maximum step and consecutive reads at the longest measured read
+interval, before the Liberty margin. Importing measured Liberty data
+requires a matching interval and a complete passing report.
+Recharacterize older reports that lack these checks. Timing
 and power estimates remain available without running SPICE. The
 closed-loop check uses modeled wires and a reduced read path. It does
 not qualify all output pins, supply droop or extracted timing.
