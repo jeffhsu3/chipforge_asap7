@@ -214,19 +214,29 @@ pin and behavioural contract as `chipforge_asap7.sram6t` (`CLK`, `CEB`, `WEB`,
     - Keeps `b_rows = 2` on `4096x128` (zero B-rail RC regression) with a
       symmetric `±648 nm` nudge opening 378 nm flanking inner M3+M5 supply
       corridors (inner M3 stops strictly at `block_top`; inner M5 ties up to
-      the replica column's M4 supply bars).
+      the replica column's M4 supply bars) stiffened by dense balanced
+      horizontal M4 supply bridges and periodic wing M5 strap pairs (`~4.32 µm`
+      pitch), cutting central-logic VDD+VSS loop resistance from `~635 Ω` to
+      **`48.8 Ω`** typical (`115.3 Ω` maximum wires) on `4096x128` and
+      **`49.2 Ω`** on `4096x64`.
     - **Wing MOSCAP decoupling (`DecapCellSpec` / `sram6t_hd_decap_cell`,
       `1,080 × 486 nm`, 192 RVT fins, M1–M3 only):** split-poly wiring
       (`G_n = VDD`, `G_p = VSS`, zero 4-terminal shorted FETs so BSIM-CMG 107
       at −40 °C is NaN-free) with integrated 2-CPP body taps (`ACTIVE.LUP.1`),
-      tiled automatically into open wing pockets (`decap=True` default,
-      `decap=False` opt-out) — adding **`458` tiles (`3.67 pF` nominal /
-      `~5.86 pF` SPICE TT)** on `4096x128` and **`595` tiles** on `4096x64`
-      with zero M4/M5 obstruction.
-    - **Opt-in PMOS power-gating sleep header (`PgHeaderSpec` /
+      `2.16 µm` internal M3 mesh (`m3_strap_pitch_cols=2`), and M4/M5 top-level
+      supply stitching, tiled automatically into open wing pockets
+      (`decap=True` default, `decap=False` opt-out yielding `*_nodecap` variant
+      names) — adding **`458` tiles (`5.80 pF` total BSIM-CMG TT, `5.52 pF / 95%`
+      effective at 1 GHz, `2.76 pF / 47%` effective at 5 GHz, wing RC `15–42 ps`)**
+      on `4096x128` and **`595` tiles (`7.54 pF` total, `7.03 pF / 93%` at 1 GHz)**
+      on `4096x64`.
+    - **Standalone PMOS power-gating sleep header cell (`PgHeaderSpec` /
       `sram6t_hd_pg_header`, `1,080 × 486 nm`, 192 PMOS fins, M1–M3 only):**
-      DRC/LVS-clean `VDD → VVDD` sleep header gated by active-low `SLPN`, ready
-      for opt-in `power_gate=True` flows without changing default 1RW pins.
+      DRC/LVS/SPICE-verified `VDD → VVDD` cell (`41 Ω` TT / `27 Ω` FF / `70 Ω` SS;
+      `4.3 nA` TT / `241 nA` SS off current) provided as a standalone building
+      block only; full gated macro integration (`VVDD` grid, well separation,
+      output isolation, staged wake-up) is not yet wired, so
+      `MacroSpec(..., power_gate=True)` raises `NotImplementedError`.
   - **64 KiB (`512` wordlines/half = `4096` words) array & periphery:**
     - Outer cap tapcell (`tapcell_cap_6t_111`, `pass_bl=False`, extended M2
       supply rails) between `filler_edge_6t_111` and `col_cap_6t_111` (plus
@@ -269,13 +279,24 @@ pin and behavioural contract as `chipforge_asap7.sram6t` (`CLK`, `CEB`, `WEB`,
   1.10:1 aspect ratio, `35.35 Mbit/mm²`, `82.5%` array eff., `458` MOSCAP decap
   tiles, `decap=True` and `decap=False`), plus standalone `sram6t_hd_decap_cell`,
   `sram6t_hd_pg_header`, and `dinlatch_2n2p_h162x162`.
-- **LVS (`gdsbend` native ASAP7 LVS, `engine="gdsbend"`, `CHIPFORGE_LVS_FALLBACK=fail`, `tie_bodies=False`):**
-  **100% match** against **both** hierarchical `macro.netlist` and flat
-  `periphery.macro_cdl(spec)` on `sram6t_hd_32x2`, `64x2`, `64x8`, `128x4`,
-  `2048x2` (`224` decap tiles), `2048x16`, `4096x2` (`338` decap tiles,
-  `decap=True` and `decap=False`), plus compacted centre bands through
-  `sram6t_hd_centre_4096x128` (`decap=True` 458 tiles and `decap=False`),
-  `sram6t_hd_decap_cell`, `sram6t_hd_pg_header`, and `dinlatch_2n2p_h162x162`.
+- **LVS (`gdsbend` native ASAP7 LVS + independent KLayout 0.30.2 `asap7.lvs`, `tie_bodies=False`):**
+  - `gdsbend` (`CHIPFORGE_LVS_FALLBACK=fail`, `tie_bodies=False`): **100% match**
+    against both hierarchical `macro.netlist` and flat `macro_cdl(spec)` across
+    `32x2`, `32x7`, `64x2`, `64x8`, `128x4`, `2048x2` (`224` tiles), `2048x16`,
+    `4096x2` (`338` tiles, `decap=True/False`), plus compacted centre bands
+    through `4096x128` (`decap=True` 458 tiles and `_nodecap`), `4096x64` (595
+    tiles), `4096x112` (459 tiles), `2048x64` (325 tiles), `2048x96`, `2048x128`,
+    and standalone `sram6t_hd_decap_cell`, `sram6t_hd_pg_header`, and
+    `dinlatch_2n2p_h162x162`.
+  - KLayout 0.30.2 (`asap7.lvs`, `tie_bodies=False`, unblanked): **100% match**
+    on full assembled macros `32x2`, `32x7`, `64x2`, `128x4`, `256x16`, `512x32`,
+    `1024x64`, `2048x16` (`224` tiles), and full **64 KiB `sram6t_hd_4096x128`**
+    (`458` decap tiles, `517,304` extracted unique unit-fin MOS4 devices).
+- **Extracted PDN & Decap RC (`sram6t_hd/pdn.py`):** nodal solver over drawn
+  `M1..M5` + `V1..V4` supply polygons verifies `central_loop_ohm = 48.8 Ω`
+  (`4096x128`), `49.2 Ω` (`4096x64`), and `29.0 Ω` (`2048x64`) on typical wires
+  (`17 Ω` vias), with `> 93%` of total wing capacitance usable at 1 GHz and
+  `44–75%` usable at 5 GHz.
 - **Clocked BSIM-CMG 107 macro SPICE on Boat.dev:**
   - Full-macro benches (`sram6t_hd/macro_bench.py`, `replica_cells=2`, 2.0 ns period, KLU):
 
@@ -289,7 +310,7 @@ pin and behavioural contract as `chipforge_asap7.sram6t` (`CLK`, `CEB`, `WEB`,
 | `sram6t_hd_256x2` | `slow` (0.63 V, 125 °C) | Pass | **345.28 ps** (−2.8%) | 235.95 ps | **0.06082 pJ** (−6.9%) | **0.05741 pJ** (−10.7%) | 0 / 512 |
 | `sram6t_hd_64x8` | `typical` (0.70 V, 25 °C) | Pass | **251.72 ps** (−5.8%) | 148.87 ps | **0.07757 pJ** (−14.0%) | **0.06106 pJ** (−24.6%) | 0 / 512 |
 
-  - Deep/wide distributed-RC reduced benches (`sram6t_hd/reduced_bench.py`, `wire_model="rc"`, full M2/M3/M4/M5 pi-ladder RC + compacted HD centre-band wires + 59.35 µm M4 `DIN` trunks + dual `DLCK`/`DLCKB` M5 risers + dual-ammeter scaling, watching near bit `0` and far bit `63` at 55.3 µm):
+  - Deep/wide distributed-RC reduced benches (`sram6t_hd/reduced_bench.py`, `wire_model="rc"`, full M2/M3/M4/M5 pi-ladder RC + compacted HD centre-band wires + 59.35 µm M4 `DIN` trunks + dual `DLCK`/`DLCKB` M5 risers + dual-ammeter scaling, watching near bit `0` and far bit `63` at 55.3 µm). Baseline table below uses ideal supplies (`supply_rc=False`); pass `supply_rc=True` (or explicit `supply_loop_ohm` + `wing_decap_rc`) to include extracted central-logic PDN resistance and wing MOSCAP RC:
 
 | Macro (Reduced RC) | Corner | Pass | `CLK → DOUT` (vs `1:2:2`) | Write Margin | Far `\|ΔBL\|` at `SAE` | Far `SAE` Pulse | `E_read` (vs `1:2:2`) | `E_write` (vs `1:2:2`) |
 |---|---|:---:|---:|---:|---:|---:|---:|---:|

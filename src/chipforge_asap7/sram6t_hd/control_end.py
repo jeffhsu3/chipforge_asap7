@@ -69,6 +69,7 @@ from .wing_blocks import (
 
 __all__ = [
     "B_NUDGE_NM",
+    "CONTROL_GAP_CLEAR",
     "FLANK_CORRIDOR_NM",
     "ROW_HEIGHT_NM",
     "Corridors",
@@ -88,6 +89,10 @@ __all__ = [
 
 #: Standard cell row height of every control-end row cell (`(243, 243)` bands).
 ROW_HEIGHT_NM = 486
+#: Minimum Y clearance (nm) from gap-2 M4 track `t2` (whose `wl_via34` reaches
+#: `t2 + 17 nm`) to `control_end` Row 0 M3 (`block_y`) so `M3.S.4 >= 31 nm`
+#: holds for every `(wordlines, bits)` phase (17 + 31 = 48 nm).
+CONTROL_GAP_CLEAR = 48
 #: Symmetric outward nudge (nm, 12 CPP) applied to `b*l`/`b*r` when `b_rows == 2`
 #: (`4096x128`) so the 378 nm flanking supply corridors clear every central row.
 B_NUDGE_NM = 648
@@ -273,6 +278,125 @@ def _place_in(
     return out
 
 
+def _has_facing_cycle(rows: list[list[Item]], channel: int) -> bool:
+    """Return True if exact-X facing pins across `channel` form a directed cycle."""
+    if 2 * channel + 1 >= len(rows):
+        return False
+    by_x: dict[int, dict[str, str]] = defaultdict(dict)
+    for side, s in (("lo", 2 * channel), ("hi", 2 * channel + 1)):
+        for it in rows[s]:
+            for net, (px, _) in [*it.pins(), *it.taps()]:
+                by_x[it.x + px][side] = net
+    below: dict[str, set[str]] = defaultdict(set)
+    nodes: set[str] = set()
+    for faces in by_x.values():
+        lo, hi = faces.get("lo"), faces.get("hi")
+        if lo and hi and lo != hi:
+            below[hi].add(lo)
+            nodes.add(lo)
+            nodes.add(hi)
+    # Kahn's algorithm on the facing-pin constraint graph.
+    indeg = {n: 0 for n in nodes}
+    adj: dict[str, set[str]] = defaultdict(set)
+    for hi, los in below.items():
+        for lo in los:
+            adj[lo].add(hi)
+            indeg[hi] += 1
+    ready = [n for n, d in indeg.items() if d == 0]
+    visited = 0
+    while ready:
+        cur = ready.pop()
+        visited += 1
+        for nxt in adj[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                ready.append(nxt)
+    return visited < len(nodes)
+
+
+def _break_facing_cycles(
+    rows: list[list[Item]],
+    width_nm: int,
+    corridors: Corridors | None = None,
+) -> list[list[Item]]:
+    """Eliminate rare exact-column facing-pin vertical constraint cycles (e.g.
+    `32x7`, `32x100`, `64x120`) by shifting an offending row by the minimum
+    `+-k * GATE_PITCH` that stays within `[0, width_nm]` and preserves `corridors`."""
+    n_ch = len(rows) // 2
+    if not any(_has_facing_cycle(rows, c) for c in range(n_ch)):
+        return rows
+    out = [list(r) for r in rows]
+
+    def _valid_shift(row: list[Item], delta: int) -> list[Item] | None:
+        if any("_r0" in it.name or "_r1" in it.name for it in row):
+            return None
+        shifted = [replace(it, x=it.x + delta) for it in row]
+        if any(it.x < 0 or it.x + it.width > width_nm for it in shifted):
+            return None
+        if corridors is not None:
+            for it in shifted:
+                x0, x1 = it.x, it.x + it.width
+                if not (x1 <= corridors.left_lo or x0 >= corridors.left_hi):
+                    return None
+                if not (x1 <= corridors.right_lo or x0 >= corridors.right_hi):
+                    return None
+        return _make_row(shifted)
+
+    for c in range(n_ch):
+        if not _has_facing_cycle(out, c):
+            continue
+        solved = False
+        for step in range(1, 32):
+            for sign in (1, -1):
+                delta = sign * step * GATE_PITCH
+                for row_idx in (2 * c + 1, 2 * c):
+                    cand = _valid_shift(out[row_idx], delta)
+                    if cand is None:
+                        continue
+                    prev = out[row_idx]
+                    out[row_idx] = cand
+                    if not any(_has_facing_cycle(out, k) for k in range(n_ch)):
+                        solved = True
+                        break
+                    out[row_idx] = prev
+                if solved:
+                    break
+            if solved:
+                break
+        if not solved:
+            # Fallback: try shifting individual non-abutting items inside the row.
+            for row_idx in (2 * c + 1, 2 * c):
+                if len(out[row_idx]) <= 1:
+                    continue
+                for idx_it in range(len(out[row_idx])):
+                    for step in range(1, 32):
+                        for sign in (1, -1):
+                            delta = sign * step * GATE_PITCH
+                            trial = list(out[row_idx])
+                            it = trial[idx_it]
+                            nx = it.x + delta
+                            if nx < 0 or nx + it.width > width_nm:
+                                continue
+                            trial[idx_it] = replace(it, x=nx)
+                            try:
+                                cand = _make_row(trial)
+                            except ValueError:
+                                continue
+                            prev = out[row_idx]
+                            out[row_idx] = cand
+                            if not any(_has_facing_cycle(out, k) for k in range(n_ch)):
+                                solved = True
+                                break
+                            out[row_idx] = prev
+                        if solved:
+                            break
+                    if solved:
+                        break
+                if solved:
+                    break
+    return out
+
+
 def _compact_latch_items(spec: MacroSpec, max_cell: int, name: str) -> list[Item]:
     """Enable latch (`CLK`) and zero-offset access latches (`LCK`), positioned via `Item.x`."""
     raw = _latch_items(spec, max_cell, name)  # type: ignore[arg-type]
@@ -368,7 +492,7 @@ def control_rows(
             rows.append(list(grp))
         if pd is not None:
             rows.append([pd])
-        return [_make_row(r) for r in rows], None
+        return _break_facing_cycles([_make_row(r) for r in rows], width_nm, None), None
 
     # Large `b_split` macros (>= 1024 words or wide 512 words): partition gates
     # into disjoint functional subsystems to minimize channel track counts.
@@ -499,7 +623,7 @@ def control_rows(
             rows_fb.append(list(grp))
         if pd is not None:
             rows_fb.append([pd])
-        return [_make_row(r) for r in rows_fb], None
+        return _break_facing_cycles([_make_row(r) for r in rows_fb], width_nm, None), None
 
     rows_out: list[list[Item]] = [[*b_groups[0], *r0_mid]]
     rem_ctl = list(pg["ctl"])
@@ -644,6 +768,7 @@ def control_rows(
         if _clear(raw_gap_lo, gap_lo) and _clear(gap_hi, raw_gap_hi):
             corridors = Corridors(raw_gap_lo, gap_lo, gap_hi, raw_gap_hi)
 
+    final_rows = _break_facing_cycles(final_rows, width_nm, corridors)
     return final_rows, corridors
 
 
@@ -1130,7 +1255,7 @@ def wing_decap_counts(spec: MacroSpec) -> tuple[tuple[str, int, int], ...]:
     foot = round(band_foot(ph) * 1000)
     y_track = 12
     t2 = _gap_track(foot + h + GAP_CLEAR, y_track)
-    block_y = round(_fin_up(t2 + GAP_CLEAR, foot))
+    block_y = round(_fin_up(t2 + CONTROL_GAP_CLEAR, foot))
     ps_m5 = tuple(_snap_track(x * 1000) / 1000.0 for x in [*xs, *sel_r])
     supply = straps(x_left_nm, x_right_nm)
     strap_m5 = tuple(x / 1000.0 for side in supply.values() for x in side.values())

@@ -42,6 +42,7 @@ from chipforge_asap7.sram6t_hd.control_end import (
     wing_decap_cdl,
     wing_decap_counts,
 )
+from chipforge_asap7.sram6t_hd.pdn import solve_band_pdn
 from chipforge_asap7.sram6t_hd.periphery import MacroSpec, macro_cdl
 from chipforge_asap7.sram6t_hd.supply import draw_straps
 from chipforge_asap7.verification.drc import find_gdscheck, run_drc
@@ -148,7 +149,55 @@ def test_hd_centre_band_compaction_height_and_spine_pins(
         assert height == pytest.approx(15.768, abs=1e-3)
         assert band.control.rows == 6
         assert band.decap_tiles >= 400
-        assert band.decap_cap_fF >= 3200.0
+        assert band.decap_cap_fF >= 5500.0
+
+
+@pytest.mark.parametrize(
+    ("wordlines", "bits"),
+    [(4, 7), (4, 100), (8, 120), (8, 126), (64, 112), (256, 96), (512, 96), (512, 112)],
+)
+def test_non_power_of_two_and_facing_cycle_widths_build_and_match_cdl(wordlines: int, bits: int):
+    """M1/H3 regression: odd & non-power-of-two widths build cleanly with exact wing-CDL parity."""
+    spec = MacroSpec(wordlines, bits, decap=True)
+    band = build_centre_band(spec, build_cell_library())
+    assert tuple((wb.name, wb.cols, wb.rows) for wb in band.wing_boxes) == wing_decap_counts(spec)
+    assert f".SUBCKT {spec.name} " in macro_cdl(spec)
+
+
+@pytest.mark.parametrize(
+    ("wordlines", "bits", "decap", "max_loop_ohm", "max_wing_rc_ps"),
+    [
+        (256, 64, True, 45.0, 35.0),
+        (512, 64, True, 65.0, 70.0),
+        (512, 128, True, 60.0, 50.0),
+        (512, 128, False, 70.0, 0.0),
+    ],
+)
+def test_hd_centre_band_pdn_resistance_and_wing_decap_rc(
+    wordlines: int,
+    bits: int,
+    decap: bool,
+    max_loop_ohm: float,
+    max_wing_rc_ps: float,
+):
+    """H1/H2 regression: extracted physical PDN keeps inner-strap loop R low and wing decap
+    effective (>90% at 1 GHz, RC <= budget) on typical wires with 17 Ohm vias."""
+    spec = MacroSpec(wordlines, bits, decap=decap)
+    band = build_centre_band(spec, build_cell_library())
+    rep = solve_band_pdn(band, wire_corner="typical", via_ohm=17.0)
+    assert rep.central_loop_ohm < max_loop_ohm, (
+        f"{spec.name}: central_loop_ohm={rep.central_loop_ohm:.1f} >= {max_loop_ohm} "
+        f"(inner={rep.inner_strap_ohm})"
+    )
+    assert all(v < 90.0 for v in rep.inner_strap_ohm.values()), (
+        f"{spec.name}: high inner strap R {rep.inner_strap_ohm}"
+    )
+    if decap:
+        assert rep.total_decap_pf > 3.5
+        assert rep.effective_decap_1ghz_pf / rep.total_decap_pf > 0.90
+        for w in rep.wings:
+            assert w.rc_ps < max_wing_rc_ps, f"{spec.name} {w.name}: RC={w.rc_ps:.1f} ps"
+            assert w.usable_1ghz > 0.85, f"{spec.name} {w.name}: 1GHz={w.usable_1ghz:.3f}"
 
 
 # ── Wing Boxes, Fin Grid, Inner Straps & CDL/LVS Parity ──────────────────────
@@ -364,12 +413,17 @@ def test_hd_centre_band_is_deterministic_across_hash_seeds(tmp_path: Path):
     ("wordlines", "bits", "decap"),
     [
         (4, 2, True),
+        (4, 7, True),
         (8, 8, True),
         (64, 32, True),
+        (64, 112, True),
         (128, 64, True),
+        (128, 112, True),
         (256, 64, True),
+        (256, 112, True),
         (256, 128, True),
         (512, 64, True),
+        (512, 112, True),
         (512, 128, True),
         (512, 128, False),
     ],
@@ -394,12 +448,16 @@ def test_hd_centre_band_is_gdscheck_drc_clean(
     ("wordlines", "bits", "decap"),
     [
         (4, 2, True),
+        (4, 7, True),
         (8, 8, True),
         (128, 64, True),
         (256, 2, True),
         (256, 64, True),
+        (256, 96, True),
+        (256, 128, True),
         (512, 2, True),
         (512, 64, True),
+        (512, 96, True),
         (512, 128, True),
         (512, 128, False),
     ],

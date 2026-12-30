@@ -422,7 +422,21 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
         array_sram_fins * _SRAM_LEAK_NW_PER_FIN
         + (column_rvt_fins + periph_rvt_fins) * _RVT_LEAK_NW_PER_FIN
     )
-    leakage_nw = round(leakage_tt_nw * leak_scale, 3)
+    decap_leak_nw = 0.0
+    if spec.decap:
+        from .control_end import wing_decap_counts
+        from .wing_blocks import (
+            DECAP_GATE_LEAK_PA_PER_FIN_TT,
+            DEFAULT_DECAP_FINGERS,
+            DEFAULT_DECAP_FINS,
+        )
+
+        decap_tiles = sum(cols * rows for _, cols, rows in wing_decap_counts(spec))
+        decap_fins = decap_tiles * 2 * DEFAULT_DECAP_FINS * DEFAULT_DECAP_FINGERS
+        # Gate-tunnelling leakage (~0.45 pA/fin at TT 0.70V), NOT off-state RVT channel leakage.
+        decap_leak_scale = {"tt": 1.0, "ff": 0.85, "ss": 1.35}[c_key]
+        decap_leak_nw = decap_fins * (DECAP_GATE_LEAK_PA_PER_FIN_TT * 1e-3 * 0.70) * decap_leak_scale
+    leakage_nw = round(leakage_tt_nw * leak_scale + decap_leak_nw, 3)
 
     return SramCornerTiming(
         corner=c_key,
@@ -533,6 +547,16 @@ def write_views(
         "verilog": paths["v"].name,
         "liberty": {c: paths[c].name for c in CORNERS},
     }
+    decap_meta: dict[str, Any] = {
+        "enabled": bool(spec.decap),
+        "tiles": int(macro.band.decap_tiles),
+        "cap_ff_tt": round(float(macro.band.decap_cap_fF), 2),
+        "cap_pf_tt": round(float(macro.band.decap_cap_fF) / 1000.0, 4),
+        "wings": [
+            {"name": wb.name, "cols": wb.cols, "rows": wb.rows, "tiles": wb.tiles}
+            for wb in macro.band.wing_boxes
+        ],
+    }
     manifest = build_sram_manifest(
         top_cell=name,
         family="sram6t_hd",
@@ -546,6 +570,7 @@ def write_views(
         timings=timings,
         artifacts=artifacts,
         timing_qualified=False,
+        extra={"decap": decap_meta},
     )
     paths["manifest"] = write_sram_manifest(out / "manifest.json", manifest)
     assert tuple(macro.pins) == tuple(macro_pins(spec))
@@ -567,6 +592,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bits", type=int, default=64)
     parser.add_argument("--output-dir", type=Path, default=Path("."))
     parser.add_argument(
+        "--no-decap",
+        action="store_true",
+        help="Disable wing MOSCAP decap tiling (produces *_nodecap variant)",
+    )
+    parser.add_argument(
         "--timing",
         type=Path,
         default=None,
@@ -574,7 +604,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     for kind, path in write_views(
-        MacroSpec(args.wordlines, args.bits),
+        MacroSpec(args.wordlines, args.bits, decap=not args.no_decap),
         args.output_dir,
         timing_report=args.timing,
     ).items():

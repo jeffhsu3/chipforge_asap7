@@ -93,10 +93,18 @@ def test_hd_macro_spec_and_area_savings_vs_122():
     assert m_64k.band.decap_tiles >= 400
     assert tuple(m_64k.pins) == tuple(macro_pins(spec_64k))
 
-    # Opt-out decap=False keeps identical footprint with 0 wing decap tiles.
-    m_64k_nodecap = build_macro(MacroSpec(512, 128, decap=False), build_cell_library())
+    # Opt-out decap=False keeps identical footprint with 0 wing decap tiles and distinct variant name.
+    spec_nodecap = MacroSpec(512, 128, decap=False)
+    assert spec_nodecap.name == "sram6t_hd_4096x128_nodecap"
+    m_64k_nodecap = build_macro(spec_nodecap, build_cell_library())
     assert m_64k_nodecap.band.decap_tiles == 0
     assert m_64k_nodecap.height == pytest.approx(m_64k.height, abs=1e-3)
+
+    # Guardrails: power_gate=True fails fast (H4) and undrawable widths are rejected (M1).
+    with pytest.raises(NotImplementedError, match="power_gate"):
+        MacroSpec(16, 16, power_gate=True)
+    with pytest.raises(ValueError, match="undrawable"):
+        MacroSpec(4, 128)
 
 
 @pytest.mark.parametrize(
@@ -188,6 +196,9 @@ def test_write_views_collateral_and_opensta_liberty(tmp_path: Path):
     assert manifest["top_cell"] == spec.name
     assert manifest["family"] == "sram6t_hd"
     assert manifest["ports"] == "1rw"
+    assert manifest["decap"]["enabled"] is True
+    assert manifest["decap"]["tiles"] == 0
+    assert manifest["decap"]["cap_ff_tt"] == 0.0
     c_t = manifest["timing"]["corners"]
     assert c_t["ff"]["clk_q_nom_ps"] < c_t["tt"]["clk_q_nom_ps"] < c_t["ss"]["clk_q_nom_ps"]
     assert c_t["ff"]["min_period_ps"] < c_t["tt"]["min_period_ps"] < c_t["ss"]["min_period_ps"]
@@ -234,6 +245,17 @@ def test_write_views_collateral_and_opensta_liberty(tmp_path: Path):
     assert red_4k.watched_bits == (0, 63)
     assert "R_din_near_0" in red_4k.netlist and "R_m5u_dlck_0" in red_4k.netlist
     assert "R_m5u_dlckb_0" in red_4k.netlist and "R_dl_near_0" not in red_4k.netlist
+    red_4k_pdn = reduced_macro_netlist(
+        spec_4k, wire_model="rc", supply_loop_ohm=50.0, wing_decap_rc=((2430.0, 16.0),)
+    )
+    assert "R_pdn_vdd vdd_p vdd_ctrl 25.0000" in red_4k_pdn.netlist
+    assert "R_wing_decap_0 vdd_ctrl wing_cap_0 16.0000" in red_4k_pdn.netlist
+    assert "C_wing_decap_0 wing_cap_0 vss_ctrl 2430.0000f" in red_4k_pdn.netlist
+    # Decap gate-tunnelling leakage (L1): small (~28 nW TT on 4096x128), NOT off-state RVT leakage.
+    t_4k_nodecap_tt = estimate_timing(MacroSpec(512, 128, decap=False), "tt")
+    t_4k_decap_tt = estimate_timing(spec_4k, "tt")
+    delta_leak_nw = t_4k_decap_tt.leakage_nw - t_4k_nodecap_tt.leakage_nw
+    assert 20.0 < delta_leak_nw < 40.0, f"unexpected decap gate-tunnelling leakage {delta_leak_nw} nW"
     spice_4k_clk_q_ps = {"ff": 578.00, "tt": 750.43, "ss": 1056.31}
     spice_4k_e_rd_pj = {"ff": 7.74812, "tt": 5.23710, "ss": 3.64418}
     spice_4k_e_wr_pj = {"ff": 7.82308, "tt": 5.38271, "ss": 3.81736}

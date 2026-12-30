@@ -78,6 +78,8 @@ from ..layout.transform import edge_boundary, rect, require_gdstk
 
 __all__ = [
     "BAND_HEIGHT_NM",
+    "DECAP_FF_PER_FIN",
+    "DECAP_GATE_LEAK_PA_PER_FIN_TT",
     "DEFAULT_DECAP_FINGERS",
     "DEFAULT_DECAP_FINS",
     "DEFAULT_PG_FINGERS",
@@ -112,6 +114,17 @@ DEFAULT_DECAP_FINGERS = 16
 DEFAULT_PG_FINS = MAX_VERIFIABLE_FINS
 #: Default PMOS header gate fingers per tile (width = 1,080 nm, matching decap tile).
 DEFAULT_PG_FINGERS = 16
+#: BSIM-CMG 107 MOSCAP inversion capacitance per active fin (fF/fin), averaged
+#: across RVT nMOS (G=VDD) and pMOS (G=VSS) at nominal corner supplies:
+#: 12.68 fF / 192 fins (TT), 16.1 fF / 192 fins (FF), 10.4 fF / 192 fins (SS).
+DECAP_FF_PER_FIN: dict[str, float] = {
+    "tt": 0.0660,
+    "ff": 0.0839,
+    "ss": 0.0542,
+}
+#: BSIM-CMG 107 TT gate-tunnelling leakage per MOSCAP fin (pA/fin, n+p average).
+DECAP_GATE_LEAK_PA_PER_FIN_TT = 0.45
+_REF_C_FIN_FF = LogicalEffortModel().c_fin_fF
 
 #: Upper routing layers that MUST remain completely free over all wing blocks.
 UPPER_METAL_LAYERS: frozenset[int] = frozenset(
@@ -166,7 +179,16 @@ def _label_nm(cell: Any, text: str, metal: str, x: float, y: float) -> None:
     cell.add(gdstk.Label(text, (_um(x), _um(y)), layer=layer, texttype=texttype))
 
 
-def _find_cached_cell(library: Any, cell_name: str, width_nm: int, height_nm: int) -> Any | None:
+def _find_cached_cell(
+    library: Any,
+    cell_name: str,
+    width_nm: int,
+    height_nm: int,
+    *,
+    vt: str | None = None,
+    expected_device_fins: int | None = None,
+    expected_v0_count: int | None = None,
+) -> Any | None:
     existing = next((c for c in library.cells if c.name == cell_name), None)
     if existing is None:
         return None
@@ -178,6 +200,43 @@ def _find_cached_cell(library: Any, cell_name: str, width_nm: int, height_nm: in
             f"cell {cell_name!r} already exists in library with size {got_w}x{got_h} nm, "
             f"expected {width_nm}x{height_nm} nm"
         )
+    polys = [p for p in existing.get_polygons(depth=0) if p.datatype == 0]
+    if vt is not None:
+        vt_layer_ids = {
+            LAYERS[lay]["layer"]: name
+            for name, lay in VT_LAYERS.items()
+            if lay is not None
+        }
+        present_vts = {vt_layer_ids[p.layer] for p in polys if p.layer in vt_layer_ids}
+        got_vt = next(iter(present_vts)) if len(present_vts) == 1 else ("rvt" if not present_vts else "+".join(sorted(present_vts)))
+        if got_vt != vt:
+            raise ValueError(
+                f"cell {cell_name!r} already exists in library with vt={got_vt!r}, "
+                f"expected vt={vt!r}"
+            )
+    if expected_device_fins is not None:
+        active_layer = LAYERS["ACTIVE"]["layer"]
+        dev_heights = {
+            round((p.bounding_box()[1][1] - p.bounding_box()[0][1]) * 1000)
+            for p in polys
+            if p.layer == active_layer
+            and round(p.bounding_box()[0][0] * 1000) >= TAP_COLUMN_WIDTH
+        }
+        expected_h = expected_device_fins * FIN_PITCH
+        if dev_heights != {expected_h}:
+            got_fins = sorted(h // FIN_PITCH for h in dev_heights)
+            raise ValueError(
+                f"cell {cell_name!r} already exists in library with fins={got_fins}, "
+                f"expected fins={expected_device_fins}"
+            )
+    if expected_v0_count is not None:
+        v0_layer = LAYERS["V0"]["layer"]
+        got_v0 = sum(1 for p in polys if p.layer == v0_layer)
+        if got_v0 != expected_v0_count:
+            raise ValueError(
+                f"cell {cell_name!r} already exists in library with {got_v0} V0 contacts, "
+                f"expected {expected_v0_count} (mismatched gate_contact_pitch or pin layout)"
+            )
     return existing
 
 
@@ -291,13 +350,26 @@ class DecapCellSpec:
     def p_gate_lig_y(self) -> int:
         return self.band_height + _SEAM_LIG_OFFSET
 
-    def capacitance_fF(self, model: LogicalEffortModel | None = None) -> float:
-        """Estimated gate-oxide decoupling capacitance (fF) from ASAP7 ``c_fin_fF``."""
-        c_fin = (model or LogicalEffortModel()).c_fin_fF
-        return self.total_fins * c_fin
+    def capacitance_fF(
+        self,
+        model: LogicalEffortModel | None = None,
+        *,
+        corner: Literal["tt", "ff", "ss"] = "tt",
+    ) -> float:
+        """BSIM-CMG 107 inversion decoupling capacitance (fF) at ``corner``."""
+        c_key = corner.lower()
+        if c_key not in DECAP_FF_PER_FIN:
+            raise ValueError(f"corner must be one of {tuple(DECAP_FF_PER_FIN)}, got {corner!r}")
+        scale = 1.0 if model is None else (model.c_fin_fF / _REF_C_FIN_FF)
+        return self.total_fins * DECAP_FF_PER_FIN[c_key] * scale
 
-    def capacitance_density_fF_per_um2(self, model: LogicalEffortModel | None = None) -> float:
-        return self.capacitance_fF(model) / self.area_um2
+    def capacitance_density_fF_per_um2(
+        self,
+        model: LogicalEffortModel | None = None,
+        *,
+        corner: Literal["tt", "ff", "ss"] = "tt",
+    ) -> float:
+        return self.capacitance_fF(model, corner=corner) / self.area_um2
 
 
 @dataclass(frozen=True)
@@ -358,7 +430,19 @@ def build_decap_cell(
     cdl = decap_netlist(spec, name=cell_name)
     cap_ff = spec.capacitance_fF(model)
 
-    cached = _find_cached_cell(library, cell_name, w, h)
+    # Exact V0 count: 2 taps + 2*(fingers+1) S/D rails + n/p gate-LIG straps.
+    step = spec.gate_contact_pitch
+    n_gate_v0 = len(spec.gate_xs[0::step]) + len(spec.gate_xs[step // 2 :: step])
+    expected_v0 = 2 + 2 * (spec.fingers + 1) + n_gate_v0
+    cached = _find_cached_cell(
+        library,
+        cell_name,
+        w,
+        h,
+        vt=spec.vt,
+        expected_device_fins=spec.fins,
+        expected_v0_count=expected_v0,
+    )
     if cached is not None:
         return DecapCell(cached, spec, w, h, cdl, spec.pins, cap_ff)
 
@@ -943,7 +1027,14 @@ def build_pg_header(
     w, h = spec.width_nm, spec.height_nm
     cdl = pg_header_netlist(spec, name=cell_name)
 
-    cached = _find_cached_cell(library, cell_name, w, h)
+    cached = _find_cached_cell(
+        library,
+        cell_name,
+        w,
+        h,
+        vt=spec.vt,
+        expected_device_fins=spec.fins,
+    )
     if cached is not None:
         return PgHeaderCell(cached, spec, w, h, cdl, spec.pins, spec.total_fins)
 

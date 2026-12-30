@@ -620,8 +620,16 @@ def reduced_macro_netlist(
     active_slots: Sequence[int] | None = None,
     wire_rc: bool = True,
     wire_model: Literal["rc", "bench", "none"] | None = None,
+    supply_loop_ohm: float = 0.0,
+    wing_decap_rc: Sequence[tuple[float, float]] = (),
 ) -> ReducedMacroNetlist:
-    """Build a topology-preserving reduced BSIM-CMG 107 netlist for an HD ``MacroSpec``."""
+    """Build a topology-preserving reduced BSIM-CMG 107 netlist for an HD ``MacroSpec``.
+
+    When ``supply_loop_ohm > 0``, central ``control_end`` logic rides on internal
+    rails ``vdd_ctrl`` / ``vss_ctrl`` connected to external ``vdd_p`` / ``vss``
+    through ``supply_loop_ohm / 2`` on each rail, shunted by any ``wing_decap_rc``
+    ``(cap_ff, series_ohm)`` branches (representing extracted wing MOSCAP decap).
+    """
     wm = _resolve_wire_model(wire_rc, wire_model)
     slots = (
         default_active_slots(spec)
@@ -673,15 +681,19 @@ def reduced_macro_netlist(
                 continue
 
         lm = _LATCH_DEV_RE.match(d.name)
-        supply_net = "vdd_p"
+        is_ctrl_dev = sm is None
+        supply_net = "vdd_ctrl" if (supply_loop_ohm > 0.0 and is_ctrl_dev) else "vdd_p"
+        gnd_net = "vss_ctrl" if (supply_loop_ohm > 0.0 and is_ctrl_dev) else "vss"
         if lm is not None:
             c_idx, k_idx = int(lm[1]), int(lm[3])
 
-        def _map_rail(n: str, vdd_target: str = supply_net) -> str:
+        def _map_rail(
+            n: str, vdd_target: str = supply_net, gnd_target: str = gnd_net
+        ) -> str:
             if n == "VDD":
                 return vdd_target
             if n == "VSS":
-                return "vss"
+                return gnd_target
             return _node(n)
 
         dn, gn, sn, bn = (
@@ -1179,6 +1191,17 @@ def reduced_macro_netlist(
     )
     top_body.append(f"Xreplica rwlr prechn {rblr_rep_net} rpq vdd_p vss {rep_subckt_name}")
 
+    if supply_loop_ohm > 0.0:
+        r_rail = supply_loop_ohm / 2.0
+        top_body.append(f"R_pdn_vdd vdd_p vdd_ctrl {r_rail:.4f}")
+        top_body.append(f"R_pdn_vss vss vss_ctrl {r_rail:.4f}")
+        for idx_w, (c_ff, r_esr) in enumerate(wing_decap_rc):
+            if c_ff <= 0.0:
+                continue
+            r_eff = max(float(r_esr), 1e-3)
+            top_body.append(f"R_wing_decap_{idx_w} vdd_ctrl wing_cap_{idx_w} {r_eff:.4f}")
+            top_body.append(f"C_wing_decap_{idx_w} wing_cap_{idx_w} vss_ctrl {c_ff:.4f}f")
+
     top_subckt = (
         f".SUBCKT {subckt_name} {' '.join(top_pins)}\n"
         + "\n".join(top_body)
@@ -1219,6 +1242,12 @@ def reduced_macro_netlist(
         "xm.rblr": 1,
         "xm.xreplica.xspine.ol_y2": 0,
     }
+    if supply_loop_ohm > 0.0:
+        idle_nodes["xm.vdd_ctrl"] = 1
+        idle_nodes["xm.vss_ctrl"] = 0
+        for idx_w, (c_ff, _r_esr) in enumerate(wing_decap_rc):
+            if c_ff > 0.0:
+                idle_nodes[f"xm.wing_cap_{idx_w}"] = 1
 
     full_count = _full_hd_macro_device_count(spec)
     reduced_count = n_top_trans + n_col_near + n_col_far + n_rep_trans
@@ -1234,6 +1263,8 @@ def reduced_macro_netlist(
         "sae_m5_tracks": spec.sae_m5_tracks,
         "dlck_fins_per_bit": DLCK_FINS_PER_BIT,
         "dlck_m5_tracks": spec.dlck_m5_tracks,
+        "supply_loop_ohm": float(supply_loop_ohm),
+        "wing_decap_ff": round(sum(c for c, _ in wing_decap_rc), 2),
     }
     return ReducedMacroNetlist(
         spec=spec,
@@ -1271,13 +1302,36 @@ def run_reduced_cycles(
     max_step_ps: float = 2.0,
     subtract_quiet_leakage: bool = True,
     measure_sense: bool = True,
+    supply_rc: bool = False,
+    supply_loop_ohm: float = 0.0,
+    wing_decap_rc: Sequence[tuple[float, float]] = (),
     timeout_s: float = 900.0,
 ) -> ReducedCycleResult:
-    """Simulate a clocked sequence on the reduced 6T 1:1:1 HD macro netlist."""
+    """Simulate a clocked sequence on the reduced 6T 1:1:1 HD macro netlist.
+
+    Set ``supply_rc=True`` to extract the actual drawn central-logic PDN loop
+    resistance and wing MOSCAP decap RC from :func:`chipforge_asap7.sram6t_hd.pdn.solve_band_pdn`
+    (or pass explicit ``supply_loop_ohm`` and ``wing_decap_rc``).
+    """
     if isinstance(corner, str):
         _, c_obj = _rom_corner(corner)
     else:
         c_obj = corner
+
+    if supply_rc and supply_loop_ohm <= 0.0:
+        from ..verification.stack import WIRE_CORNER
+        from .cells import build_cell_library
+        from .centre import build_centre_band
+        from .pdn import solve_band_pdn
+
+        cap_c = {"typical": "tt", "fast": "ff", "slow": "ss"}.get(c_obj.name, "tt")
+        pdn = solve_band_pdn(
+            build_centre_band(spec, build_cell_library()),
+            wire_corner=WIRE_CORNER,
+            cap_corner=cap_c,
+        )
+        supply_loop_ohm = pdn.central_loop_ohm
+        wing_decap_rc = tuple((w.cap_pf * 1000.0, w.series_ohm) for w in pdn.wings)
 
     needed_slots = set(default_active_slots(spec) if active_slots is None else active_slots)
     for cyc in cycles:
@@ -1285,7 +1339,12 @@ def run_reduced_cycles(
             if addr is not None:
                 needed_slots.add(int(spec.location(addr)["wordline"]))
     red = reduced_macro_netlist(
-        spec, active_slots=sorted(needed_slots), wire_rc=wire_rc, wire_model=wire_model
+        spec,
+        active_slots=sorted(needed_slots),
+        wire_rc=wire_rc,
+        wire_model=wire_model,
+        supply_loop_ohm=supply_loop_ohm,
+        wing_decap_rc=wing_decap_rc,
     )
 
     period_ps = period * 1000.0
@@ -1348,6 +1407,9 @@ def run_reduced_cycles(
             sense_pairs[addr] = pair
             watch.extend(node for node in pair if node not in watch)
 
+    if supply_loop_ohm > 0.0:
+        watch.extend(("xm.vdd_ctrl", "xm.vss_ctrl"))
+
     stop_ps = (len(cycles) + 1.5) * period_ps
     sim = _run_transient(
         red,
@@ -1389,9 +1451,17 @@ def run_reduced_cycles(
             edge - 20.0, t_win_end - 20.0, subtract_quiet=subtract_quiet_leakage,
         )
         e_tot = e_p + (spec.bits / 2.0) * e_2c
-        cycle_energies.append(
-            {"cycle": float(n), "e_periph_pj": e_p, "e_2cols_pj": e_2c, "e_total_pj": e_tot}
-        )
+        cyc_entry: dict[str, float] = {
+            "cycle": float(n),
+            "e_periph_pj": e_p,
+            "e_2cols_pj": e_2c,
+            "e_total_pj": e_tot,
+        }
+        if supply_loop_ohm > 0.0:
+            mask = (sim.time_ps >= edge - 20.0) & (sim.time_ps <= t_win_end - 20.0)
+            v_eff = sim.traces["xm.vdd_ctrl"][mask] - sim.traces["xm.vss_ctrl"][mask]
+            cyc_entry["peak_droop_mv"] = round(float(1000.0 * (c_obj.vdd - v_eff.min())), 2)
+        cycle_energies.append(cyc_entry)
 
         if cyc.read is not None:
             read_es.append(e_tot)

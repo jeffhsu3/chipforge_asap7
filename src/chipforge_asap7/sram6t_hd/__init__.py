@@ -71,6 +71,7 @@ from .column import (
 from .din_latch import DIN_LATCH_PINS, DinLatchSpec, build_din_latch
 from .macro import Macro, build_macro, macro_layout_pins
 from .macro_bench import Cycle, MacroResult, default_cycles, run_macro_bench
+from .pdn import BandPdnReport, WingRcResult, solve_band_pdn
 from .periphery import (
     COLUMN_UM,
     DLCK_FANOUT,
@@ -161,6 +162,7 @@ __all__ = [
     "WORDLINE_FF_PER_CELL",
     "WORDLINE_GATE_FF_PER_CELL",
     "WORDLINE_M3_NM",
+    "BandPdnReport",
     "CellLibrary",
     "CentreBand",
     "ColumnSpec",
@@ -175,6 +177,7 @@ __all__ = [
     "SidewaysMux216Spec",
     "SplitIoColumn216Spec",
     "Stack",
+    "WingRcResult",
     "array_netlist",
     "build_array",
     "build_bitcell_tile_array",
@@ -220,6 +223,7 @@ __all__ = [
     "run_macro_bench",
     "run_reduced_cycles",
     "sideways_mux_216_group_pins",
+    "solve_band_pdn",
     "spine_netlist",
     "spine_pins",
     "stack_pins",

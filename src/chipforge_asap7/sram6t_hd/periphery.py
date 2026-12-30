@@ -192,6 +192,18 @@ class MacroSpec:
             raise ValueError(f"control_fingers must be positive, got {self.control_fingers}")
         if not 1 <= self.replica_cells <= w:
             raise ValueError(f"replica_cells must be 1..{w}, got {self.replica_cells}")
+        if self.power_gate:
+            raise NotImplementedError(
+                "MacroSpec(power_gate=True) is not yet wired for full macro assembly; "
+                "use sram6t_hd.wing_blocks.build_pg_header / build_wing_pg_header_array "
+                "for standalone sleep-header cells."
+            )
+        if self.driver_row is not None and self.driver_row.width > self.control_width_nm:
+            raise ValueError(
+                f"MacroSpec(wordlines={w}, bits={self.bits}) is undrawable: "
+                f"PRECHN/SAE driver row ({self.driver_row.width} nm) exceeds "
+                f"control_end width ({self.control_width_nm} nm)"
+            )
 
     @property
     def words(self) -> int:
@@ -261,7 +273,8 @@ class MacroSpec:
 
     @property
     def name(self) -> str:
-        return f"sram6t_hd_{self.words}x{self.bits}"
+        base = f"sram6t_hd_{self.words}x{self.bits}"
+        return base if self.decap else f"{base}_nodecap"
 
     @property
     def wordline_load_ff(self) -> float:
@@ -672,14 +685,11 @@ def macro_cdl(spec: MacroSpec) -> str:
         blocks.setdefault(key, text)
     decap_instances: list[str] = []
     if spec.decap:
-        try:
-            from .control_end import wing_decap_cdl  # type: ignore[import-not-found]
-        except ImportError:
-            wing_decap_cdl = None
-        if wing_decap_cdl is not None:
-            decap_text, decap_instances = wing_decap_cdl(spec)
-            for key, text in _cdl_blocks(decap_text).items():
-                blocks.setdefault(key, text)
+        from .control_end import wing_decap_cdl
+
+        decap_text, decap_instances = wing_decap_cdl(spec)
+        for key, text in _cdl_blocks(decap_text).items():
+            blocks.setdefault(key, text)
     lines = list(blocks.values())
     lines.append(f".SUBCKT {spec.name} {' '.join(macro_pins(spec))}")
     lines += [d.cdl() for d in macro_devices(spec)]

@@ -48,6 +48,7 @@ from ..sram6t.stack import _cdl_blocks
 from ..sram6t.supply import (
     DROP_PITCH,
     GRID_PAD,
+    GRID_X,
     M2_SPACE,
     M3_SPACE,
     PAD,
@@ -61,6 +62,7 @@ from .cells import CellLibrary
 from .column import M3_SPACE as COL_M3_SPACE
 from .column import ColumnSpec, build_column, column_pins, io_spec
 from .control_end import (
+    CONTROL_GAP_CLEAR,
     Corridors,
     WingBox,
     b_riser_nm,
@@ -89,12 +91,21 @@ M4 = LAYERS["M4"]["layer"]
 M5 = LAYERS["M5"]["layer"]
 V1 = LAYERS["V1"]["layer"]
 V2 = LAYERS["V2"]["layer"]
+V3 = LAYERS["V3"]["layer"]
+V4 = LAYERS["V4"]["layer"]
 BOUNDARY = LAYERS["BOUNDARY"]["layer"]
 PIN_TEXTTYPE = 251
 #: M3 endcap past outer V2 on inner vertical supply straps (nm, matches wing_blocks).
 _INNER_M3_END_CAP = 17
 #: M1/M2 horizontal overhang past strap center for V1/V2 pads (nm).
 _STRAP_M1_ENC = 15
+#: Periodic vertical M5 strap pitch across wide wing decap pockets (nm = 4 tiles).
+_WING_M5_PITCH_NM = 4_320
+#: Minimum edge-to-edge M5 spacing (nm) from wing M5 straps to existing M5 (96 nm c-to-c).
+_WING_M5_EDGE_SPACE = 72
+#: Minimum edge-to-edge V3/V4 cut clearances (nm) when dropping supply-bridge vias.
+_V3_SPACE = 36
+_V4_SPACE = 48
 
 
 def _has_din_in_band(spec: MacroSpec) -> bool:
@@ -269,16 +280,21 @@ def _tie_control_and_inner_straps(
     inner_straps: dict[str, dict[str, int]],
     replica_cell: Any,
     rep_y: int,
+    wing_arrays: list[tuple[WingBox, WingDecapArray]] = [],
 ) -> None:
-    """Tie all `control_end` rows (and flanking inner M3+M5 straps when present).
+    """Tie all `control_end` rows, flanking inner M3+M5 straps, wing M5 straps,
+    and dense horizontal M4 supply bridges across the control end and wing decap.
 
-    Enforces Guardrails #1 and #2:
+    Enforces Guardrails #1 and #2 while solving H1 (low-R inner straps) & H2 (low-RC decap):
     * Inner M3 straps stop strictly at `block_top + 17` nm (never entering `rep_y`).
-    * Inner M5 straps run `m5_bot .. max(rep_tie_ys) + END_ABOVE` with exact
-      aligned ends per pair (`M5.S.4`) and drop `via45` onto the replica
-      column's exact full-width M4 supply ties.
-    * Inner M3->M5 `V3+M4+V4` pads check `conflict()` and append to `on[M4]` so
-      adjacent straps stagger >= 2 tracks (`M4.S.5`).
+    * Inner M5 straps and periodic wing M5 strap pairs (~4.32 um pitch over wide
+      wings, >= 96 nm c-to-c clear of all existing M5) run `m5_bot .. max(rep_tie_ys) + END_ABOVE`
+      with aligned pair ends (`M5.S.4`) and drop `via45` onto the replica column's
+      full-width M4 supply ties.
+    * Dense alternating-net horizontal M4 supply bridges span `outer <-> inner`
+      (and `inner <-> inner` / wing spans where clear) on every conflict-free M4 track,
+      dropping `via34` onto outer/inner/wing M3 straps and `via45` onto outer/inner/wing
+      M5 straps.
     * When `inner_straps` are present, `control_end` M1 rails never enter the
       outer wing pockets (`b*l` ties right to `inner_left`, `b*r` ties left to
       `inner_right`, central rows tie between `inner_left` and `inner_right`,
@@ -288,26 +304,37 @@ def _tie_control_and_inner_straps(
     gdstk = require_gdstk()
     via34, via45 = _via_cells(library)
     polys = [(p.layer, _box(p)) for p in cell.get_polygons(depth=None) if p.datatype == 0]
-    on = {layer: [b for lay, b in polys if lay == layer] for layer in (M1, M2, M3, M4, V1, V2)}
+    on = {
+        layer: [b for lay, b in polys if lay == layer]
+        for layer in (M1, M2, M3, M4, M5, V1, V2, V3, V4)
+    }
 
     has_inner = bool(corridors and inner_straps)
+    need_m5_mesh = has_inner or any(wb.cols >= 4 for wb, _ in wing_arrays)
+    rep_tie_ys = _replica_supply_tie_ys(replica_cell, rep_y, supply) if need_m5_mesh else {}
+    m5_bot = (block_y // TRACK) * TRACK
+    m5_top = (max(rep_tie_ys.values()) + END_ABOVE) if rep_tie_ys else block_top
+    m3_bot = block_y - _INNER_M3_END_CAP
+    m3_top = block_top + _INNER_M3_END_CAP
+
+    # Seed outer macro M5 straps (drawn in macro.py) into `on[M5]` so wing M5 straps stay clear.
+    for side in ("left", "right"):
+        for net in ("VSS", "VDD"):
+            ox = supply[side][net]
+            on[M5].append((ox - 12, m5_bot, ox + 12, m5_top))
 
     # 1. Flanking inner M3 straps (block_y-17 .. block_top+17 ONLY) and inner M5 straps
     #    up to the replica column's exact full-width M4 supply ties.
     if has_inner:
-        rep_tie_ys = _replica_supply_tie_ys(replica_cell, rep_y, supply)
-        m5_bot = (block_y // TRACK) * TRACK
-        m5_top = max(rep_tie_ys.values()) + END_ABOVE
-        m3_bot = block_y - _INNER_M3_END_CAP
-        m3_top = block_top + _INNER_M3_END_CAP
-
         for side in ("left", "right"):
             for net in ("VSS", "VDD"):
                 x = inner_straps[side][net]
-                # Inner M5 strap (aligned ends across pair for M5.S.4) + replica M4 tie via.
-                rect(cell, ((x - 12) / 1000, m5_bot / 1000, (x + 12) / 1000, m5_top / 1000), M5)
-                cell.add(gdstk.Reference(via45, (x / 1000, rep_tie_ys[net] / 1000)))
-                # Inner M3 strap (strictly inside control_end; never enters replica!).
+                m5_box = (x - 12, m5_bot, x + 12, m5_top)
+                rect(cell, tuple(v / 1000 for v in m5_box), M5)
+                on[M5].append(m5_box)
+                ry = rep_tie_ys[net]
+                cell.add(gdstk.Reference(via45, (x / 1000, ry / 1000)))
+                on[V4].append((x - 12, ry - 12, x + 12, ry + 12))
                 strap_m3 = (x - 9, m3_bot, x + 9, m3_top)
                 if _near(on[M3], strap_m3, M3_SPACE):
                     raise RuntimeError(
@@ -316,14 +343,196 @@ def _tie_control_and_inner_straps(
                 rect(cell, tuple(v / 1000 for v in strap_m3), M3)
                 on[M3].append(strap_m3)
 
-                # V3 + M4 pad + V4 drops along the inner strap inside control_end.
+    # 2. Periodic intermediate vertical M5 supply strap pairs over wide wing decap pockets.
+    wing_m5_xs: dict[str, list[int]] = {"VSS": [], "VDD": []}
+    if wing_arrays and rep_tie_ys:
+        placed_m5_centers: list[int] = [
+            x for side in supply.values() for x in side.values()
+        ] + [x for side in inner_straps.values() for x in side.values()]
+
+        # Compute union of wide-wing X intervals so stacked top/bot wings share vertical M5 straps.
+        wide_x_spans = _merge_intervals(
+            [(wb.x0, wb.x1) for wb, _ in wing_arrays if wb.cols >= 4]
+        )
+        for sx0, sx1 in wide_x_spans:
+            span_w = sx1 - sx0
+            n_pairs = max(1, round(span_w / _WING_M5_PITCH_NM) - 1)
+            if span_w >= _WING_M5_PITCH_NM and n_pairs == 0:
+                n_pairs = 1
+            for k in range(1, n_pairs + 1):
+                target_x = sx0 + (k * span_w) // (n_pairs + 1)
+                base_x = _snap_track(target_x)
+                found_x: int | None = None
+                for step in range(24):
+                    cands = (base_x,) if step == 0 else (base_x + step * TRACK, base_x - step * TRACK)
+                    for cx in cands:
+                        xvss, xvdd = cx, cx + TRACK
+                        if xvss < sx0 + 144 or xvdd > sx1 - 144:
+                            continue
+                        if any(abs(xvss - px) < 1_800 or abs(xvdd - px) < 1_800 for px in placed_m5_centers):
+                            continue
+                        b_vss = (xvss - 12, m5_bot, xvss + 12, m5_top)
+                        b_vdd = (xvdd - 12, m5_bot, xvdd + 12, m5_top)
+                        if _near(on[M5], b_vss, _WING_M5_EDGE_SPACE) or _near(on[M5], b_vdd, _WING_M5_EDGE_SPACE):
+                            continue
+                        v4_vss = (xvss - 12, rep_tie_ys["VSS"] - 12, xvss + 12, rep_tie_ys["VSS"] + 12)
+                        v4_vdd = (xvdd - 12, rep_tie_ys["VDD"] - 12, xvdd + 12, rep_tie_ys["VDD"] + 12)
+                        if _near(on[V4], v4_vss, _V4_SPACE) or _near(on[V4], v4_vdd, _V4_SPACE):
+                            continue
+                        found_x = cx
+                        break
+                    if found_x is not None:
+                        break
+                if found_x is not None:
+                    for net, xm5 in (("VSS", found_x), ("VDD", found_x + TRACK)):
+                        box5 = (xm5 - 12, m5_bot, xm5 + 12, m5_top)
+                        rect(cell, tuple(v / 1000 for v in box5), M5)
+                        on[M5].append(box5)
+                        ry = rep_tie_ys[net]
+                        cell.add(gdstk.Reference(via45, (xm5 / 1000, ry / 1000)))
+                        on[V4].append((xm5 - 12, ry - 12, xm5 + 12, ry + 12))
+                        wing_m5_xs[net].append(xm5)
+                        placed_m5_centers.append(xm5)
+
+    # 3. Dense horizontal M4 supply bridges across control_end and wing decap pockets:
+    #    stitches outer <-> wing M3/M5 <-> inner straps into a low-impedance 2D PDN.
+    m3_straps_by_net: dict[str, list[tuple[int, int, int]]] = {"VSS": [], "VDD": []}
+    m5_straps_by_net: dict[str, list[tuple[int, int, int]]] = {"VSS": [], "VDD": []}
+    for net in ("VSS", "VDD"):
+        for side in ("left", "right"):
+            ox = supply[side][net]
+            m3_straps_by_net[net].append((ox, m3_bot, m3_top))
+            m5_straps_by_net[net].append((ox, m5_bot, m5_top))
+        if has_inner:
+            for side in ("left", "right"):
+                ix = inner_straps[side][net]
+                m3_straps_by_net[net].append((ix, m3_bot, m3_top))
+                m5_straps_by_net[net].append((ix, m5_bot, m5_top))
+        for xm5 in wing_m5_xs[net]:
+            m5_straps_by_net[net].append((xm5, m5_bot, m5_top))
+        for wb, arr in wing_arrays:
+            for lx in arr.m3_strap_xs[net]:
+                m3_straps_by_net[net].append((wb.x0 + lx, wb.y0 - _INNER_M3_END_CAP, wb.y1 + _INNER_M3_END_CAP))
+
+    inner_drop_counts: dict[tuple[str, str], int] = {
+        (side, net): 0 for side in ("left", "right") for net in ("VSS", "VDD")
+    }
+
+    def _try_m4_bridge(net: str, x_a: int, x_b: int, y: int) -> bool:
+        span_lo, span_hi = (x_a, x_b) if x_a <= x_b else (x_b, x_a)
+        lo = (span_lo - PAD) // GRID_X * GRID_X
+        hi = -(-(span_hi + PAD) // GRID_X) * GRID_X
+        bar = Shape(lo, y - 12, hi, y + 12)
+        if any(conflict(bar, Shape(*b)) for b in on[M4]):
+            return False
+
+        m3_hits: list[int] = []
+        seen_m3: set[int] = set()
+        for xm3, ylo, yhi in m3_straps_by_net[net]:
+            if span_lo <= xm3 <= span_hi and ylo + 17 <= y <= yhi - 17 and xm3 not in seen_m3:
+                v3_cut = (xm3 - 9, y - 9, xm3 + 9, y + 9)
+                if not _near(on[V3], v3_cut, _V3_SPACE):
+                    m3_hits.append(xm3)
+                    seen_m3.add(xm3)
+
+        m5_hits: list[int] = []
+        seen_m5: set[int] = set()
+        for xm5, ylo, yhi in m5_straps_by_net[net]:
+            if span_lo <= xm5 <= span_hi and ylo + 23 <= y <= yhi - 23 and xm5 not in seen_m5:
+                v4_cut = (xm5 - 12, y - 12, xm5 + 12, y + 12)
+                if not _near(on[V4], v4_cut, _V4_SPACE):
+                    m5_hits.append(xm5)
+                    seen_m5.add(xm5)
+
+        if len(seen_m3 | seen_m5) < 2:
+            return False
+
+        rect(cell, (lo / 1000, (y - 12) / 1000, hi / 1000, (y + 12) / 1000), M4)
+        on[M4].append((lo, y - 12, hi, y + 12))
+        for xm3 in m3_hits:
+            cell.add(gdstk.Reference(via34, (xm3 / 1000, y / 1000)))
+            on[V3].append((xm3 - 9, y - 9, xm3 + 9, y + 9))
+        for xm5 in m5_hits:
+            cell.add(gdstk.Reference(via45, (xm5 / 1000, y / 1000)))
+            on[V4].append((xm5 - 12, y - 12, xm5 + 12, y + 12))
+        if has_inner:
+            for side in ("left", "right"):
+                ix = inner_straps[side][net]
+                if ix in seen_m3 and ix in seen_m5:
+                    inner_drop_counts[side, net] += 1
+        return True
+
+    first_y = block_y + TRACK + (TRACK_OFFSET - (block_y + TRACK)) % TRACK
+    if has_inner or wing_arrays:
+        side_counts: dict[tuple[str, str], int] = {
+            (side, net): 0 for side in ("left", "right", "mid") for net in ("VSS", "VDD")
+        }
+        for idx_y, y in enumerate(range(first_y, block_top - TRACK + 1, TRACK)):
+            alt_net = "VSS" if idx_y % 2 == 0 else "VDD"
+            covered_spans: list[tuple[int, int]] = []
+            if has_inner:
+                zone_specs = [
+                    ("left", lambda n: (supply["left"][n], inner_straps["left"][n])),
+                    ("right", lambda n: (inner_straps["right"][n], supply["right"][n])),
+                    ("mid", lambda n: (inner_straps["left"][n], inner_straps["right"][n])),
+                ]
+            else:
+                zone_specs = [("mid", lambda n: (supply["left"][n], supply["right"][n]))]
+
+            for zkey, span_fn in zone_specs:
+                other = "VDD" if alt_net == "VSS" else "VSS"
+                # Prefer whichever net has fewer bridges on this zone so VDD and VSS stay balanced.
+                order = (
+                    (alt_net, other)
+                    if side_counts[zkey, alt_net] <= side_counts[zkey, other]
+                    else (other, alt_net)
+                )
+                for try_net in order:
+                    xa, xb = span_fn(try_net)
+                    if _try_m4_bridge(try_net, xa, xb, y):
+                        side_counts[zkey, try_net] += 1
+                        covered_spans.append((min(xa, xb), max(xa, xb)))
+                        break
+
+            # Local fallback spans over individual wings when full bridge was blocked by signal M4.
+            for wb, arr in wing_arrays:
+                if not (wb.y0 <= y <= wb.y1):
+                    continue
+                if any(cs0 <= wb.x0 and wb.x1 <= cs1 for cs0, cs1 in covered_spans):
+                    continue
+                other = "VDD" if alt_net == "VSS" else "VSS"
+                for try_net in (alt_net, other):
+                    strap_xs = [wb.x0 + lx for lx in arr.m3_strap_xs[try_net]]
+                    if not strap_xs:
+                        continue
+                    if wb.strap_side == "outer_left":
+                        strap_xs.append(supply["left"][try_net])
+                    elif wb.strap_side == "outer_right":
+                        strap_xs.append(supply["right"][try_net])
+                    elif wb.strap_side == "inner_left" and has_inner:
+                        strap_xs.append(inner_straps["left"][try_net])
+                    elif wb.strap_side == "inner_right" and has_inner:
+                        strap_xs.append(inner_straps["right"][try_net])
+                    if _try_m4_bridge(try_net, min(strap_xs), max(strap_xs), y):
+                        break
+
+    # 4. Fallback isolated V3+M4+V4 drops on any inner strap with < 2 M4 bridge ties.
+    if has_inner:
+        for side in ("left", "right"):
+            for net in ("VSS", "VDD"):
+                if inner_drop_counts[side, net] >= 2:
+                    continue
+                x = inner_straps[side][net]
                 last_drop: int | None = None
-                first_y = block_y + TRACK + (TRACK_OFFSET - (block_y + TRACK)) % TRACK
                 for y in range(first_y, block_top - TRACK + 1, TRACK):
                     if last_drop is not None and y - last_drop < DROP_PITCH:
                         continue
                     pad = Shape(x - GRID_PAD, y - 12, x + GRID_PAD, y + 12)
                     if any(conflict(pad, Shape(*b)) for b in on[M4]):
+                        continue
+                    v3_cut = (x - 9, y - 9, x + 9, y + 9)
+                    v4_cut = (x - 12, y - 12, x + 12, y + 12)
+                    if _near(on[V3], v3_cut, _V3_SPACE) or _near(on[V4], v4_cut, _V4_SPACE):
                         continue
                     rect(cell, (pad.x0 / 1000, pad.y0 / 1000, pad.x1 / 1000, pad.y1 / 1000), M4)
                     cell.add(
@@ -331,8 +540,11 @@ def _tie_control_and_inner_straps(
                         gdstk.Reference(via45, (x / 1000, y / 1000)),
                     )
                     on[M4].append((pad.x0, pad.y0, pad.x1, pad.y1))
+                    on[V3].append(v3_cut)
+                    on[V4].append(v4_cut)
+                    inner_drop_counts[side, net] += 1
                     last_drop = y
-                if last_drop is None:
+                if inner_drop_counts[side, net] == 0:
                     raise RuntimeError(
                         f"no clear M4 track for inner {side} {net} strap drop at x={x} nm"
                     )
@@ -444,14 +656,18 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
     row_cells = {side: _to_um(r, library, r.name) for side, r in rows.items()}
     h = rows["L"].height
     flip = outer == "n"
-    name = f"sram6t_hd_centre_{spec.words}x{spec.bits}"
+    name = (
+        f"sram6t_hd_centre_{spec.words}x{spec.bits}"
+        if spec.decap
+        else f"sram6t_hd_centre_{spec.words}x{spec.bits}_nodecap"
+    )
 
     foot = round(band_foot(ph) * 1000)
     bottom = foot - p_nm
     y_track = 12
     r2_top = foot + h
     t2 = _gap_track(r2_top + GAP_CLEAR, y_track)
-    block_y = round(_fin_up(t2 + GAP_CLEAR, foot))
+    block_y = round(_fin_up(t2 + CONTROL_GAP_CLEAR, foot))
     ps_m5 = tuple(
         _snap_track(x * 1000) / 1000 for x in [*xs, *(sel_r[k] for k in sorted(sel_r))]
     )
@@ -551,6 +767,7 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
             wb.width_nm,
             wb.height_nm,
             name=f"{name}_{wb.name}",
+            m3_strap_pitch_cols=2,
             supply_straps=strap_lookup[wb.strap_side],
             origin_x_nm=wb.x0,
             draw_strap_m3=False,
@@ -741,6 +958,7 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
         inner_straps,
         replica.cell,
         rep_y,
+        wing_arrays,
     )
     rect(cell, (x_left, um(bottom), x_right, um(top)), BOUNDARY)
 

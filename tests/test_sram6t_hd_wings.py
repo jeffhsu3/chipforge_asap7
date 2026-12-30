@@ -31,6 +31,7 @@ from chipforge_asap7.sram1r1w.macro_bench import _osdi_netlist
 from chipforge_asap7.sram6t_hd.supply import straps, tie_band
 from chipforge_asap7.sram6t_hd.wing_blocks import (
     BAND_HEIGHT_NM,
+    DECAP_FF_PER_FIN,
     DEFAULT_DECAP_FINGERS,
     DEFAULT_DECAP_FINS,
     DEFAULT_PG_FINGERS,
@@ -123,13 +124,15 @@ def test_decap_spec_matches_gate_row_grid_and_netlist_is_spice_safe():
     assert spec.width_nm == 1080
     assert spec.total_fins == 192
 
-    # Capacitance from ASAP7 LogicalEffortModel.c_fin_fF (0.0417 fF/fin).
+    # BSIM-CMG 107 inversion capacitance per corner (0.0660 fF/fin TT -> 12.67 fF/tile, 24.1 fF/um^2).
     model = LogicalEffortModel()
-    assert spec.capacitance_fF(model) == pytest.approx(192 * model.c_fin_fF)
-    assert spec.capacitance_density_fF_per_um2(model) == pytest.approx(
-        192 * model.c_fin_fF / (1.080 * 0.486)
+    assert spec.capacitance_fF() == pytest.approx(192 * DECAP_FF_PER_FIN["tt"])
+    assert spec.capacitance_fF(model) == pytest.approx(192 * DECAP_FF_PER_FIN["tt"])
+    assert spec.capacitance_fF(corner="ss") < spec.capacitance_fF(corner="tt") < spec.capacitance_fF(corner="ff")
+    assert spec.capacitance_density_fF_per_um2() == pytest.approx(
+        192 * DECAP_FF_PER_FIN["tt"] / (1.080 * 0.486)
     )
-    assert spec.capacitance_density_fF_per_um2(model) > 15.0
+    assert spec.capacitance_density_fF_per_um2() > 24.0
 
     # CDL electrical contract: G_n=VDD, S=D=B=VSS; G_p=VSS, S=D=B=VDD; zero shorted FETs.
     cdl = decap_netlist(spec)
@@ -152,11 +155,18 @@ def test_decap_spec_matches_gate_row_grid_and_netlist_is_spice_safe():
     _assert_no_upper_metals(tile.cell)
     _assert_canonical_fin_grid(tile.cell)
 
-    # Caching: second call with identical spec returns cached master; mismatched size raises.
+    # Caching: identical spec returns cached master; mismatched size/fins/vt/pitch raises (M3).
     tile2 = build_decap_cell(lib, spec)
     assert tile2.cell is tile.cell
-    with pytest.raises(ValueError, match="already exists"):
-        build_decap_cell(lib, DecapCellSpec(fingers=8, name=spec.name))
+    for mismatched in (
+        DecapCellSpec(fingers=8, name=spec.name),
+        DecapCellSpec(fins=4, name=spec.name),
+        DecapCellSpec(fins=4, vt="lvt", name=spec.name),
+        DecapCellSpec(vt="lvt", name=spec.name),
+        DecapCellSpec(gate_contact_pitch=8, name=spec.name),
+    ):
+        with pytest.raises(ValueError, match="already exists"):
+            build_decap_cell(lib, mismatched)
 
 
 def test_decap_spec_validation():
@@ -197,6 +207,14 @@ def test_pg_header_spec_and_netlist_contract():
     assert hdr.cell.name == "sram6t_hd_pg_header"
     _assert_no_upper_metals(hdr.cell)
     _assert_canonical_fin_grid(hdr.cell)
+    assert build_pg_header(lib, spec).cell is hdr.cell
+    for mismatched in (
+        PgHeaderSpec(fingers=8, name=spec.name),
+        PgHeaderSpec(fins=8, name=spec.name),
+        PgHeaderSpec(vt="lvt", name=spec.name),
+    ):
+        with pytest.raises(ValueError, match="already exists"):
+            build_pg_header(lib, mismatched)
 
     with pytest.raises(ValueError, match="fins"):
         PgHeaderSpec(fins=13)
@@ -211,9 +229,11 @@ def test_wing_decap_estimation_and_64kib_capacity():
     assert (est.cols, est.rows) == (40, 20)
     assert (est.width_nm, est.height_nm) == (43_200, 9_720)
     assert est.fill_ratio > 0.95
-    assert est.cap_density_fF_per_um2 == pytest.approx(15.253772, rel=1e-4)
-    # Two symmetric wings (left + right) yield > 12 pF even in a 10 um compacted centre band.
-    assert 2.0 * est.cap_pF > 12.0
+    assert est.cap_density_fF_per_um2 == pytest.approx(
+        192 * DECAP_FF_PER_FIN["tt"] / (1.080 * 0.486), rel=1e-4
+    )
+    # Two symmetric wings (left + right) yield > 20 pF at BSIM-CMG 107 TT inversion cap.
+    assert 2.0 * est.cap_pF > 20.0
 
     with pytest.raises(ValueError, match="smaller than one"):
         estimate_wing_decap(500, 1000)
@@ -225,7 +245,7 @@ def test_wing_decap_estimation_and_64kib_capacity():
     assert (wing.cols, wing.rows) == (3, 4)
     assert (wing.width_nm, wing.height_nm) == (3_240, 1_944)
     assert wing.total_fins == 3 * 4 * 192
-    assert wing.cap_fF == pytest.approx(wing.total_fins * LogicalEffortModel().c_fin_fF)
+    assert wing.cap_fF == pytest.approx(wing.total_fins * DECAP_FF_PER_FIN["tt"])
     assert wing.cap_pF == pytest.approx(wing.cap_fF / 1000.0)
     _assert_no_upper_metals(wing.cell)
     _assert_canonical_fin_grid(wing.cell)
