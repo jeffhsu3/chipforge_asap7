@@ -241,7 +241,7 @@ def test_write_views_collateral_and_opensta_liberty(tmp_path: Path):
     assert t_4k["ff"].nominal_clk_q_ps < t_4k["tt"].nominal_clk_q_ps < t_4k["ss"].nominal_clk_q_ps
     assert t_4k["ff"].min_period_ps < t_4k["tt"].min_period_ps < t_4k["ss"].min_period_ps
     assert t_4k["ss"].mode_energy_pj["read"] < t_4k["tt"].mode_energy_pj["read"] < t_4k["ff"].mode_energy_pj["read"]
-    assert t_4k["ff"].nominal_clk_q_ps > 717.68  # bounds FF maximum-wire (188 Ohm/um) SPICE
+    assert t_4k["ff"].nominal_clk_q_ps > 741.61  # bounds FF maximum-wire (188 Ohm/um) SPICE
     assert t_4k["ss"].nominal_clk_q_ps > 1187.81  # bounds SS maximum-wire (188 Ohm/um) SPICE
     for c in ("ff", "tt", "ss"):
         assert t_4k[c].nominal_clk_q_ps > t_2k[c].nominal_clk_q_ps
