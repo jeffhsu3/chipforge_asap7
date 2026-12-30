@@ -33,6 +33,7 @@ from chipforge_asap7.devices.rom_timing import (
     characterize_corner,
     check_carry_pacing,
     circuit_digest,
+    find_read_interval,
     held_back,
     load_report,
     measure_energy,
@@ -472,7 +473,10 @@ def _walked(late_ps: float = 100.0, spurious: bool = False, held_ps: float = 0.0
         return [start + held_ps * (k == 8) for k, start in enumerate(starts)]
 
     def q(stimulus, time):
-        expected, _ = carry_walk(_sequential())
+        if sum(stimulus.ce_reads) == 3:
+            expected = (1, 0, 1)  # Period search before the first carry.
+        else:
+            expected, _ = carry_walk(_sequential())
         out = np.zeros_like(time)
         for start, want in zip(reads(stimulus), expected, strict=True):
             out[time >= start + late_ps] = 0.7 * want
@@ -536,6 +540,18 @@ def test_a_carry_walk_fails_on_a_late_word_or_a_read_ce_did_not_start(monkeypatc
     for fall, passed in ((780, True), (820, False)):
         walk, _ = _carry_run(monkeypatch, delayed, **_walked(), ready_fall_ps=fall)
         assert walk.samples == walk.reads and walk.passed is passed
+        # The same simulated pulse must leave 30 ps of low time when
+        # fitting the read interval. Sample times are quantized to 1 ps.
+        fitted = find_read_interval(
+            delayed,
+            CORNERS["slow"],
+            Path("x.osdi"),
+            Path("unused"),
+            every=2,
+            resolution=1.0,
+            jobs=2,
+        )
+        assert fall + 30 <= fitted.read_interval_ps < fall + 33
     with pytest.raises(ValueError, match="sequential flow-through macro"):
         check_carry_pacing(
             _macro(), CORNERS["slow"], Path("x.osdi"), Path("unused"),

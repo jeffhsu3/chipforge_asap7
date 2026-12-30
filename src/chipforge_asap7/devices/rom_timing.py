@@ -1640,6 +1640,11 @@ HELD_MV_PER_NS = 0.01
 #: A logic level is good within this fraction of VDD of its rail.
 LEVEL_TOLERANCE = 0.2
 
+# Allow for a different discharge on the first word after REWIND. Fitting
+# right at the nominal recovery crossing can leave less than a timestep of
+# slack. Use the same 30 ps allowance as the data-to-replica race check.
+READY_REARM_RESERVE_PS = 30.0
+
 
 def qualified_ready_node(spec: RomDecoderSpec) -> str:
     """Replica net at the SAMPLE gate, including any added READY delay."""
@@ -1677,8 +1682,14 @@ def ready_rearm_times(
     return tuple(times)
 
 
-def _ready_rearmed(w: Waveforms, stimulus: Stimulus, watch: tuple[str, ...]) -> bool:
-    """Check the delayed replica only in interval searches and carry walks."""
+def _ready_rearmed(
+    w: Waveforms,
+    stimulus: Stimulus,
+    watch: tuple[str, ...],
+    *,
+    reserve_ps: float = 0.0,
+) -> bool:
+    """Reserve low time when fitting a period. Check actual edges on a walk."""
     if not watch:
         return True
     edges = [
@@ -1689,7 +1700,12 @@ def _ready_rearmed(w: Waveforms, stimulus: Stimulus, watch: tuple[str, ...]) -> 
     # Some searches extend the transient for Q measurements. That tail
     # cannot count toward the last read's recovery budget.
     edges.append(min(stimulus.stop, stimulus.rise(len(stimulus.reads))))
-    return all(t is not None for t in ready_rearm_times(w, watch[0], edges))
+    return all(
+        t is not None and t + reserve_ps < stop - start
+        for t, (start, stop) in zip(
+            ready_rearm_times(w, watch[0], edges), itertools.pairwise(edges), strict=True
+        )
+    )
 
 
 @dataclass(frozen=True)
@@ -1991,7 +2007,7 @@ def find_read_interval(
         return (
             not paced_read_errors(w, stimulus, expected, every)
             and rising_edges(w, "SAMPLE") == len(reads)
-            and _ready_rearmed(w, stimulus, ready)
+            and _ready_rearmed(w, stimulus, ready, reserve_ps=READY_REARM_RESERVE_PS)
         )
 
     guess = estimate_timing(spec, calibration=None).at(corner.name).min_period
@@ -3312,7 +3328,7 @@ def characterize_corner(
             watch = ready if interval else ()
             w = run(stimulus, watch)
             return not read_errors(w, stimulus, expected) and _ready_rearmed(
-                w, stimulus, watch
+                w, stimulus, watch, reserve_ps=READY_REARM_RESERVE_PS
             )
         except (RuntimeError, subprocess.TimeoutExpired):
             aborted.append(stimulus)
@@ -3477,7 +3493,7 @@ def characterize_corner(
                     timeout_s=None if timeout_s is None else timeout_s * scale,
                 )  # fmt: skip
                 if read_errors(w, stimulus, carry_expected) or not _ready_rearmed(
-                    w, stimulus, ready
+                    w, stimulus, ready, reserve_ps=READY_REARM_RESERVE_PS
                 ):
                     return False
                 edges = [stimulus.rise(k) for k in range(carry_words)]
@@ -3970,6 +3986,11 @@ def characterize(
     return {
         "format": REPORT_FORMAT,
         "self_timed": checks,
+        **(
+            {"ready_rearm_reserve_ps": READY_REARM_RESERVE_PS}
+            if spec.ready_delay
+            else {}
+        ),
         "macro": spec.macro_name,
         "circuit_sha256": circuit_digest(spec),
         "words": spec.array.words,
@@ -4048,6 +4069,11 @@ def load_report(path: Path, spec: RomDecoderSpec) -> dict[str, CornerTiming]:
 
         checks = report.get("self_timed")
         require_self_timed(spec, checks, tuple(report["corners"]))
+        if (
+            spec.ready_delay
+            and report.get("ready_rearm_reserve_ps") != READY_REARM_RESERVE_PS
+        ):
+            raise ValueError("characterize again with the READY recovery reserve")
         # A successful check with extra idle cycles cannot qualify a
         # report generated for consecutive reads at a shorter interval.
         if checks["every"] != 1 or checks["period_ps"] != _qualification_period(

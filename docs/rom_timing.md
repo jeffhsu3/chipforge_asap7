@@ -584,6 +584,14 @@ in each direction, reach 80% of VDD and return below 20%. Idle CE
 cycles count toward recovery. A simulation tail for observing Q does
 not extend the recovery window.
 
+The ordinary, paced and coarse-carry period searches reserve 30 ps of
+low time on the nominal delayed replica before the next enabled edge.
+This covers the small change in discharge time on the first word after
+REWIND. The timing report records this fitting allowance as
+`ready_rearm_reserve_ps`. A walk at a supplied frequency checks the
+actual edge spacing. The separate weak-cell check still measures
+recovery and capture in the closed loop.
+
 Sequential flow-through characterization records the last return to
 20% for each read in `ready_rearm_ps`. The closed-loop check uses a
 1 ps maximum step and consecutive reads at the longest measured read
