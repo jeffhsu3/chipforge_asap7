@@ -56,6 +56,7 @@ __all__ = [
     "REPLICA_CELL",
     "REPLICA_CELL_NETLIST",
     "TAP",
+    "TAP_CAP",
     "TAP_DUMMY",
     "CellLibrary",
     "build_cell_library",
@@ -85,6 +86,7 @@ BITCELL = "sram_cell_6t_111"
 REPLICA_CELL = "sram_cell_6t_111_rep"
 DUMMY = "dummy_sram_6t_111"
 TAP = "tapcell_sram_6t_111"
+TAP_CAP = "tapcell_cap_6t_111"
 CAP = "col_cap_6t_111"
 CAPS = (CAP, CAP)
 EDGE_FILLER = "filler_edge_6t_111"
@@ -415,8 +417,8 @@ def _build_dummy_or_cap(cell: Any, *, is_cap: bool) -> None:
         _nm_label(cell, "BL", (54.0, 144.0), "M2")
 
 
-def _build_tapcell(cell: Any, *, end_row: bool = False) -> None:
-    """Build `tapcell_sram_6t_111` (or its outer-edge end-row variant `tapcell_dummy_6t_111`)."""
+def _build_tapcell(cell: Any, *, end_row: bool = False, pass_bl: bool = True) -> None:
+    """Build `tapcell_sram_6t_111`, outer cap tap `tapcell_cap_6t_111`, or `tapcell_dummy_6t_111`."""
     _nm_rect(cell, (0.0, 0.0, CELL_WIDTH_NM, CELL_HEIGHT_NM), "BOUNDARY")
     _nm_rect(cell, (0.0, 0.0, CELL_WIDTH_NM, CELL_HEIGHT_NM), "SRAMDRC")
 
@@ -459,11 +461,13 @@ def _build_tapcell(cell: Any, *, end_row: bool = False) -> None:
         _nm_rect(cell, m1_box, "M1")
         _nm_rect(cell, v1_box, "V1")
 
-    # Horizontal M2 supply rails (and pass-through bitlines for active array rows).
-    _nm_rect(cell, (0.0, 27.0, 108.0, 45.0), "M2")  # VSS_BOT
-    _nm_rect(cell, (0.0, 99.0, 108.0, 117.0), "M2")  # VDD
-    _nm_rect(cell, (0.0, 171.0, 108.0, 189.0), "M2")  # VSS_TOP
-    if not end_row:
+    # Horizontal M2 supply rails (outer cap tap bridges rightward into mirrored col_cap).
+    m2_vss_x1 = 152.0 if (not end_row and not pass_bl) else 108.0
+    m2_vdd_x1 = 124.0 if (not end_row and not pass_bl) else 108.0
+    _nm_rect(cell, (0.0, 27.0, m2_vss_x1, 45.0), "M2")  # VSS_BOT
+    _nm_rect(cell, (0.0, 99.0, m2_vdd_x1, 117.0), "M2")  # VDD
+    _nm_rect(cell, (0.0, 171.0, m2_vss_x1, 189.0), "M2")  # VSS_TOP
+    if not end_row and pass_bl:
         _nm_rect(cell, (0.0, 63.0, 108.0, 81.0), "M2")  # BLN pass-through
         _nm_rect(cell, (0.0, 135.0, 108.0, 153.0), "M2")  # BL pass-through
 
@@ -479,7 +483,7 @@ def _build_tapcell(cell: Any, *, end_row: bool = False) -> None:
     _nm_label(cell, "vdd!", (90.0, 108.0), "M2")
     _nm_label(cell, "vss!", (54.0, 36.0), "M2")
     _nm_label(cell, "vss!", (54.0, 180.0), "M2")
-    if not end_row:
+    if not end_row and pass_bl:
         _nm_label(cell, "BLN", (90.0, 72.0), "M2")
         _nm_label(cell, "BL", (90.0, 144.0), "M2")
 
@@ -714,6 +718,7 @@ def build_cell_library() -> CellLibrary:
     _make(DUMMY, lambda c: _build_dummy_or_cap(c, is_cap=False))
     _make(CAP, lambda c: _build_dummy_or_cap(c, is_cap=True))
     _make(TAP, lambda c: _build_tapcell(c, end_row=False))
+    _make(TAP_CAP, lambda c: _build_tapcell(c, end_row=False, pass_bl=False))
     _make(EDGE_FILLER, _build_edge_filler)
     _make(DUMMY_VERTICAL, lambda c: _build_dummy_vertical(c, is_corner=False))
     _make(DUMMY_CORNER, lambda c: _build_dummy_vertical(c, is_corner=True))

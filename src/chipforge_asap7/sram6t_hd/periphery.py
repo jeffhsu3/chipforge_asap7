@@ -91,7 +91,7 @@ from ..sram6t.periphery import (
     WORDLINE_GATE_FF_PER_CELL as _WL_GATE_FF_122,
 )
 from ..verification.stack import WIRE_CORNER
-from .array import WORDLINE_M3_NM
+from .array import TWO_TAP_WORDLINES, WORDLINE_M3_NM
 from .column import MUX, ColumnSpec, column_netlist, column_pins, io_spec
 
 __all__ = [
@@ -151,7 +151,7 @@ class MacroSpec:
     """A ``2 * wordlines * 4`` word by `bits` split 6T 1:1:1 HD SRAM macro.
 
     Args:
-        wordlines: word slots per half-array (power of two, 4 to 256).
+        wordlines: word slots per half-array (power of two, 4 to 512).
         bits: data bits, one 864 nm split column each; upper half takes ``ceil(bits / 2)``.
         done_delay: odd inverter count from ``SAMPLE`` to ``DONE``.
         replica_cells: 1:1:1 replica cells discharging ``RBLR``.
@@ -385,6 +385,13 @@ class MacroSpec:
             return 1
         return 2 if self.bits <= WIDE_STACK_BITS else 4
 
+    @property
+    def wrena_m5_tracks(self) -> int:
+        """Parallel M5 risers for ``wrena`` / ``wrenan``: two tracks past
+        256 wordlines and 64 bits so the far write driver finishes bitline
+        discharge before WL rises even at FF + maximum-resistance wires."""
+        return 2 if self.wordlines > TWO_TAP_WORDLINES and self.bits > WIDE_STACK_BITS else 1
+
     # ── Rows ──────────────────────────────────────────────────────────────────
     @property
     def controller(self) -> GateRowSpec:
@@ -419,12 +426,17 @@ class MacroSpec:
     def b_rows(self) -> int:
         if not self.b_split:
             return 0
-        room = (self.control_width_nm // 2 - LATCH_TAP_NM) // GATE_PITCH_NM - 2
+        room = (min(self.control_width_nm // 2, ROW_TAP_REACH_NM) - LATCH_TAP_NM) // GATE_PITCH_NM - 2
         return 1 if 4 * _b_unit_columns(self) <= room else 2  # type: ignore[arg-type]
 
     @property
+    def half_end_nm(self) -> int:
+        """Outer half-array perimeter width (nm): filler + cap (+ cap_tap above 256 WL)."""
+        return HALF_END_NM + (BITCELL_NM if self.wordlines > TWO_TAP_WORDLINES else 0)
+
+    @property
     def strip_middles_nm(self) -> tuple[int, int]:
-        half = HALF_END_NM + (self.wordlines + 2) * BITCELL_NM
+        half = self.half_end_nm + (self.wordlines + 2) * BITCELL_NM
         middle = STRIP_OVERHANG_NM + half // 2 - SUPPLY_MARGIN_NM
         return middle, self.control_width_nm - SUPPLY_MARGIN_NM - middle
 
@@ -447,7 +459,7 @@ class MacroSpec:
     @property
     def control_width_nm(self) -> int:
         """Control end width matching the 4,050 nm 216 nm spine."""
-        half = HALF_END_NM + (self.wordlines + 2) * BITCELL_NM
+        half = self.half_end_nm + (self.wordlines + 2) * BITCELL_NM
         return 2 * half + io_spec().width + 2 * STRIP_OVERHANG_NM - SUPPLY_MARGIN_NM
 
     @property

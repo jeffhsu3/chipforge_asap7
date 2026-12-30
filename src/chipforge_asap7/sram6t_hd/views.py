@@ -10,9 +10,10 @@ Mirrors :mod:`chipforge_asap7.sram6t.views` for ``sram6t_hd_<words>x<bits>``:
   right-edge M4 inputs, far-edge M5 ``DOUT[i]``, four full-height M5 abutment
   supply straps, M1-M4 blockages, and exact non-pin M5 OBS.
 * **Liberty (``gdstk``-free):** OpenSTA-clean 2D NLDM delay/slew + mode-conditional
-  read/write/idle energy + static leakage anchored to 11 Boat.dev BSIM-CMG 107
-  clocked ``sram6t_hd`` SPICE runs (full-macro ``64x2`` TT/FF/SS, ``256x2`` TT/FF/SS,
-  ``64x8`` TT, plus distributed-RC reduced ``2048x2`` TT and ``2048x128`` TT/FF/SS),
+  read/write/idle energy + static leakage anchored to BSIM-CMG 107 clocked
+  ``sram6t_hd`` SPICE runs (full-macro ``64x2`` TT/FF/SS, ``256x2`` TT/FF/SS,
+  ``64x8`` TT, plus distributed-RC reduced ``2048x2`` TT, ``2048x128`` TT/FF/SS,
+  ``4096x2`` TT, and ``4096x128`` TT/FF/SS typical and FF/SS maximum wires),
   reflecting the 1-fin replica bitline discharge at deep arrays, 6-fin 1:1:1
   bitcell (-40% array leakage), 242-fin 216 nm spine (-14.8% spine leakage),
   2-fin mux/precharge switching savings, and 0.864 um (-20%) stack riser height.
@@ -118,6 +119,20 @@ _HD_READ_ENERGY_WIDE = 0.84
 _HD_WRITE_ENERGY_NARROW = 0.90
 _HD_WRITE_ENERGY_WIDE = 0.75
 
+#: Additional 512-WL (4096-word, 64 KiB) delay delta (ps) and read/write energy
+#: multipliers over the 256-WL (2048-word) HD model, anchored to distributed-RC
+#: BSIM-CMG 107 SPICE runs on `sram6t_hd_4096x2` (TT: 515.56 ps, 0.481/0.488 pJ)
+#: and `sram6t_hd_4096x128` (TT: 740.66 ps / 5.38-5.48 pJ, FF: 565.48 ps /
+#: 7.92-7.91 pJ, SS typ: 1047.26 ps / 3.78-3.88 pJ, FF max: 717.68 ps,
+#: SS max: 1187.81 ps).
+#: Zero for ``wordlines <= 256`` so 32..2048-word views remain bit-for-bit unchanged.
+_HD_512WL_DELAY_NARROW_PS: dict[str, float] = {"tt": 130.0, "ff": 91.0, "ss": 206.0}
+_HD_512WL_DELAY_WIDE_PS: dict[str, float] = {"tt": 112.0, "ff": 78.0, "ss": 178.0}
+_HD_512WL_READ_ENERGY_NARROW = 1.68
+_HD_512WL_READ_ENERGY_WIDE = 1.60
+_HD_512WL_WRITE_ENERGY_NARROW = 1.83
+_HD_512WL_WRITE_ENERGY_WIDE = 1.75
+
 #: Exact drawn fin counts for 1:1:1 HD static leakage accounting:
 #: 6 SRAM-Vt fins/bitcell (-40% vs 1:2:2's 10 fins), 242 RVT fins/spine
 #: (-14.8% vs 284 fins), and 48 RVT fins/column in cap + dummy cells.
@@ -155,10 +170,12 @@ endmodule
 def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     """Analytical shape-scaled 2D NLDM timing + mode-conditional power for ``spec``.
 
-    Anchored to the Boat.dev BSIM-CMG 107 ``sram6t_hd`` clocked macro benches
-    (``64x2`` TT/FF/SS, ``256x2`` TT/FF/SS, ``64x8`` TT) and scaled across the
-    full ``32..2048 x 2..128`` grid with exact 1:1:1 HD geometry (0.864 um column
-    height, 6-fin bitcell, 242-fin spine, 4.05 um control width). 100% ``gdstk``-free.
+    Anchored to the BSIM-CMG 107 ``sram6t_hd`` clocked macro benches
+    (``64x2``/``256x2``/``64x8`` full-macro plus distributed-RC ``2048x2``,
+    ``2048x128``, ``4096x2``, and ``4096x128`` across TT/FF/SS) and scaled across
+    the full ``32..4096 x 2..128`` grid with exact 1:1:1 HD geometry (0.864 um
+    column height, 6-fin bitcell, 242-fin spine, 4.05 um control width).
+    100% ``gdstk``-free.
     """
     c_key = normalize_corner(corner)
     c_spec = SRAM_CORNERS[c_key]
@@ -181,13 +198,20 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     r_out_rise, r_out_fall = (r + riser for r in _DOUT_PS_PER_FF[c_key])
 
     base_clk_q, base_e_read, base_e_write = _simulated(spec.wordlines, h, c_key, c_fin)
-    depth_frac = max(0.0, (spec.wordlines - 32.0) / (256.0 - 32.0))
+    depth_frac = min(1.0, max(0.0, (spec.wordlines - 32.0) / (256.0 - 32.0)))
+    extra_wl_frac = max(0.0, (spec.wordlines - 256.0) / 256.0)
     width_frac_delay = min(1.0, (h - 1.0) / 63.0)
     width_frac_energy = min(1.0, (h - 1.0) / 15.0)
+    extra_wl_delay = (
+        _HD_512WL_DELAY_NARROW_PS[c_key]
+        + (_HD_512WL_DELAY_WIDE_PS[c_key] - _HD_512WL_DELAY_NARROW_PS[c_key])
+        * width_frac_delay
+    ) * extra_wl_frac
     clk_q_nom_raw = (
         base_clk_q
         + _HD_DEEP_BL_DELTA_PS[c_key] * depth_frac
         - _HD_WIDE_STACK_SAVE_PS[c_key] * width_frac_delay
+        + extra_wl_delay
     )
     e_rd_ratio = _HD_READ_ENERGY_NARROW + (
         _HD_READ_ENERGY_WIDE - _HD_READ_ENERGY_NARROW
@@ -195,8 +219,18 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     e_wr_ratio = _HD_WRITE_ENERGY_NARROW + (
         _HD_WRITE_ENERGY_WIDE - _HD_WRITE_ENERGY_NARROW
     ) * width_frac_energy
-    e_read_pj = base_e_read * e_rd_ratio
-    e_write_pj = base_e_write * e_wr_ratio
+    e_rd_512 = 1.0 + (
+        _HD_512WL_READ_ENERGY_NARROW
+        + (_HD_512WL_READ_ENERGY_WIDE - _HD_512WL_READ_ENERGY_NARROW) * width_frac_energy
+        - 1.0
+    ) * extra_wl_frac
+    e_wr_512 = 1.0 + (
+        _HD_512WL_WRITE_ENERGY_NARROW
+        + (_HD_512WL_WRITE_ENERGY_WIDE - _HD_512WL_WRITE_ENERGY_NARROW) * width_frac_energy
+        - 1.0
+    ) * extra_wl_frac
+    e_read_pj = base_e_read * e_rd_ratio * e_rd_512
+    e_write_pj = base_e_write * e_wr_ratio * e_wr_512
 
     # ── 2. 2D (3 slews x 4 loads) NLDM delay & 20-80% transition tables ──────
     slew_sens = 0.18 * d_scale
@@ -474,7 +508,7 @@ def main(argv: list[str] | None = None) -> int:
         "--wordlines",
         type=int,
         default=32,
-        help="4, 8, 16, 32, 64, 128, or 256 word slots per side (8*wordlines words total)",
+        help="4, 8, 16, 32, 64, 128, 256, or 512 word slots per side (8*wordlines words total)",
     )
     parser.add_argument("--bits", type=int, default=64)
     parser.add_argument("--output-dir", type=Path, default=Path("."))

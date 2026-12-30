@@ -110,21 +110,28 @@ def _build_strip(cells: CellLibrary, column: Any, spec: DriverSliceSpec, wordlin
     # filler and cap on the left, the dummy and tap on the right), and a tap
     # past the outer end.
     x_left = starts[0] - 3 * WORDLINE_PITCH
+    two_tap = spans[-1][1] - x_left > ONE_TAP_STRIP_UM
+    if spans[-1][1] - x_left > 2 * ONE_TAP_STRIP_UM:
+        raise ValueError("a strip this long needs a third tap (ACTIVE.LUP.1, 30 um)")
     gaps = [(a[1], b[0]) for a, b in pairwise(spans) if b[0] - a[1] > 1e-6]
-    gaps.append((spans[-1][1], g["width"]))
     columns = [(x_left, "tap"), (x_left + WORDLINE_PITCH, "filler"), (x_left + 2 * WORDLINE_PITCH, "filler")]
     for g0, g1 in gaps:
         count = round((g1 - g0) / WORDLINE_PITCH)
         if abs(g1 - g0 - count * WORDLINE_PITCH) > 1e-6:
             raise RuntimeError(f"a {(g1 - g0) * 1000:.0f} nm gap between slices is not whole slots")
         columns += [(g0 + c * WORDLINE_PITCH, "filler") for c in range(count)]
+    trail_count = round((g["width"] - spans[-1][1]) / WORDLINE_PITCH)
+    if abs(g["width"] - spans[-1][1] - trail_count * WORDLINE_PITCH) > 1e-6:
+        raise RuntimeError(f"a {(g['width'] - spans[-1][1]) * 1000:.0f} nm gap between slices is not whole slots")
+    if two_tap:
+        columns += [(spans[-1][1] + c * WORDLINE_PITCH, "filler") for c in range(trail_count)]
+        columns.append((g["width"], "tap"))
+        x_right = g["width"] + WORDLINE_PITCH
+    else:
+        columns += [(spans[-1][1] + c * WORDLINE_PITCH, "filler") for c in range(trail_count)]
+        x_right = g["width"]
     for x, kind in columns:
         strip.add(gdstk.Reference(parts[SUPPORT[kind]], (x, 0)))
-    x_right = g["width"]
-    # The tap's reach is to the last slice: the fillers past it have no
-    # active (27.97 um at 256 word slots a side, which DRC finds clean).
-    if spans[-1][1] - x_left > ONE_TAP_STRIP_UM:
-        raise ValueError("a strip this long needs a second tap (ACTIVE.LUP.1, 30 um)")
     sx, sy, layer = pins["SEL"]
     if layer != M3:
         raise RuntimeError("the slice's SEL pin is not on M3")

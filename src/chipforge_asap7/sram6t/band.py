@@ -36,10 +36,11 @@ their own (the right row's prefixed ``R_``), as are each half's and side's
 The band's height and where it sits keep both halves' strips on the M4
 tracks, as the 1R1W core's do (`rank_bands`, `band_foot`).
 
-A row's M2 levels hold the literals of up to 256 word slots a side: its bands
+A row's M2 levels hold the literals of up to 512 word slots a side: its bands
 grow by fin pitches until the levels fit (7 in 243 nm bands up to 32, 9 in
-324 nm at 64 with `(2, 3)` predecoding, 13 in 459 nm at 128 and 256).  More
-need the rank's literals on other layers, as the 1R1W core's do.
+324 nm at 64 with `(2, 3)` predecoding, 13 in 459 nm at 128 and 256, and 14 in
+486 nm at 512 by entering the 4 mutually disjoint top predecode nets ``G2[*]``
+on M3 pins sharing one M2 track).
 
 Units are um.
 """
@@ -48,6 +49,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
+from itertools import pairwise
 from typing import Any
 
 from ..devices.gate_row import Gate, GateRowSpec
@@ -58,7 +60,7 @@ from ..sram1r1w.band import COLUMN, MIN_BAND, STUB_PITCH, _row_cdl, _to_um, band
 from .cells import CellLibrary
 from .column import ColumnSpec, build_column
 from .periphery import MacroSpec, rank_row, wordline_net
-from .strips import build_strips, strips_netlist, strips_pins
+from .strips import ONE_TAP_STRIP_UM, build_strips, strips_netlist, strips_pins
 
 __all__ = [
     "WordlineCore",
@@ -73,9 +75,11 @@ M3 = LAYERS["M3"]["layer"]
 BOUNDARY = LAYERS["BOUNDARY"]["layer"]
 PIN_TEXTTYPE = 251
 SIDES = ("L", "R")
-#: Largest M2 level count a single rank row supports: 12 literals and the local
-#: ``PSN`` track, which 128 and 256 word slots a side need.
-MAX_RANK_M2_LEVELS = 13
+#: Largest M2 level count a single rank row supports in a DRC-clean 540 nm band
+#: (12 spine literals + 1 shared disjoint top-group track + 1 local PSN = 14 <= 15).
+MAX_RANK_M2_LEVELS = 15
+#: Inline spine-edge M2 level cap before promoting a disjoint top group to M3 pins.
+_INLINE_RANK_M2_LEVELS = 13
 #: Fin pitch (nm), the step a band grows by.
 _FIN_PITCH = 27
 
@@ -94,13 +98,43 @@ def _band_for_levels(levels: int) -> int:
     raise ValueError(f"no band holds {levels} M2 levels")
 
 
+def _disjoint_top_group(pairs: list[list[Gate]]) -> set[str]:
+    """Return the highest predecode group (e.g. ``G2[*]``) whose nets drive
+    mutually disjoint contiguous slice ranges, so all of them share one M2 track
+    when entered via per-block M3 pins instead of running to the spine edge."""
+    spans: dict[str, list[int]] = {}
+    for s, pair in enumerate(pairs):
+        for g in pair:
+            for n in g.ins:
+                if n.startswith("G") and "[" in n:
+                    spans.setdefault(n, []).append(s)
+    by_prefix: dict[str, list[str]] = {}
+    for n in spans:
+        by_prefix.setdefault(n.split("[", 1)[0], []).append(n)
+    for prefix in sorted(by_prefix, reverse=True):
+        nets = by_prefix[prefix]
+        if len(nets) < 2:
+            continue
+        intervals = sorted((min(spans[n]), max(spans[n])) for n in nets)
+        if all(a[1] < b[0] for a, b in pairwise(intervals)):
+            return set(nets)
+    return set()
+
+
 def rank_m2_levels(spec: MacroSpec) -> int:
-    """M2 tracks needed by one side's rank row (7 for WL<=32, 9 for WL=64, 13
-    for WL=128 and 256)."""
-    gates = [g for pair in _side_gates(spec, "L") for g in pair]
+    """M2 tracks needed by one side's rank row (7 for WL<=32, 9 for WL=64,
+    13 for WL=128..256, 14 for WL=512 with disjoint top-group M3 pins)."""
+    pairs = _side_gates(spec, "L")
+    gates = [g for pair in pairs for g in pair]
     used = {n for g in gates for n in g.ins} - {g.out for g in gates}
-    has_local = any(len(pair) > 1 for pair in _side_gates(spec, "L"))
-    return max(LEVELS, len(used) + (1 if has_local else 0))
+    has_local = any(len(pair) > 1 for pair in pairs)
+    raw = max(LEVELS, len(used) + (1 if has_local else 0))
+    if raw <= _INLINE_RANK_M2_LEVELS:
+        return raw
+    pin_inputs = _disjoint_top_group(pairs)
+    if pin_inputs:
+        return max(LEVELS, len(used - pin_inputs) + 1 + (1 if has_local else 0))
+    return raw
 
 
 def rank_band_height(spec: MacroSpec) -> tuple[int, int]:
@@ -168,8 +202,10 @@ def rank_layout_row(
         return not any(tied(x_of(first + i)) for i, c in enumerate(cols) if c == "S")
 
     base = rank_row(spec)
+    pairs = _side_gates(spec, side)
     gates, at = [], []
-    for s, (x, pair) in enumerate(zip(sel_xs, _side_gates(spec, side), strict=True)):
+    nand_col_of: list[int] = []
+    for s, (x, pair) in enumerate(zip(sel_xs, pairs, strict=True)):
         line = round((x - x_left) / COLUMN) - 1
         if abs(x_left + (line + 1) * COLUMN - x) > 1e-6:
             raise ValueError(f"slice {s}'s SEL is off the row's gate grid")
@@ -188,27 +224,47 @@ def rank_layout_row(
                 raise RuntimeError(f"slice {s}: no place for its PS NAND off the ties")
             gates.append(nand)
             at.append(first)
+            nand_col_of.append(first)
+        else:
+            nand_col_of.append(inv_at)
         gates.append(inv)
         at.append(inv_at)
     used = {n for g in gates for n in g.ins} - {g.out for g in gates}
     width = round((x_right - x_left) / COLUMN)
     if abs(x_left + width * COLUMN - x_right) > 1e-6:
         raise ValueError("the row's ends are not whole columns apart")
+    has_local = any(len(pair) > 1 for pair in pairs)
+    raw_levels = max(LEVELS, len(used) + (1 if has_local else 0))
+    pin_inputs: set[str] = set()
+    pin_at: list[tuple[str, int]] = []
+    if raw_levels > _INLINE_RANK_M2_LEVELS:
+        pin_inputs = _disjoint_top_group(pairs)
+        for net in sorted(pin_inputs):
+            first_slice = next(
+                s for s, pair in enumerate(pairs) if any(net in g.ins for g in pair)
+            )
+            # Column nand_col + 1 is strictly M3-free inside the 4-col NAND3
+            # (2 cols clear of its M3 output at +3 and 3 cols clear of prior SEL).
+            pin_at.append((net, nand_col_of[first_slice] + 1))
+    right_nets = tuple(sorted(used - pin_inputs))
     m2_levels = rank_m2_levels(spec)
     if m2_levels > MAX_RANK_M2_LEVELS:
         raise NotImplementedError(
             f"{len(used)} literals do not fit the rank row's M2 levels "
-            f"({spec.wordlines} word slots a side; up to 256 do)"
+            f"({spec.wordlines} word slots a side; up to 512 do)"
         )
+    need_left_tap = (x_right - x_left) > ONE_TAP_STRIP_UM
     row = replace(
         base,
         gates=tuple(gates),
         at=tuple(at),
+        pin_at=tuple(pin_at),
         inputs=tuple(sorted(used)),
         outputs=tuple(g.out for g in gates if g.out.startswith("PS[")),
-        right=tuple(sorted(used)),
+        right=right_nets,
         span=width - 1,
         tap=True,
+        left_tap=need_left_tap,
         band_height=bands,
         m2_levels=m2_levels,
         name=f"{base.name}_{side.lower()}",
@@ -218,7 +274,7 @@ def rank_layout_row(
     except KeyError:
         raise NotImplementedError(
             f"{len(used)} literals do not fit the rank row's M2 levels "
-            f"({spec.wordlines} word slots a side; up to 256 do)"
+            f"({spec.wordlines} word slots a side; up to 512 do)"
         ) from None
     if row.columns != width - 1:
         raise RuntimeError(f"no room for the {side} rank row's tap")
@@ -329,11 +385,18 @@ def build_wordline_core(spec: MacroSpec, cells: CellLibrary) -> WordlineCore:
         return h - (h - y if flip else y)
 
     for side, row in rows.items():
-        for net in row.right:
-            _, (x, y) = row.pin_positions[net]
+        for net in row.inputs:
+            metal, (x, y) = row.pin_positions[net]
             gx = x_left + x / 1000
             origin = (gx, row_y(y, True)) if side == "L" else (2 * centre - gx, row_y(y, False))
-            band.add(gdstk.Label(_row_net(net, side), origin, layer=M2, texttype=PIN_TEXTTYPE))
+            band.add(
+                gdstk.Label(
+                    _row_net(net, side),
+                    origin,
+                    layer=M3 if metal == "M3" else M2,
+                    texttype=PIN_TEXTTYPE,
+                )
+            )
     rect(band, (x_left, 0, x_right, top), BOUNDARY)
 
     core = library.new_cell(name)
@@ -361,7 +424,7 @@ def build_wordline_core(spec: MacroSpec, cells: CellLibrary) -> WordlineCore:
         for p in pins
         if not p.startswith("SEL") and p not in ("VDD", "VSS")
     ]
-    literals = [_row_net(n, side) for side, row in rows.items() for n in row.right]
+    literals = [_row_net(n, side) for side, row in rows.items() for n in row.inputs]
     lines = [strips_netlist(spec.slice, spec.wordlines, strips.name).replace("\n.END\n", "\n")]
     for row in rows.values():
         lines += _row_cdl(row)

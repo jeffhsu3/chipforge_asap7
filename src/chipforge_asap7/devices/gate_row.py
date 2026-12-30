@@ -220,6 +220,7 @@ class GateRowSpec:
     left: tuple[str, ...] = ()
     right: tuple[str, ...] = ()
     at: tuple[int, ...] = ()
+    pin_at: tuple[tuple[str, int], ...] = ()
     span: int = 0
     tap: bool = False
     left_tap: bool = False
@@ -234,6 +235,7 @@ class GateRowSpec:
         object.__setattr__(self, "gates", tuple(self.gates))
         object.__setattr__(self, "band_height", tuple(self.band_height))
         object.__setattr__(self, "at", tuple(self.at))
+        object.__setattr__(self, "pin_at", tuple((str(n), int(c)) for n, c in self.pin_at))
         if self.m2_levels < 1:
             raise ValueError(f"m2_levels must be positive, got {self.m2_levels}")
         outs = [g.out for g in self.gates]
@@ -335,9 +337,25 @@ class GateRowSpec:
             for net in gate.ins:
                 uses.setdefault(net, first[gate.out])
         low = TAP_CPP if self.left_tap else 0
+        explicit = dict(self.pin_at)
+        used_m3 = {
+            first[g.out] + c
+            for g in self.gates
+            for c in g.out_columns
+        }
         pins: dict[str, int] = {}
         for net in self.inputs:
             if net in self.edge_nets:
+                continue
+            if net in explicit:
+                column = explicit[net]
+                if column < low or column in used_m3:
+                    raise ValueError(
+                        f"explicit pin column {column} for {net} conflicts with M3 or tap"
+                    )
+                pins[net] = column
+                used_m3.add(column)
+                taken.add(column)
                 continue
             column = uses.get(net, self.span) - 1
             while column >= low and column in taken:
@@ -345,6 +363,7 @@ class GateRowSpec:
             if column < low:
                 raise ValueError(f"no free column left of {net}'s first gate")
             pins[net] = column
+            used_m3.add(column)
             taken.add(column)
         return first, pins
 

@@ -66,24 +66,40 @@ def _build_strip(cells: CellLibrary, column: Any, spec: DriverSliceSpec, wordlin
         starts.append(x0)
     spans = [(x0, x0 + SLICE_WIDTH) for x0 in starts]
     g = half_geometry(cells, wordlines)
-    x_left = starts[0] - 3 * WORDLINE_PITCH
+    x_left = -WORDLINE_PITCH
+    left_slots = round((starts[0] - x_left) / WORDLINE_PITCH)
+    if abs(starts[0] - x_left - left_slots * WORDLINE_PITCH) > 1e-6 or left_slots < 2:
+        raise RuntimeError(f"unexpected left strip margin {(starts[0] - x_left) * 1000:.0f} nm")
+    two_tap = spans[-1][1] - x_left > ONE_TAP_STRIP_UM
+    if spans[-1][1] - x_left > 2 * ONE_TAP_STRIP_UM:
+        raise ValueError("a strip this long needs a third tap (ACTIVE.LUP.1, 30 um)")
     gaps = [(a[1], b[0]) for a, b in pairwise(spans) if b[0] - a[1] > 1e-6]
-    gaps.append((spans[-1][1], g["width"]))
+    trailing_end = g["width"]
     columns = [
         (x_left, "tap"),
-        (x_left + WORDLINE_PITCH, "filler"),
-        (x_left + 2 * WORDLINE_PITCH, "filler"),
+        *((x_left + (c + 1) * WORDLINE_PITCH, "filler") for c in range(left_slots - 1)),
     ]
     for g0, g1 in gaps:
         count = round((g1 - g0) / WORDLINE_PITCH)
         if abs(g1 - g0 - count * WORDLINE_PITCH) > 1e-6:
             raise RuntimeError(f"a {(g1 - g0) * 1000:.0f} nm gap between slices is not whole slots")
         columns += [(g0 + c * WORDLINE_PITCH, "filler") for c in range(count)]
+    trail_count = round((trailing_end - spans[-1][1]) / WORDLINE_PITCH)
+    if abs(trailing_end - spans[-1][1] - trail_count * WORDLINE_PITCH) > 1e-6:
+        raise RuntimeError(
+            f"a {(trailing_end - spans[-1][1]) * 1000:.0f} nm trailing gap is not whole slots"
+        )
+    if two_tap:
+        columns += [(spans[-1][1] + c * WORDLINE_PITCH, "filler") for c in range(trail_count)]
+        # Stand the inner tap past g["width"] (inside the spine's 108 nm entry margin),
+        # completely clear of the array's SRAMDRC marker (zero SRAM.LISD.AUX.1).
+        columns.append((trailing_end, "tap"))
+        x_right = trailing_end + WORDLINE_PITCH
+    else:
+        columns += [(spans[-1][1] + c * WORDLINE_PITCH, "filler") for c in range(trail_count)]
+        x_right = trailing_end
     for x, kind in columns:
         strip.add(gdstk.Reference(parts[SUPPORT[kind]], (x, 0)))
-    x_right = g["width"]
-    if spans[-1][1] - x_left > ONE_TAP_STRIP_UM:
-        raise ValueError("a strip this long needs a second tap (ACTIVE.LUP.1, 30 um)")
     sx, sy, layer = pins["SEL"]
     if layer != M3:
         raise RuntimeError("the slice's SEL pin is not on M3")

@@ -201,10 +201,12 @@ steps of 0.25 only if the NAND would be taller. This reduces both strip
 height and the load presented to each B driver. The smaller NAND also
 changes the replica load, so the sense timing must be checked again.
 
-Each strip has one tap, at its outer end. `build_strips` holds the reach
-from the tap to the far end of the last slice within 28 um
-(`ONE_TAP_STRIP_UM`), under ACTIVE.LUP.1's 30 um. At 256 word slots a side
-the reach is 27.97 um. Past 256 a strip needs a second tap.
+Each strip has one tap, at its outer end, up to 256 word slots a side
+(`ONE_TAP_STRIP_UM = 28 um`, under ACTIVE.LUP.1's 30 um; 27.97 um at 256).
+At 512 word slots a side (up to `2 * ONE_TAP_STRIP_UM`), `build_strips`
+places a second tap at the inner end (inside the spine entry margin, outside
+`SRAMDRC`), keeping every slice within 28 um of a tap with zero added macro
+width.
 
 ### Wordline core
 
@@ -234,10 +236,16 @@ pitches until its M2 levels fit:
 | 64 | 8 | 9 | 324 nm |
 | 128 | 12 | 13 | 459 nm |
 | 256 | 12 | 13 | 459 nm |
+| 512 | 12 spine + 4 M3-pinned (`G2[*]`) | 14 | 486 nm |
 
-The predecode groups are `(2, 3)` at 64, `(3, 3)` at 128 and `(2, 2, 3)` at
-256. At 512 a row needs 17 levels, past `MAX_RANK_M2_LEVELS` (13), and the
-build stops with `NotImplementedError`.
+The predecode groups are `(2, 3)` at 64, `(3, 3)` at 128, `(2, 2, 3)` at
+256, and `(2, 3, 3)` at 512. At 512 word slots a side the four top-group nets
+(`G2[0..3]` left, `G2[4..7]` right) drive mutually disjoint contiguous slice
+quarters, so entering them via per-block M3 pins (`GateRowSpec.pin_at`) lets
+all four share one M2 track (14 levels in a 486 nm band, under the 540 nm
+18-fin ACTIVE limit), with `left_tap=True` keeping the wide rank row within
+ACTIVE.LUP.1 reach. Full 64 KiB (`4096 x 128`) arrays with an outer cap tap
+are compiled by [`sram6t_hd`](sram_6t_hd.md).
 
 ## The centre band
 
@@ -634,6 +642,8 @@ outputs, `witness.gds` and the DRC reports. A successful report has status
   either (`no M5 track for G1[0]`), though `MAX_BITS_BY_WORDS` offers them.
 - Bench results on the macro's extraction (`6t-bench --extraction r|rc`).
 - Full benches on the present layout.
-- Past 256 word slots a side (4096 words): a rank on more M2 levels or other
-  layers, and a second strip tap.
+- Past 256 word slots a side (4096 words) on the 1:2:2 OpenFinRAM array: the
+  shared rank, strips, and centre band already support 512 word slots a side
+  (used by `sram6t_hd_4096x128`); only the legacy 1:2:2 `sram6t/array.py`
+  still lacks an outer cap tapcell.
 - A dashboard row.

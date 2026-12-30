@@ -37,10 +37,19 @@ __all__ = [
 ]
 
 ASAP7_SRAM6T_HD_BACKEND = "asap7_sram6t_hd"
-#: Drawn 6T 1:1:1 HD word depths (8 * wordlines for wordlines in 4, 8, ..., 256).
-MACRO_WORDS = (32, 64, 128, 256, 512, 1024, 2048)
-#: Maximum bits per drawn macro at each depth (matches `sram6t` M5 track budget).
-MAX_BITS_BY_WORDS = {32: 16, 64: 16, 128: 32, 256: 64, 512: 64, 1024: 128, 2048: 128}
+#: Drawn 6T 1:1:1 HD word depths (8 * wordlines for wordlines in 4, 8, ..., 512).
+MACRO_WORDS = (32, 64, 128, 256, 512, 1024, 2048, 4096)
+#: Maximum bits per drawn macro at each depth (up to 4096 x 128 = 64 KiB).
+MAX_BITS_BY_WORDS = {
+    32: 16,
+    64: 16,
+    128: 32,
+    256: 64,
+    512: 64,
+    1024: 128,
+    2048: 128,
+    4096: 128,
+}
 #: Narrowest valid split-6T HD macro: one bit per half word.
 MIN_BITS = 2
 

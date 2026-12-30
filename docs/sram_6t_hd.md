@@ -43,12 +43,13 @@ Compared to the 1:2:2 cell (`sram_cell_6t_122`, 108 × 270 nm = 0.029160 µm²/b
 
 ## Verification
 
-- **DRC (`gdscheck --process asap7 --suite main`):** **0 violations** on all 10
-  leaf cells, `array_x2x4_6t_111`, `sramcol_x4_6t_111`, `sramcol_x4_6t_111_rep2`,
-  `array_x4x4_6t_111_full`, `end_row_x4_6t_111`, `half_x4x4_6t_111` (both 18 nm
-  and 54 nm wide M3 wordlines), `half_x16x4_6t_111_wl54`, and
-  `half_x256x4_6t_111_wl54` (1,024 words/half = 2,048 words/split column,
-  clean on `ACTIVE.LUP.1` 30 µm latch-up reach).
+- **DRC (`gdscheck --process asap7 --suite main`):** **0 violations** on all 11
+  leaf cells (including `tapcell_cap_6t_111`), `array_x2x4_6t_111`,
+  `sramcol_x4_6t_111`, `sramcol_x4_6t_111_rep2`, `array_x4x4_6t_111_full`,
+  `end_row_x4_6t_111`, `half_x4x4_6t_111` (both 18 nm and 54 nm wide M3
+  wordlines), `half_x16x4_6t_111_wl54`, `half_x256x4_6t_111_wl54` (2,048 words),
+  and `half_x512x4_6t_111_wl54` (4,096 words, using outer `tapcell_cap_6t_111`
+  to stay within `ACTIVE.LUP.1` 30 µm latch-up reach).
 - **LVS (KLayout `asap7.lvs`):** exact netlist match on `half_x4x4_6t_111_noend`,
   `half_x4x4_6t_111`, `half_x4x4_6t_111_wl54`, `half_x16x4_6t_111_wl54`, and
   `sramcol_x4_6t_111_rep2`.
@@ -153,7 +154,8 @@ pin contract as `chipforge_asap7.sram6t.column`:
 ## Full Macro Compiler (`sram6t_hd`)
 
 `chipforge_asap7.sram6t_hd` compiles complete single-port 1RW macros
-`sram6t_hd_<words>x<bits>` (`32..2048` words × `2..128` bits) with the identical
+`sram6t_hd_<words>x<bits>` (`32..4096` words × `2..128` bits, up to **64 KiB /
+524,288 bits**) with the identical
 pin and behavioural contract as `chipforge_asap7.sram6t` (`CLK`, `CEB`, `WEB`,
 `ADDR`, `DIN`, `DOUT`, `VDD`, `VSS`):
 
@@ -181,6 +183,19 @@ pin and behavioural contract as `chipforge_asap7.sram6t` (`CLK`, `CEB`, `WEB`,
     M5 gap between `DL<i>` and `DOUT<i>`.
   - Native `sram_cell_6t_111_rep` (`replica_cells=2`) tracks the 1-fin cell
     read current cleanly across TT/FF/SS without `SRAM.LISD.S.4` violations.
+  - **64 KiB (`512` wordlines/half = `4096` words) architecture:**
+    - Outer cap tapcell (`tapcell_cap_6t_111`, `pass_bl=False`, extended M2
+      supply rails) between `filler_edge_6t_111` and `col_cap_6t_111` (plus
+      `tapcell_dummy_6t_111` in end rows) keeps 512-WL arrays within
+      `ACTIVE.LUP.1` 30 µm latch-up reach with zero floating bitline stubs.
+    - Two-tap wordline strips (`ONE_TAP_STRIP_UM = 28 µm` per tap, inner tap in
+      the spine's 108 nm entry margin outside `SRAMDRC`, zero added width).
+    - 14-track `486 nm` rank band (`GateRowSpec.pin_at` M3 pins for the four
+      mutually disjoint top predecode nets `G2[0..3]`/`G2[4..7]`, sharing one
+      M2 track with `left_tap=True`), plus 2-row tap-limited `b_driver_rows`.
+    - Dual parallel M5 risers (`wrena_m5_tracks = 2`) for `wrena` / `wrenan`
+      above 256 wordlines and 64 bits so the far write driver finishes 56 µm
+      bitline discharge before WL rises even at FF + 188 Ω/µm maximum wires.
   - GDS export preserves `precision = 2.5e-10` (0.25 nm database grid) for
     half-nm 1:1:1 coordinates.
 
@@ -196,7 +211,9 @@ pin and behavioural contract as `chipforge_asap7.sram6t` (`CLK`, `CEB`, `WEB`,
 | `1024x64` | 31.59 × 91.80 = 2,900.0 µm² | **32.78 × 76.03 = 2,492.2 µm²** | **−14.1%** | 143 / 143 |
 | `2048x64` | 59.24 × 92.23 = 5,463.6 µm² | **60.43 × 76.46 = 4,620.4 µm²** | **−15.4%** | 144 / 144 |
 | `1024x128` | 31.59 × 169.13 = 5,342.8 µm² | **32.78 × 139.10 = 4,559.6 µm²** | **−14.7%** | 271 / 271 |
-| `2048x128` | 59.24 × 169.99 = 10,070.0 µm² | **60.43 × 139.10 = 8,405.5 µm²** | **−16.5%** | 272 / 272 |
+| `2048x128` (32 KiB) | 59.24 × 169.99 = 10,070.0 µm² | **60.43 × 139.10 = 8,405.5 µm²** | **−16.5%** | 272 / 272 |
+| `4096x64` (32 KiB) | — | **115.94 × 78.19 = 9,065.4 µm²** | 0.03458 µm²/bit | 145 / 145 |
+| **`4096x128` (64 KiB)** | 114.53 × 172.15 = 19,717.3 µm² | **115.94 × 141.70 = 16,428.0 µm²** | **−16.7%** (**31.91 Mbit/mm²**, 74.5% eff.) | 273 / 273 |
 
 ### Physical & electrical verification
 
@@ -204,12 +221,15 @@ pin and behavioural contract as `chipforge_asap7.sram6t` (`CLK`, `CEB`, `WEB`,
   (vs 390 on `sram6t_32x2`) across `sram6t_hd_32x2` (1.3 s), `64x2` (1.6 s),
   `128x4` (2.5 s), `256x16` (7.8 s), `512x32` (24.2 s, exercising
   `prechn_rows=2`, `prechn_strap=126`, 2 `SAE` risers), `1024x64` (61.5 s,
-  exercising `wordline_m3=54` and `b_split=True`), and **`2048x128`** (119.7 s,
-  32 KiB / 262,144 bits, 60.43 × 139.10 = 8,405.5 µm², −16.5% vs `1:2:2`).
+  exercising `wordline_m3=54` and `b_split=True`), `2048x128` (119.7 s, 32 KiB),
+  `4096x2` (21.8 s), and **`4096x128`** (282.3 s, **64 KiB / 524,288 bits**,
+  115.94 × 141.70 = 16,428.0 µm², 1.22:1 aspect ratio, 31.91 Mbit/mm²).
 - **LVS (`gdsbend` native ASAP7 LVS, `engine="gdsbend"`, `CHIPFORGE_LVS_FALLBACK=fail`, `tie_bodies=False`):**
   **100% match** against **both** hierarchical `macro.netlist` and flat
   `periphery.macro_cdl(spec)` on `sram6t_hd_32x2` (3.7 / 3.1 s), `64x2`
-  (7.4 / 7.7 s), `128x4` (26.9 / 22.9 s), and `256x16` (136.2 / 129.2 s).
+  (7.4 / 7.7 s), `128x4` (26.9 / 22.9 s), `256x16` (136.2 / 129.2 s), and
+  `4096x2` (33.3 / 47.3 s), plus `sram6t_hd_centre_4096x128` (45.5 s, with
+  supply straps).
 - **Clocked BSIM-CMG 107 macro SPICE on Boat.dev:**
   - Full-macro benches (`sram6t_hd/macro_bench.py`, `replica_cells=2`, 2.0 ns period, KLU):
 
@@ -231,21 +251,30 @@ pin and behavioural contract as `chipforge_asap7.sram6t` (`CLK`, `CEB`, `WEB`,
 | `sram6t_hd_2048x128` | `typical` (0.70 V, 25 °C) | Pass | **629.75 ps** (+1.5%) | 319.90 ps | 378.8 mV | 112.70 ps | **3.59301 pJ** (−16.8%) | **3.24657 pJ** (−26.9%) |
 | `sram6t_hd_2048x128` | `fast` (0.77 V, −40 °C) | Pass | **493.51 ps** (−1.4%) | 238.63 ps | 435.7 mV | 76.84 ps | **4.96759 pJ** (−16.5%) | **4.52707 pJ** (−25.5%) |
 | `sram6t_hd_2048x128` | `slow` (0.63 V, 125 °C) | Pass | **871.94 ps** (+4.7%) | 463.42 ps | 321.5 mV | 164.28 ps | **2.65117 pJ** (−17.4%) | **2.39058 pJ** (−27.6%) |
+| `sram6t_hd_4096x2` | `typical` (0.70 V, 25 °C, typ wires) | Pass | **515.56 ps** | 178.30 ps | 247.9 mV | 49.70 ps | **0.48074 pJ** | **0.48835 pJ** |
+| **`sram6t_hd_4096x128`** (addr 0) | `typical` (0.70 V, 25 °C, typ wires) | Pass | **740.66 ps** | 404.26 ps | 289.7 mV | 115.71 ps | **5.37778 pJ** | **5.44986 pJ** |
+| **`sram6t_hd_4096x128`** (addr 4095) | `typical` (0.70 V, 25 °C, typ wires) | Pass | **740.59 ps** | 467.05 ps | 287.4 mV | 115.81 ps | **5.47577 pJ** | **5.50790 pJ** |
+| **`sram6t_hd_4096x128`** (addr 0) | `fast` (0.77 V, −40 °C, typ wires) | Pass | **565.48 ps** | 303.96 ps | 329.5 mV | 83.85 ps | **7.91536 pJ** | **7.90693 pJ** |
+| **`sram6t_hd_4096x128`** (addr 0) | `slow` (0.63 V, 125 °C, typ wires) | Pass | **1047.26 ps** | 527.05 ps | 248.5 mV | 165.68 ps | **3.77896 pJ** | **3.87671 pJ** |
+| **`sram6t_hd_4096x128`** (addr 0) | `fast` (0.77 V, −40 °C, **max wires**) | Pass | **717.68 ps** | 258.33 ps | 298.6 mV | 66.54 ps | **9.28000 pJ** | **9.67385 pJ** |
+| **`sram6t_hd_4096x128`** (addr 0) | `slow` (0.63 V, 125 °C, **max wires**) | Pass | **1187.81 ps** | 548.62 ps | 251.3 mV | 162.37 ps | **4.30914 pJ** | **4.39913 pJ** |
 
-- **Flow collateral & OpenSTA:** `write_views` emits `.gds`, `.cdl`, `.lef`,
-  `.v`, `_{tt,ff,ss}.lib` (OpenSTA `read_liberty` clean with 0 warnings,
-  −36.2% static leakage at `1024x64` TT: `2,378.9 nW` vs `3,725.9 nW`), and
+- **Flow collateral, OpenROAD & OpenSTA:** `write_views` emits `.gds`, `.cdl`,
+  `.lef` (OpenROAD `read_lef` clean with 0 warnings on `4096x128`), `.v`,
+  `_{tt,ff,ss}.lib` (OpenSTA `read_liberty` clean with 0 warnings across
+  `64x8` and `4096x128`; −36.2% static leakage at `1024x64` TT: `2,378.9 nW` vs
+  `3,725.9 nW`; `17.17 µW` at 64 KiB `4096x128` TT = `32.7 pW/bit`), and
   `manifest.json` (`family: "sram6t_hd"`, `ports: "1rw"`, `timing_qualified: false`
-  since Liberty uses the Boat.dev-anchored analytical model rather than full
+  since Liberty uses the SPICE-anchored analytical model rather than full
   extracted PEX signoff).
 
 ### Usage
 
-Generate all flow views for a macro:
+Generate all flow views for a 64 KiB macro:
 
 ```bash
 uv run --with gdstk python -m chipforge_asap7.sram6t_hd.views \
-  --wordlines 128 --bits 64 --output-dir build/sram6t_hd_1024x64
+  --wordlines 512 --bits 128 --output-dir build/sram6t_hd_4096x128
 ```
 
 Use as a ChipForge single-port SRAM provider (auto-registered on `import chipforge_asap7`):
@@ -255,5 +284,5 @@ import chipforge_asap7  # registers "asap7_sram6t_hd"
 from chipforge.memory.factory import get_provider
 
 provider = get_provider("asap7_sram6t_hd")
-mem = provider.create_sram(depth=1024, total_bits=64)  # -> sram6t_hd_1024x64
+mem = provider.create_sram(depth=4096, total_bits=128)  # -> sram6t_hd_4096x128 (64 KiB)
 ```

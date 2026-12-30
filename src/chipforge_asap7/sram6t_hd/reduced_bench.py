@@ -2,7 +2,7 @@
 
 Mirrors the netlist reduction and distributed-RC modeling of
 :mod:`chipforge_asap7.sram6t.characterize` for ``sram6t_hd_<words>x<bits>``
-(up through ``2048x128`` = 32 KiB / 262,144 bits):
+(up through ``4096x128`` = 64 KiB / 524,288 bits):
 
 - full periphery (`sram6t_hd.periphery.macro_devices`) with parallel fingers folded
 - reduced ``Xreplica`` keeping ``replica_cells`` native ``sram_cell_6t_111_rep``
@@ -785,7 +785,7 @@ def reduced_macro_netlist(
             ("wrena", _WRENA_FINS_PER_BIT, 0),
             ("wrenan", 6, 6),
         ):
-            n_tracks = spec.sae_m5_tracks if net == "sae" else 1
+            n_tracks = spec.sae_m5_tracks if net == "sae" else spec.wrena_m5_tracks
             r_m5_eff = OHM_PER_UM["M5"] / n_tracks
             foot_u, foot_l = _feet(net)
             c_m5_eff = CAP_M5_FF_PER_UM * n_tracks

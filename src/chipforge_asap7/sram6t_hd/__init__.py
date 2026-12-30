@@ -1,7 +1,8 @@
 """ASAP7 6T 1:1:1 high-density (HD) SRAM macro compiler.
 
 Compiles DRC-clean, LVS-clean ``sram6t_hd_<words>x<bits>`` single-port 1RW SRAM
-macros (``32..2048`` words x ``2..128`` bits) from a native 108 x 216 nm 1:1:1
+macros (``32..4096`` words x ``2..128`` bits, up to 64 KiB / 524,288 bits) from
+a native 108 x 216 nm 1:1:1
 bitcell (0.023328 um^2/bit, -20.0% bitcell area vs 1:2:2), a pitch-matched
 4,050 x 864 nm two-sided column IO spine, self-timed replica column, centre
 control/decode band, and full flow views (GDS, CDL, LEF 5.8, Verilog, 2D NLDM
@@ -11,6 +12,7 @@ Liberty, and ``manifest.json``).
 from .array import (
     END_ROW_HEIGHT,
     END_ROW_MARGIN,
+    TWO_TAP_WORDLINES,
     WORDLINE_M3_NM,
     array_netlist,
     build_array,
@@ -51,6 +53,7 @@ from .cells import (
     REPLICA_CELL,
     REPLICA_CELL_NETLIST,
     TAP,
+    TAP_CAP,
     TAP_DUMMY,
     CellLibrary,
     build_cell_library,
@@ -145,7 +148,9 @@ __all__ = [
     "ROW_216",
     "SELECT_FINS_PER_BIT",
     "TAP",
+    "TAP_CAP",
     "TAP_DUMMY",
+    "TWO_TAP_WORDLINES",
     "WORDLINE_FF_PER_CELL",
     "WORDLINE_GATE_FF_PER_CELL",
     "WORDLINE_M3_NM",

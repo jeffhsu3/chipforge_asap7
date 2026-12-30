@@ -33,6 +33,7 @@ from chipforge_asap7.sram6t_hd import (
     build_macro,
     estimate_timing,
     macro_cdl,
+    macro_liberty,
     macro_pins,
     macro_verilog,
     reduced_macro_netlist,
@@ -90,6 +91,7 @@ def test_hd_macro_spec_and_area_savings_vs_122():
         (16, 4),
         (32, 16),
         (64, 32),  # exercises prechn_rows=2, prechn_strap=126, 2 SAE risers
+        (512, 2),  # exercises 64 KiB depth: two-tap array/strip, 14-track M3-pinned rank, b_rows=2
     ],
 )
 def test_hd_macro_is_gdscheck_drc_clean(
@@ -200,19 +202,54 @@ def test_write_views_collateral_and_opensta_liberty(tmp_path: Path):
         assert t_2k[c].mode_energy_pj["read"] >= boat_2k_e_rd_pj[c]
         assert t_2k[c].mode_energy_pj["write"] >= boat_2k_e_wr_pj[c]
 
-    # OpenSTA parse check across TT/FF/SS if `sta` is available.
+    # 64 KiB (4096x128) and narrow 4096x2 Liberty bounds distributed-RC SPICE across TT/FF/SS + SS max wires.
+    spec_4k2 = MacroSpec(512, 2)
+    t_4k2_tt = estimate_timing(spec_4k2, "tt")
+    assert t_4k2_tt.nominal_clk_q_ps >= 1.25 * 515.56
+    assert t_4k2_tt.mode_energy_pj["read"] >= 0.48074
+    assert t_4k2_tt.mode_energy_pj["write"] >= 0.48835
+
+    spec_4k = MacroSpec(512, 128)
+    assert spec_4k.wrena_m5_tracks == 2 and spec_4k.sae_m5_tracks == 4
+    assert spec_2k.wrena_m5_tracks == 1
+    red_4k = reduced_macro_netlist(spec_4k, wire_model="rc")
+    assert red_4k.reduction_ratio > 0.99
+    assert red_4k.watched_bits == (0, 63)
+    spice_4k_clk_q_ps = {"ff": 565.48, "tt": 740.66, "ss": 1047.26}
+    spice_4k_e_rd_pj = {"ff": 7.91536, "tt": 5.47577, "ss": 3.77896}
+    spice_4k_e_wr_pj = {"ff": 7.90693, "tt": 5.50790, "ss": 3.87671}
+    t_4k = {c: estimate_timing(spec_4k, c) for c in ("ff", "tt", "ss")}
+    assert t_4k["ff"].nominal_clk_q_ps < t_4k["tt"].nominal_clk_q_ps < t_4k["ss"].nominal_clk_q_ps
+    assert t_4k["ff"].min_period_ps < t_4k["tt"].min_period_ps < t_4k["ss"].min_period_ps
+    assert t_4k["ss"].mode_energy_pj["read"] < t_4k["tt"].mode_energy_pj["read"] < t_4k["ff"].mode_energy_pj["read"]
+    assert t_4k["ff"].nominal_clk_q_ps > 717.68  # bounds FF maximum-wire (188 Ohm/um) SPICE
+    assert t_4k["ss"].nominal_clk_q_ps > 1187.81  # bounds SS maximum-wire (188 Ohm/um) SPICE
+    for c in ("ff", "tt", "ss"):
+        assert t_4k[c].nominal_clk_q_ps > t_2k[c].nominal_clk_q_ps
+        assert t_4k[c].nominal_clk_q_ps >= 1.25 * spice_4k_clk_q_ps[c]
+        assert t_4k[c].mode_energy_pj["read"] >= spice_4k_e_rd_pj[c]
+        assert t_4k[c].mode_energy_pj["write"] >= spice_4k_e_wr_pj[c]
+        assert t_4k[c].min_pulse_width_high_ps + t_4k[c].min_pulse_width_low_ps < t_4k[c].min_period_ps
+
+    # OpenSTA parse check across TT/FF/SS (including 64 KiB 4096x128 Liberty) if `sta` is available.
     sta = shutil.which("sta")
     if sta is not None:
+        lib_4k_paths = {}
         for corner in ("tt", "ff", "ss"):
-            run = subprocess.run(
-                [sta, "-no_init", "-exit"],
-                input=f"read_liberty {paths[corner]}\nexit\n",
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            assert run.returncode == 0, f"OpenSTA failed on {corner}: {run.stderr}"
-            assert not run.stderr.strip(), f"OpenSTA warning on {corner}: {run.stderr}"
+            p4k = tmp_path / f"{spec_4k.name}_{corner}.lib"
+            p4k.write_text(macro_liberty(spec_4k, corner, 16428.0, timing=t_4k[corner]))
+            lib_4k_paths[corner] = p4k
+        for corner in ("tt", "ff", "ss"):
+            for lib_p in (paths[corner], lib_4k_paths[corner]):
+                run = subprocess.run(
+                    [sta, "-no_init", "-exit"],
+                    input=f"read_liberty {lib_p}\nexit\n",
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                assert run.returncode == 0, f"OpenSTA failed on {lib_p.name}: {run.stderr}"
+                assert not run.stderr.strip(), f"OpenSTA warning on {lib_p.name}: {run.stderr}"
 
     # CLI smoke check.
     cli_out = tmp_path / "cli"
@@ -243,7 +280,17 @@ def test_chipforge_sram6t_hd_backend_and_behavioral_contract(tmp_path: Path):
     provider = factory.get_provider(ASAP7_SRAM6T_HD_BACKEND)
     assert provider is not None
 
-    for depth, bits in [(32, 8), (64, 16), (256, 64), (512, 128), (1024, 128), (2048, 128), (4096, 64)]:
+    for depth, bits in [
+        (32, 8),
+        (64, 16),
+        (256, 64),
+        (512, 128),
+        (1024, 128),
+        (2048, 128),
+        (4096, 64),
+        (4096, 128),
+        (8192, 128),
+    ]:
         grid = plan(depth, bits)
         assert grid.words in MACRO_WORDS
         assert grid.depth >= depth and sum(grid.slices) >= bits
@@ -255,15 +302,23 @@ def test_chipforge_sram6t_hd_backend_and_behavioral_contract(tmp_path: Path):
             assert parse_macro_name(name) is not None
             assert f"module {name}(" in blackbox_verilog(name)
 
+    # 64 KiB (4096 x 128) compiles to a single HD macro; 128 KiB (8192 x 128) takes 2 banks.
+    p64k = plan(4096, 128)
+    assert (p64k.words, p64k.slices, p64k.banks) == (4096, (128,), 1)
+    assert p64k.macro_names == ["sram6t_hd_4096x128"]
+    p128k = plan(8192, 128)
+    assert (p128k.words, p128k.slices, p128k.banks) == (4096, (128,), 2)
+
     mb = provider.create_multibank_sram(512, 128, num_banks=2)
     assert isinstance(mb, Asap7Sram6tHdMultiBank)
     assert mb.macro_names == ["sram6t_hd_256x64"]
 
-    # Behavioral Migen simulation across 2 banks.
-    depth, bits = 2100, 48
+    # Behavioral Migen simulation across 2 banks (> 4096 words).
+    depth, bits = 4200, 48
     dut = Asap7Sram6tHdBanked(depth, bits, behavioral=True)
+    assert dut.plan.words == 4096 and dut.plan.banks == 2
     rng = random.Random(7)
-    addrs = sorted(set(rng.sample(range(depth), 24) + [0, 2047, 2048, depth - 1]))
+    addrs = sorted(set(rng.sample(range(depth), 24) + [0, 4095, 4096, depth - 1]))
     ref: dict[int, int] = {}
 
     def tb():
@@ -294,7 +349,8 @@ def test_chipforge_sram6t_hd_backend_and_behavioral_contract(tmp_path: Path):
     if shutil.which("iverilog") is not None:
         from migen.fhdl.verilog import convert
 
-        mem = Asap7Sram6tHdBanked(2100, 32)
+        mem = Asap7Sram6tHdBanked(4200, 32)
+        assert mem.plan.words == 4096 and mem.plan.banks == 2
         ios = {mem.cs, mem.we, mem.adr, mem.dat_w, mem.dat_r}
         (tmp_path / "dut.v").write_text(str(convert(mem, ios=ios, name="dut")))
         models = [
@@ -324,7 +380,7 @@ def test_chipforge_sram6t_hd_backend_and_behavioral_contract(tmp_path: Path):
             f"  for (i = 0; i < {mem.depth}; i = i + 1) known[i] = 0;",
             "  @(negedge clk) rst = 0;",
         ]
-        span = [0, 1, 2047, 2048, 2099]
+        span = [0, 1, 4095, 4096, 4199]
         for _ in range(80):
             addr = rng.choice(span)
             w = int(rng.random() < 0.5)

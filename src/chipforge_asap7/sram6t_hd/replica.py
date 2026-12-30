@@ -29,12 +29,20 @@ from ..sram6t.jogs import Shape, on_tracks, pack_jogs, span
 from .array import (
     END_ROW_HEIGHT,
     END_ROW_MARGIN,
+    TWO_TAP_WORDLINES,
     build_end_row,
     build_row,
     half_geometry,
 )
 from .bitline_mux_216 import ROW_216
-from .cells import CAP, EDGE_FILLER, REPLICA_CELL, REPLICA_CELL_NETLIST, CellLibrary
+from .cells import (
+    CAP,
+    EDGE_FILLER,
+    REPLICA_CELL,
+    REPLICA_CELL_NETLIST,
+    TAP_CAP,
+    CellLibrary,
+)
 from .column import (
     MUX,
     ColumnSpec,
@@ -171,6 +179,7 @@ def _build_replica_left_half(cells: CellLibrary, wordlines: int, replica_cells: 
     row_rep = build_row(cells, wordlines, replica_cells=replica_cells)
     row_std = build_row(cells, wordlines)
     cap = cells.cells[CAP]
+    cap_tap = cells.cells[TAP_CAP] if wordlines > TWO_TAP_WORDLINES else None
     filler = cells.cells[EDGE_FILLER]
     h = ROW_216 / 1000.0
     height = g["height"]
@@ -197,6 +206,14 @@ def _build_replica_left_half(cells: CellLibrary, wordlines: int, replica_cells: 
                         rotation=math.pi,
                     )
                 )
+                if cap_tap is not None:
+                    arr.add(
+                        gdstk.Reference(
+                            cap_tap,
+                            origin=(-2.0 * cap_w, (r + 1) * h),
+                            x_reflection=True,
+                        )
+                    )
             else:
                 arr.add(gdstk.Reference(row, origin=(0.0, r * h - ry0)))
                 arr.add(
@@ -207,7 +224,9 @@ def _build_replica_left_half(cells: CellLibrary, wordlines: int, replica_cells: 
                         x_reflection=True,
                     )
                 )
-        rect(arr, (-cap_w, 0.0, g["width"] - g["array_x"], height), BOUNDARY)
+                if cap_tap is not None:
+                    arr.add(gdstk.Reference(cap_tap, origin=(-2.0 * cap_w, r * h)))
+        rect(arr, (-(cap_w + g["cap_tap_width"]), 0.0, g["width"] - g["array_x"], height), BOUNDARY)
 
     half = library.new_cell(name)
     for r in range(MUX):

@@ -92,6 +92,9 @@ def centre_targets(
     targets = [Target(net, io_x + pins[pin][1][0] / 1000) for pin, net in SPINE_NETS.items()]
     for _ in range(spec.sae_m5_tracks - 1):
         targets.append(Target("SAE", io_x + pins["SAE"][1][0] / 1000))
+    for net, pin in (("wrena", "WRENA"), ("wrenan", "WRENAN")):
+        for _ in range(spec.wrena_m5_tracks - 1):
+            targets.append(Target(net, io_x + pins[pin][1][0] / 1000))
     for pin in ("PRECHN", "PRECHN_R"):
         x = io_x + pins[pin][1][0] / 1000
         for _ in range(spec.prechn_m5_tracks - 1):
@@ -111,10 +114,15 @@ def centre_targets(
         if spec.b_split:
             xs = tuple(control_x0 + x / 1000 for x in spec.b_riser_nm[j])
         targets += [Target(f"B[{j}]", x, first=True) for x in xs]
+    x_left, _, _, _ = edge_boundary(strips)
     for i, net in enumerate(rows["L"].right):
         targets.append(
             Target(net, centre + 0.15 + i * LITERAL_PITCH, ("top",), pad=True, direction=1)
         )
+    for net in rows["L"].inputs:
+        if net not in rows["L"].right:
+            _, (px, _) = rows["L"].pin_positions[net]
+            targets.append(Target(net, x_left + px / 1000, ("top",), pad=True, first=True))
     for net, x in replica_targets(spec, cells).items():
         targets.append(Target(net, x, ("top",)))
     for i, net in enumerate(rows["R"].right):
@@ -123,6 +131,14 @@ def centre_targets(
                 net, centre - 0.15 - i * LITERAL_PITCH, ("bottom",), pad=True, direction=-1
             )
         )
+    for net in rows["R"].inputs:
+        if net not in rows["R"].right:
+            _, (px, _) = rows["R"].pin_positions[net]
+            targets.append(
+                Target(
+                    net, 2 * centre - (x_left + px / 1000), ("bottom",), pad=True, first=True
+                )
+            )
     return targets
 
 
@@ -296,25 +312,30 @@ def build_centre_band(spec: MacroSpec, cells: CellLibrary) -> CentreBand:
             side = "L" if up else "R"
             literal_x[side].append(x)
             row = rows[side]
-            _, (px, py) = row.pin_positions[t.net]
+            metal, (px, py) = row.pin_positions[t.net]
             y = row_y(side, py)
             gx = x_left + px / 1000
             edge = gx if side == "L" else 2 * centre - gx
             t_gap = t1 if side == "L" else t2
-            rect(
-                cell,
-                (min(edge, x) - 0.001, um(y - 9), max(edge, x) + 0.020, um(y + 9))
-                if side == "L"
-                else (min(edge, x) - 0.020, um(y - 9), max(edge, x) + 0.001, um(y + 9)),
-                M2,
-            )
-            rect(cell, (x - 0.009, um(y - 9), x + 0.009, um(y + 9)), V2)
-            lo, hi = sorted((y, t_gap))
-            rect(cell, (x - 0.009, um(lo - 17), x + 0.009, um(hi + 17)), M3)
-            cell.add(
-                gdstk.Reference(via34, (x, um(t_gap))), gdstk.Reference(via45, (x, um(t_gap)))
-            )
-            rect(cell, (x - 0.024, um(t_gap - 12), x + 0.024, um(t_gap + 12)), M4)
+            if metal == "M3":
+                lo, hi = sorted((y, t_gap))
+                rect(cell, (edge - 0.009, um(lo - 17), edge + 0.009, um(hi + 17)), M3)
+                jog(edge, x, t_gap)
+            else:
+                rect(
+                    cell,
+                    (min(edge, x) - 0.001, um(y - 9), max(edge, x) + 0.020, um(y + 9))
+                    if side == "L"
+                    else (min(edge, x) - 0.020, um(y - 9), max(edge, x) + 0.001, um(y + 9)),
+                    M2,
+                )
+                rect(cell, (x - 0.009, um(y - 9), x + 0.009, um(y + 9)), V2)
+                lo, hi = sorted((y, t_gap))
+                rect(cell, (x - 0.009, um(lo - 17), x + 0.009, um(hi + 17)), M3)
+                cell.add(
+                    gdstk.Reference(via34, (x, um(t_gap))), gdstk.Reference(via45, (x, um(t_gap)))
+                )
+                rect(cell, (x - 0.024, um(t_gap - 12), x + 0.024, um(t_gap + 12)), M4)
             if side == "L":
                 rect(cell, (x - 0.012, um(block_top), x + 0.012, um(t1 + END_ABOVE)), M5)
             else:
