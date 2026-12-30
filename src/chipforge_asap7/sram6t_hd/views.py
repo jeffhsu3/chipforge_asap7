@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from ..devices.rom_wire import FITTED_OHM_PER_UM
+from ..sram6t.periphery import FINGER_FINS, LATCH_CLOCK_FINS, latch_track_rc
 from ..sram6t.views import (
     _CAP_M4_FF_PER_UM,
     _CAP_M5_FF_PER_UM,
@@ -48,7 +49,6 @@ from ..sram6t.views import (
     _simulated,
     clk_to_pn_ps,
     flow_name,
-    latch_clock_wire_ps,
     macro_lef,
 )
 from ..sram_liberty import (
@@ -64,6 +64,7 @@ from ..sram_liberty import (
 )
 from .periphery import (
     COLUMN_UM,
+    DLCK_FINS_PER_BIT,
     WRENAN_FINS_PER_BIT,
     MacroSpec,
     macro_devices,
@@ -134,11 +135,50 @@ _HD_512WL_WRITE_ENERGY_NARROW = 1.83
 _HD_512WL_WRITE_ENERGY_WIDE = 1.75
 
 #: Exact drawn fin counts for 1:1:1 HD static leakage accounting:
-#: 6 SRAM-Vt fins/bitcell (-40% vs 1:2:2's 10 fins), 242 RVT fins/spine
-#: (-14.8% vs 284 fins), and 48 RVT fins/column in cap + dummy cells.
+#: 6 SRAM-Vt fins/bitcell (-40% vs 1:2:2's 10 fins), 258 RVT fins/spine
+#: (242 mux/WD/SA/OL + 16 pitch-matched 8T 2-fin DinLatch), and 48 RVT
+#: fins/column in cap + dummy cells.
 _BITCELL_FINS = 6
-_SPINE_FINS = 242
+_SPINE_FINS = 258
 _COL_CAP_DUMMY_FINS = 8 * (3 + 3)
+#: Horizontal M4 distance (um) from DinLatch.DIN inside the 4,482 nm spine to
+#: the right edge of the spine (+ right half-array width = full DIN M4 length).
+_DIN_SPINE_TO_ARRAY_UM = 3.45
+
+
+def _hd_lck_and_dlck_wire_ps(spec: MacroSpec) -> tuple[float, float]:
+    """Return ``(addr_web_clock_wire_ps, din_clock_wire_ps)`` on ``FITTED_OHM_PER_UM``.
+
+    ``ADDR``/``WEB`` sit in a single compact centre-band latch row on ``LCK``;
+    ``DIN`` latches sit pitch-matched in every 864 nm stack column clocked by
+    dual ``DLCK``/``DLCKB`` M5 risers.
+    """
+    c_fin = spec.model.c_fin_fF
+    ohm, ff = spec.lck_wire_on(FITTED_OHM_PER_UM)
+    f_dlckb, _ = spec.dlck_fingers
+    first = sum(row.clock_fingers[0] for row in spec.latch_rows) + f_dlckb
+    lck_ps = ohm * (ff / 2.0 + FINGER_FINS * first * c_fin) / 1000.0
+
+    track_ps = 0.0
+    for row in spec.latch_rows:
+        latches = {"l": row.lead_slot, "r": row.latches - row.lead_slot}
+        for side, (side_ohm, side_ff) in latch_track_rc(row, FITTED_OHM_PER_UM).items():
+            track_ps = max(
+                track_ps,
+                side_ohm * (side_ff + LATCH_CLOCK_FINS * latches[side] * c_fin) / 1000.0,
+            )
+
+    hu = len(spec.halves["U"])
+    stack_um = max(0.5, hu - 1) * COLUMN_UM
+    band_um = 4.0
+    tracks = spec.dlck_m5_tracks
+    r_u = FITTED_OHM_PER_UM["M5"] / tracks
+    c_band = tracks * band_um * _CAP_M5_FF_PER_UM
+    c_stack = tracks * stack_um * _CAP_M5_FF_PER_UM + hu * DLCK_FINS_PER_BIT * c_fin
+    dlck_ps = (
+        r_u * band_um * (0.5 * c_band + c_stack) + 0.5 * r_u * stack_um * c_stack
+    ) / 1000.0
+    return lck_ps + track_ps, lck_ps + dlck_ps
 
 
 def macro_verilog(spec: MacroSpec) -> str:
@@ -302,31 +342,46 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
         2,
     )
 
-    latch_close_ps = (
+    aw_wire_ps, din_wire_ps = _hd_lck_and_dlck_wire_ps(spec)
+    lck_drive_ps = _LATCH_DRIVE_PS[c_key] * spec.lck_wire[1] / spec.latch_clock_fingers
+    aw_close_ps = (
         _LATCH_CLOSE_PS[c_key]
-        + _LATCH_WIRE_FACTOR * latch_clock_wire_ps(spec) * max(1.0, rc_scale)
-        + _LATCH_DRIVE_PS[c_key] * spec.lck_wire[1] / spec.latch_clock_fingers
+        + _LATCH_WIRE_FACTOR * aw_wire_ps * max(1.0, rc_scale)
+        + lck_drive_ps
     )
+    din_close_ps = (
+        _LATCH_CLOSE_PS[c_key]
+        + _LATCH_WIRE_FACTOR * din_wire_ps * max(1.0, rc_scale)
+        + lck_drive_ps
+    )
+    half_w_um = (spec.half_end_nm + (spec.wordlines + 2) * 108) / 1000.0
+    din_m4_um = half_w_um + _DIN_SPINE_TO_ARRAY_UM
+    din_m4_r = FITTED_OHM_PER_UM["M4"] * din_m4_um
+    din_m4_c = din_m4_um * _CAP_M4_FF_PER_UM
+    din_m4_t50_ps = (
+        (0.38 * din_m4_r * din_m4_c + 0.69 * din_m4_r * (4.0 * c_fin)) / 1000.0
+    ) * max(1.0, rc_scale)
+
     addr_decode_extra = 2.0 * max(0, spec.upper_bits - 2) * d_scale
     setup_ps = {
         "CEB": round(MARGIN * 28.0 * d_scale, 2),
         "WEB": round(MARGIN * 30.0 * d_scale, 2),
         "ADDR": round(MARGIN * (30.0 * d_scale + addr_decode_extra), 2),
-        "DIN": round(MARGIN * 28.0 * d_scale, 2),
+        "DIN": round(MARGIN * (28.0 * d_scale + din_m4_t50_ps), 2),
     }
     hold_ps = {
         "CEB": round(MARGIN * ENABLE_HOLD * d_scale, 2),
-        "WEB": round(MARGIN * latch_close_ps, 2),
-        "ADDR": round(MARGIN * latch_close_ps, 2),
-        "DIN": round(MARGIN * latch_close_ps, 2),
+        "WEB": round(MARGIN * aw_close_ps, 2),
+        "ADDR": round(MARGIN * aw_close_ps, 2),
+        "DIN": round(MARGIN * din_close_ps, 2),
     }
 
     # ── 4. Pin capacitances (fF) ─────────────────────────────────────────────
     devs = macro_devices(spec)
     clk_fins = sum(d.fins for d in devs if d.gate == "CLK")
     ctrl_w_um = spec.control_width_nm / 1000.0
-    total_latches = 2 + spec.address_bits + spec.bits
-    ctrl_h_um = 5.0 + 0.14 * spec.bits + 0.025 * spec.wordlines
+    total_latches = 2 + spec.address_bits
+    ctrl_h_um = 3.0 + 0.015 * spec.bits + 0.003 * spec.wordlines
     clk_cap = round(
         clk_fins * c_fin
         + (ctrl_w_um + 0.55 * ctrl_h_um) * _CAP_M4_FF_PER_UM
@@ -334,14 +389,13 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
         3,
     )
     latch_d_cap = 6.0 * c_fin
+    din_latch_cap = 4.0 * c_fin
     input_caps_ff = {
         "CLK": clk_cap,
         "CEB": round(latch_d_cap + (0.35 * ctrl_w_um + 0.5) * _CAP_M4_FF_PER_UM, 3),
         "WEB": round(latch_d_cap + (0.45 * ctrl_w_um + 0.5) * _CAP_M4_FF_PER_UM, 3),
         "ADDR": round(latch_d_cap + (0.55 * ctrl_w_um + 0.8) * _CAP_M4_FF_PER_UM, 3),
-        "DIN": round(
-            latch_d_cap + (0.45 * ctrl_w_um + 0.15 * ctrl_h_um) * _CAP_M4_FF_PER_UM, 3
-        ),
+        "DIN": round(din_latch_cap + din_m4_c, 3),
     }
 
     max_slew = max(slew_rise[-1][-1], slew_fall[-1][-1])

@@ -68,15 +68,19 @@ from .column import (
     io_spec,
     prechn_strap_boxes,
 )
+from .din_latch import DIN_LATCH_PINS, DinLatchSpec, build_din_latch
 from .macro import Macro, build_macro, macro_layout_pins
 from .macro_bench import Cycle, MacroResult, default_cycles, run_macro_bench
 from .periphery import (
     COLUMN_UM,
+    DLCK_FANOUT,
+    DLCK_FINS_PER_BIT,
     PRECHN_FINS_PER_BIT,
     SELECT_FINS_PER_BIT,
     WORDLINE_FF_PER_CELL,
     WORDLINE_GATE_FF_PER_CELL,
     MacroSpec,
+    hd_mode_row,
     macro_cdl,
     macro_devices,
     macro_pins,
@@ -127,6 +131,9 @@ __all__ = [
     "CELL_WIDTH_NM",
     "COLUMN_UM",
     "CORNERS",
+    "DIN_LATCH_PINS",
+    "DLCK_FANOUT",
+    "DLCK_FINS_PER_BIT",
     "DUMMY",
     "DUMMY_CAP_CORNER",
     "DUMMY_CORNER",
@@ -159,6 +166,7 @@ __all__ = [
     "ColumnSpec",
     "CornerTiming",
     "Cycle",
+    "DinLatchSpec",
     "Macro",
     "MacroResult",
     "MacroSpec",
@@ -173,6 +181,7 @@ __all__ = [
     "build_cell_library",
     "build_centre_band",
     "build_column",
+    "build_din_latch",
     "build_end_row",
     "build_half",
     "build_macro",
@@ -193,6 +202,7 @@ __all__ = [
     "flow_name",
     "half_geometry",
     "half_netlist",
+    "hd_mode_row",
     "io_spec",
     "macro_cdl",
     "macro_devices",

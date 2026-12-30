@@ -157,6 +157,9 @@ def idle_state(spec: MacroSpec) -> dict[str, int]:
     state = {f"xm.c_{n.lower()}": v for n, v in local.items()}
     state |= {f"xm.{n.lower()}": v for n, v in prechn_chain_idle(spec).items()}
     state |= {
+        "xm.lck": 0,
+        "xm.dlck": 0,
+        "xm.dlckb": 1,
         "xm.prechn": 0,
         "xm.wlen": 0,
         "xm.sample": 0,
