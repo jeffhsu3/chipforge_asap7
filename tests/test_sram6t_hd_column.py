@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from chipforge_asap7.layout.transform import edge_boundary
+from chipforge_asap7.sram6t.control_end import _snap_track
 from chipforge_asap7.sram6t_hd import (
     M2_Y_216,
     ROW_216,
@@ -33,6 +34,11 @@ from chipforge_asap7.sram6t_hd.column_bench import (
     _schedule,
     bench_spec,
 )
+from chipforge_asap7.sram6t_hd.din_latch import DinLatchSpec, build_din_latch
+from chipforge_asap7.sram6t_hd.periphery import MacroSpec
+from chipforge_asap7.sram6t_hd.replica import build_replica_column, replica_targets
+from chipforge_asap7.sram6t_hd.stack import build_stack, stack_pins
+from chipforge_asap7.sram6t_hd.supply import straps
 from chipforge_asap7.verification.drc import drc_counts, find_gdscheck, run_drc
 from chipforge_asap7.verification.lvs import run_lvs
 from chipforge_asap7.verification.lvs_engine import gdsbend_root
@@ -106,22 +112,35 @@ def test_mux_216_geometry_and_tracks():
         SidewaysMux216Spec(bitline_entry=(186.5, 83.5))
 
 
+def test_din_latch_geometry_and_pins():
+    spec = DinLatchSpec()
+    assert spec.width == 432 and spec.height == 648
+    assert spec.pins == ("DIN", "DLCK", "DLCKB", "Q", "VDD", "VSS")
+    assert len(spec.devices) == 8
+    assert spec.track_x["Q"] - spec.track_x["DIN"] == 324
+
+
 def test_spine_216_geometry_pins_and_area():
     spec = io_spec()
     assert spec.height == 4 * 216 == 864
     assert spec.height % 48 == 0  # exact 18 M4 tracks per column
-    assert spec.width == 4050
-    # 4.050 x 0.864 um = 3.4992 um^2, smaller than the compact 270 nm split spine (3.7325 um^2).
-    assert (spec.width * spec.height) / 1e6 == pytest.approx(3.4992)
-    assert (spec.width * spec.height) / 1e6 < 3.456 * 1.080
+    assert spec.width == 4482  # 4050 + 432 nm pitch-matched 8T DinLatchSpec
+    assert (spec.width * spec.height) / 1e6 == pytest.approx(3.872448)
+
+    spec_nodl = SplitIoColumn216Spec(din_latch=None)
+    assert spec_nodl.width == 4050
+    assert (spec_nodl.width * spec_nodl.height) / 1e6 == pytest.approx(3.4992)
 
     pins = spec.pin_positions
     for r in range(4):
         for net in ("BL", "BLN", "YSEL", "YSELN"):
             (_, (x, y)), (_, (xr, yr)) = pins[f"{net}[{r}]"], pins[f"{net}_R[{r}]"]
             assert (xr, yr) == (spec.width - x, y)
-    assert "PRECHN_R" in spine_pins(spec)
-    assert "OE" not in spine_pins(spec) and "OEB" not in spine_pins(spec)
+    sp_pins = spine_pins(spec)
+    assert "PRECHN_R" in sp_pins
+    assert {"DIN", "DLCK", "DLCKB"} <= set(sp_pins)
+    assert "D" not in sp_pins
+    assert "OE" not in sp_pins and "OEB" not in sp_pins
 
     spec_oe = io_spec(tie_oe=False)
     assert "OE" in spine_pins(spec_oe) and "OEB" in spine_pins(spec_oe)
@@ -161,11 +180,11 @@ def test_column_geometry_pins_and_netlist(cells):
     ]
     assert full_masters.count("end_row_6t_111_x4") == 4
 
-    # Area savings vs 1:2:2 split column at 1024 and 2048 words.
+    # Area savings vs 1:2:2 split column at 1024 words (including integrated 1-bit DIN latch).
     w1024 = 2 * (128 + 4) * 0.108 + io_spec().width / 1000.0
     a1024_hd = w1024 * 0.864
     a1024_122 = (2 * (128 + 4) * 0.108 + 3.456) * 1.080
-    assert a1024_hd / a1024_122 < 0.82  # > 18% area savings
+    assert a1024_hd / a1024_122 < 0.84  # > 16% area savings even before centre-band compaction
 
 
 def test_column_bench_schedule_keeps_idle_half_precharged():
@@ -371,6 +390,129 @@ def test_split_column_gdsbend_lvs_physical_taps(
         )
         assert res.report.name == "layout.gdsbend.json"
         assert res.matched, f"gdsbend LVS mismatch for {spec.name}"
+
+
+@pytest.mark.slow
+def test_din_latch_and_stack_drc_lvs(cells, tmp_path: Path, monkeypatch, require_gdscheck, require_gdsbend):
+    import gdspy
+    import gdstk
+
+    from chipforge_asap7.devices.row_support import RowSupportSpec, build_row_support
+    from chipforge_asap7.devices.rowcell import label, m3_column, square
+    from chipforge_asap7.layout.layers import box
+
+    monkeypatch.setenv("CHIPFORGE_LVS_FALLBACK", "fail")
+
+    # 1. Standalone DinLatchSpec + 2-CPP tap: 0 DRC and physical-tap gdsbend LVS MATCH.
+    dl_spec = DinLatchSpec()
+
+    def build_tapped(lib):
+        dl = build_din_latch(dl_spec, lib=lib, draw_pin_labels=False)
+        tap = build_row_support(
+            RowSupportSpec(stack=dl_spec.stack, kind="tap", width_cpp=2),
+            lib=lib,
+            draw_pin_labels=False,
+        )
+        top = lib.new_cell("dinlatch_with_tap_test")
+        top.add(gdspy.CellReference(dl, origin=(0, 0)))
+        top.add(gdspy.CellReference(tap, origin=(dl_spec.width, 0)))
+        for pin, (metal, origin) in dl_spec.pin_positions.items():
+            if pin not in ("VDD", "VSS"):
+                label(top, pin, metal, origin)
+        for y_rail, net in dl_spec.rails:
+            label(top, net, "M1", (dl_spec.width / 2, y_rail))
+        x_vss = dl_spec.width + 108 + 36
+        for y_rail in (0, 648):
+            box(top, "M1", dl_spec.width + 108, y_rail - 9, x_vss + 14, y_rail + 9)
+            square(top, "V1", x_vss, y_rail)
+            box(top, "M2", x_vss - 17, y_rail - 9, x_vss + 17, y_rail + 9)
+            square(top, "V2", x_vss, y_rail)
+        m3_column(top, x_vss, -14, 648 + 14)
+        box(top, "BOUNDARY", 0, 0, dl_spec.width + 108, dl_spec.height)
+        return top
+
+    cname, gds = _build_gdspy_to_gds(build_tapped, tmp_path / "dinlatch_tap.gds")
+    assert drc_counts(run_drc(gds, tmp_path / "drc_dl", cell_name=cname)) == {}
+    cdl = tmp_path / f"{cname}.cdl"
+    cdl.write_text(dl_spec.netlist(name=cname))
+    res = run_lvs(
+        gds,
+        cdl,
+        tmp_path / "lvs_dl",
+        cell_name=cname,
+        tie_bodies=False,
+        merge_fin_diffusion=True,
+        engine="gdsbend",
+    )
+    assert res.matched
+
+    # 2. Replica column DRC=0 with transparent DIN latch tie-off (DLCK=VSS, DLCKB=VDD).
+    mspec = MacroSpec(8, 8)
+    g = half_geometry(cells, 8)
+    io = io_spec()
+    col_w = 2 * g["width"] + io.width / 1000.0
+    sp_straps = straps(-108, round((col_w + 0.108) * 1000))
+    rt = replica_targets(mspec, cells)
+    rep = build_replica_column(
+        cells,
+        mspec,
+        {
+            "RWLR": _snap_track(rt["RWLR"] * 1000) / 1000,
+            "RBLR": _snap_track(rt["RBLR"] * 1000) / 1000,
+            "PRECHN": _snap_track((g["width"] + io.pin_positions["PRECHN"][1][0] / 1000) * 1000)
+            / 1000,
+        },
+        sp_straps,
+    )
+    lib_rep = gdstk.Library(unit=1e-6, precision=2.5e-10)
+    wrap_rep = lib_rep.new_cell("wrap_rep_test")
+    wrap_rep.add(gdstk.Reference(rep.cell, (0.0, 0.162)))
+    for dep in (rep.cell, *rep.cell.dependencies(True)):
+        lib_rep.add(dep)
+    gds_rep = tmp_path / "rep.gds"
+    lib_rep.write_gds(str(gds_rep))
+    assert drc_counts(run_drc(gds_rep, tmp_path / "drc_rep", cell_name=wrap_rep.name)) == {}
+
+    # 3. Standalone stack (8x8): horizontal M4 DIN<i>, spine-local M5 DOUT<i>, DRC=0, LVS=MATCH.
+    io_x = round(g["width"] * 1000)
+    used: set[int] = set()
+
+    def alloc(target_nm: float) -> float:
+        base = _snap_track(target_nm)
+        step = 0
+        while True:
+            for c in (base,) if step == 0 else (base + step * 48, base - step * 48):
+                if c not in used:
+                    used.add(c)
+                    return c / 1000.0
+            step += 1
+
+    pins = io.pin_positions
+    entries = {
+        "SAE": alloc(io_x + pins["SAE"][1][0]),
+        "wrena": alloc(io_x + pins["WRENA"][1][0]),
+        "wrenan": alloc(io_x + pins["WRENAN"][1][0]),
+        "DLCK": alloc(io_x + pins["DLCK"][1][0]),
+        "DLCKB": alloc(io_x + pins["DLCKB"][1][0]),
+    }
+    st = build_stack(cells, mspec, "U", entries, sp_straps, tracks=12)
+    assert set(stack_pins(mspec, "U")) >= {"DIN<0>", "DIN<3>", "DOUT<0>", "DOUT<3>", "DLCK", "DLCKB"}
+    dout_xs = [lb.origin[0] * 1000 for lb in st.cell.labels if lb.text.startswith("DOUT<")]
+    assert len(dout_xs) == 4 and all(io_x < x < io_x + io.width for x in dout_xs)
+    gds_st = _write_gdstk_cell(st.cell, tmp_path / "stack_8x8.gds")
+    assert drc_counts(run_drc(gds_st, tmp_path / "drc_st", cell_name=st.cell.name)) == {}
+    cdl_st = tmp_path / "stack_8x8.cdl"
+    cdl_st.write_text(st.netlist)
+    res_st = run_lvs(
+        gds_st,
+        cdl_st,
+        tmp_path / "lvs_st",
+        cell_name=st.cell.name,
+        tie_bodies=False,
+        merge_fin_diffusion=True,
+        engine="gdsbend",
+    )
+    assert res_st.matched
 
 
 # ── SPICE transient verification ──────────────────────────────────────────────

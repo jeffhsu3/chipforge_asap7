@@ -22,7 +22,8 @@ Column pin contract (identical to :mod:`chipforge_asap7.sram6t.column`):
 ``PRECHN``                   left bitline precharge, active low
 ``YSEL_R[r]``..., ``PRECHN_R``  the same for the right half
 ``SAE``                      sense enable (single phase: low precharges)
-``D``, ``WRENA``, ``WRENAN``   write data and the write driver's enables
+``DIN``, ``DLCK``, ``DLCKB``   write data and dual-phase DIN latch clocks
+``WRENA``, ``WRENAN``          write driver enables
 ``Q``                        output latch output (always driven when ``tie_oe=True``)
 ``VDD``, ``VSS``             unified column supply rails
 ==========================  ==================================================
@@ -170,7 +171,9 @@ def column_pins(spec: ColumnSpec) -> list[str]:
         *(f"{net}_R[{r}]" for net in ("YSEL", "YSELN") for r in rows),
         "PRECHN_R",
         "SAE",
-        "D",
+        "DIN",
+        "DLCK",
+        "DLCKB",
         "WRENA",
         "WRENAN",
         *enables,

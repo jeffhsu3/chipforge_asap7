@@ -109,7 +109,11 @@ def replica_nets(spec: MacroSpec) -> dict[str, str]:
         "PRECHN": "PRECHN",
         "PRECHN_R": "PRECHN",
         "SAE": "VSS",
-        "D": "VSS",
+        # Keep the replica's pitch-matched DIN latch transparent (DLCK=VSS, DLCKB=VDD)
+        # with DIN=VSS so X=VSS, Y=VDD, DL=VSS deterministically (no BSIM-CMG DC metastability).
+        "DIN": "VSS",
+        "DLCK": "VSS",
+        "DLCKB": "VDD",
         "WRENA": "VSS",
         "WRENAN": "VDD",
         "Q": "RPQ",
@@ -330,11 +334,20 @@ def build_replica_column(
     vss_r, vdd_r = pin_x("VSS.R"), pin_x("VDD.R")
     windows = {
         "SAE": (540, 684),
-        "WRENAN": (270, 396),
-        "WRENA": (252, 396),
-        "D": (252, 396),
+        "DIN": (540, 729),
+        "WRENAN": (270, 426),
+        "WRENA": (252, 426),
+        "DLCK": (252, 426),
+        "DLCKB": (252, 426),
     }
-    ties = [("SAE", vss), ("WRENAN", vdd), ("WRENA", vss), ("D", vss_r)]
+    ties = [
+        ("SAE", vss),
+        ("DIN", vss),
+        ("WRENAN", vdd),
+        ("WRENA", vss),
+        ("DLCK", vss),
+        ("DLCKB", vdd),
+    ]
     obstacles = [
         Shape(s.x0, s.y0 + END, s.x1, s.y1 + END)
         for s in _spine_m4(build_column(cells, _column(spec, ends=False)))
