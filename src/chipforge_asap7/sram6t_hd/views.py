@@ -123,12 +123,12 @@ _HD_WRITE_ENERGY_WIDE = 0.75
 #: Additional 512-WL (4096-word, 64 KiB) delay delta (ps) and read/write energy
 #: multipliers over the 256-WL (2048-word) HD model, anchored to distributed-RC
 #: BSIM-CMG 107 SPICE runs on `sram6t_hd_4096x2` (TT: 515.56 ps, 0.481/0.488 pJ)
-#: and `sram6t_hd_4096x128` (TT: 740.66 ps / 5.38-5.48 pJ, FF: 565.48 ps /
-#: 7.92-7.91 pJ, SS typ: 1047.26 ps / 3.78-3.88 pJ, FF max: 717.68 ps,
-#: SS max: 1187.81 ps).
+#: and compacted `sram6t_hd_4096x128` (TT: 750.43 ps / 5.237-5.383 pJ,
+#: FF: 578.00 ps / 7.748-7.823 pJ, SS: 1056.31 ps / 3.644-3.817 pJ, plus
+#: FF/SS max-wire anchors 717.68 / 1187.81 ps).
 #: Zero for ``wordlines <= 256`` so 32..2048-word views remain bit-for-bit unchanged.
 _HD_512WL_DELAY_NARROW_PS: dict[str, float] = {"tt": 130.0, "ff": 91.0, "ss": 206.0}
-_HD_512WL_DELAY_WIDE_PS: dict[str, float] = {"tt": 112.0, "ff": 78.0, "ss": 178.0}
+_HD_512WL_DELAY_WIDE_PS: dict[str, float] = {"tt": 118.0, "ff": 82.0, "ss": 182.0}
 _HD_512WL_READ_ENERGY_NARROW = 1.68
 _HD_512WL_READ_ENERGY_WIDE = 1.60
 _HD_512WL_WRITE_ENERGY_NARROW = 1.83

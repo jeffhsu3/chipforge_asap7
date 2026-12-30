@@ -62,7 +62,7 @@ def require_gdsbend(external_tool):
 
 
 def test_hd_macro_spec_and_area_savings_vs_122():
-    """Verify HD sizing, 864 nm column pitch, and macro area savings vs 1:2:2."""
+    """Verify HD sizing, 864 nm column pitch, 64 KiB compaction, and macro area savings vs 1:2:2."""
     std_cells = load_std_cells()
     for wordlines, bits, min_savings_pct in [
         (32, 16, 3.0),
@@ -81,6 +81,22 @@ def test_hd_macro_spec_and_area_savings_vs_122():
             f"got {savings_pct:.1f}% ({area_hd:.1f} vs {area_std:.1f} um2)"
         )
         assert tuple(m_hd.pins) == tuple(macro_pins(spec))
+
+    # 64 KiB (4096x128) compacted dimensions: 116.370 x 127.440 um = 14,830.19 um^2,
+    # 15.768 um centre band (-47.5% vs 30.024 um), >= 400 wing MOSCAP decap tiles.
+    spec_64k = MacroSpec(512, 128)
+    m_64k = build_macro(spec_64k, build_cell_library())
+    assert m_64k.width == pytest.approx(116.370, abs=1e-3)
+    assert m_64k.height == pytest.approx(127.440, abs=1e-3)
+    assert m_64k.width * m_64k.height < 14_850.0
+    assert m_64k.band.top - m_64k.band.bottom == pytest.approx(15.768, abs=1e-3)
+    assert m_64k.band.decap_tiles >= 400
+    assert tuple(m_64k.pins) == tuple(macro_pins(spec_64k))
+
+    # Opt-out decap=False keeps identical footprint with 0 wing decap tiles.
+    m_64k_nodecap = build_macro(MacroSpec(512, 128, decap=False), build_cell_library())
+    assert m_64k_nodecap.band.decap_tiles == 0
+    assert m_64k_nodecap.height == pytest.approx(m_64k.height, abs=1e-3)
 
 
 @pytest.mark.parametrize(
@@ -107,7 +123,7 @@ def test_hd_macro_is_gdscheck_drc_clean(
     assert not viols, f"{spec.name} DRC violations: {dict(Counter(v.category for v in viols))}"
 
 
-@pytest.mark.parametrize(("wordlines", "bits"), [(4, 2), (8, 2), (16, 4)])
+@pytest.mark.parametrize(("wordlines", "bits"), [(4, 2), (8, 2), (16, 4), (512, 2)])
 def test_hd_macro_matches_hier_and_flat_cdl_in_gdsbend_lvs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -211,13 +227,16 @@ def test_write_views_collateral_and_opensta_liberty(tmp_path: Path):
 
     spec_4k = MacroSpec(512, 128)
     assert spec_4k.wrena_m5_tracks == 2 and spec_4k.sae_m5_tracks == 4
+    assert spec_4k.dlck_m5_tracks == 2 and MacroSpec(128, 64).dlck_m5_tracks == 1
     assert spec_2k.wrena_m5_tracks == 1
     red_4k = reduced_macro_netlist(spec_4k, wire_model="rc")
     assert red_4k.reduction_ratio > 0.99
     assert red_4k.watched_bits == (0, 63)
-    spice_4k_clk_q_ps = {"ff": 565.48, "tt": 740.66, "ss": 1047.26}
-    spice_4k_e_rd_pj = {"ff": 7.91536, "tt": 5.47577, "ss": 3.77896}
-    spice_4k_e_wr_pj = {"ff": 7.90693, "tt": 5.50790, "ss": 3.87671}
+    assert "R_din_near_0" in red_4k.netlist and "R_m5u_dlck_0" in red_4k.netlist
+    assert "R_m5u_dlckb_0" in red_4k.netlist and "R_dl_near_0" not in red_4k.netlist
+    spice_4k_clk_q_ps = {"ff": 578.00, "tt": 750.43, "ss": 1056.31}
+    spice_4k_e_rd_pj = {"ff": 7.74812, "tt": 5.23710, "ss": 3.64418}
+    spice_4k_e_wr_pj = {"ff": 7.82308, "tt": 5.38271, "ss": 3.81736}
     t_4k = {c: estimate_timing(spec_4k, c) for c in ("ff", "tt", "ss")}
     assert t_4k["ff"].nominal_clk_q_ps < t_4k["tt"].nominal_clk_q_ps < t_4k["ss"].nominal_clk_q_ps
     assert t_4k["ff"].min_period_ps < t_4k["tt"].min_period_ps < t_4k["ss"].min_period_ps
@@ -237,7 +256,7 @@ def test_write_views_collateral_and_opensta_liberty(tmp_path: Path):
         lib_4k_paths = {}
         for corner in ("tt", "ff", "ss"):
             p4k = tmp_path / f"{spec_4k.name}_{corner}.lib"
-            p4k.write_text(macro_liberty(spec_4k, corner, 16428.0, timing=t_4k[corner]))
+            p4k.write_text(macro_liberty(spec_4k, corner, 14830.19, timing=t_4k[corner]))
             lib_4k_paths[corner] = p4k
         for corner in ("tt", "ff", "ss"):
             for lib_p in (paths[corner], lib_4k_paths[corner]):

@@ -958,16 +958,40 @@ def extract_wing_boxes(
         ax0 = (zx1 - actual_w) if align_right else zx0
         ax1 = ax0 + actual_w
 
-        # Subtract every row that either overlaps [ax0 - 108, ax1 + 108] in X OR
-        # (when no inner straps exist) runs an M1 rail across this outer wing,
-        # AND every channel that carries any control_end M3 pin stub inside [ax0-36, ax1+36].
+        # Subtract every row whose cells OR drawn M1 rail bridge (matching
+        # `centre._tie_control_and_inner_straps`) overlap [ax0, ax1], AND every
+        # channel that carries any control_end M3 pin stub inside [ax0-36, ax1+36].
         blocked_y: list[tuple[int, int]] = []
         for (ry0, ry1), row in zip(row_ys, rows, strict=True):
             yb0, yb1 = block_y + ry0, block_y + ry1
-            if not has_inner or any(
+            row_hits = not has_inner or any(
                 x0_nm + it.x < ax1 + _WELL_SPACE_NM and x0_nm + it.x + it.width > ax0 - _WELL_SPACE_NM
                 for it in row
-            ):
+            )
+            if not row_hits and has_inner:
+                assert corridors is not None and inner_straps is not None
+                il_min = min(inner_straps["left"].values()) - 15
+                il_max = max(inner_straps["left"].values()) + 15
+                ir_min = min(inner_straps["right"].values()) - 15
+                ir_max = max(inner_straps["right"].values()) + 15
+                left_its = [it for it in row if it.x + it.width <= corridors.left_lo]
+                mid_its = [
+                    it
+                    for it in row
+                    if it.x >= corridors.left_hi and it.x + it.width <= corridors.right_lo
+                ]
+                right_its = [it for it in row if it.x >= corridors.right_hi]
+                m1_spans: list[tuple[int, int]] = []
+                if left_its:
+                    lo_x = min(x0_nm + it.x for it in left_its)
+                    m1_spans.append((min(supply["left"].values()) - 15 if lo_x == x0_nm else lo_x, il_max))
+                if mid_its:
+                    m1_spans.append((il_min, ir_max))
+                if right_its:
+                    hi_x = max(x0_nm + it.x + it.width for it in right_its)
+                    m1_spans.append((ir_min, hi_x))
+                row_hits = any(sx0 < ax1 + 36 and sx1 > ax0 - 36 for sx0, sx1 in m1_spans)
+            if row_hits:
                 blocked_y.append((yb0 - _WELL_SPACE_NM, yb1 + _WELL_SPACE_NM))
         for c, xs_c in enumerate(ch_pin_xs):
             if any(ax0 - 36 <= px <= ax1 + 36 for px in xs_c):
