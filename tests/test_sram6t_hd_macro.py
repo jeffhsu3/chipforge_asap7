@@ -323,19 +323,51 @@ def test_chipforge_sram6t_hd_backend_and_behavioral_contract(tmp_path: Path):
 
     # 64 KiB (4096 x 128) compiles to a single HD macro; 128 KiB (8192 x 128) takes 2 banks.
     p64k = plan(4096, 128)
-    assert (p64k.words, p64k.slices, p64k.banks) == (4096, (128,), 1)
+    assert (p64k.words, p64k.slices, p64k.banks, p64k.tail_words) == (
+        4096,
+        (128,),
+        1,
+        None,
+    )
     assert p64k.macro_names == ["sram6t_hd_4096x128"]
     p128k = plan(8192, 128)
-    assert (p128k.words, p128k.slices, p128k.banks) == (4096, (128,), 2)
+    assert (p128k.words, p128k.slices, p128k.banks, p128k.tail_words) == (
+        4096,
+        (128,),
+        2,
+        None,
+    )
+
+    # Heterogeneous tail banks: avoid wasted rows while honoring width caps.
+    p_kv = plan(6144, 256)
+    assert (p_kv.words, p_kv.slices, p_kv.banks, p_kv.tail_words, p_kv.depth) == (
+        4096,
+        (128, 128),
+        2,
+        2048,
+        6144,
+    )
+    assert p_kv.macro_names == ["sram6t_hd_4096x128", "sram6t_hd_2048x128"]
+    p_vis = plan(14113, 256)
+    assert (p_vis.words, p_vis.slices, p_vis.banks, p_vis.tail_words, p_vis.depth) == (
+        4096,
+        (128, 128),
+        4,
+        2048,
+        14336,
+    )
+    assert p_vis.macro_names == ["sram6t_hd_4096x128", "sram6t_hd_2048x128"]
+    p_wcap = plan(4100, 256)
+    assert p_wcap.tail_words == 1024 and p_wcap.depth == 5120
 
     mb = provider.create_multibank_sram(512, 128, num_banks=2)
     assert isinstance(mb, Asap7Sram6tHdMultiBank)
     assert mb.macro_names == ["sram6t_hd_256x64"]
 
-    # Behavioral Migen simulation across 2 banks (> 4096 words).
+    # Behavioral Migen simulation across 2 banks (> 4096 words, 256-word tail).
     depth, bits = 4200, 48
     dut = Asap7Sram6tHdBanked(depth, bits, behavioral=True)
-    assert dut.plan.words == 4096 and dut.plan.banks == 2
+    assert dut.plan.words == 4096 and dut.plan.banks == 2 and dut.plan.tail_words == 256
     rng = random.Random(7)
     addrs = sorted(set(rng.sample(range(depth), 24) + [0, 4095, 4096, depth - 1]))
     ref: dict[int, int] = {}
@@ -369,12 +401,13 @@ def test_chipforge_sram6t_hd_backend_and_behavioral_contract(tmp_path: Path):
         from migen.fhdl.verilog import convert
 
         mem = Asap7Sram6tHdBanked(4200, 32)
-        assert mem.plan.words == 4096 and mem.plan.banks == 2
+        assert mem.plan.words == 4096 and mem.plan.banks == 2 and mem.plan.tail_words == 128
         ios = {mem.cs, mem.we, mem.adr, mem.dat_w, mem.dat_r}
         (tmp_path / "dut.v").write_text(str(convert(mem, ios=ios, name="dut")))
         models = [
-            macro_verilog(MacroSpec(mem.plan.words // 8, int(n.split("x")[1])))
+            macro_verilog(MacroSpec(w_n // 8, b_n))
             for n in mem.macro_names
+            for w_n, b_n in [parse_macro_name(n)]
         ]
         (tmp_path / "macros.v").write_text("\n".join(models))
         a_w = len(mem.adr)
