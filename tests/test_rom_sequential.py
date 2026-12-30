@@ -28,6 +28,7 @@ import gdspy
 import pytest
 
 from chipforge_asap7.chipforge_backend.nor_rom import (
+    nor_plan_geometry,
     nor_rom_lunit_name,
     nor_rom_spec,
     plan_nor_rom,
@@ -195,6 +196,15 @@ def test_nor_rom_backend_sequential_helpers():
     s = nor_rom_spec(256, 32, column_mux=2, banks=2, sequential=True)
     assert s.sequential and s.chip_enable and s.flow_through
     assert s.predecoder_driver_fingers >= 4
+
+    guarded = nor_rom_spec(
+        256, 32, column_mux=2, banks=2, sequential=True, ce_paced=True,
+        bitcell_vt="sram", far_replica=True, ready_delay=24, hold_eval=True,
+        taper_sample=True, compact_latch=True, control_inset_cpp=0,
+    )
+    geometry, options = nor_plan_geometry(guarded)
+    assert geometry["array.bitcell.vt"] == "sram" and geometry["periph-vt"] == "rvt"
+    assert nor_rom_spec(256, 32, **options).macro_name == guarded.macro_name
 
     name = nor_rom_lunit_name(1024, 32, column_mux=2, banks=2, sequential=True)
     assert "_ce_seq" in name

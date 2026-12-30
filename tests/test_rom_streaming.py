@@ -7,23 +7,33 @@ from itertools import product
 
 import pytest
 
-from chipforge_asap7.chipforge_backend.nor_rom import nor_plan_geometry, nor_rom_spec
+from chipforge_asap7.devices.rom_bitcell import RomArraySpec, RomBitcellSpec
+from chipforge_asap7.devices.rom_decoder import RomDecoderSpec
+from chipforge_asap7.devices.rom_package import spec_from_record, spec_record
 from chipforge_asap7.devices.rom_search import rom_timing
 from chipforge_asap7.devices.rom_sequential_sizing import measured_walks, size_candidate
 from chipforge_asap7.devices.rom_views import MEASURED_MARGIN
 
 
+def _paced_bank(array, **options):
+    return RomDecoderSpec(
+        array,
+        flow_through=True,
+        edge_pins=True,
+        banks=2,
+        chip_enable=True,
+        sequential=True,
+        ce_paced=True,
+        **options,
+    )
+
+
 def test_muxed_rom_holds_evaluation_until_sample_returns():
     """Solve the generated CMOS handoff with independent near and far clocks."""
     for hold in (False, True):
-        spec = nor_rom_spec(
-            256,
-            32,
-            column_mux=4,
-            banks=2,
-            sequential=True,
-            ce_paced=True,
-            selective_precharge=False,
+        spec = _paced_bank(
+            RomArraySpec(256, 32),
+            mux=4,
             hold_eval=hold,
             taper_sample=True,
             compact_latch=hold,
@@ -71,22 +81,15 @@ def test_guarded_paced_layout_replays_the_measured_walk():
         (480, 48, 1700, 1300, 1100),
         (944, 50, 2550, 1850, 1500),
     ):
-        base = nor_rom_spec(
-            words,
-            532,
-            sequential=True,
-            ce_paced=True,
-            fins=1,
-            banks=2,
-            strap_every=64,
+        base = _paced_bank(
+            RomArraySpec(words, 532, RomBitcellSpec(fins=1), strap_every=64),
             control_inset_cpp=inset,
         )
         # The unguarded, unplanned macros already existed before the
         # tuned search. Rebuilding them must preserve their original timer.
         assert base.done_delay == 23
         spec = size_candidate(base)
-        _, options = nor_plan_geometry(spec)
-        replayed = nor_rom_spec(words, 532, **options)
+        replayed = spec_from_record(json.loads(json.dumps(spec_record(spec))))
         assert replayed.macro_name == spec.macro_name
         walks = measured_walks(replayed, "roadmap")
         assert tuple(q for _, q, _, _ in walks) == (slow_q, tt_q, fast_q)
@@ -110,15 +113,8 @@ def test_sramvt_package_requires_closed_loop_fast_maximum(tmp_path):
 
     if not shutil.which("ngspice"):
         pytest.skip("requires ngspice with BSIM-CMG 107")
-    spec = nor_rom_spec(
-        64,
-        32,
-        sequential=True,
-        ce_paced=True,
-        banks=2,
-        strap_every=64,
-        fins=1,
-        bitcell_vt="sram",
+    spec = _paced_bank(
+        RomArraySpec(64, 32, RomBitcellSpec(fins=1, vt="sram"), strap_every=64),
         control_inset_cpp=0,
         far_replica=True,
         ready_delay=96,

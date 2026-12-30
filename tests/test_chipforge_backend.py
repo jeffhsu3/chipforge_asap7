@@ -2044,7 +2044,9 @@ def test_a_paced_plan_reads_every_s_edges_from_two_banks(monkeypatch, tmp_path):
 def test_a_burst_needs_a_paced_bank_and_a_chipforge_that_takes_it(
     monkeypatch, tmp_path
 ):
-    nor_rom = _load_nor_rom(monkeypatch, tmp_path)
+    # Exercise the pre-burst interface even with a current ChipForge installed.
+    _install_chipforge_stubs(monkeypatch, tmp_path)
+    nor_rom = importlib.import_module("chipforge_asap7.chipforge_backend.nor_rom")
     with pytest.raises(ValueError, match="does not support burst_words"):
         nor_rom.asap7_nor_rom_interface(256, tmp_path, chip_enable=True, burst_words=4)
     with pytest.raises(ValueError, match="power of two"):
