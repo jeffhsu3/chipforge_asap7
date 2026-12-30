@@ -162,6 +162,9 @@ class ReadPath:
     devices: tuple[Transistor, ...]
     loads: tuple[Load, ...]
     removed: int
+    # Name the particular kept transistor, so an offset never moves a whole
+    # wordline, the replica or any of the unselected bitcell loads.
+    gate_offsets_mv: tuple[tuple[str, float], ...] = ()
 
 
 def read_words(spec: RomDecoderSpec) -> tuple[int, int]:
@@ -1322,6 +1325,7 @@ def render_deck(
     q_nodeset: float | None = None,
     klu: bool = False,
     rshunt: str = "1e10",
+    reset_start: bool = False,
 ) -> tuple[str, list[str]]:
     """The deck, and the nodes it writes to ``waveform.dat`` in order.
 
@@ -1350,6 +1354,8 @@ def render_deck(
     elif spec.sample_feedback or spec.selective_precharge:
         # Resolve the remote clock's slow transitions at every Newton iteration.
         options += " itl4=100 bypass=0"
+    if reset_start:
+        options += " chgtol=1e-17"
     if klu:
         options += " klu"
     lines = [
@@ -1378,6 +1384,11 @@ def render_deck(
         f"VRESETN {names['RESETN']} 0 "
         + _pwl([(0.0, 0), (stimulus.high, 1)], vdd, stimulus.slew),
     ]
+    if reset_start:
+        # The bistable sample and shift latches may lack a convergent DC
+        # operating point. Start in reset and let the real controller drive
+        # the pointer, replica, sense clocks and Q for the entire transient.
+        lines.append(f".ic v({names['C_ARMED']})={vdd:g} v({names['C_ARMB']})=0")
     if spec.chip_enable and "CE" in names:
         ce_points = _chip_enable(stimulus, edge=spec.flow_through)
         lines.append(
@@ -1406,11 +1417,26 @@ def render_deck(
         if f"Q[{b}]" in names and stimulus.load_ff > 0:
             lines.append(f"CQ{b} {pins[f'Q[{b}]']} 0 {stimulus.load_ff:g}f")
     lines += [f"{name} {names[a]} {names[b]} {value}" for name, a, b, value in rc]
+    offsets = dict(path.gate_offsets_mv)
+    if len(offsets) != len(path.gate_offsets_mv) or (offsets and not wires):
+        raise ValueError("gate offsets require distinct devices and routed wire loads")
     for d in devices:
+        gate = names[d.gate]
+        if d.name in offsets:
+            # Series offset after the RC ladder, like the isolated mismatch
+            # bench. Preserve the gate load and both the live sample clocks.
+            delta = offsets.pop(d.name)
+            if not np.isfinite(delta) or delta < 0:
+                raise ValueError("weak-drive offsets must be finite and nonnegative")
+            if delta:
+                lines.append(f"Vweak_{d.name} {gate} weak_{d.name} {delta * 1e-3:.12g}")
+                gate = f"weak_{d.name}"
         lines.append(
-            f"N{d.name} {names[d.drain]} {names[d.gate]} {names[d.source]} "
+            f"N{d.name} {names[d.drain]} {gate} {names[d.source]} "
             f"{names[d.bulk]} {d.model} L={d.length}n NFIN={d.fins} NF=1"
         )
+    if offsets:
+        raise ValueError(f"missing active devices for gate offsets: {sorted(offsets)}")
     for i, load in enumerate(loads):
         rail = "0" if load.model.startswith("n") else "vdd"
         net = names[load.net]
@@ -1437,7 +1463,8 @@ def render_deck(
         "set wr_vecnames",
         "set numdgt=9",
         "save " + " ".join(vectors),
-        f"tran {stimulus.max_step:g}p {stimulus.stop:.3f}p 0 {stimulus.max_step:g}p",
+        f"tran {stimulus.max_step:g}p {stimulus.stop:.3f}p 0 {stimulus.max_step:g}p"
+        + (" uic" if reset_start else ""),
         "wrdata waveform.dat " + " ".join(vectors),
         "quit",
         ".endc",
@@ -1531,11 +1558,15 @@ def simulate(
     # Sequential TG shift rings converge cleanly across FF -40C with Sparse 1.3.
     klu_ok = (not spec.sequential) and fast_solver and _supports_klu(simulator)
     attempts = [
-        *((q_nodeset, "1e10", klu_ok) for q_nodeset in guesses),
-        (guesses[0], "1e9", klu_ok),
+        *((q_nodeset, "1e10", klu_ok, False) for q_nodeset in guesses),
+        (guesses[0], "1e9", klu_ok, False),
     ]
     data: np.ndarray | None = None
-    for q_nodeset, rshunt, klu in attempts:
+    if spec.sequential and (path.gate_offsets_mv or spec.far_replica):
+        # Start the bistables from a full reset. On the long delay chains
+        # a DC solve may instead converge to a metastable state or fail.
+        attempts.insert(0, (None, "1e9", False, True))
+    for q_nodeset, rshunt, klu, reset_start in attempts:
         deck, _ = render_deck(
             spec,
             path,
@@ -1547,6 +1578,7 @@ def simulate(
             q_nodeset=q_nodeset,
             klu=klu,
             rshunt=rshunt,
+            reset_start=reset_start,
         )
         (out / "read.sp").write_text(deck)
         waveform.unlink(missing_ok=True)
@@ -2521,6 +2553,9 @@ def _op_block_nw(
     *,
     nodesets: dict[str, float] | None = None,
     rshunts: Sequence[str] | None = None,
+    sequential_control: bool = False,
+    array_dc: bool = False,
+    delay_dc: bool = False,
     timeout_s: float = 3600,
 ) -> float:
     """DC operating-point static leakage of a single idle subcircuit, in nW."""
@@ -2545,10 +2580,19 @@ def _op_block_nw(
     names.update(VSS="0", VDD="vdd")
     vdd = corner.vdd
     body: list[str] = []
+    # On the array, current at a biased terminal loses precision when
+    # many off devices share the supply. On the controller, ngspice
+    # also shunts internal model nodes that are absent from the netlist.
+    # Measure the return separately from all numerical paths to ground.
+    use_return = array_dc or sequential_control or delay_dc
+    if use_return:
+        names["VSS"] = "ret"
+        body.append("Vreturn ret 0 0")
     fixed_nodes: set[str] = set()
     for i, (net, frac) in enumerate(sorted(fixed_nets.items())):
         if net in names and net not in RAILS:
-            body.append(f"Vfix{i} {names[net]} 0 {frac * vdd:g}")
+            ref = "ret" if use_return and frac == 0 else "0"
+            body.append(f"Vfix{i} {names[net]} {ref} {frac * vdd:g}")
             fixed_nodes.add(names[net])
     for net, frac in sorted((nodesets or {}).items()):
         if net in names and net not in fixed_nets and net not in RAILS:
@@ -2564,15 +2608,37 @@ def _op_block_nw(
         if net not in RAILS and node not in fixed_nodes
     )
     last_err = ""
-    for rshunt in rshunts:
+    # A bistable controller can hit ngspice's transient fallback for OP.
+    # Its instantaneous supply current may still include charge returning
+    # to VDD. Retry with explicit Newton iteration and a different shunt
+    # instead of clipping an unconverged result to zero.
+    attempts = [(r, "") for r in rshunts]
+    tol = "reltol=1e-3 abstol=1e-12 vntol=1e-6"
+    if array_dc:
+        # These currents are only a few pA. Resolve the voltage of the
+        # floating diffusion on an off ISO without a comparable shunt.
+        attempts = [("1e19", "")]
+        tol = "reltol=1e-3 abstol=1e-14 vntol=1e-6"
+    if sequential_control:
+        opts = " bypass=0 itl1=500 pivtol=1e-18 pivrel=1e-5"
+        if corner.temperature_c < 0:
+            # The cold controller is easiest to settle with the strongest
+            # shunt. The return probe excludes its current.
+            attempts.reverse()
+            attempts += [("2e12", opts), ("5e12", opts)]
+        else:
+            attempts = [("2e12", opts), ("5e12", opts), ("1e12", opts), *attempts]
+    for rshunt, extra_options in attempts:
         rshunt_val = float(rshunt)
-        subtract_shunt = rshunt_val < 1e14
-        print_vecs = ["i(vsupply)"]
+        subtract_shunt = not use_return and rshunt_val < 1e14
+        print_vecs = ["i(vreturn)" if use_return else "i(vsupply)"]
         if subtract_shunt and internal_nodes:
             print_vecs += [f"v({node})" for node in internal_nodes]
         for use_klu in klu_modes:
-            for gmin in ("1e-14",):
+            for gmin in ("1e-18" if array_dc else "1e-14",):
                 ctrl_lines = ["set num_threads=1"]
+                if use_return:
+                    ctrl_lines.append("set numdgt=14")
                 if use_klu:
                     ctrl_lines.append("option klu")
                 deck = "\n".join(
@@ -2580,7 +2646,7 @@ def _op_block_nw(
                         f"* NOR ROM idle leakage block at {corner.name}",
                         ".include models.pm",
                         f".temp {corner.temperature_c:g}",
-                        f".options reltol=1e-3 abstol=1e-12 vntol=1e-6 rshunt={rshunt} gmin={gmin}",
+                        f".options {tol} rshunt={rshunt} gmin={gmin}{extra_options}",
                         f"Vsupply vdd 0 {vdd:g}",
                         *body,
                         ".control",
@@ -2608,6 +2674,7 @@ def _op_block_nw(
                     res.returncode
                     or "aborted" in res.stderr
                     or OPERATING_POINT_FAILED.search(res.stdout + res.stderr)
+                    or (use_return and "Transient op" in res.stdout + res.stderr)
                 ):
                     last_err = res.stderr[-300:]
                     continue
@@ -2621,16 +2688,58 @@ def _op_block_nw(
                     rhs_tok = rhs.strip().split()[0]
                     if "nan" in rhs_tok.lower():
                         continue
-                    if lhs == "i(vsupply)":
+                    if lhs == "i(vreturn)":
+                        ivdd = -float(rhs_tok)
+                    elif lhs == "i(vsupply)":
                         ivdd = float(rhs_tok)
                     elif subtract_shunt and lhs.startswith("v(n"):
                         v_sum += max(0.0, float(rhs_tok))
                 if ivdd is not None:
                     i_shunt = (v_sum / rshunt_val) if subtract_shunt else 0.0
+                    if use_return and -ivdd <= 0:
+                        last_err = "nonpositive corrected current"
+                        continue
                     return max(0.0, (-ivdd - i_shunt) * vdd * 1e9)
     raise RuntimeError(
         f"idle leakage OP failed at {corner.name} ({out.name}): {last_err}"
     )
+
+
+def _idle_array_blocks(spec, p, data_patterns=None):
+    """Count each DC-connected component of a fully precharged array.
+
+    In rom_netlist._array, word zero stands alone in each half-column.
+    The ISO between tiles joins drains 1 and 2, 3 and 4, etc. The final
+    ISO ends in uncontacted diffusion. An unprogrammed drain on the far
+    side of an ISO may leak even though its own data via is absent.
+    """
+    pairs = spec.half.words // 2 - 1
+    columns = 2 * spec.phys_data_bits
+    if data_patterns is None:
+        data_patterns = {
+            "first": columns * p, "last": columns * p,
+            "11": columns * pairs * p**2,
+            "10": columns * pairs * p * (1 - p),
+            "01": columns * pairs * p * (1 - p),
+        }
+    replica = 2 if spec.control else 0
+    cell = spec.array.bitcell
+
+    def device(name, d, s="VSS"):
+        return Transistor(
+            name, d, "VSS", s, "VSS", f"nmos_{cell.vt}", GATE_WIDTH, cell.fins
+        )
+
+    one = device("MBC", "VDD")
+    yield "bc", data_patterns["first"] + replica, [one], {}, None
+    end = [one, device("MISO", "VDD", "END")]
+    yield "bc_end", data_patterns["last"] + replica, end, {}, None
+    # 00 and a disconnected end have no path to the supply.
+    for tag in ("10", "01", "11"):
+        count = data_patterns[tag] + (replica * pairs if tag == "11" else 0)
+        d, s = ("VDD" if x == "1" else "FLOAT" for x in tag)
+        devices = [device("ML", d), device("MR", s), device("MISO", d, s)]
+        yield "bc_" + tag, count, devices, {}, None
 
 
 def measure_leakage(
@@ -2640,6 +2749,7 @@ def measure_leakage(
     out: Path,
     *,
     ones_fraction: float = 0.5,
+    data_patterns: dict[str, float] | None = None,
     jobs: int = 6,
     timeout_s: float = 3600,
     _pool: ThreadPoolExecutor | None = None,
@@ -2648,7 +2758,8 @@ def measure_leakage(
 
     Every idle block sits at clean logic rails with zero DC gate current, so
     total supply leakage equals the exact sum over:
-    - programmed array bitcells (``ones_fraction * words * bits + wl_words`` replica),
+    - programmed array and replica, including ISO paths for globally precharged
+      sequential arrays (independent bits unless data_patterns supplies counts),
     - wordline decoders grouped by their idle ``PA`` input state (``A=0, EVAL=0``),
     - predecoders, address latches, and self-timed controller,
     - sense-lane row buffers (``total_rows`` across bottom and optional top bank),
@@ -2706,6 +2817,10 @@ def measure_leakage(
         **(
             {
                 "REWIND": 0.0,
+                # The coarse clocks idle low. Their remote inverters drive
+                # both return inputs high, including in the isolated DC deck.
+                "CRB1": 1.0,
+                "CRB2": 1.0,
                 "FINE<7>": 0.0,
                 "FINE_M<0>": 0.0,
                 **(
@@ -2794,12 +2909,16 @@ def measure_leakage(
     lane = spec.sense_lane
     rep_row = lane.replica_row
     row0_devs = [d for d in lane_devs if re.match(rf"^MS_\w+_R{rep_row}$", d.name)]
+    # The sequential way pointer drives two inverters even with CE low.
+    # Match the idle YSEL_Q<0> used for the controller and ring.
+    # The pass gates in the selected column stay on during precharge.
+    ysel = [float(spec.sequential and spec.mux > 1 and w == 0) for w in range(spec.mux)]
     fixed_row = {
         ("PRECH_SELN" if spec.selective_precharge else "PRECHN"): (
             1.0 if spec.selective_precharge else 0.0
         ),
         "SAMPLE": 0.0,
-        **{f"YSEL<{w}>": 0.0 for w in range(spec.mux)},
+        **{f"YSEL<{w}>": ysel[w] for w in range(spec.mux)},
     }
     total_rows = len({p.row for p in lane.leaf_plan}) + (
         len({p.row for p in spec.top_sense_lane.leaf_plan}) if spec.banks == 2 else 0
@@ -2830,9 +2949,9 @@ def measure_leakage(
                 f"S_PRECH_SELL_R{row}": 0.0,
                 f"S_PRECHNSA_R{row}": 1.0,
                 **{f"S_PRECHNL{w}_R{row}": 1.0 for w in range(spec.mux)},
-                **{f"S_YSELB{w}_R{row}": 1.0 for w in range(spec.mux)},
-                **{f"S_YSELL{w}_R{row}": 0.0 for w in range(spec.mux)},
-                **{f"YSEL<{w}>": 0.0 for w in range(spec.mux)},
+                **{f"S_YSELB{w}_R{row}": 1.0 - ysel[w] for w in range(spec.mux)},
+                **{f"S_YSELL{w}_R{row}": ysel[w] for w in range(spec.mux)},
+                **{f"YSEL<{w}>": ysel[w] for w in range(spec.mux)},
                 **bl_fixed,
             }
         return {
@@ -2842,9 +2961,9 @@ def measure_leakage(
             f"S_SAMPLEL_R{row}": 0.0,
             f"S_PRECHNB_R{row}": 1.0,
             f"S_PRECHNL_R{row}": 0.0,
-            **{f"S_YSELB{w}_R{row}": 1.0 for w in range(spec.mux)},
-            **{f"S_YSELL{w}_R{row}": 0.0 for w in range(spec.mux)},
-            **{f"YSEL<{w}>": 0.0 for w in range(spec.mux)},
+            **{f"S_YSELB{w}_R{row}": 1.0 - ysel[w] for w in range(spec.mux)},
+            **{f"S_YSELL{w}_R{row}": ysel[w] for w in range(spec.mux)},
+            **{f"YSEL<{w}>": ysel[w] for w in range(spec.mux)},
         }
 
     def _leaf_ns(leaf_idx: int, val: float, *, is_rep: bool = False) -> dict[str, float]:
@@ -3040,6 +3159,32 @@ def measure_leakage(
                 ),
             ]
         )
+    if spec.ready_delay:
+        # Each cascaded RDM cell has even polarity, so each input is
+        # low in idle. Split at these gate-only connections. A monolithic
+        # solve of a long stacked chain can hit transient OP fallback.
+        stages: dict[int, list[Transistor]] = {}
+        core = []
+        for d in ctrl_devs:
+            match = re.fullmatch(r"MC_M[PN]_RDM(\d+)_\d+", d.name)
+            if match:
+                stages.setdefault(int(match[1]), []).append(d)
+            else:
+                core.append(d)
+        if stages and all(
+            any(d.gate == ("READY" if i == 0 else f"C_RDM{i - 1}") for d in group)
+            for i, group in stages.items()
+        ):
+            ctrl_devs[:] = core
+            for i, devices in stages.items():
+                src = "READY" if i == 0 else f"C_RDM{i - 1}"
+                fixed_ctrl[f"C_RDM{i}"] = 0.0
+                blocks.append((f"ready_{i}", 1.0, devices, {src: 0.0}, None))
+    full_array_dc = spec.sequential and not spec.selective_precharge
+    if full_array_dc:
+        blocks[:1] = _idle_array_blocks(spec, ones_fraction, data_patterns)
+    elif data_patterns is not None:
+        raise ValueError("Per-ISO data patterns need a global precharge sequential bank")
     active_blocks = [blk for blk in blocks if blk[1] > 0 and blk[2]]
 
     def _run_block(
@@ -3049,7 +3194,10 @@ def measure_leakage(
     ) -> float:
         tag, weight, devs, fixed, ns = blk
         return weight * _op_block_nw(
-            devs, fixed, corner, osdi, out / tag, nodesets=ns, timeout_s=timeout_s
+            devs, fixed, corner, osdi, out / tag, nodesets=ns, timeout_s=timeout_s,
+            sequential_control=spec.sequential and tag == "ctrl",
+            array_dc=full_array_dc and tag.startswith("bc"),
+            delay_dc=spec.sequential and tag.startswith("ready_"),
         )
 
     if _pool is not None:
@@ -3710,8 +3858,29 @@ def characterize(
             )
         except (RuntimeError, subprocess.TimeoutExpired) as exc:
             failed[name] = str(exc)
+    # The single-corner measurements are inputs to Liberty. Qualify the
+    # sampling loop separately at the slowest measured read period so a
+    # request for just TT cannot omit fast devices with maximum wire R.
+    checks = {}
+    if spec.sequential and spec.flow_through:
+        from .rom_self_timed import check_self_timed
+
+        period = max(
+            (c["min_period"] or c["min_high"] + c["min_low"] for c in measured.values()),
+            default=3333.333,
+        )
+        checks = check_self_timed(
+            spec, osdi, out / "self_timed", period=period, corners=corners,
+            jobs=jobs, timeout_s=timeout_s,
+        )
+        for group in checks["groups"]:
+            for case in group["cases"]:
+                if not case["passed"]:
+                    key = f"{case['corner']}_{case['wire_corner']}_{case['sigma']}sigma"
+                    failed[key] = ", ".join(case["errors"])
     return {
         "format": REPORT_FORMAT,
+        "self_timed": checks,
         "macro": spec.macro_name,
         "circuit_sha256": circuit_digest(spec),
         "words": spec.array.words,
@@ -3785,6 +3954,10 @@ def load_report(path: Path, spec: RomDecoderSpec) -> dict[str, CornerTiming]:
         )
     if report.get("circuit_sha256") != circuit_digest(spec):
         raise ValueError(f"{path} measured a different circuit: characterize it again")
+    if spec.sequential and spec.flow_through:
+        from .rom_self_timed import require_self_timed
+
+        require_self_timed(spec, report.get("self_timed"), tuple(report["corners"]))
     return {
         name: CornerTiming(
             **{

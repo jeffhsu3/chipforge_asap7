@@ -81,6 +81,45 @@ room for one lane row.
 Building is not the same as checking. DRC and LVS have run on a sample of these
 shapes, so use `--drc --lvs` on any shape you ship.
 
+## Sequential SRAMVT arrays
+
+The backend accepts `bitcell_vt="sram"` on a sequential bank. RVT remains
+the default. SRAMVT changes the array, its isolation devices and the
+permanently programmed replica. The controller, decoder, pointer rings and
+sense lane start at RVT. A clock-target search may choose a faster
+peripheral threshold. Inspect `spec.array.bitcell.vt` and
+`spec.effective_periph_vt` on the chosen bank.
+
+The following small example exercises the native package and physical checks.
+
+```sh
+asap7-rom --sequential --flow-through --ce-paced --banks 2 \
+  --array.words 64 --array.bits 32 --array.strap-every 64 \
+  --array.bitcell.fins 1 --array.bitcell.vt sram --control-inset-cpp 0 \
+  --far-replica --ready-delay 96 --taper-sample --pattern checker \
+  --package out/stream --drc --lvs
+```
+
+With the ChipForge backend installed, use the same controls on
+`chipforge_asap7.chipforge_backend.nor_rom.nor_rom_spec` or
+`plan_nor_rom`. For a successful search, rebuild from
+`nor_rom_spec(plan.words, plan.bits, **plan.spec_kwargs)`. For a fixed
+bank, `nor_plan_geometry(spec)` returns the CLI geometry and the backend
+arguments. Logical depth is independent of threshold. Both halves must
+contain whole coarse stages, so the quantum in words is
+`2 * interleave * column_mux`. Use `nor_rom_depth(n, mux, exact=True)`
+to round up to that boundary.
+
+A far replica occupies physical bit 0 on the lower bank. Each lower data
+bitline moves up one site. The upper bank keeps its original mapping.
+Generate the V1 sites from `spec.map_bank_site` for the selected macro.
+Each implant, replica location, qualifier length and latch option is part
+of the physical identity. Reuse an abstract only for the same frozen
+geometry. The V1 programming step cannot change a threshold marker.
+
+For timing limits and the weak-cell check, see
+[Sequential self-timing](rom_timing.md#sequential-self-timing).
+
 ## Sharing one abstract
 
 Programming only adds V1s at the array's bit sites, so every image of one shape

@@ -1,5 +1,11 @@
 """BSIM-CMG 107 SPICE signoff analyses for the ASAP7 poly-wordline NOR ROM.
 
+Use `rom_self_timed.check_self_timed` or `--analysis self-timed --manifest ...` for a
+flow-through macro. This reads the actual pointer, replica, local sampling
+clocks and output latch at 0, +5 and +6 sigma, always including FF with
+maximum wire resistance. The isolated hero sweeps below characterize device
+drive or leakage with the latch transparent. They cannot qualify capture.
+
 Two physical signoff benches built directly from the drawn geometries of
 :mod:`chipforge_asap7.devices.rom_bitcell`, :mod:`rom_sense`, :mod:`rom_lane`,
 and :mod:`rom_decoder`:
@@ -53,7 +59,7 @@ from typing import Any, Literal
 
 from ..layout.grid import GATE_WIDTH
 from ..layout.rules import CONTACT_SIZE
-from ..verification.stack import STACK_CONDUCTORS, wire_ohm_per_um
+from ..verification.stack import STACK_CONDUCTORS, WIRE_OHM_PER_UM, wire_ohm_per_um
 from .rom_bitcell import (
     STRAP_VSS_Y,
     RomArraySpec,
@@ -598,7 +604,8 @@ def _sense_leaf_and_latch_lines(
         f"NMPB D SAR {vdd_node} {vdd_node} {pmos} L={GATE_WIDTH}n NFIN={pf} NF=1",
         f"NMNA XN SAL {vss_node} {vss_node} {sn_model} L={GATE_WIDTH}n NFIN={snf} NF=1",
         f"NMNB D SAR XN {vss_node} {sn_model} L={GATE_WIDTH}n NFIN={snf} NF=1",
-        # Transparent sample latch (SAMPLEL=VDD, SAMPLEB=0 during evaluation)
+        # Isolated sense/IR diagnostic only. The closed-loop deck in
+        # check_self_timed drives both pins from the placed controller.
         f"VSAMPL SAMPLEL 0 {vdd:g}",
         "VSAMPB SAMPLEB 0 0",
         f"NML_NT D SAMPLEL LX {vss_node} {nmos} L={GATE_WIDTH}n NFIN={nf} NF=1",
@@ -734,7 +741,9 @@ def render_weak_drive_deck(
     slew_ps: float = 40.0,
     step_ps: float = 2.0,
 ) -> str:
-    """Render BSIM-CMG 107 deck for programmed-``1`` weak-drive mismatch."""
+    """Isolated programmed-``1`` drive diagnostic with a transparent latch."""
+    if spec.sequential:
+        raise ValueError("use check_self_timed for a sequential ROM")
     p = _sense_and_driver_params(spec)
     vdd = corner.vdd
     half = vdd / 2.0
@@ -2223,7 +2232,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--analysis",
-        choices=("all", "weak-drive", "leakage", "ir-drop"),
+        choices=("all", "self-timed", "weak-drive", "leakage", "ir-drop"),
         default="all",
     )
     parser.add_argument("--fins", type=int, nargs="+", default=[1, 2])
@@ -2231,8 +2240,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--corners",
         nargs="+",
-        default=list(SIGNOFF_CORNERS),
-        choices=list(SIGNOFF_CORNERS),
+        help="Named SIGNOFF_CORNERS, also typical, slow or fast for self-timed.",
     )
     parser.add_argument(
         "--pdn-tiers",
@@ -2255,9 +2263,52 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--skew-sense", action="store_true")
     parser.add_argument("--jobs", type=int, default=6)
     parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--osdi", type=Path)
+    parser.add_argument("--manifest", type=Path, help="ROM package manifest.json")
+    parser.add_argument("--clock-period-ps", type=float)
+    parser.add_argument("--read-interval-cycles", type=int, default=1)
+    parser.add_argument("--capture-cycles", type=int, default=1)
+    parser.add_argument("--carry-spacing-cycles", type=int)
+    parser.add_argument("--guard-ps", type=float, default=30.0)
+    parser.add_argument("--wires", nargs="+", choices=tuple(WIRE_OHM_PER_UM))
     args = parser.parse_args(argv)
 
-    osdi = find_osdi()
+    if args.analysis == "self-timed" or args.manifest is not None:
+        if args.analysis not in ("self-timed", "weak-drive"):
+            parser.error("--manifest requires --analysis self-timed or weak-drive")
+        if not args.manifest or not args.out or args.clock_period_ps is None:
+            parser.error("self-timed needs --manifest, --clock-period-ps and --out")
+        from ..verification.stack import WIRE_CORNER
+        from .rom_package import spec_from_record
+        from .rom_self_timed import check_self_timed
+
+        package = json.loads(args.manifest.read_text())
+        spec = spec_from_record(package["spec"])
+        if package["abstract"]["cell"] != spec.macro_name:
+            parser.error("manifest and rebuilt macro names disagree")
+        if args.out.resolve() == args.manifest.resolve():
+            parser.error("--out must differ from --manifest")
+        result = check_self_timed(
+            spec,
+            args.osdi or find_osdi(),
+            args.out.with_suffix(".work"),
+            period=args.clock_period_ps,
+            every=args.read_interval_cycles,
+            capture=args.capture_cycles,
+            carry_every=args.carry_spacing_cycles,
+            corners=args.corners or ("typical", "slow", "fast"),
+            wires=args.wires or (WIRE_CORNER,),
+            guard_ps=args.guard_ps,
+            jobs=args.jobs,
+        )
+        args.out.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+        return 0 if result["passed"] else 1
+    if args.wires or args.clock_period_ps is not None:
+        parser.error("--wires and --clock-period-ps need a self-timed manifest")
+    args.corners = args.corners or list(SIGNOFF_CORNERS)
+    if set(args.corners) - SIGNOFF_CORNERS.keys():
+        parser.error(f"isolated corners must be one of {list(SIGNOFF_CORNERS)}")
+    osdi = args.osdi or find_osdi()
     spec_pitch = (
         float(args.m5_strap_pitch_um) if args.m5_strap_pitch_um is not None else 10.0
     )
@@ -2298,6 +2349,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         )
                     )
         report["weak_drive"] = wd_results
+        report["weak_drive_scope"] = "isolated transparent latch"
+        report["self_timed_checked"] = False
 
     if args.analysis in ("all", "leakage"):
         ld_results = []

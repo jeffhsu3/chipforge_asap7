@@ -197,6 +197,9 @@ class RomSenseRowSpec:
             (16 bits and a strap row), or with ``sample`` a 513 nm row.
         vt: threshold flavor of every device.
         sample: put a sample latch beside each leaf, with a ``Q`` pin.
+        taper_sample: limit the sample latch pass and feedback devices to
+            two fins. This reduces charge sharing with the previous value.
+        compact_latch: limit both sample latch inverters to two fins.
         register: follow each sample latch with a register latch, so that
             ``Q`` changes only as ``SAMPLE`` falls.  Needs ``sample``.
         keeper: hold each bitline up once a read has been sampled, while its
@@ -216,8 +219,18 @@ class RomSenseRowSpec:
     mux: int = 1
     selective_precharge: bool = False
     skew_sense: bool = False
+    taper_sample: bool = False
+    compact_latch: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.taper_sample, bool) or (
+            self.taper_sample and (not self.sample or self.register)
+        ):
+            raise ValueError("taper_sample requires an unregistered sample latch")
+        if not isinstance(self.compact_latch, bool) or (
+            self.compact_latch and (not self.taper_sample or self.mux not in (2, 4))
+        ):
+            raise ValueError("compact_latch requires taper_sample and mux two or four")
         if not isinstance(self.skew_sense, bool):
             raise TypeError(f"skew_sense must be a bool, got {self.skew_sense!r}")
         if isinstance(self.mux, bool) or not isinstance(self.mux, int):
@@ -342,6 +355,8 @@ class RomSenseRowSpec:
         mux_tag = "" if self.mux == 1 else f"_m{self.mux}"
         sp_tag = "_sp" if self.selective_precharge else ""
         sk_tag = "_sk" if self.skew_sense else ""
+        if self.taper_sample:
+            sk_tag += "_tg2_li2" if self.compact_latch else "_tg2"
         return (
             f"rom_sense{'_q' if self.sample else ''}{'r' if self.register else ''}"
             f"{'k' if self.keeper else ''}{mux_tag}{sp_tag}{sk_tag}_x{self.leaves}"
@@ -688,6 +703,8 @@ class RomSenseRowSpec:
     @property
     def latch_tg_fins(self) -> tuple[int, int]:
         """``(n_fins, p_fins)`` of the sample/register latch pass & feedback TG devices."""
+        if self.taper_sample:
+            return min(self.n_fins, 2), min(self.p_fins, 2)
         if self.mux < 4:
             return self.n_fins, self.p_fins
         return min(self.n_fins, 4), min(self.p_fins, 4)
@@ -695,6 +712,8 @@ class RomSenseRowSpec:
     @property
     def latch_inv_fins(self) -> tuple[int, int]:
         """``(n_fins, p_fins)`` of the sample/register latch internal & output inverters."""
+        if self.compact_latch:
+            return min(self.n_fins, 2), min(self.p_fins, 2)
         if self.mux < 8:
             return self.n_fins, self.p_fins
         return min(self.n_fins, 8), min(self.p_fins, 8)

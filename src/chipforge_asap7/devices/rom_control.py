@@ -59,11 +59,15 @@ word until the next read's ``SAMPLE``.  In static CMOS::
 
 ``REQ`` clears ``ARMED`` through two gates and then ``SET`` through a third,
 by which time ``REQB`` already holds ``REQ`` up.
+
+With hold_eval, ERN uses DONE in place of SAMPLE. In a muxed sequential
+read this keeps the selected row and way stable until the returning
+sample clock releases DONE.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Any, Literal
 
@@ -72,7 +76,8 @@ from ..layout.layers import box, require_gdspy
 from ..layout.rules import CONTACT_SIZE
 from ..verification.stack import FITTED_CORNER, wire_ohm_per_um
 from .cli import parse_spec, write_gds
-from .delay_cell import DelayChain, DelayFrame, chain as delay_chain
+from .delay_cell import DelayChain, DelayFrame
+from .delay_cell import chain as delay_chain
 from .finfet import SELECT_X_ENC, VT_LAYERS
 from .rom_latch import LANDING_CLEAR, M3_EDGE
 from .rom_sense import VALID_MUX, _reach
@@ -155,11 +160,15 @@ class GateSpec:
     delay: int = 0
     frame: DelayFrame | None = None
 
-    @property
+    @cached_property
     def chain(self) -> DelayChain:
         if self.kind != "dly":
             raise ValueError(f"{self.out} is not a delay chain")
-        site = _DELAY_SITES.get(self.ins[0], "fo1")
+        # Reuse the physically routed, even-polarity S2 cells. The report
+        # measures their delay in the actual READY path, at its actual load.
+        site = (
+            "s2" if self.out.startswith("RDM") else _DELAY_SITES.get(self.ins[0], "fo1")
+        )
         frame = DelayFrame() if self.frame is None else self.frame
         return delay_chain(self.delay, self.delay % 2 == 1, site, frame)
 
@@ -170,7 +179,7 @@ class GateSpec:
             return self.ins[0]
         return f"{self.out.replace('<', '').replace('>', '')}_{net}"
 
-    @property
+    @cached_property
     def internal_nets(self) -> frozenset[str]:
         """Nets a ``dly`` chain wires itself, which the controller does not route."""
         if self.kind != "dly":
@@ -178,7 +187,7 @@ class GateSpec:
         bands = {self._chain_net(c) for c in self.chain.bands}
         return frozenset(n for n in bands if n not in (None, "S", "Y", "-"))
 
-    @property
+    @cached_property
     def stripes(self) -> tuple[str, ...]:
         """The net on each poly stripe, left to right (``None`` over a
         ``dly`` chain's diffusion breaks)."""
@@ -194,7 +203,7 @@ class GateSpec:
             return (*self.ins, *reversed(self.ins)) * (self.fingers // 2)
         return self.ins
 
-    @property
+    @cached_property
     def bands(self) -> dict[str, tuple[str | None, ...]]:
         """Column nets of the p and n bands."""
         if self.kind == "dly":
@@ -450,9 +459,19 @@ def _plan_slices(
         else:
             xs = row0_xs[net] if drop_to_row0 else net_xs[net]
             target = sum(xs) / len(xs)
-            free = [c for c in range(max_col) if can_use(c, r_lo, r_hi, net)]
-            if free:
-                chosen = min(free, key=lambda c: (abs(c - target), c))
+            # Visit only as many columns as needed, still preferring the
+            # lower column on a tie. READY timers can span hundreds of CPP.
+            left = int(target)
+            right = left + 1
+            while left >= 0 or right < max_col:
+                if right >= max_col or (left >= 0 and target - left <= right - target):
+                    chosen = left
+                    left -= 1
+                else:
+                    chosen = right
+                    right += 1
+                if can_use(chosen, r_lo, r_hi, net):
+                    break
             else:
                 chosen = max_col
                 max_col += 1
@@ -515,6 +534,7 @@ def _partition_gates(
     *,
     feasible: Any = None,
     default_vt: str = "rvt",
+    width_limit: int | None = None,
 ) -> list[tuple[GateSpec, ...]]:
     """Split `gates` into `rows` contiguous slices minimizing peak packed width.
 
@@ -536,7 +556,11 @@ def _partition_gates(
     def slice_width(i: int, j: int) -> int:
         key = (i, j)
         if key not in width_cache:
-            width_cache[key] = _pack_row(gates[i:j], 0, default_vt=default_vt)[1]
+            # Packing looks ahead to orient the last unmerged gate, but
+            # its orientation cannot affect the end of this prefix.
+            placed, _ = _pack_row(gates[i:], 0, default_vt=default_vt)
+            for end, pg in enumerate(placed, i + 1):
+                width_cache[i, end] = pg.end_column + 1
         return width_cache[key]
 
     # Exact DP: dp[r][j] = (max_width, sum_widths, split_i) for r rows covering gates[:j].
@@ -565,6 +589,10 @@ def _partition_gates(
     cuts.append(0)
     cuts.reverse()
     dp_slices = [gates[cuts[r] : cuts[r + 1]] for r in range(rows)]
+    # Later gate orders must beat the incumbent. Risers can only widen
+    # the packed rows, so the minimum width also bounds routed width.
+    if width_limit is not None and dp[rows][n][0] >= width_limit:
+        return dp_slices
     if feasible is None or feasible(dp_slices):
         return dp_slices
 
@@ -578,7 +606,9 @@ def _partition_gates(
             )
             for c1 in range(prechn_idx + 1, n)
         )
-        for _, _, c1 in cands2:
+        for width, _, c1 in cands2:
+            if width_limit is not None and width >= width_limit:
+                break
             cand_slices = [gates[:c1], gates[c1:]]
             if feasible(cand_slices):
                 return cand_slices
@@ -593,7 +623,9 @@ def _partition_gates(
             for c1 in range(prechn_idx + 1, n - 1)
             for c2 in range(c1 + 1, n)
         )
-        for _, _, c1, c2 in cands3:
+        for width, _, c1, c2 in cands3:
+            if width_limit is not None and width >= width_limit:
+                break
             cand_slices = [gates[:c1], gates[c1:c2], gates[c2:]]
             if feasible(cand_slices):
                 return cand_slices
@@ -930,12 +962,36 @@ def _seq_shift_gates(
     return tuple(gates)
 
 
+def _delay_ready(drain: tuple[GateSpec, ...], stages: int) -> tuple[GateSpec, ...]:
+    """Delay READY only at SN. Preserve any selective precharge connection."""
+    if not stages:
+        return drain
+    idx = next(i for i, gate in enumerate(drain) if gate.out == "SN")
+    sn = drain[idx]
+    chain = []
+    src = "READY"
+    # Even S2 delay cells up through 24 units are checked in. Use whole
+    # cells for long margins so no new layout solver is needed at build time.
+    for start in range(0, stages, 24):
+        out = f"RDM{start // 24}"
+        chain.extend(
+            _delay_gates(
+                src, out, min(stages - start, 24), f"RD{start}_", stacked=True, vt="rvt"
+            )
+        )
+        src = out
+    qualified = replace(sn, ins=tuple(src if n == "READY" else n for n in sn.ins))
+    return (*drain[:idx], *chain, qualified, *drain[idx + 1 :])
+
+
 def controller_gates(
     fingers: int,
     edge: bool = False,
     done_delay: int = 15,
     mux: int = 1,
     *,
+    ready_delay: int = 0,
+    hold_eval: bool = False,
     sample_feedback: bool = False,
     selective_precharge: bool = False,
     prech_delay: int = 4,
@@ -968,6 +1024,17 @@ def controller_gates(
     `done_delay` and `shift_delay` inverters. An address-decoded controller's
     ``DONE`` chain is drawn in `delay_frame`, its rows."""
     s_fingers = fingers if sample_fingers is None else sample_fingers
+    if (
+        type(ready_delay) is not int
+        or ready_delay < 0
+        or ready_delay % 2
+        or (ready_delay and not sequential)
+    ):
+        raise ValueError("ready_delay must be even, nonnegative and sequential")
+    if not isinstance(hold_eval, bool) or (
+        hold_eval and (not sequential or not sample_feedback or mux == 1 or selective_precharge)
+    ):
+        raise ValueError("hold_eval requires a muxed sequential ROM with sample feedback and shared precharge")
     if stacked_shift and not sequential:
         raise ValueError("a stacked P2DONE timer needs a sequential controller")
     if stacked_done and not edge:
@@ -982,6 +1049,7 @@ def controller_gates(
                 sample_fingers=s_fingers,
                 precharge_fingers=precharge_fingers,
                 block_eval_by_phi2=True,
+                hold_eval=hold_eval,
             )
         )
         return (
@@ -1007,7 +1075,7 @@ def controller_gates(
             GateSpec("SET", "nor3", ("CLKB", "ARMB", "GO_N")),
             GateSpec("REQB", "nor2", ("SET", "REQ")),
             GateSpec("REQ", "nor3", ("PTR_RST", "DONE", "REQB")),
-            *drain,
+            *_delay_ready(drain, ready_delay),
             *_delay_gates(start, "DONE", done_delay, "DL", stacked=stacked_done),
             *_seq_shift_gates(fingers, mux, shift_delay, stacked_delay=stacked_shift),
         )
@@ -1083,6 +1151,7 @@ def _drain_gates(
     sample_fingers: int | None = None,
     precharge_fingers: int | None = None,
     block_eval_by_phi2: bool = False,
+    hold_eval: bool = False,
 ) -> tuple[GateSpec, ...]:
     """``PRECHN``, ``EVAL`` and ``SAMPLE`` from ``REQ`` and ``READY``."""
     s_fingers = fingers if sample_fingers is None else sample_fingers
@@ -1097,7 +1166,11 @@ def _drain_gates(
         GateSpec("EN", "nor2", ("REQ", "EVAL")),
         GateSpec("PRECHN", "inv", ("EN",), p_fingers),
         GateSpec("PN", "inv", ("PRECHN",)),
-        GateSpec("ERN", "nor2", ("REQ", "SAMPLE")),
+        # DONE rises after the far latch opens and clears REQ. Its falling
+        # edge follows the return of SAMPLE_ACKB after that latch closes.
+        # Keep EVAL asserted across the handoff so neither precharge nor
+        # PHI2 (which changes the selected way) can race the far latch.
+        GateSpec("ERN", "nor2", ("REQ", "DONE" if hold_eval else "SAMPLE")),
         ev0,
         GateSpec("EVB", "inv", ("EV0",)),
         GateSpec("EVAL", "inv", ("EVB",), fingers),
@@ -1193,6 +1266,10 @@ class RomControlSpec:
             clock. In the 1:1 macro at 3 the open pulse,
             about 20 ps, flips no ``Q`` once a macro reaches 256x148; 9 does
             at typical, and 15 at every corner up to 1024x148.
+        ready_delay: even number of inverter equivalents between the replica
+            and the sample enable. Selective precharge still sees raw READY.
+        hold_eval: release EVAL on the falling edge of DONE, after the
+            far row returns its closing edge on SAMPLE_ACKB.
         sample_feedback: start the DONE delay from the inverted sample clock
             at the far row, supplied on ``SAMPLE_ACKB``.
         rows: abutting standard-cell rows in the `RowStack` (default 1;
@@ -1227,6 +1304,8 @@ class RomControlSpec:
     done_delay: int = 15
     rows: int = 1
     mux: int = 1
+    ready_delay: int = field(default=0, kw_only=True)
+    hold_eval: bool = field(default=False, kw_only=True)
     sample_feedback: bool = False
     selective_precharge: bool = False
     prech_delay: int = 4
@@ -1320,7 +1399,7 @@ class RomControlSpec:
             raise TypeError(f"rows must be an integer, got {self.rows!r}")
         if self.rows < 1:
             raise ValueError(f"rows must be >= 1, got {self.rows}")
-        if self.stacked:
+        if self.stacked or self.ready_delay:
             # A chain is drawn in one frame. The sequential controller's are
             # solved for its 270 nm rows; an address-decoded one takes its own.
             frame = DelayFrame() if self.sequential else self.delay_frame(0)
@@ -1491,6 +1570,10 @@ class RomControlSpec:
         sp_tag = f"_sp{self.prech_delay}" if self.selective_precharge else ""
         ce_tag = "_ce" if self.chip_enable else ""
         seq_tag = f"_seq{self.shift_delay}" if self.sequential else ""
+        if self.ready_delay:
+            seq_tag += f"_rd{self.ready_delay}"
+        if self.hold_eval:
+            seq_tag += "_held"
         if self.stacked:
             seq_tag += f"_sd{'d' if self.stacked_done else ''}{'s' if self.stacked_shift else ''}"
         if self.select_buffers_before_done:
@@ -1516,6 +1599,8 @@ class RomControlSpec:
             self.edge,
             self.done_delay,
             self.mux,
+            ready_delay=self.ready_delay,
+            hold_eval=self.hold_eval,
             sample_feedback=self.sample_feedback,
             selective_precharge=self.selective_precharge,
             prech_delay=self.prech_delay,
@@ -1607,7 +1692,10 @@ class RomControlSpec:
             select = outs.index("YSELB0")
             for start in (outs.index("P1_RAW"), self._done_timer_start):
                 moved = gates[:start] + gates[select:] + gates[start:select]
-                _partition_gates(moved, rows, feasible=feasible, default_vt=default_vt)
+                _partition_gates(
+                    moved, rows, feasible=feasible, default_vt=default_vt,
+                    width_limit=min((plan[2] for plan in winning), default=None),
+                )
         if winning:
             return min(winning, key=lambda plan: plan[2])
         return _plan_slices(

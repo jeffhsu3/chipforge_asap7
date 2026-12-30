@@ -69,8 +69,9 @@ NOR_ROM_WAYS = (1, 2, 4, 8)
 NOR_ROM_BANKS = (1, 2)
 #: Supported clocked read contracts for ASAP7 NOR ROM macros.
 NOR_ROM_READ_MODES = ("edge_flow_through", "two_phase")
-#: Supported peripheral transistor threshold flavors (bitcell array stays RVT).
+#: Supported peripheral transistor threshold flavors, independent of the bitcell.
 NOR_ROM_PERIPH_VTS = ("rvt", "lvt", "slvt")
+NOR_ROM_BITCELL_VTS = ("rvt", "sram")
 #: Default bitcell fin count, array strap interval, and bank count (kept untagged in macro names).
 NOR_ROM_DEFAULT_FINS = 2
 NOR_ROM_DEFAULT_STRAP_EVERY = 16
@@ -134,6 +135,13 @@ def _validate_nor_rom_periph_vt(periph_vt: str | None) -> None:
         )
 
 
+def _validate_bitcell_vt(bitcell_vt: str, sequential: bool) -> None:
+    if bitcell_vt not in NOR_ROM_BITCELL_VTS:
+        raise ValueError(f"invalid bitcell_vt {bitcell_vt!r}")
+    if bitcell_vt == "sram" and not sequential:
+        raise ValueError("SRAM-threshold bitcells require a sequential weight ROM")
+
+
 def _validate_nor_rom_bools(
     *,
     chip_enable: bool = NOR_ROM_DEFAULT_CHIP_ENABLE,
@@ -172,6 +180,7 @@ def _validate_nor_rom_options(
     selective_precharge: bool = NOR_ROM_DEFAULT_SELECTIVE_PRECHARGE,
     m5_mesh: bool = NOR_ROM_DEFAULT_M5_MESH,
     periph_vt: Literal["rvt", "lvt", "slvt"] | None = NOR_ROM_DEFAULT_PERIPH_VT,
+    bitcell_vt: Literal["rvt", "sram"] = "rvt",
     skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
     output_reg: bool = NOR_ROM_DEFAULT_OUTPUT_REG,
     ce_paced: bool = NOR_ROM_DEFAULT_CE_PACED,
@@ -187,6 +196,7 @@ def _validate_nor_rom_options(
         sequential=sequential,
     )
     _validate_nor_rom_periph_vt(periph_vt)
+    _validate_bitcell_vt(bitcell_vt, sequential)
     if isinstance(column_mux, bool) or column_mux not in NOR_ROM_WAYS:
         raise ValueError(
             f"NOR ROM column mux must be one of {NOR_ROM_WAYS}, got {column_mux!r}"
@@ -263,6 +273,7 @@ def nor_rom_lunit_name(
     read_mode: Literal["edge_flow_through", "two_phase"] | None = None,
     flow_through: bool | None = None,
     periph_vt: Literal["rvt", "lvt", "slvt"] | None = NOR_ROM_DEFAULT_PERIPH_VT,
+    bitcell_vt: Literal["rvt", "sram"] = "rvt",
     skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
     output_reg: bool = NOR_ROM_DEFAULT_OUTPUT_REG,
     ce_paced: bool = NOR_ROM_DEFAULT_CE_PACED,
@@ -270,6 +281,17 @@ def nor_rom_lunit_name(
     precharge_fingers: int | None = None,
     latch_rows: int | None = None,
     control_rows: int | None = None,
+    interleave: int = 8,
+    wordline_m3: int = 18,
+    sample_m3: int = 18,
+    control_inset_cpp: int | Literal["auto"] | None = None,
+    seq_drive_fingers: int | None = None,
+    far_replica: bool = False,
+    ready_delay: int = 0,
+    done_delay: int | None = None,
+    taper_sample: bool = False,
+    hold_eval: bool = False,
+    compact_latch: bool = False,
 ) -> str:
     """The name of the L-Unit macro hardened on a NOR ROM bank.
 
@@ -292,6 +314,7 @@ def nor_rom_lunit_name(
         selective_precharge=selective_precharge,
         m5_mesh=m5_mesh,
         periph_vt=periph_vt,
+        bitcell_vt=bitcell_vt,
         skew_sense=skew_sense,
         output_reg=output_reg,
         ce_paced=ce_paced,
@@ -317,6 +340,8 @@ def nor_rom_lunit_name(
         name += "_cp"
     if sequential:
         name += "_seq"
+    if bitcell_vt != "rvt":
+        name += f"_bc{bitcell_vt}"
     if m5_mesh:
         name += "_mesh"
     if resolved_mode == "two_phase":
@@ -331,6 +356,28 @@ def nor_rom_lunit_name(
         name += f"_lr{latch_rows}"
     if control_rows is not None:
         name += f"_cr{control_rows}"
+    if interleave != 8:
+        name += f"_k{interleave}"
+    if wordline_m3 != 18:
+        name += f"_wl{wordline_m3}"
+    if sample_m3 != 18:
+        name += f"_sm{sample_m3}"
+    if control_inset_cpp is not None:
+        name += f"_inset{control_inset_cpp}"
+    if seq_drive_fingers is not None:
+        name += f"_drv{seq_drive_fingers}"
+    if far_replica:
+        name += "_far"
+    if ready_delay:
+        name += f"_rd{ready_delay}"
+    if done_delay is not None:
+        name += f"_ft{done_delay}"
+    if taper_sample:
+        name += "_tg2"
+    if hold_eval:
+        name += "_held"
+    if compact_latch:
+        name += "_li2"
     if output_reg:
         name += "_oreg"
     return name + (f"_x{lanes}" if lanes > 1 else "")
@@ -351,6 +398,7 @@ def nor_rom_spec(
     read_mode: Literal["edge_flow_through", "two_phase"] | None = None,
     flow_through: bool | None = None,
     periph_vt: Literal["rvt", "lvt", "slvt"] | None = NOR_ROM_DEFAULT_PERIPH_VT,
+    bitcell_vt: Literal["rvt", "sram"] = "rvt",
     skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
     ce_paced: bool = NOR_ROM_DEFAULT_CE_PACED,
     sequential: bool = NOR_ROM_DEFAULT_SEQUENTIAL,
@@ -360,6 +408,13 @@ def nor_rom_spec(
     precharge_fingers: int | None = None,
     latch_rows: int | None = None,
     control_rows: int | None = None,
+    seq_drive_fingers: int | None = None,
+    far_replica: bool = False,
+    ready_delay: int = 0,
+    done_delay: int | None = None,
+    taper_sample: bool = False,
+    hold_eval: bool = False,
+    compact_latch: bool = False,
 ) -> RomDecoderSpec:
     """Build the edge-pinned `RomDecoderSpec` for one bank slice.
 
@@ -369,7 +424,11 @@ def nor_rom_spec(
     ``ce_paced=True`` needs the flow-through read, turns on chip enable and
     allows up to `NOR_ROM_MAX_PACED_BITS` bits.  ``sequential=True`` builds a
     sequential-wordline streaming NOR ROM (edge flow-through, chip-enabled,
-    no address bus, synchronous ``REWIND``). A sequential macro places its
+    no address bus, synchronous ``REWIND``). For sequential banks only,
+    ``bitcell_vt="sram"`` selects SRAMVT array and replica cells with RVT
+    periphery by default. ``far_replica`` reserves the first bottom bitline.
+    Its even ``ready_delay`` qualifies SAMPLE independently of the odd
+    ``done_delay`` pulse width. A sequential macro places its
     controller in the wordline decoder where that is smaller
     (``control_inset_cpp="auto"``, its default); ``control_inset_cpp=0`` keeps
     the controller beside the decoder. An address-decoded macro folds its
@@ -386,6 +445,7 @@ def nor_rom_spec(
         selective_precharge=selective_precharge,
         m5_mesh=m5_mesh,
         periph_vt=periph_vt,
+        bitcell_vt=bitcell_vt,
         skew_sense=skew_sense,
         ce_paced=ce_paced,
         sequential=sequential,
@@ -420,7 +480,7 @@ def nor_rom_spec(
             words=words,
             bits=bits,
             strap_every=strap_every,
-            bitcell=RomBitcellSpec(fins=fins),
+            bitcell=RomBitcellSpec(fins=fins, vt=bitcell_vt),
             wordline_m3=wordline_m3,
         ),
         interleave=interleave,
@@ -439,6 +499,13 @@ def nor_rom_spec(
         precharge_fingers=precharge_fingers,
         latch_rows=latch_rows,
         control_rows=control_rows,
+        seq_drive_fingers=seq_drive_fingers,
+        far_replica=far_replica,
+        ready_delay=ready_delay,
+        **({"done_delay": done_delay} if done_delay is not None else {}),
+        taper_sample=taper_sample,
+        hold_eval=hold_eval,
+        compact_latch=compact_latch,
         m5_mesh=m5_mesh,
         periph_vt=periph_vt,
         skew_sense=skew_sense,
@@ -478,7 +545,10 @@ class NorRomPlan:
     carry_spacing_cycles: int | None = None
 
 
-def _plan_geometry(spec: RomDecoderSpec) -> tuple[dict[str, Any], dict[str, Any]]:
+def nor_plan_geometry(spec: RomDecoderSpec) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return CLI geometry and backend arguments for replay of a selected bank."""
+    from ..devices.rom_search import sequential_options
+
     vt = spec.effective_periph_vt
     geometry: dict[str, Any] = {
         "mux": spec.mux,
@@ -495,7 +565,9 @@ def _plan_geometry(spec: RomDecoderSpec) -> tuple[dict[str, Any], dict[str, Any]
         geometry["ce-paced"] = True
     if spec.sequential:
         geometry["sequential"] = True
-    if vt != "rvt":
+    if spec.array.bitcell.vt != "rvt":
+        geometry["array.bitcell.vt"] = spec.array.bitcell.vt
+    if vt != "rvt" or spec.array.bitcell.vt != "rvt":
         geometry["periph-vt"] = vt
     if spec.skew_sense:
         geometry["skew-sense"] = True
@@ -516,9 +588,15 @@ def _plan_geometry(spec: RomDecoderSpec) -> tuple[dict[str, Any], dict[str, Any]
         "selective_precharge": spec.selective_precharge,
         "m5_mesh": spec.m5_mesh,
         "read_mode": "edge_flow_through" if spec.flow_through else "two_phase",
-        "periph_vt": None if vt == "rvt" else vt,
+        "periph_vt": geometry.get("periph-vt"),
         "skew_sense": spec.skew_sense,
     }
+    if spec.array.bitcell.vt != "rvt":
+        kwargs["bitcell_vt"] = spec.array.bitcell.vt
+    if spec.array.wordline_m3 != 18:
+        geometry["array.wordline-m3"] = kwargs["wordline_m3"] = spec.array.wordline_m3
+    if spec.sample_m3 != 18:
+        geometry["sample-m3"] = kwargs["sample_m3"] = spec.sample_m3
     if spec.precharge_fingers is not None:
         kwargs["precharge_fingers"] = spec.precharge_fingers
     if spec.latch_rows is not None:
@@ -529,6 +607,10 @@ def _plan_geometry(spec: RomDecoderSpec) -> tuple[dict[str, Any], dict[str, Any]
         kwargs["ce_paced"] = True
     if spec.sequential:
         kwargs["sequential"] = True
+    if spec.interleave != 8:
+        geometry["interleave"] = kwargs["interleave"] = spec.interleave
+    for key, value in sequential_options(spec).items():
+        geometry[key.replace("_", "-")] = kwargs[key] = value
     return geometry, kwargs
 
 
@@ -548,6 +630,7 @@ def plan_nor_rom(
     m5_mesh: bool = NOR_ROM_DEFAULT_M5_MESH,
     read_mode: Literal["edge_flow_through", "two_phase"] | None = None,
     periph_vt: Literal["rvt", "lvt", "slvt"] | None = NOR_ROM_DEFAULT_PERIPH_VT,
+    bitcell_vt: Literal["rvt", "sram"] = "rvt",
     skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
     jobs: int = 1,
     ce_paced: bool = NOR_ROM_DEFAULT_CE_PACED,
@@ -558,6 +641,13 @@ def plan_nor_rom(
     precharge_fingers: int | None = None,
     latch_rows: int | None = None,
     control_rows: int | None = None,
+    control_inset_cpp: int | Literal["auto"] | None = None,
+    far_replica: bool = False,
+    ready_delay: int = 0,
+    done_delay: int | None = None,
+    taper_sample: bool = False,
+    hold_eval: bool = False,
+    compact_latch: bool = False,
 ) -> NorRomPlan:
     """The smallest `words` x `bits` bank whose Liberty meets `target_period_ps`
     at `corner` (`chipforge_asap7.devices.rom_search.plan_rom_target`).
@@ -576,7 +666,10 @@ def plan_nor_rom(
     # Any legal shape will do as the start; keep wordlines <= 2048 when
     # possible so deep/wide bases stay cheap to construct.
     if sequential and words % (2 * interleave) == 0:
-        start_mux = max(m for m in NOR_ROM_WAYS if words % (2 * interleave * m) == 0)
+        # Start on a legal latch topology. The search rejects other muxes
+        # with the same physical constraints as a fixed macro.
+        muxes = (2, 4) if compact_latch else NOR_ROM_WAYS
+        start_mux = max((m for m in muxes if words % (2 * interleave * m) == 0), default=1)
     else:
         legal_muxes = [
             m
@@ -599,12 +692,20 @@ def plan_nor_rom(
         m5_mesh=m5_mesh,
         read_mode=read_mode,
         periph_vt=periph_vt,
+        bitcell_vt=bitcell_vt,
         skew_sense=skew_sense,
         ce_paced=ce_paced,
         sequential=sequential,
         precharge_fingers=precharge_fingers,
         latch_rows=latch_rows,
         control_rows=control_rows,
+        control_inset_cpp=control_inset_cpp,
+        far_replica=far_replica,
+        ready_delay=ready_delay,
+        done_delay=done_delay,
+        taper_sample=taper_sample,
+        hold_eval=hold_eval,
+        compact_latch=compact_latch,
     )
     try:
         plan = plan_rom_target(
@@ -624,7 +725,7 @@ def plan_nor_rom(
     if chosen is None or chosen.timing is None:
         reasons = "; ".join(dict.fromkeys(r.reason for r in plan.rejected))
         raise ValueError(f"no legal {words}x{bits} NOR ROM shape: {reasons}")
-    geometry, kwargs = _plan_geometry(chosen.spec)
+    geometry, kwargs = nor_plan_geometry(chosen.spec)
     return NorRomPlan(
         words=words,
         bits=bits,
@@ -713,6 +814,7 @@ def asap7_nor_rom_interface(
     read_mode: Literal["edge_flow_through", "two_phase"] | None = None,
     flow_through: bool | None = None,
     periph_vt: Literal["rvt", "lvt", "slvt"] | None = NOR_ROM_DEFAULT_PERIPH_VT,
+    bitcell_vt: Literal["rvt", "sram"] = "rvt",
     skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
     output_reg: bool = NOR_ROM_DEFAULT_OUTPUT_REG,
     burst_words: int = 1,
@@ -742,6 +844,7 @@ def asap7_nor_rom_interface(
         sequential=sequential,
     )
     _validate_nor_rom_periph_vt(periph_vt)
+    _validate_bitcell_vt(bitcell_vt, sequential)
     resolved_mode = _resolve_read_mode(read_mode, flow_through)
     addr_hold_edge = "rise" if resolved_mode == "edge_flow_through" else "fall"
     if sequential:
@@ -844,6 +947,7 @@ def register_asap7_nor_rom_backend(
     read_mode: Literal["edge_flow_through", "two_phase"] | None = None,
     flow_through: bool | None = None,
     periph_vt: Literal["rvt", "lvt", "slvt"] | None = NOR_ROM_DEFAULT_PERIPH_VT,
+    bitcell_vt: Literal["rvt", "sram"] = "rvt",
     skew_sense: bool = NOR_ROM_DEFAULT_SKEW_SENSE,
     output_reg: bool = NOR_ROM_DEFAULT_OUTPUT_REG,
     burst_words: int = 1,
@@ -865,6 +969,7 @@ def register_asap7_nor_rom_backend(
         read_mode=read_mode,
         flow_through=flow_through,
         periph_vt=periph_vt,
+        bitcell_vt=bitcell_vt,
         skew_sense=skew_sense,
         output_reg=output_reg,
         burst_words=burst_words,

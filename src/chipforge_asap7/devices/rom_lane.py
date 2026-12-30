@@ -32,7 +32,7 @@ full-height M3 column beside ``PRECHN``'s, and each bit's latch output is
 ``Q<b>``.  With ``register`` too, a register latch follows each sample latch
 and ``Q<b>`` changes only as ``SAMPLE`` falls.
 
-With ``replica`` the half's last bit is the replica bit, programmed in every
+With ``replica`` one physical bitline is the replica, programmed in every
 word, whose leaf output is the controller's ``READY``
 (`chipforge_asap7.devices.rom_control`).  Its row keeps one more M4 track,
 `RomLaneSpec.ready_track`, on which ``READY`` leaves the leaf for an M5
@@ -140,6 +140,8 @@ def _cached_row_spec(
     mux: int,
     selective_precharge: bool = False,
     skew_sense: bool = False,
+    taper_sample: bool = False,
+    compact_latch: bool = False,
 ) -> RomSenseRowSpec:
     return RomSenseRowSpec(
         leaves=leaves,
@@ -153,6 +155,8 @@ def _cached_row_spec(
         mux=mux,
         selective_precharge=selective_precharge,
         skew_sense=skew_sense,
+        taper_sample=taper_sample,
+        compact_latch=compact_latch,
     )
 
 
@@ -168,8 +172,9 @@ class RomLaneSpec:
         n_fins, p_fins, band_height, vt, sample, register, keeper, mux: the
             leaves' devices and rows, their sample latches, register latches,
             bitline keepers and column-mux ratio (see `RomSenseRowSpec`).
-        replica: the half's last bit is the replica bit; its leaf's ``D`` is
-            ``READY``.
+        replica: the extra bitline's leaf drives ``READY``.
+        far_replica: put that bitline at physical bit zero and shift all
+            data ways up by one. Keep logical leaf numbering unchanged.
         q_labels: label each ``Q<b>``.  A macro with its own pins does not, and
             needs a way onto M4 from each row's ``Q`` columns instead, so the
             bitlines leave it one of the tracks those columns cross.
@@ -194,8 +199,13 @@ class RomLaneSpec:
     flip_bitlines: bool = False
     bit_offset: int = 0
     bitline_names: tuple[str, str] = ("BLL", "BLR")
+    far_replica: bool = False
+    taper_sample: bool = False
+    compact_latch: bool = False
 
     def __post_init__(self) -> None:
+        if self.far_replica and not self.replica:
+            raise ValueError("a far replica requires a replica leaf")
         rs = self.row_spec(1)
         object.__setattr__(self, "n_fins", rs.n_fins)
         object.__setattr__(self, "p_fins", rs.p_fins)
@@ -245,6 +255,8 @@ class RomLaneSpec:
             self.mux,
             self.selective_precharge,
             self.skew_sense,
+            self.taper_sample,
+            self.compact_latch,
         )
 
     @cached_property
@@ -833,12 +845,9 @@ class RomLaneSpec:
     def data_phys_offset(self) -> int:
         """Physical bitline offset of logical data bit 0 in `half`.
 
-        Data bitlines occupy physical bits ``0 .. phys_data_bits - 1``; when
-        ``replica=True``, the replica bitline sits at the top of the bottom
-        half (``half.bits - 1``, nearest the controller) for minimal ``READY``
-        M5 wire RC.
+        Only the bottom half with a far replica reserves physical bit zero.
         """
-        return 0
+        return int(self.far_replica)
 
     def phys_bit_of(self, leaf: int, way: int = 0) -> int:
         """Physical bitline index in `half` for logical `(leaf, way)`."""
@@ -848,10 +857,10 @@ class RomLaneSpec:
 
     @property
     def replica_bit(self) -> int:
-        """The replica's physical bit in `half`: the last (top) bit, nearest the controller."""
+        """Physical replica bit. Legacy layouts use the controller end."""
         if not self.replica:
             raise ValueError("this lane has no replica bit (replica=False)")
-        return self.half.bits - 1
+        return 0 if self.far_replica else self.half.bits - 1
 
     @property
     def replica_leaf(self) -> int:
@@ -862,7 +871,7 @@ class RomLaneSpec:
 
     @property
     def replica_row(self) -> int:
-        """Sense-lane row index hosting the replica leaf (top row, nearest controller)."""
+        """Sense-lane row hosting the replica leaf."""
         return self.leaf_plan[self.replica_leaf].row
 
     @property
@@ -1088,7 +1097,9 @@ class RomLaneSpec:
         mux_tag = "" if self.mux == 1 else f"_m{self.mux}"
         sp_tag = "_sp" if self.selective_precharge else ""
         sk_tag = "_sk" if self.skew_sense else ""
-        bank_tag = ""
+        bank_tag = "_far" if self.far_replica else ""
+        if self.taper_sample:
+            bank_tag += "_tg2_li2" if self.compact_latch else "_tg2"
         if self.y_origin:
             bank_tag += f"_y{self.y_origin}"
         if self.flip_bitlines:

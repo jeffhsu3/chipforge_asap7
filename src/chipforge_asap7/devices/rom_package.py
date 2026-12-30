@@ -13,7 +13,6 @@ data bit sites: a V1 anywhere else, the replica row's included, is frozen.
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 import sys
 from collections.abc import Iterable, Sequence
@@ -25,7 +24,9 @@ from typing import Any, Literal
 
 from ..layout.layers import LAYERS, require_gdspy
 from .cli import Option, parse_spec, write_gds
+from .rom_bitcell import RomArraySpec, RomBitcellSpec
 from .rom_decoder import CLI_DERIVED, RomDecoderSpec, build_rom
+from .rom_predecoder import Gate, Placement
 
 __all__ = [
     "PROGRAMMING_LAYERS",
@@ -36,6 +37,8 @@ __all__ = [
     "read_contract",
     "rom_image_name",
     "sites_from_words",
+    "spec_from_record",
+    "spec_record",
     "write_rom_package",
 ]
 
@@ -158,9 +161,6 @@ def programming_digest(programmed: Iterable[tuple[int, int]]) -> str:
 def rom_image_name(spec: RomDecoderSpec, programmed: Iterable[tuple[int, int]]) -> str:
     """The macro's name when programmed so: its stable name and contents' digest."""
     return f"{spec.macro_name}_p{programming_digest(programmed)}"
-
-
-_CDL_TRANSISTORS = re.compile(r"^[*].*?:\s*(\d+)\s+transistors\b")
 
 
 def _site_axes(spec: RomDecoderSpec) -> tuple[frozenset[float], frozenset[float]]:
@@ -549,6 +549,46 @@ def _resolved_fold(spec: RomDecoderSpec) -> dict[str, int | bool]:
     }
 
 
+def spec_record(spec: RomDecoderSpec) -> dict[str, Any]:
+    """Freeze placement for package replay and independent wire corners."""
+    return {
+        **asdict(spec),
+        "control_inset_cpp": spec.inset_cpp,
+        **_resolved_fold(spec),
+    }
+
+
+def spec_from_record(record: dict[str, Any]) -> RomDecoderSpec:
+    """Restore the actual placed macro, including resolved geometry choices."""
+    attrs = dict(record)
+    # In packages, null describes a resolved side-by-side controller.
+    # In a new spec, None asks the placer to search for an inset.
+    if attrs.get("sequential") and attrs.get("control_inset_cpp") is None:
+        attrs["control_inset_cpp"] = 0
+    a = dict(attrs.pop("array"))
+    cell = RomBitcellSpec(**a.pop("bitcell"))
+    attrs["rows"] = tuple(map(tuple, attrs["rows"]))
+    for key in (
+        "nand_fins",
+        "driver_fins",
+        "predecoder_nand_fins",
+        "predecoder_driver_fins",
+    ):
+        if attrs.get(key) is not None:
+            attrs[key] = tuple(attrs[key])
+    if attrs.get("predecoder_placement") is not None:
+        attrs["predecoder_placement"] = tuple(
+            Placement(
+                Gate(p["gate"]["out"], tuple(p["gate"]["ins"])),
+                p["pair"],
+                p["row"],
+                p["column"],
+            )
+            for p in attrs["predecoder_placement"]
+        )
+    return RomDecoderSpec(array=RomArraySpec(bitcell=cell, **a), **attrs)
+
+
 def write_rom_package(
     spec: RomDecoderSpec,
     programmed: Iterable[tuple[int, int]],
@@ -582,7 +622,7 @@ def write_rom_package(
     whose shift carries to the next: the interval of a read that does not
     carry then has to fit S periods, and the carry read's that many.
     """
-    from .rom_netlist import rom_macro_cdl, rom_macro_devices, rom_macro_ports
+    from .rom_netlist import rom_macro_ports, write_rom_macro_cdl
     from .rom_timing import load_report
     from .rom_views import (
         CORNERS,
@@ -626,14 +666,8 @@ def write_rom_package(
         out / "macro.gds",
         timestamp=_TIMESTAMP,
     )
-    cdl = rom_macro_cdl(spec, sites, name=name)
-    (out / "macro.cdl").write_text(cdl)
-    header_match = _CDL_TRANSISTORS.match(cdl.partition("\n")[0])
-    transistors = (
-        int(header_match.group(1))
-        if header_match is not None
-        else len(rom_macro_devices(spec, sites))
-    )
+    with (out / "macro.cdl").open("w") as file:
+        transistors = write_rom_macro_cdl(spec, sites, name=name, file=file)
     views = rom_macro_views(spec, sites, top, measured)
     for filename, text in views.items():
         (out / filename).write_text(text)
@@ -778,11 +812,7 @@ def write_rom_package(
         }
 
     report = {
-        "spec": {
-            **asdict(spec),
-            "control_inset_cpp": spec.inset_cpp,
-            **_resolved_fold(spec),
-        },
+        "spec": spec_record(spec),
         "top_cell": name,
         "programming": {
             "digest": programming_digest(sites),

@@ -78,7 +78,7 @@ from functools import cached_property, lru_cache
 from hashlib import sha256
 from itertools import pairwise, product
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 from ..layout.grid import FIN_PITCH, FIN_WIDTH, GATE_PITCH, GATE_WIDTH
 from ..layout.layers import LAYERS, PIN_LAYERS, box, require_gdspy
@@ -124,6 +124,7 @@ from .rom_latch import RomAddressLatchRowSpec, build_rom_address_latch_row
 from .rom_predecoder import Gate, Placement, network, validate_placement
 from .rom_predecoder import place as place_gates
 from .rom_sense import VALID_MUX
+from .rom_sequential_sizing import driver_layout
 from .rom_shift import (
     RETURN_COLUMNS,
     SHIFT_BAND_HEIGHT,
@@ -433,7 +434,7 @@ class _ResolvedDoneDelay(int):
 
     def __new__(
         cls, count: int, requested: int | None | Literal["default"] = "default"
-    ) -> _ResolvedDoneDelay:
+    ) -> Self:
         delay = super().__new__(cls, count)
         delay.requested = requested
         return delay
@@ -533,6 +534,15 @@ class RomDecoderSpec:
             the next read's arrives (`chipforge_asap7.devices.rom_control`).
             Turns on control, and with it the whole read path; the register
             and keepers have no part in it.
+        far_replica: place the always-programmed replica at the outermost
+            bottom wordline tap. Data bit zero moves one bitline in.
+        ready_delay: even inverter units in the replica path before the
+            controller opens the sampling gates. Zero preserves direct READY.
+        hold_eval: on muxed sequential reads, keep the wordline and way
+            selected until the far sample latch has acknowledged closure.
+        taper_sample: reduce charge sharing with the old latch state by
+            limiting the pass and feedback transmission gates to two fins.
+        compact_latch: limit both sample latch inverters to two fins.
         done_delay: odd inverter count for the sample window. Sequential ROMs
             default to `auto_done_delay`, sized for SAMPLE to reach the far
             latch at mux 1 or for the acknowledgement from the far row with
@@ -582,11 +592,14 @@ class RomDecoderSpec:
             address latches, predecoder, WL drivers, sense lane) while keeping
             the bitcell array strictly at ``array.bitcell.vt`` (``"rvt"``) and
             selective-precharge ``PL*`` delay inverters ``"rvt"``.  ``None``
-            matches ``array.bitcell.vt`` for backwards compatibility.
+            matches ``array.bitcell.vt`` except for SRAMVT sequential
+            arrays, which use RVT periphery by default.
         skew_sense: taper the sense NAND2 NMOS ``MNA``/``MNB`` to
             ``min(n_fins, p_fins, max(2, p_fins // 3))`` (``12p:4n`` on ``M=8``,
             0% area) and keep ``MNA``/``MNB`` at ``"rvt"`` when ``periph_vt``
             is ``"lvt"`` or ``"slvt"`` to raise the sense trip point.
+        seq_drive_fingers: resolved PRECHN and local coarse clock drive for
+            a characterized sequential macro. Omit to replay legacy layouts.
         sample_m3: width in nm (18 or 36) between SAMPLE taps and on the
             feedback riser of a muxed sequential macro.
         stacked_delay: draw the controller's ``DONE`` timer, and a sequential
@@ -648,6 +661,11 @@ class RomDecoderSpec:
     edge_pins: bool = False
     mux: int = 1
     banks: int = 1
+    far_replica: bool = field(default=False, kw_only=True)
+    ready_delay: int = field(default=0, kw_only=True)
+    hold_eval: bool = field(default=False, kw_only=True)
+    taper_sample: bool = field(default=False, kw_only=True)
+    compact_latch: bool = field(default=False, kw_only=True)
     selective_precharge: bool = False
     prech_delay: int | None = None
     chip_enable: bool = False
@@ -661,6 +679,7 @@ class RomDecoderSpec:
     stacked_delay: bool | None = None
     control_inset_cpp: int | Literal["auto"] | None = None
     sample_m3: int = 18
+    seq_drive_fingers: int | None = field(default=None, kw_only=True)
 
     def wide_sample_spans(self, lane: RomLaneSpec) -> tuple[tuple[int, int], ...]:
         """M3 between SAMPLE's row taps, with 18 nm wire at each V2."""
@@ -681,6 +700,31 @@ class RomDecoderSpec:
         return lane.feedback_y + 54, lane.height - 54
 
     def __post_init__(self) -> None:
+        # The SRAM marker applies to the array and replica, never to the
+        # sequential logic. Resolve this here for CLI and Python callers alike.
+        if self.sequential and self.array.bitcell.vt == "sram" and self.periph_vt is None:
+            object.__setattr__(self, "periph_vt", "rvt")
+        if not isinstance(self.far_replica, bool) or (
+            self.far_replica and not self.sequential
+        ):
+            raise ValueError("far_replica requires a sequential ROM")
+        if (
+            type(self.ready_delay) is not int
+            or self.ready_delay < 0
+            or self.ready_delay % 2
+            or (self.ready_delay and not self.far_replica)
+        ):
+            raise ValueError("ready_delay must be even and nonnegative with far_replica")
+        if not isinstance(self.hold_eval, bool) or (
+            self.hold_eval and (not self.sequential or self.mux == 1 or self.selective_precharge)
+        ):
+            raise ValueError("hold_eval requires a muxed sequential ROM with shared precharge")
+        if not isinstance(self.taper_sample, bool) or (self.taper_sample and not self.sequential):
+            raise ValueError("taper_sample requires a sequential ROM")
+        if not isinstance(self.compact_latch, bool) or (
+            self.compact_latch and (not self.taper_sample or self.mux not in (2, 4))
+        ):
+            raise ValueError("compact_latch requires taper_sample and mux two or four")
         inset = self._inset_choice
         if inset != "auto" and (
             isinstance(inset, bool) or not isinstance(inset, int) or inset < 0
@@ -945,6 +989,13 @@ class RomDecoderSpec:
             object.__setattr__(
                 self, "control_fingers", _AutoCount(8 if self.wide_burst else 4)
             )
+        if self.seq_drive_fingers is not None and not (
+            isinstance(self.seq_drive_fingers, int)
+            and self.seq_drive_fingers == 8
+            and self.skew_sense
+            and driver_layout(self) is not None
+        ):
+            raise ValueError("Unsupported sequential ROM driver sizing or sense path")
         if self.driver_fingers is None or isinstance(self.driver_fingers, _AutoCount):
             default_df = self._default_driver_fingers()
             object.__setattr__(self, "driver_fingers", _AutoCount(default_df))
@@ -2201,10 +2252,10 @@ class RomDecoderSpec:
 
     @property
     def replica_bit(self) -> int:
-        """The replica's physical bit row in the bottom bank (top bit, nearest controller)."""
+        """The physical bit row reserved for the bottom bank's replica."""
         if not self.control:
             raise ValueError("this ROM has no replica bit (control=False)")
-        return self.bot_phys_data_bits
+        return self.sense_lane.replica_bit
 
     @cached_property
     def half_xs(self) -> tuple[int, ...]:
@@ -2450,6 +2501,11 @@ class RomDecoderSpec:
         """
         return self.slot_x(0) + 3 * GATE_PITCH
 
+    @property
+    def _coarse_lead_fingers(self) -> int:
+        """Nominal clock drive anchoring the center-lane tap and M5 risers."""
+        return 4 if self.coarse_stages >= 16 else 2
+
     @cached_property
     def coarse_row(self) -> RomShiftRowSpec:
         """Array-wide ``G = wl_words // 8`` coarse walking-1 shift register."""
@@ -2462,7 +2518,7 @@ class RomDecoderSpec:
             (self.slot_x(self.interleave * g) - s0) // GATE_PITCH
             for g in range(g_total)
         )
-        clk_fingers = 4 if g_total >= 16 else 2
+        clk_fingers = self._coarse_lead_fingers
         lead_w = 4 + clk_fingers
         # Place clock/reset block in the center lane, clear of left stages,
         # predecoder joins, and any lane tap.
@@ -2490,6 +2546,10 @@ class RomDecoderSpec:
             elif left_stage_hi + 3 + 4 <= lead_col:
                 tap_cols = (left_stage_hi + 3,)
         stage_cols, tap_cols = self._coarse_well_taps(stage_cols, tap_cols)
+        # Expand left into the center lane. Preserve P2, the tap and every stage.
+        if self.seq_drive_fingers is not None:
+            lead_col -= self.seq_drive_fingers - clk_fingers
+            clk_fingers = self.seq_drive_fingers
         total_cols = stage_cols[-1] + 12 + RETURN_COLUMNS
         return RomShiftRowSpec(
             stages=g_total,
@@ -2861,7 +2921,12 @@ class RomDecoderSpec:
             if net == "SAMPLE":
                 return lane.sample_x
             if net in COARSE_CLOCK_NETS:
-                return self.coarse_clk_x(net)
+                # Widen left of the fixed P2 column. Keep the original M5
+                # bridges so the edge-pin escape keeps its track assignments.
+                x = self.coarse_clk_x(net)
+                if self.seq_drive_fingers is not None and net != "CPHI2":
+                    x += (self.seq_drive_fingers - self._coarse_lead_fingers) * GATE_PITCH
+                return x
             return lane.ysel_x(int(net[5:-1]))
 
         # Pass 1: primary M5 column near each net's target entry.
@@ -3683,6 +3748,8 @@ class RomDecoderSpec:
         return RomControlSpec(
             fingers=self.control_fingers,
             edge=True,
+            ready_delay=self.ready_delay,
+            hold_eval=self.hold_eval,
             sample_feedback=self.sample_feedback,
             done_delay=self.done_delay,
             n_fins=4,
@@ -3695,7 +3762,7 @@ class RomDecoderSpec:
             prech_delay=self.prech_delay or 4,
             chip_enable=True,
             sample_fingers=self.effective_sample_fingers,
-            precharge_fingers=self.precharge_fingers,
+            precharge_fingers=self.seq_drive_fingers or self.precharge_fingers,
             sequential=True,
             shift_delay=self.shift_delay,
             stacked_done=stacked_done,
@@ -4020,10 +4087,13 @@ class RomDecoderSpec:
             register=self.register,
             keeper=self.keeper,
             replica=self.control,
+            far_replica=self.far_replica,
             q_labels=not self.edge_pins,
             mux=self.mux,
             selective_precharge=self.selective_precharge,
             skew_sense=self.skew_sense,
+            taper_sample=self.taper_sample,
+            compact_latch=self.compact_latch,
         )
 
     def _top_lane_of(
@@ -4046,6 +4116,8 @@ class RomDecoderSpec:
             mux=self.mux,
             selective_precharge=self.selective_precharge,
             skew_sense=self.skew_sense,
+            taper_sample=self.taper_sample,
+            compact_latch=self.compact_latch,
             y_origin=y_origin,
             array_y=array_y,
             flip_bitlines=True,
@@ -4255,6 +4327,8 @@ class RomDecoderSpec:
         )
         skew_tag = "_sk" if self.skew_sense else ""
         seq_tag = f"_seq{self.shift_delay}" if self.sequential else ""
+        if self.seq_drive_fingers is not None:
+            seq_tag += f"_drv{self.seq_drive_fingers}"
         if self.sample_m3 != 18:
             seq_tag += f"_smp{self.sample_m3}"
         seq_tag += "_sd" if self.sequential and self.stacked_timers else ""
@@ -4265,6 +4339,14 @@ class RomDecoderSpec:
             seq_tag += f"_r{self.control_row.rows}"
         if self.inset_cpp is not None:
             seq_tag += f"_inset{self.inset_cpp}"
+        if self.far_replica:
+            seq_tag += "_far"
+        if self.ready_delay:
+            seq_tag += f"_rd{self.ready_delay}"
+        if self.hold_eval:
+            seq_tag += "_held"
+        if self.taper_sample:
+            seq_tag += "_tg2_li2" if self.compact_latch else "_tg2"
         pre_tag = (
             f"_pre{self.precharge_fingers}"
             if self.control
@@ -6244,10 +6326,11 @@ def main(argv: list[str] | None = None) -> None:
         top_name = cell.name
         print(f"✓ {top_name} -> {out}")
     if args.cdl is not None:
-        from .rom_netlist import rom_macro_cdl, rom_macro_ports
+        from .rom_netlist import rom_macro_ports, write_rom_macro_cdl
 
         args.cdl.parent.mkdir(parents=True, exist_ok=True)
-        args.cdl.write_text(rom_macro_cdl(spec, sites, name=top_name))
+        with args.cdl.open("w") as file:
+            write_rom_macro_cdl(spec, sites, name=top_name, file=file)
         print(f"  CDL -> {args.cdl}: pins {' '.join(rom_macro_ports(spec))}")
     if args.views is not None:
         from .rom_timing import load_report
@@ -6349,13 +6432,12 @@ def _carry_spacing(args: Any) -> dict[str, Any]:
 
 
 def _check_carry_pacing(args: Any, spec: RomDecoderSpec) -> None:
-    """Run ``--check-carry-pacing`` at each of ``--corners`` and write the
-    report; a corner whose walk fails exits 1."""
+    """Check carry and corner-specific replica races at the reader's clock."""
     import json
-    import subprocess
-    from concurrent.futures import ThreadPoolExecutor
 
-    from .rom_timing import CORNERS, check_carry_pacing, circuit_digest, default_osdi
+    from ..verification.stack import WIRE_CORNER
+    from .rom_self_timed import check_self_timed
+    from .rom_timing import circuit_digest, default_osdi
 
     if args.clock_period_ps is None:
         raise ValueError("--check-carry-pacing needs --clock-period-ps")
@@ -6373,18 +6455,26 @@ def _check_carry_pacing(args: Any, spec: RomDecoderSpec) -> None:
     work = args.check_carry_pacing.with_suffix(".work")
     osdi = args.osdi or default_osdi(work / "model")
 
-    def walk(corner: str) -> dict[str, Any]:
-        try:
-            return check_carry_pacing(
-                spec, CORNERS[corner], osdi, work / corner,
-                period=args.clock_period_ps, every=every, carry_every=carry_every,
-                capture=args.capture_cycles,
-            ).report()  # fmt: skip
-        except (RuntimeError, subprocess.TimeoutExpired) as exc:
-            return {"passed": False, "errors": [str(exc)]}
-
-    with ThreadPoolExecutor(max(1, min(args.jobs, len(args.corners)))) as pool:
-        corners = dict(zip(args.corners, pool.map(walk, args.corners), strict=True))
+    check = check_self_timed(
+        spec, osdi, work, period=args.clock_period_ps, every=every,
+        capture=every if args.capture_cycles is None else args.capture_cycles,
+        carry_every=carry_every, corners=args.corners, jobs=args.jobs,
+    )
+    corners = {}
+    for group in check["groups"]:
+        wire = group["wire_corner"]
+        for name, walk in group["carry"].items():
+            key = name if wire == WIRE_CORNER else f"{name}_{wire}"
+            errors = list(walk["errors"])
+            for case in group["cases"]:
+                if case["corner"] == name and not case["passed"]:
+                    errors.extend(f"{case['sigma']} sigma: {e}" for e in case["errors"])
+            corners[key] = {
+                **walk,
+                "wire_corner": wire,
+                "passed": walk["passed"] and not errors,
+                "errors": errors,
+            }
     report = {
         "macro": spec.macro_name,
         "circuit_sha256": circuit_digest(spec),
@@ -6393,6 +6483,8 @@ def _check_carry_pacing(args: Any, spec: RomDecoderSpec) -> None:
         "carry_spacing_cycles": carry_every,
         "carry_period": spec.interleave * spec.mux,
         "corners": corners,
+        "self_timed": check,
+        "passed": check["passed"],
     }
     args.check_carry_pacing.parent.mkdir(parents=True, exist_ok=True)
     args.check_carry_pacing.write_text(json.dumps(report, indent=2) + "\n")

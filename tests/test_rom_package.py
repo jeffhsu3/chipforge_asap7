@@ -403,7 +403,7 @@ def test_a_failed_build_leaves_no_old_manifest(tmp_path, monkeypatch):
     def broken(*_args, **_kwargs):
         raise RuntimeError("no netlist")
 
-    monkeypatch.setattr("chipforge_asap7.devices.rom_netlist.rom_macro_cdl", broken)
+    monkeypatch.setattr("chipforge_asap7.devices.rom_netlist.write_rom_macro_cdl", broken)
     with pytest.raises(RuntimeError, match="no netlist"):
         _compile(tmp_path, "image", IMAGE)
     assert not (out / "manifest.json").exists()
@@ -532,12 +532,12 @@ def test_narrow_widths_pass_their_checks(
 def test_a_netlist_that_disagrees_fails_the_run(tmp_path, monkeypatch, require_klayout):
     from chipforge_asap7.devices import rom_netlist
 
-    real = rom_netlist.rom_macro_cdl
+    real = rom_netlist.write_rom_macro_cdl
 
-    def missing_a_bit(spec, programmed=(), *, name):
-        return real(spec, sorted(programmed)[1:], name=name)
+    def missing_a_bit(spec, programmed, *, name, file):
+        return real(spec, sorted(programmed)[1:], name=name, file=file)
 
-    monkeypatch.setattr(rom_netlist, "rom_macro_cdl", missing_a_bit)
+    monkeypatch.setattr(rom_netlist, "write_rom_macro_cdl", missing_a_bit)
     with pytest.raises(SystemExit) as caught:
         _compile(tmp_path, "bad", IMAGE, "--lvs")
     assert "physical checks failed" in str(caught.value.code)

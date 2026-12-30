@@ -530,6 +530,59 @@ widen the array again. See [Wide mux-1 banks](#wide-mux-1-banks): its
 `done_delay` is at least `auto_done_delay`'s, and the search gives it two banks
 where one bank's `PRECHN` would be too slow.
 
+## Sequential self-timing
+
+`far_replica=True` moves the replica to the outermost wordline tap.
+`ready_delay` inserts an even number of inverter units before SAMPLE
+opens. The odd `done_delay` controls the sampling window separately.
+Both the arrival of the weak data and the return of READY before the
+next request matter. Recheck both when changing the depth, mux, array
+threshold, controller placement or read cadence.
+
+`taper_sample` limits the pass and feedback transmission gates to two
+fins. At mux two or four, `compact_latch` also limits both latch
+inverters to two fins. With global precharge and a mux, `hold_eval`
+keeps the wordline and way selected until the distant latch returns
+the sample acknowledgment. Those banks use at least 100 ps of setup
+and hold on CE and REWIND in the generated Liberty.
+
+For the one-fin, two-bank 480 × 532 and 944 × 532 paced RVT layouts,
+request `control_inset_cpp="auto"` in the planner to consider matched
+drivers and replica timing. The measured ordinary and carry intervals
+apply only to the exact placed masters and the fitted wire models.
+They use a 2,600 ps input clock with two edges per ordinary read and
+three on a carry, before the measured margin. Other layouts use the
+general estimate. Standby estimates separate the SRAMVT array from
+the peripheral logic and use per-corner off currents for the array.
+Use the leakage bench for the actual device and image distribution.
+
+The [64 × 32 example](rom_package.md#sequential-sramvt-arrays) can be
+checked with the installed timing dependencies, ngspice, ASAP7 model
+cards and a compiled BSIM-CMG 107 OSDI library.
+
+```sh
+python -m chipforge_asap7.devices.rom_signoff --analysis self-timed \
+  --manifest out/stream/manifest.json --out out/stream-check.json \
+  --osdi "$OSDI" --clock-period-ps 3500 --read-interval-cycles 2 \
+  --capture-cycles 1 --corners typical --wires typical
+```
+
+This runs nominal, +5σ and +6σ programmed data at bit 0. The offset
+is applied only to the selected data device. The replica, controller,
+local transmission gates and output latch remain in the loop. The
+checker always includes cold FF with maximum wire resistance, even
+when only TT was requested. It checks the lead to qualified READY,
+the local sample window, the pulses and Q across a rewind. The default
+lead requirement is 30 ps. An isolated weak-drive sweep with the
+latch open measures discharge and cannot establish capture margin.
+
+Sequential flow-through characterization records these checks.
+Importing measured Liberty data requires a matching, complete passing
+report. Recharacterize older reports that lack these cases. Timing
+and power estimates remain available without running SPICE. The
+closed-loop check uses modeled wires and a reduced read path. It does
+not qualify all output pins, supply droop or extracted timing.
+
 ## Sequential reads: the coarse carry
 
 A sequential macro (`--sequential`) reads words in order from two shift
@@ -783,8 +836,9 @@ in ps. `K` is 32. The last column is the clock the rule above needs at
 At `S_carry = 3` the slow corner needs 2195 ps. Without carry spacing it needs
 3293 ps, because every read is held to `R`.
 
-**The check at the reader's clock.** `--check-carry-pacing` runs one transient
-per corner: the walk through the first carry, `K + 2` reads, on a
+**The check at the reader's clock.** `--check-carry-pacing` runs the
+[closed-loop checks](#sequential-self-timing) and a walk through the
+first carry for each corner. The walk makes `K + 2` reads on a
 `--clock-period-ps` clock with `CE` high `S` edges apart and `S_carry` after
 read `K - 1`. A corner passes when every word is on `Q[0]` `C` edges after
 its read (`--capture-cycles`, `S` if not given), is still there at the next

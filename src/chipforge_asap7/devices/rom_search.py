@@ -33,6 +33,7 @@ from .rom_decoder import (
     RomDecoderSpec,
 )
 from .rom_predecoder import Placement, network
+from .rom_sequential_sizing import size_candidate, size_sample_window
 from .rom_sizing import RomDecoderSizing, _wire_lengths, size_rom_decoder
 from .rom_views import (
     LibertyTiming,
@@ -804,6 +805,27 @@ class RomTargetPlan:
         }
 
 
+def sequential_options(spec: RomDecoderSpec) -> dict[str, Any]:
+    """Resolved controls shared by the planner, backend and CLI replay."""
+    if not spec.sequential:
+        return {}
+    options: dict[str, Any] = {}
+    if spec.control_inset_cpp is not None:
+        options["control_inset_cpp"] = spec.inset_cpp or 0
+    if spec.seq_drive_fingers is not None:
+        options["seq_drive_fingers"] = spec.seq_drive_fingers
+    if spec.far_replica:
+        options.update(far_replica=True, ready_delay=spec.ready_delay)
+    # Pulse width and replica delay are independent. Preserve an explicitly
+    # selected pulse width even when the original replica is used.
+    if spec.far_replica or type(spec.done_delay) is int:
+        options["done_delay"] = int(spec.done_delay)
+    for key in ("taper_sample", "hold_eval", "compact_latch"):
+        if getattr(spec, key):
+            options[key] = True
+    return options
+
+
 def target_geometry(spec: RomDecoderSpec) -> dict[str, Any]:
     """The knobs `plan_rom_target` chooses, by their ``asap7-rom`` flag name."""
     out: dict[str, Any] = {
@@ -812,8 +834,11 @@ def target_geometry(spec: RomDecoderSpec) -> dict[str, Any]:
         "array.bitcell.fins": spec.array.bitcell.fins,
         "periph-vt": spec.effective_periph_vt,
         "skew-sense": spec.skew_sense,
+        **{k.replace("_", "-"): v for k, v in sequential_options(spec).items()},
         "selective-precharge": spec.selective_precharge,
     }
+    if spec.array.bitcell.vt != "rvt":
+        out["array.bitcell.vt"] = spec.array.bitcell.vt
     if spec.precharge_fingers is not None:
         out["precharge-fingers"] = spec.precharge_fingers
     if spec.latch_rows is not None:
@@ -873,7 +898,7 @@ def _trial(
     """`spec` at one shape and periphery, built (and checked) once: a spec's
     checks plan its lane, which is most of an evaluation at 4096 words."""
     bitcell = replace(spec.array.bitcell, fins=fins)
-    return replace(
+    trial = replace(
         spec,
         array=replace(spec.array, bitcell=bitcell),
         mux=mux,
@@ -886,6 +911,7 @@ def _trial(
         skew_sense=skew,
         **_shape_scaled(spec),
     )
+    return size_sample_window(trial)
 
 
 def _evaluate_trial(
@@ -1111,6 +1137,19 @@ def plan_rom_target(
                 "selective precharge turned off: no shape met the target with it "
                 "(read energy and leakage rise)"
             )
+    if best is not None and spec.sequential and spec.control_inset_cpp:
+        # Recheck the exact inset layout before promoting stronger drivers.
+        sized = size_candidate(best.spec)
+        if sized is not best.spec:
+            timing = rom_timing(sized, corner)
+            candidate = RomCandidate(sized, rom_metrics(sized), timing=timing)
+            candidates.append(candidate)
+            if _meets(timing, target_period_ps, max_clk_q_ps, every, carry_every):
+                best = candidate
+            else:
+                # Never fall back to an unguarded replica on a missed target.
+                notes.append("the guarded sequential ROM missed the timing target")
+                best = None
     if best is not None and packing_evaluations > 0:
         packed = optimize_rom_packing(
             best.spec, evaluations=packing_evaluations, seed=seed
