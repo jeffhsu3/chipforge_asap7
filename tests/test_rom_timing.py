@@ -605,7 +605,9 @@ def test_mux2_report_from_before_the_select_buffers_moved_is_rejected(tmp_path: 
     legacy = "d6961b6bf99ee838bb8ce5cae5e071267701b67fdee78666e55f5fa50889d729"
     with pytest.raises(ValueError, match="different circuit"):
         load_report(_report(tmp_path, spec, circuit_sha256=legacy), spec)
-    assert load_report(_report(tmp_path, spec), spec)["typical"] == _measured()
+    # Even a matching digest needs a closed-loop check for this flow-through ROM.
+    with pytest.raises(ValueError, match="missing or failed self-timed check"):
+        load_report(_report(tmp_path, spec), spec)
 
 
 def test_sequential_fold_separates_layouts_with_the_same_gap(tmp_path, monkeypatch):
