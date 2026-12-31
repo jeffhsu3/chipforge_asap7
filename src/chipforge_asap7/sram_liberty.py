@@ -816,6 +816,7 @@ def build_sram_manifest(
     artifacts: Mapping[str, Any],
     timing_qualified: bool = False,
     report_sha256: str | None = None,
+    extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble the ``manifest.json`` payload for an ASAP7 SRAM macro."""
     if family not in FAMILY_MODES:
@@ -901,6 +902,7 @@ def build_sram_manifest(
             "corners": power_corners,
         },
         "artifacts": dict(artifacts),
+        **(dict(extra) if extra else {}),
     }
 
 

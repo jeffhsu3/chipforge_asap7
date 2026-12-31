@@ -37,10 +37,19 @@ __all__ = [
 ]
 
 ASAP7_SRAM6T_HD_BACKEND = "asap7_sram6t_hd"
-#: Drawn 6T 1:1:1 HD word depths (8 * wordlines for wordlines in 4, 8, ..., 256).
-MACRO_WORDS = (32, 64, 128, 256, 512, 1024, 2048)
-#: Maximum bits per drawn macro at each depth (matches `sram6t` M5 track budget).
-MAX_BITS_BY_WORDS = {32: 16, 64: 16, 128: 32, 256: 64, 512: 64, 1024: 128, 2048: 128}
+#: Drawn 6T 1:1:1 HD word depths (8 * wordlines for wordlines in 4, 8, ..., 512).
+MACRO_WORDS = (32, 64, 128, 256, 512, 1024, 2048, 4096)
+#: Maximum bits per drawn macro at each depth (up to 4096 x 128 = 64 KiB).
+MAX_BITS_BY_WORDS = {
+    32: 16,
+    64: 16,
+    128: 32,
+    256: 64,
+    512: 64,
+    1024: 128,
+    2048: 128,
+    4096: 128,
+}
 #: Narrowest valid split-6T HD macro: one bit per half word.
 MIN_BITS = 2
 
@@ -56,18 +65,44 @@ class Plan:
     words: int
     slices: tuple[int, ...]
     banks: int
+    tail_words: int | None = None
+
+    @property
+    def effective_tail_words(self) -> int:
+        return self.words if self.tail_words is None else self.tail_words
+
+    def bank_words(self, bank: int) -> int:
+        if not 0 <= bank < self.banks:
+            raise IndexError(f"bank index {bank} out of range [0, {self.banks})")
+        if self.tail_words is not None and bank == self.banks - 1:
+            return self.tail_words
+        return self.words
 
     @property
     def depth(self) -> int:
-        return self.words * self.banks
+        if self.banks <= 0:
+            return 0
+        return self.words * (self.banks - 1) + self.effective_tail_words
 
-    def macro_name(self, bits: int) -> str:
-        return f"sram6t_hd_{self.words}x{bits}"
+    def macro_name(self, bits: int, *, words: int | None = None) -> str:
+        w = self.words if words is None else words
+        return f"sram6t_hd_{w}x{bits}"
+
+    def bank_macro_name(self, bank: int, bits: int) -> str:
+        return self.macro_name(bits, words=self.bank_words(bank))
 
     @property
     def macro_names(self) -> list[str]:
-        """Each distinct macro, in slice order."""
-        return list(dict.fromkeys(self.macro_name(b) for b in self.slices))
+        """Each distinct macro, in full-then-tail and slice order."""
+        if self.tail_words is not None and self.banks == 1:
+            depths: tuple[int, ...] = (self.tail_words,)
+        elif self.tail_words is not None and self.banks > 1:
+            depths = (self.words, self.tail_words)
+        else:
+            depths = (self.words,)
+        return list(
+            dict.fromkeys(self.macro_name(b, words=w) for w in depths for b in self.slices)
+        )
 
 
 def plan(depth: int, bits: int) -> Plan:
@@ -79,7 +114,17 @@ def plan(depth: int, bits: int) -> Plan:
     n = ceil(bits / max_bits)
     base, extra = divmod(bits, n)
     slices = tuple(max(MIN_BITS, base + (k < extra)) for k in range(n))
-    return Plan(words, slices, ceil(depth / words))
+    banks = ceil(depth / words)
+    tail_words: int | None = None
+    if banks > 1 and (rem := depth % words) > 0:
+        need_bits = max(slices)
+        tw = next(
+            (w for w in MACRO_WORDS if w >= rem and MAX_BITS_BY_WORDS[w] >= need_bits),
+            words,
+        )
+        if tw < words:
+            tail_words = tw
+    return Plan(words, slices, banks, tail_words=tail_words)
 
 
 class _MacroModel(Module):
@@ -143,6 +188,8 @@ class Asap7Sram6tHdBanked(Module):
         web = Signal(name="web")
         self.comb += web.eq(~self.we)
         for b in range(grid.banks):
+            b_words = grid.bank_words(b)
+            b_local = _addr_bits(b_words)
             ceb = Signal(name=f"ceb{b}")
             dout = Signal(wide, name=f"dout{b}")
             if grid.banks == 1:
@@ -155,12 +202,12 @@ class Asap7Sram6tHdBanked(Module):
                 pins = {
                     "CEB": ceb,
                     "WEB": web,
-                    "ADDR": self.adr[:local],
+                    "ADDR": self.adr[:b_local],
                     "DIN": din[lo:hi],
                     "DOUT": dout[lo:hi],
                 }
                 if behavioral:
-                    model = _MacroModel(grid.words, bits)
+                    model = _MacroModel(b_words, bits)
                     setattr(self.submodules, f"m{b}_{k}", model)
                     for pin, net in pins.items():
                         self.comb += (
@@ -170,7 +217,7 @@ class Asap7Sram6tHdBanked(Module):
                         )
                 else:
                     self.specials += Instance(
-                        grid.macro_name(bits),
+                        grid.bank_macro_name(b, bits),
                         name=f"m{b}_{k}",
                         i_CLK=ClockSignal(),
                         **{

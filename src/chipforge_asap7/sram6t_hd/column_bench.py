@@ -147,6 +147,7 @@ def _schedule(
     pins = [p for p in column_pins(spec) if p not in ("VDD", "VSS", "Q")]
     steps: dict[str, list[tuple[float, int]]] = {p: [(0.0, 0)] for p in pins}
     steps["WRENAN"] = [(0.0, 1)]
+    steps["DLCKB"] = [(0.0, 1)]  # transparent at idle (LCK=0 -> DLCKB=1, DLCK=0)
     for side in SIDES:
         for r in range(MUX):
             steps[f"YSELN{_suffix(side)}[{r}]"] = [(0.0, 1)]
@@ -164,12 +165,18 @@ def _schedule(
         pulse(
             f"YSELN{s}[{a.row}]", t0 + timing.select_rise, t0 + timing.select_fall, 0
         )
+        # Close the pitch-matched DIN latch right before access (DLCKB falls, DLCK rises)
+        # and reopen after the cycle, matching the macro's LCK timing.
+        pulse("DLCKB", t0 + timing.precharge_end - 0.05, t0 + timing.select_fall, 0)
+        pulse("DLCK", t0 + timing.precharge_end - 0.04, t0 + timing.select_fall, 1)
         if a.write:
             pulse("WRENA", t0 + timing.wordline_rise, t0 + timing.write_enable_fall)
             pulse(
                 "WRENAN", t0 + timing.wordline_rise, t0 + timing.write_enable_fall, 0
             )
-            steps["D"].append((t0 + timing.select_rise, a.data))
+            # Present DIN during transparent window, then invert mid-write to prove latch hold!
+            steps["DIN"].append((t0 + timing.select_rise, a.data))
+            steps["DIN"].append((t0 + timing.wordline_rise + 0.05, 1 - a.data))
         else:
             pulse("SAE", t0 + timing.sense, t0 + timing.select_fall)
     for pin_steps in steps.values():

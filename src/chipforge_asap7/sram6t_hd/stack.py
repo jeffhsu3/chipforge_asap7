@@ -17,8 +17,11 @@ from typing import Any
 from ..layout.layers import LAYERS
 from ..layout.transform import edge_boundary, rect, require_gdstk
 from ..sram1r1w.strips import _via_cells
-from ..sram6t.jogs import TRACK_OFFSET, Shape, pack_on_tracks, span
-from ..sram6t.stack import LOCAL_NETS, THROUGH_PINS, _cdl_blocks, _riser_xs
+from ..sram6t.control_end import _snap_track
+from ..sram6t.jogs import TRACK_OFFSET, Shape, conflict, on_tracks, pack_on_tracks, span
+from ..sram6t.stack import THROUGH_PINS, _cdl_blocks, _riser_xs
+from ..sram6t.supply import GRID_X
+from ..sram6t.supply import PAD as STRAP_PAD
 from .array import END_ROW_HEIGHT, END_ROW_MARGIN, half_geometry
 from .bitline_mux_216 import ROW_216
 from .cells import CellLibrary
@@ -46,18 +49,28 @@ COLUMN = MUX * ROW_216
 #: Dummy end row + margin: 216 + 54 = 270 nm (exact 10 x 27 nm fin pitch).
 END = round((END_ROW_HEIGHT + END_ROW_MARGIN) * 1000)
 LATTICE = 48
+#: Spine pins each column drops a shared M5 line into, and the macro's nets.
+LOCAL_NETS: dict[str, str] = {
+    "SAE": "SAE",
+    "WRENA": "wrena",
+    "WRENAN": "wrenan",
+    "DLCK": "DLCK",
+    "DLCKB": "DLCKB",
+}
 #: Column-frame M4 drop windows (nm) inside the 864 nm spine:
-#: - Lower group (WRENAN, WRENA, D): [252, 396] (3-4 exact 48 nm tracks above SAN)
-#: - Supply ties (VSS, VDD): 444 / 492
-#: - Upper group (SAE in [540, 684], Q in [636, 820] on extended Q M3 riser)
-#: Leaves >= 144 nm M5 tip-to-tip separation between DL<i> (ending <= 432) and
-#: DOUT<i> (starting >= 576) on their shared M5 track.
+#: - Lower group (WRENAN, WRENA, DLCK, DLCKB): [252..426] (4 exact 48 nm tracks
+#:   between SAN and VSS tie across all 48 M4 phases; WRENAN starts at 270 nm)
+#: - Supply ties (VSS, VDD): 462 / 510 (p=30 -> 462/510, p=12 -> 444/492)
+#: - Upper group: SAE & Q in [540, 640] (<= y_din - 96), leaving an empty guard
+#:   track below DIN<i> on the topmost upper track y_din = y_qa - 48 in [660, 732].
 WINDOWS: dict[str, tuple[int, int]] = {
-    "Q": (636, 820),
-    "SAE": (540, 684),
-    "WRENAN": (270, 396),
-    "WRENA": (252, 396),
-    "D": (252, 396),
+    "DIN": (660, 732),
+    "Q": (540, 640),
+    "SAE": (540, 640),
+    "WRENAN": (270, 426),
+    "WRENA": (252, 426),
+    "DLCK": (252, 426),
+    "DLCKB": (252, 426),
 }
 
 
@@ -79,11 +92,52 @@ def stack_pins(spec: MacroSpec, half: str) -> list[str]:
         *wls,
         *through,
         *LOCAL_NETS.values(),
-        *(f"DL<{i}>" for i in bits),
+        *(f"DIN<{i}>" for i in bits),
         *(f"DOUT<{i}>" for i in bits),
         "VDD",
         "VSS",
     ]
+
+
+def _allocate_dout_tracks(
+    bits: tuple[int, ...],
+    q_x: int,
+    io_x: int,
+    io_w: int,
+    width_nm: int,
+    used_m5: set[int],
+    supply: dict[str, dict[str, int]] | None,
+) -> dict[int, int]:
+    """Allocate one M5 track per bit for ``DOUT<i>`` around ``q_x``, staying inside
+    the spine whenever space permits (all <= 64 bits fit inside the 4482 nm spine)."""
+    blocked = set(used_m5)
+    if supply:
+        for side in supply.values():
+            for sx in side.values():
+                blocked.update((sx - LATTICE, sx, sx + LATTICE))
+    centre = _snap_track(q_x)
+    spine_lo, spine_hi = io_x + LATTICE, io_x + io_w - LATTICE
+    macro_lo, macro_hi = LATTICE, width_nm - LATTICE
+    chosen: list[int] = []
+    seen = set(blocked)
+    for lo, hi in ((spine_lo, spine_hi), (macro_lo, macro_hi)):
+        step = 0
+        while len(chosen) < len(bits):
+            cands = (centre,) if step == 0 else (centre + step * LATTICE, centre - step * LATTICE)
+            if all(c < lo or c > hi for c in cands):
+                break
+            for c in cands:
+                if lo <= c <= hi and c not in seen:
+                    seen.add(c)
+                    chosen.append(c)
+                    if len(chosen) == len(bits):
+                        break
+            step += 1
+        if len(chosen) == len(bits):
+            break
+    if len(chosen) < len(bits):
+        raise RuntimeError(f"no M5 tracks for {len(bits)} DOUT lines in {width_nm} nm stack")
+    return {bit: x for bit, x in zip(bits, sorted(chosen), strict=True)}
 
 
 def _column_specs(spec: MacroSpec, n: int, tracks: int = TRACK_OFFSET) -> list[ColumnSpec]:
@@ -154,18 +208,44 @@ def build_stack(
     obstacles += [t.shape for t in supply_ties]
 
     x5 = {net: _riser_xs(entries[net]) for net in LOCAL_NETS.values()}
-    track = {i: _riser_xs(entries[f"DL<{i}>"])[0] for i in bits}
+    used_m5 = {x for xs in x5.values() for x in xs}
+    width_nm = round(width * 1000)
+    track = _allocate_dout_tracks(
+        bits, pin_x("Q"), io_x, io.width, width_nm, used_m5, supply
+    )
 
+    # Right-edge horizontal M4 DIN<i> bars (0 mod 24 nm ends, aligned with VSS tie).
+    din_pin = pin_x("DIN")
+    din_lo = (din_pin - 24) // GRID_X * GRID_X
+    if supply:
+        din_hi = -(-(supply["right"]["VSS"] + STRAP_PAD) // GRID_X) * GRID_X
+    else:
+        din_hi = (width_nm // GRID_X) * GRID_X
+
+    din_ys: dict[int, int] = {}
     placed = {}
     for j, (i, y) in enumerate(zip(bits, ys, strict=True)):
+        din_cands = [y + c for c in reversed(on_tracks(y, *WINDOWS["DIN"], tracks))]
+        din_y = None
+        for cy in din_cands:
+            cand_shape = Shape(din_lo, cy - 12, din_hi, cy + 12)
+            if not any(conflict(cand_shape, s) for s in obstacles):
+                din_y = cy
+                obstacles.append(cand_shape)
+                break
+        if din_y is None:
+            raise RuntimeError(f"no M4 track for DIN<{i}> in column {j} (y={y} nm)")
+        din_ys[i] = din_y
+
         jobs = {
             "Q": (pin_x("Q"), track[i]),
             "SAE": (pin_x("SAE"), *x5["SAE"]),
             "WRENAN": (pin_x("WRENAN"), *x5["wrenan"]),
             "WRENA": (pin_x("WRENA"), *x5["wrena"]),
-            "D": (pin_x("D"), track[i]),
+            "DLCK": (pin_x("DLCK"), *x5["DLCK"]),
+            "DLCKB": (pin_x("DLCKB"), *x5["DLCKB"]),
         }
-        for group in (("Q", "SAE"), ("WRENAN", "WRENA", "D")):
+        for group in (("Q", "SAE"), ("WRENAN", "WRENA", "DLCK", "DLCKB")):
             wanted = [(f"{key}@{j}", span(*jobs[key]), y, WINDOWS[key]) for key in group]
             placed |= pack_on_tracks(
                 wanted, [*obstacles, *(jog.shape for jog in placed.values())], tracks
@@ -177,20 +257,23 @@ def build_stack(
 
     lines: list[tuple[int, int, int]] = []
     for j, i in enumerate(bits):
+        dy = din_ys[i]
+        rect(cell, (um(din_lo), um(dy - 12), um(din_hi), um(dy + 12)), M4)
+        cell.add(gdstk.Reference(via34, (um(din_pin), um(dy))))
         for key, pin, others in (
             ("Q", pin_x("Q"), (track[i],)),
             ("SAE", pin_x("SAE"), x5["SAE"]),
             ("WRENAN", pin_x("WRENAN"), x5["wrenan"]),
             ("WRENA", pin_x("WRENA"), x5["wrena"]),
-            ("D", pin_x("D"), (track[i],)),
+            ("DLCK", pin_x("DLCK"), x5["DLCK"]),
+            ("DLCKB", pin_x("DLCKB"), x5["DLCKB"]),
         ):
             jog = placed[f"{key}@{j}"]
             rect(cell, (um(jog.lo), um(jog.y - 12), um(jog.hi), um(jog.y + 12)), M4)
             cell.add(gdstk.Reference(via34, (um(pin), um(jog.y))))
             for other in others:
                 cell.add(gdstk.Reference(via45, (um(other), um(jog.y))))
-        q, d = placed[f"Q@{j}"], placed[f"D@{j}"]
-        lines.append((track[i], 0, lattice(d.y + 23, j, True)))
+        q = placed[f"Q@{j}"]
         lines.append((track[i], lattice(q.y - 23, j, False), height))
 
     last = n - 1
@@ -223,7 +306,7 @@ def build_stack(
         for x in xs:
             labels.append((net, um(x), 0.005, M5))
     for i in bits:
-        labels.append((f"DL<{i}>", um(track[i]), 0.005, M5))
+        labels.append((f"DIN<{i}>", um(din_hi - 10), um(din_ys[i]), M4))
         labels.append((f"DOUT<{i}>", um(track[i]), um(height - 5), M5))
     for lb in columns[0].labels:
         match = re.fullmatch(r"WL(_R)?\[(\d+)\]", lb.text)
@@ -255,7 +338,7 @@ def build_stack(
             elif p in LOCAL_NETS:
                 nets.append(LOCAL_NETS[p])
             else:
-                nets.append({"D": f"DL<{i}>", "Q": f"DOUT<{i}>"}.get(p, p))
+                nets.append({"DIN": f"DIN<{i}>", "Q": f"DOUT<{i}>"}.get(p, p))
         out.append(f"X{j} {' '.join(nets)} {s.name}")
     out += [f".ENDS {name}", ".END", ""]
     return Stack(cell, half, bits, um(height), "\n".join(out), tuple(stack_pin_list))

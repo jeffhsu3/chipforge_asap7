@@ -20,10 +20,11 @@ LINES: dict[str, tuple[int, int]] = {
     "VSS": (round(_SPINE.left_straps["VSS"]), round(_SPINE.right_straps["VSS"])),
     "VDD": (round(_SPINE.left_straps["VDD"]), round(_SPINE.right_straps["VDD"])),
 }
-#: Full-width M4 supply ties in the 864 nm column frame (middle of the open
-#: [252, 684] nm window, strictly between the lower D/WRENA/WRENAN drops
-#: [252, 396] and upper SAE/Q drops [540, 820]).
-TIE_Y: dict[str, int] = {"VSS": 444, "VDD": 492}
+#: Full-width M4 supply ties in the 864 nm column frame (centred at 462 / 510 nm
+#: so every M4 phase 0..47 keeps >= 4 lower tracks for WRENA/WRENAN/DLCK/DLCKB
+#: and >= 4 upper tracks for SAE/Q/guard/DIN, while p=30 lands on 462/510 and
+#: p=12 lands on 444/492).
+TIE_Y: dict[str, int] = {"VSS": 462, "VDD": 510}
 
 
 def column_ties(

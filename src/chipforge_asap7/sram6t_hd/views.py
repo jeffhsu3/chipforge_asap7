@@ -10,9 +10,10 @@ Mirrors :mod:`chipforge_asap7.sram6t.views` for ``sram6t_hd_<words>x<bits>``:
   right-edge M4 inputs, far-edge M5 ``DOUT[i]``, four full-height M5 abutment
   supply straps, M1-M4 blockages, and exact non-pin M5 OBS.
 * **Liberty (``gdstk``-free):** OpenSTA-clean 2D NLDM delay/slew + mode-conditional
-  read/write/idle energy + static leakage anchored to 11 Boat.dev BSIM-CMG 107
-  clocked ``sram6t_hd`` SPICE runs (full-macro ``64x2`` TT/FF/SS, ``256x2`` TT/FF/SS,
-  ``64x8`` TT, plus distributed-RC reduced ``2048x2`` TT and ``2048x128`` TT/FF/SS),
+  read/write/idle energy + static leakage anchored to BSIM-CMG 107 clocked
+  ``sram6t_hd`` SPICE runs (full-macro ``64x2`` TT/FF/SS, ``256x2`` TT/FF/SS,
+  ``64x8`` TT, plus distributed-RC reduced ``2048x2`` TT, ``2048x128`` TT/FF/SS,
+  ``4096x2`` TT, and ``4096x128`` TT/FF/SS typical and FF/SS maximum wires),
   reflecting the 1-fin replica bitline discharge at deep arrays, 6-fin 1:1:1
   bitcell (-40% array leakage), 242-fin 216 nm spine (-14.8% spine leakage),
   2-fin mux/precharge switching savings, and 0.864 um (-20%) stack riser height.
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from ..devices.rom_wire import FITTED_OHM_PER_UM
+from ..sram6t.periphery import FINGER_FINS, LATCH_CLOCK_FINS, latch_track_rc
 from ..sram6t.views import (
     _CAP_M4_FF_PER_UM,
     _CAP_M5_FF_PER_UM,
@@ -47,7 +49,6 @@ from ..sram6t.views import (
     _simulated,
     clk_to_pn_ps,
     flow_name,
-    latch_clock_wire_ps,
     macro_lef,
 )
 from ..sram_liberty import (
@@ -63,6 +64,7 @@ from ..sram_liberty import (
 )
 from .periphery import (
     COLUMN_UM,
+    DLCK_FINS_PER_BIT,
     WRENAN_FINS_PER_BIT,
     MacroSpec,
     macro_devices,
@@ -118,12 +120,65 @@ _HD_READ_ENERGY_WIDE = 0.84
 _HD_WRITE_ENERGY_NARROW = 0.90
 _HD_WRITE_ENERGY_WIDE = 0.75
 
+#: Additional 512-WL (4096-word, 64 KiB) delay delta (ps) and read/write energy
+#: multipliers over the 256-WL (2048-word) HD model, anchored to distributed-RC
+#: BSIM-CMG 107 SPICE runs on `sram6t_hd_4096x2` (TT: 515.56 ps, 0.481/0.488 pJ)
+#: and compacted `sram6t_hd_4096x128` (TT: 750.43 ps / 5.237-5.383 pJ,
+#: FF: 578.00 ps / 7.748-7.823 pJ, SS: 1056.31 ps / 3.644-3.817 pJ,
+#: FF max-wire 188 Ohm/um: 741.61 ps, SS max-wire anchor: 1187.81 ps).
+#: Zero for ``wordlines <= 256`` so 32..2048-word views remain bit-for-bit unchanged.
+_HD_512WL_DELAY_NARROW_PS: dict[str, float] = {"tt": 130.0, "ff": 91.0, "ss": 206.0}
+_HD_512WL_DELAY_WIDE_PS: dict[str, float] = {"tt": 118.0, "ff": 98.0, "ss": 182.0}
+_HD_512WL_READ_ENERGY_NARROW = 1.68
+_HD_512WL_READ_ENERGY_WIDE = 1.60
+_HD_512WL_WRITE_ENERGY_NARROW = 1.83
+_HD_512WL_WRITE_ENERGY_WIDE = 1.75
+
 #: Exact drawn fin counts for 1:1:1 HD static leakage accounting:
-#: 6 SRAM-Vt fins/bitcell (-40% vs 1:2:2's 10 fins), 242 RVT fins/spine
-#: (-14.8% vs 284 fins), and 48 RVT fins/column in cap + dummy cells.
+#: 6 SRAM-Vt fins/bitcell (-40% vs 1:2:2's 10 fins), 258 RVT fins/spine
+#: (242 mux/WD/SA/OL + 16 pitch-matched 8T 2-fin DinLatch), and 48 RVT
+#: fins/column in cap + dummy cells.
 _BITCELL_FINS = 6
-_SPINE_FINS = 242
+_SPINE_FINS = 258
 _COL_CAP_DUMMY_FINS = 8 * (3 + 3)
+#: Horizontal M4 distance (um) from DinLatch.DIN inside the 4,482 nm spine to
+#: the right edge of the spine (+ right half-array width = full DIN M4 length).
+_DIN_SPINE_TO_ARRAY_UM = 3.45
+
+
+def _hd_lck_and_dlck_wire_ps(spec: MacroSpec) -> tuple[float, float]:
+    """Return ``(addr_web_clock_wire_ps, din_clock_wire_ps)`` on ``FITTED_OHM_PER_UM``.
+
+    ``ADDR``/``WEB`` sit in a single compact centre-band latch row on ``LCK``;
+    ``DIN`` latches sit pitch-matched in every 864 nm stack column clocked by
+    dual ``DLCK``/``DLCKB`` M5 risers.
+    """
+    c_fin = spec.model.c_fin_fF
+    ohm, ff = spec.lck_wire_on(FITTED_OHM_PER_UM)
+    f_dlckb, _ = spec.dlck_fingers
+    first = sum(row.clock_fingers[0] for row in spec.latch_rows) + f_dlckb
+    lck_ps = ohm * (ff / 2.0 + FINGER_FINS * first * c_fin) / 1000.0
+
+    track_ps = 0.0
+    for row in spec.latch_rows:
+        latches = {"l": row.lead_slot, "r": row.latches - row.lead_slot}
+        for side, (side_ohm, side_ff) in latch_track_rc(row, FITTED_OHM_PER_UM).items():
+            track_ps = max(
+                track_ps,
+                side_ohm * (side_ff + LATCH_CLOCK_FINS * latches[side] * c_fin) / 1000.0,
+            )
+
+    hu = len(spec.halves["U"])
+    stack_um = max(0.5, hu - 1) * COLUMN_UM
+    band_um = 4.0
+    tracks = spec.dlck_m5_tracks
+    r_u = FITTED_OHM_PER_UM["M5"] / tracks
+    c_band = tracks * band_um * _CAP_M5_FF_PER_UM
+    c_stack = tracks * stack_um * _CAP_M5_FF_PER_UM + hu * DLCK_FINS_PER_BIT * c_fin
+    dlck_ps = (
+        r_u * band_um * (0.5 * c_band + c_stack) + 0.5 * r_u * stack_um * c_stack
+    ) / 1000.0
+    return lck_ps + track_ps, lck_ps + dlck_ps
 
 
 def macro_verilog(spec: MacroSpec) -> str:
@@ -155,10 +210,12 @@ endmodule
 def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     """Analytical shape-scaled 2D NLDM timing + mode-conditional power for ``spec``.
 
-    Anchored to the Boat.dev BSIM-CMG 107 ``sram6t_hd`` clocked macro benches
-    (``64x2`` TT/FF/SS, ``256x2`` TT/FF/SS, ``64x8`` TT) and scaled across the
-    full ``32..2048 x 2..128`` grid with exact 1:1:1 HD geometry (0.864 um column
-    height, 6-fin bitcell, 242-fin spine, 4.05 um control width). 100% ``gdstk``-free.
+    Anchored to the BSIM-CMG 107 ``sram6t_hd`` clocked macro benches
+    (``64x2``/``256x2``/``64x8`` full-macro plus distributed-RC ``2048x2``,
+    ``2048x128``, ``4096x2``, and ``4096x128`` across TT/FF/SS) and scaled across
+    the full ``32..4096 x 2..128`` grid with exact 1:1:1 HD geometry (0.864 um
+    column height, 6-fin bitcell, 242-fin spine, 4.05 um control width).
+    100% ``gdstk``-free.
     """
     c_key = normalize_corner(corner)
     c_spec = SRAM_CORNERS[c_key]
@@ -181,13 +238,20 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     r_out_rise, r_out_fall = (r + riser for r in _DOUT_PS_PER_FF[c_key])
 
     base_clk_q, base_e_read, base_e_write = _simulated(spec.wordlines, h, c_key, c_fin)
-    depth_frac = max(0.0, (spec.wordlines - 32.0) / (256.0 - 32.0))
+    depth_frac = min(1.0, max(0.0, (spec.wordlines - 32.0) / (256.0 - 32.0)))
+    extra_wl_frac = max(0.0, (spec.wordlines - 256.0) / 256.0)
     width_frac_delay = min(1.0, (h - 1.0) / 63.0)
     width_frac_energy = min(1.0, (h - 1.0) / 15.0)
+    extra_wl_delay = (
+        _HD_512WL_DELAY_NARROW_PS[c_key]
+        + (_HD_512WL_DELAY_WIDE_PS[c_key] - _HD_512WL_DELAY_NARROW_PS[c_key])
+        * width_frac_delay
+    ) * extra_wl_frac
     clk_q_nom_raw = (
         base_clk_q
         + _HD_DEEP_BL_DELTA_PS[c_key] * depth_frac
         - _HD_WIDE_STACK_SAVE_PS[c_key] * width_frac_delay
+        + extra_wl_delay
     )
     e_rd_ratio = _HD_READ_ENERGY_NARROW + (
         _HD_READ_ENERGY_WIDE - _HD_READ_ENERGY_NARROW
@@ -195,8 +259,18 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
     e_wr_ratio = _HD_WRITE_ENERGY_NARROW + (
         _HD_WRITE_ENERGY_WIDE - _HD_WRITE_ENERGY_NARROW
     ) * width_frac_energy
-    e_read_pj = base_e_read * e_rd_ratio
-    e_write_pj = base_e_write * e_wr_ratio
+    e_rd_512 = 1.0 + (
+        _HD_512WL_READ_ENERGY_NARROW
+        + (_HD_512WL_READ_ENERGY_WIDE - _HD_512WL_READ_ENERGY_NARROW) * width_frac_energy
+        - 1.0
+    ) * extra_wl_frac
+    e_wr_512 = 1.0 + (
+        _HD_512WL_WRITE_ENERGY_NARROW
+        + (_HD_512WL_WRITE_ENERGY_WIDE - _HD_512WL_WRITE_ENERGY_NARROW) * width_frac_energy
+        - 1.0
+    ) * extra_wl_frac
+    e_read_pj = base_e_read * e_rd_ratio * e_rd_512
+    e_write_pj = base_e_write * e_wr_ratio * e_wr_512
 
     # ── 2. 2D (3 slews x 4 loads) NLDM delay & 20-80% transition tables ──────
     slew_sens = 0.18 * d_scale
@@ -268,31 +342,46 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
         2,
     )
 
-    latch_close_ps = (
+    aw_wire_ps, din_wire_ps = _hd_lck_and_dlck_wire_ps(spec)
+    lck_drive_ps = _LATCH_DRIVE_PS[c_key] * spec.lck_wire[1] / spec.latch_clock_fingers
+    aw_close_ps = (
         _LATCH_CLOSE_PS[c_key]
-        + _LATCH_WIRE_FACTOR * latch_clock_wire_ps(spec) * max(1.0, rc_scale)
-        + _LATCH_DRIVE_PS[c_key] * spec.lck_wire[1] / spec.latch_clock_fingers
+        + _LATCH_WIRE_FACTOR * aw_wire_ps * max(1.0, rc_scale)
+        + lck_drive_ps
     )
+    din_close_ps = (
+        _LATCH_CLOSE_PS[c_key]
+        + _LATCH_WIRE_FACTOR * din_wire_ps * max(1.0, rc_scale)
+        + lck_drive_ps
+    )
+    half_w_um = (spec.half_end_nm + (spec.wordlines + 2) * 108) / 1000.0
+    din_m4_um = half_w_um + _DIN_SPINE_TO_ARRAY_UM
+    din_m4_r = FITTED_OHM_PER_UM["M4"] * din_m4_um
+    din_m4_c = din_m4_um * _CAP_M4_FF_PER_UM
+    din_m4_t50_ps = (
+        (0.38 * din_m4_r * din_m4_c + 0.69 * din_m4_r * (4.0 * c_fin)) / 1000.0
+    ) * max(1.0, rc_scale)
+
     addr_decode_extra = 2.0 * max(0, spec.upper_bits - 2) * d_scale
     setup_ps = {
         "CEB": round(MARGIN * 28.0 * d_scale, 2),
         "WEB": round(MARGIN * 30.0 * d_scale, 2),
         "ADDR": round(MARGIN * (30.0 * d_scale + addr_decode_extra), 2),
-        "DIN": round(MARGIN * 28.0 * d_scale, 2),
+        "DIN": round(MARGIN * (28.0 * d_scale + din_m4_t50_ps), 2),
     }
     hold_ps = {
         "CEB": round(MARGIN * ENABLE_HOLD * d_scale, 2),
-        "WEB": round(MARGIN * latch_close_ps, 2),
-        "ADDR": round(MARGIN * latch_close_ps, 2),
-        "DIN": round(MARGIN * latch_close_ps, 2),
+        "WEB": round(MARGIN * aw_close_ps, 2),
+        "ADDR": round(MARGIN * aw_close_ps, 2),
+        "DIN": round(MARGIN * din_close_ps, 2),
     }
 
     # ── 4. Pin capacitances (fF) ─────────────────────────────────────────────
     devs = macro_devices(spec)
     clk_fins = sum(d.fins for d in devs if d.gate == "CLK")
     ctrl_w_um = spec.control_width_nm / 1000.0
-    total_latches = 2 + spec.address_bits + spec.bits
-    ctrl_h_um = 5.0 + 0.14 * spec.bits + 0.025 * spec.wordlines
+    total_latches = 2 + spec.address_bits
+    ctrl_h_um = 3.0 + 0.015 * spec.bits + 0.003 * spec.wordlines
     clk_cap = round(
         clk_fins * c_fin
         + (ctrl_w_um + 0.55 * ctrl_h_um) * _CAP_M4_FF_PER_UM
@@ -300,14 +389,13 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
         3,
     )
     latch_d_cap = 6.0 * c_fin
+    din_latch_cap = 4.0 * c_fin
     input_caps_ff = {
         "CLK": clk_cap,
         "CEB": round(latch_d_cap + (0.35 * ctrl_w_um + 0.5) * _CAP_M4_FF_PER_UM, 3),
         "WEB": round(latch_d_cap + (0.45 * ctrl_w_um + 0.5) * _CAP_M4_FF_PER_UM, 3),
         "ADDR": round(latch_d_cap + (0.55 * ctrl_w_um + 0.8) * _CAP_M4_FF_PER_UM, 3),
-        "DIN": round(
-            latch_d_cap + (0.45 * ctrl_w_um + 0.15 * ctrl_h_um) * _CAP_M4_FF_PER_UM, 3
-        ),
+        "DIN": round(din_latch_cap + din_m4_c, 3),
     }
 
     max_slew = max(slew_rise[-1][-1], slew_fall[-1][-1])
@@ -334,7 +422,21 @@ def estimate_timing(spec: MacroSpec, corner: str = "tt") -> SramCornerTiming:
         array_sram_fins * _SRAM_LEAK_NW_PER_FIN
         + (column_rvt_fins + periph_rvt_fins) * _RVT_LEAK_NW_PER_FIN
     )
-    leakage_nw = round(leakage_tt_nw * leak_scale, 3)
+    decap_leak_nw = 0.0
+    if spec.decap:
+        from .control_end import wing_decap_counts
+        from .wing_blocks import (
+            DECAP_GATE_LEAK_PA_PER_FIN_TT,
+            DEFAULT_DECAP_FINGERS,
+            DEFAULT_DECAP_FINS,
+        )
+
+        decap_tiles = sum(cols * rows for _, cols, rows in wing_decap_counts(spec))
+        decap_fins = decap_tiles * 2 * DEFAULT_DECAP_FINS * DEFAULT_DECAP_FINGERS
+        # Gate-tunnelling leakage (~0.45 pA/fin at TT 0.70V), NOT off-state RVT channel leakage.
+        decap_leak_scale = {"tt": 1.0, "ff": 0.85, "ss": 1.35}[c_key]
+        decap_leak_nw = decap_fins * (DECAP_GATE_LEAK_PA_PER_FIN_TT * 1e-3 * 0.70) * decap_leak_scale
+    leakage_nw = round(leakage_tt_nw * leak_scale + decap_leak_nw, 3)
 
     return SramCornerTiming(
         corner=c_key,
@@ -445,6 +547,16 @@ def write_views(
         "verilog": paths["v"].name,
         "liberty": {c: paths[c].name for c in CORNERS},
     }
+    decap_meta: dict[str, Any] = {
+        "enabled": bool(spec.decap),
+        "tiles": int(macro.band.decap_tiles),
+        "cap_ff_tt": round(float(macro.band.decap_cap_fF), 2),
+        "cap_pf_tt": round(float(macro.band.decap_cap_fF) / 1000.0, 4),
+        "wings": [
+            {"name": wb.name, "cols": wb.cols, "rows": wb.rows, "tiles": wb.tiles}
+            for wb in macro.band.wing_boxes
+        ],
+    }
     manifest = build_sram_manifest(
         top_cell=name,
         family="sram6t_hd",
@@ -458,6 +570,7 @@ def write_views(
         timings=timings,
         artifacts=artifacts,
         timing_qualified=False,
+        extra={"decap": decap_meta},
     )
     paths["manifest"] = write_sram_manifest(out / "manifest.json", manifest)
     assert tuple(macro.pins) == tuple(macro_pins(spec))
@@ -474,10 +587,15 @@ def main(argv: list[str] | None = None) -> int:
         "--wordlines",
         type=int,
         default=32,
-        help="4, 8, 16, 32, 64, 128, or 256 word slots per side (8*wordlines words total)",
+        help="4, 8, 16, 32, 64, 128, 256, or 512 word slots per side (8*wordlines words total)",
     )
     parser.add_argument("--bits", type=int, default=64)
     parser.add_argument("--output-dir", type=Path, default=Path("."))
+    parser.add_argument(
+        "--no-decap",
+        action="store_true",
+        help="Disable wing MOSCAP decap tiling (produces *_nodecap variant)",
+    )
     parser.add_argument(
         "--timing",
         type=Path,
@@ -486,7 +604,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     for kind, path in write_views(
-        MacroSpec(args.wordlines, args.bits),
+        MacroSpec(args.wordlines, args.bits, decap=not args.no_decap),
         args.output_dir,
         timing_report=args.timing,
     ).items():

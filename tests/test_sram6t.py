@@ -423,7 +423,13 @@ def test_the_rank_takes_up_to_256_word_slots_a_side(cells):
     assert len(core.rows["L"].right) == 12
     assert rank_band_height(MacroSpec(128, 2)) == (459, 459)
     assert rank_m2_levels(MacroSpec(256, 2)) == 13
-    assert rank_m2_levels(MacroSpec(512, 2)) == 17 > MAX_RANK_M2_LEVELS
+    assert rank_m2_levels(MacroSpec(512, 2)) == 14 <= MAX_RANK_M2_LEVELS
+    assert rank_band_height(MacroSpec(512, 2)) == (486, 486)
+    core512 = build_wordline_core(MacroSpec(512, 2), cells)
+    assert core512.rows["L"].m2_levels == 14
+    assert core512.rows["L"].left_tap is True
+    assert len(core512.rows["L"].right) == 12
+    assert len(core512.rows["L"].pin_at) == 4
 
 
 @pytest.mark.parametrize("wordlines", [4, 16, 64, 128, 256])

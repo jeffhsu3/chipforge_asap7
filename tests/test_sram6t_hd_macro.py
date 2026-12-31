@@ -33,6 +33,7 @@ from chipforge_asap7.sram6t_hd import (
     build_macro,
     estimate_timing,
     macro_cdl,
+    macro_liberty,
     macro_pins,
     macro_verilog,
     reduced_macro_netlist,
@@ -61,7 +62,7 @@ def require_gdsbend(external_tool):
 
 
 def test_hd_macro_spec_and_area_savings_vs_122():
-    """Verify HD sizing, 864 nm column pitch, and macro area savings vs 1:2:2."""
+    """Verify HD sizing, 864 nm column pitch, 64 KiB compaction, and macro area savings vs 1:2:2."""
     std_cells = load_std_cells()
     for wordlines, bits, min_savings_pct in [
         (32, 16, 3.0),
@@ -81,6 +82,30 @@ def test_hd_macro_spec_and_area_savings_vs_122():
         )
         assert tuple(m_hd.pins) == tuple(macro_pins(spec))
 
+    # 64 KiB (4096x128) compacted dimensions: 116.370 x 127.440 um = 14,830.19 um^2,
+    # 15.768 um centre band (-47.5% vs 30.024 um), >= 400 wing MOSCAP decap tiles.
+    spec_64k = MacroSpec(512, 128)
+    m_64k = build_macro(spec_64k, build_cell_library())
+    assert m_64k.width == pytest.approx(116.370, abs=1e-3)
+    assert m_64k.height == pytest.approx(127.440, abs=1e-3)
+    assert m_64k.width * m_64k.height < 14_850.0
+    assert m_64k.band.top - m_64k.band.bottom == pytest.approx(15.768, abs=1e-3)
+    assert m_64k.band.decap_tiles >= 400
+    assert tuple(m_64k.pins) == tuple(macro_pins(spec_64k))
+
+    # Opt-out decap=False keeps identical footprint with 0 wing decap tiles and distinct variant name.
+    spec_nodecap = MacroSpec(512, 128, decap=False)
+    assert spec_nodecap.name == "sram6t_hd_4096x128_nodecap"
+    m_64k_nodecap = build_macro(spec_nodecap, build_cell_library())
+    assert m_64k_nodecap.band.decap_tiles == 0
+    assert m_64k_nodecap.height == pytest.approx(m_64k.height, abs=1e-3)
+
+    # Guardrails: power_gate=True fails fast (H4) and undrawable widths are rejected (M1).
+    with pytest.raises(NotImplementedError, match="power_gate"):
+        MacroSpec(16, 16, power_gate=True)
+    with pytest.raises(ValueError, match="undrawable"):
+        MacroSpec(4, 128)
+
 
 @pytest.mark.parametrize(
     ("wordlines", "bits"),
@@ -90,6 +115,7 @@ def test_hd_macro_spec_and_area_savings_vs_122():
         (16, 4),
         (32, 16),
         (64, 32),  # exercises prechn_rows=2, prechn_strap=126, 2 SAE risers
+        (512, 2),  # exercises 64 KiB depth: two-tap array/strip, 14-track M3-pinned rank, b_rows=2
     ],
 )
 def test_hd_macro_is_gdscheck_drc_clean(
@@ -105,7 +131,7 @@ def test_hd_macro_is_gdscheck_drc_clean(
     assert not viols, f"{spec.name} DRC violations: {dict(Counter(v.category for v in viols))}"
 
 
-@pytest.mark.parametrize(("wordlines", "bits"), [(4, 2), (8, 2), (16, 4)])
+@pytest.mark.parametrize(("wordlines", "bits"), [(4, 2), (8, 2), (16, 4), (512, 2)])
 def test_hd_macro_matches_hier_and_flat_cdl_in_gdsbend_lvs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -170,6 +196,9 @@ def test_write_views_collateral_and_opensta_liberty(tmp_path: Path):
     assert manifest["top_cell"] == spec.name
     assert manifest["family"] == "sram6t_hd"
     assert manifest["ports"] == "1rw"
+    assert manifest["decap"]["enabled"] is True
+    assert manifest["decap"]["tiles"] == 0
+    assert manifest["decap"]["cap_ff_tt"] == 0.0
     c_t = manifest["timing"]["corners"]
     assert c_t["ff"]["clk_q_nom_ps"] < c_t["tt"]["clk_q_nom_ps"] < c_t["ss"]["clk_q_nom_ps"]
     assert c_t["ff"]["min_period_ps"] < c_t["tt"]["min_period_ps"] < c_t["ss"]["min_period_ps"]
@@ -200,19 +229,68 @@ def test_write_views_collateral_and_opensta_liberty(tmp_path: Path):
         assert t_2k[c].mode_energy_pj["read"] >= boat_2k_e_rd_pj[c]
         assert t_2k[c].mode_energy_pj["write"] >= boat_2k_e_wr_pj[c]
 
-    # OpenSTA parse check across TT/FF/SS if `sta` is available.
+    # 64 KiB (4096x128) and narrow 4096x2 Liberty bounds distributed-RC SPICE across TT/FF/SS + SS max wires.
+    spec_4k2 = MacroSpec(512, 2)
+    t_4k2_tt = estimate_timing(spec_4k2, "tt")
+    assert t_4k2_tt.nominal_clk_q_ps >= 1.25 * 515.56
+    assert t_4k2_tt.mode_energy_pj["read"] >= 0.48074
+    assert t_4k2_tt.mode_energy_pj["write"] >= 0.48835
+
+    spec_4k = MacroSpec(512, 128)
+    assert spec_4k.wrena_m5_tracks == 2 and spec_4k.sae_m5_tracks == 4
+    assert spec_4k.dlck_m5_tracks == 2 and MacroSpec(128, 64).dlck_m5_tracks == 1
+    assert spec_2k.wrena_m5_tracks == 1
+    red_4k = reduced_macro_netlist(spec_4k, wire_model="rc")
+    assert red_4k.reduction_ratio > 0.99
+    assert red_4k.watched_bits == (0, 63)
+    assert "R_din_near_0" in red_4k.netlist and "R_m5u_dlck_0" in red_4k.netlist
+    assert "R_m5u_dlckb_0" in red_4k.netlist and "R_dl_near_0" not in red_4k.netlist
+    red_4k_pdn = reduced_macro_netlist(
+        spec_4k, wire_model="rc", supply_loop_ohm=50.0, wing_decap_rc=((2430.0, 16.0),)
+    )
+    assert "R_pdn_vdd vdd_p vdd_ctrl 25.0000" in red_4k_pdn.netlist
+    assert "R_wing_decap_0 vdd_ctrl wing_cap_0 16.0000" in red_4k_pdn.netlist
+    assert "C_wing_decap_0 wing_cap_0 vss_ctrl 2430.0000f" in red_4k_pdn.netlist
+    # Decap gate-tunnelling leakage (L1): small (~28 nW TT on 4096x128), NOT off-state RVT leakage.
+    t_4k_nodecap_tt = estimate_timing(MacroSpec(512, 128, decap=False), "tt")
+    t_4k_decap_tt = estimate_timing(spec_4k, "tt")
+    delta_leak_nw = t_4k_decap_tt.leakage_nw - t_4k_nodecap_tt.leakage_nw
+    assert 20.0 < delta_leak_nw < 40.0, f"unexpected decap gate-tunnelling leakage {delta_leak_nw} nW"
+    spice_4k_clk_q_ps = {"ff": 578.00, "tt": 750.43, "ss": 1056.31}
+    spice_4k_e_rd_pj = {"ff": 7.74812, "tt": 5.23710, "ss": 3.64418}
+    spice_4k_e_wr_pj = {"ff": 7.82308, "tt": 5.38271, "ss": 3.81736}
+    t_4k = {c: estimate_timing(spec_4k, c) for c in ("ff", "tt", "ss")}
+    assert t_4k["ff"].nominal_clk_q_ps < t_4k["tt"].nominal_clk_q_ps < t_4k["ss"].nominal_clk_q_ps
+    assert t_4k["ff"].min_period_ps < t_4k["tt"].min_period_ps < t_4k["ss"].min_period_ps
+    assert t_4k["ss"].mode_energy_pj["read"] < t_4k["tt"].mode_energy_pj["read"] < t_4k["ff"].mode_energy_pj["read"]
+    assert t_4k["ff"].nominal_clk_q_ps > 741.61  # bounds FF maximum-wire (188 Ohm/um) SPICE
+    assert t_4k["ss"].nominal_clk_q_ps > 1187.81  # bounds SS maximum-wire (188 Ohm/um) SPICE
+    for c in ("ff", "tt", "ss"):
+        assert t_4k[c].nominal_clk_q_ps > t_2k[c].nominal_clk_q_ps
+        assert t_4k[c].nominal_clk_q_ps >= 1.25 * spice_4k_clk_q_ps[c]
+        assert t_4k[c].mode_energy_pj["read"] >= spice_4k_e_rd_pj[c]
+        assert t_4k[c].mode_energy_pj["write"] >= spice_4k_e_wr_pj[c]
+        assert t_4k[c].min_pulse_width_high_ps + t_4k[c].min_pulse_width_low_ps < t_4k[c].min_period_ps
+
+    # OpenSTA parse check across TT/FF/SS (including 64 KiB 4096x128 Liberty) if `sta` is available.
     sta = shutil.which("sta")
     if sta is not None:
+        lib_4k_paths = {}
         for corner in ("tt", "ff", "ss"):
-            run = subprocess.run(
-                [sta, "-no_init", "-exit"],
-                input=f"read_liberty {paths[corner]}\nexit\n",
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            assert run.returncode == 0, f"OpenSTA failed on {corner}: {run.stderr}"
-            assert not run.stderr.strip(), f"OpenSTA warning on {corner}: {run.stderr}"
+            p4k = tmp_path / f"{spec_4k.name}_{corner}.lib"
+            p4k.write_text(macro_liberty(spec_4k, corner, 14830.19, timing=t_4k[corner]))
+            lib_4k_paths[corner] = p4k
+        for corner in ("tt", "ff", "ss"):
+            for lib_p in (paths[corner], lib_4k_paths[corner]):
+                run = subprocess.run(
+                    [sta, "-no_init", "-exit"],
+                    input=f"read_liberty {lib_p}\nexit\n",
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                assert run.returncode == 0, f"OpenSTA failed on {lib_p.name}: {run.stderr}"
+                assert not run.stderr.strip(), f"OpenSTA warning on {lib_p.name}: {run.stderr}"
 
     # CLI smoke check.
     cli_out = tmp_path / "cli"
@@ -243,7 +321,17 @@ def test_chipforge_sram6t_hd_backend_and_behavioral_contract(tmp_path: Path):
     provider = factory.get_provider(ASAP7_SRAM6T_HD_BACKEND)
     assert provider is not None
 
-    for depth, bits in [(32, 8), (64, 16), (256, 64), (512, 128), (1024, 128), (2048, 128), (4096, 64)]:
+    for depth, bits in [
+        (32, 8),
+        (64, 16),
+        (256, 64),
+        (512, 128),
+        (1024, 128),
+        (2048, 128),
+        (4096, 64),
+        (4096, 128),
+        (8192, 128),
+    ]:
         grid = plan(depth, bits)
         assert grid.words in MACRO_WORDS
         assert grid.depth >= depth and sum(grid.slices) >= bits
@@ -255,15 +343,55 @@ def test_chipforge_sram6t_hd_backend_and_behavioral_contract(tmp_path: Path):
             assert parse_macro_name(name) is not None
             assert f"module {name}(" in blackbox_verilog(name)
 
+    # 64 KiB (4096 x 128) compiles to a single HD macro; 128 KiB (8192 x 128) takes 2 banks.
+    p64k = plan(4096, 128)
+    assert (p64k.words, p64k.slices, p64k.banks, p64k.tail_words) == (
+        4096,
+        (128,),
+        1,
+        None,
+    )
+    assert p64k.macro_names == ["sram6t_hd_4096x128"]
+    p128k = plan(8192, 128)
+    assert (p128k.words, p128k.slices, p128k.banks, p128k.tail_words) == (
+        4096,
+        (128,),
+        2,
+        None,
+    )
+
+    # Heterogeneous tail banks: avoid wasted rows while honoring width caps.
+    p_kv = plan(6144, 256)
+    assert (p_kv.words, p_kv.slices, p_kv.banks, p_kv.tail_words, p_kv.depth) == (
+        4096,
+        (128, 128),
+        2,
+        2048,
+        6144,
+    )
+    assert p_kv.macro_names == ["sram6t_hd_4096x128", "sram6t_hd_2048x128"]
+    p_vis = plan(14113, 256)
+    assert (p_vis.words, p_vis.slices, p_vis.banks, p_vis.tail_words, p_vis.depth) == (
+        4096,
+        (128, 128),
+        4,
+        2048,
+        14336,
+    )
+    assert p_vis.macro_names == ["sram6t_hd_4096x128", "sram6t_hd_2048x128"]
+    p_wcap = plan(4100, 256)
+    assert p_wcap.tail_words == 1024 and p_wcap.depth == 5120
+
     mb = provider.create_multibank_sram(512, 128, num_banks=2)
     assert isinstance(mb, Asap7Sram6tHdMultiBank)
     assert mb.macro_names == ["sram6t_hd_256x64"]
 
-    # Behavioral Migen simulation across 2 banks.
-    depth, bits = 2100, 48
+    # Behavioral Migen simulation across 2 banks (> 4096 words, 256-word tail).
+    depth, bits = 4200, 48
     dut = Asap7Sram6tHdBanked(depth, bits, behavioral=True)
+    assert dut.plan.words == 4096 and dut.plan.banks == 2 and dut.plan.tail_words == 256
     rng = random.Random(7)
-    addrs = sorted(set(rng.sample(range(depth), 24) + [0, 2047, 2048, depth - 1]))
+    addrs = sorted(set(rng.sample(range(depth), 24) + [0, 4095, 4096, depth - 1]))
     ref: dict[int, int] = {}
 
     def tb():
@@ -294,12 +422,14 @@ def test_chipforge_sram6t_hd_backend_and_behavioral_contract(tmp_path: Path):
     if shutil.which("iverilog") is not None:
         from migen.fhdl.verilog import convert
 
-        mem = Asap7Sram6tHdBanked(2100, 32)
+        mem = Asap7Sram6tHdBanked(4200, 32)
+        assert mem.plan.words == 4096 and mem.plan.banks == 2 and mem.plan.tail_words == 128
         ios = {mem.cs, mem.we, mem.adr, mem.dat_w, mem.dat_r}
         (tmp_path / "dut.v").write_text(str(convert(mem, ios=ios, name="dut")))
         models = [
-            macro_verilog(MacroSpec(mem.plan.words // 8, int(n.split("x")[1])))
+            macro_verilog(MacroSpec(w_n // 8, b_n))
             for n in mem.macro_names
+            for w_n, b_n in [parse_macro_name(n)]
         ]
         (tmp_path / "macros.v").write_text("\n".join(models))
         a_w = len(mem.adr)
@@ -324,7 +454,7 @@ def test_chipforge_sram6t_hd_backend_and_behavioral_contract(tmp_path: Path):
             f"  for (i = 0; i < {mem.depth}; i = i + 1) known[i] = 0;",
             "  @(negedge clk) rst = 0;",
         ]
-        span = [0, 1, 2047, 2048, 2099]
+        span = [0, 1, 4095, 4096, 4199]
         for _ in range(80):
             addr = rng.choice(span)
             w = int(rng.random() < 0.5)

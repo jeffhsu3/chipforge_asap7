@@ -39,6 +39,7 @@ from .cells import (
     M2_Y_NM,
     REPLICA_CELL,
     TAP,
+    TAP_CAP,
     TAP_DUMMY,
     CellLibrary,
 )
@@ -46,6 +47,7 @@ from .cells import (
 __all__ = [
     "END_ROW_HEIGHT",
     "END_ROW_MARGIN",
+    "TWO_TAP_WORDLINES",
     "WORDLINE_M3_NM",
     "array_netlist",
     "build_array",
@@ -73,6 +75,9 @@ END_ROW_HEIGHT = CELL_HEIGHT_NM / 1000.0
 END_ROW_MARGIN = 0.054
 #: Native bitcell M3 wordline width (nm); widens cleanly up to 54 nm on 108 nm pitch.
 WORDLINE_M3_NM = 18
+#: Wordlines per half above which an outer well/substrate tap (`TAP_CAP`) sits
+#: between `edge_filler` and `col_cap` so every bitcell stays within 28 um of a tap.
+TWO_TAP_WORDLINES = 256
 
 
 def _wide(wordline_m3: int) -> str:
@@ -237,8 +242,10 @@ def build_array(
     row = build_row(cells, wordlines, wordline_m3)
     _, _, row_width, pitch = _box(row)
     cap = cells.cells[CAP]
-    cx0, cy0, _, cy1 = _box(cap)
+    cx0, cy0, cx1, cy1 = _box(cap)
+    cap_w = cx1 - cx0
     cap_h = cy1 - cy0
+    cap_tap = cells.cells[TAP_CAP] if wordlines > TWO_TAP_WORDLINES else None
 
     array = library.new_cell(name)
     for r in range(mux):
@@ -254,6 +261,14 @@ def build_array(
                     rotation=math.pi,
                 )
             )
+            if cap_tap is not None:
+                array.add(
+                    gdstk.Reference(
+                        cap_tap,
+                        origin=(-2.0 * cap_w, (r + 1) * pitch),
+                        x_reflection=True,
+                    )
+                )
             bln_y = (r + 1) * pitch - M2_Y_NM["BLN"] / 1000.0
             bl_y = (r + 1) * pitch - M2_Y_NM["BL"] / 1000.0
         else:
@@ -267,6 +282,8 @@ def build_array(
                     x_reflection=True,
                 )
             )
+            if cap_tap is not None:
+                array.add(gdstk.Reference(cap_tap, origin=(-2.0 * cap_w, r * pitch)))
             bln_y = r * pitch + M2_Y_NM["BLN"] / 1000.0
             bl_y = r * pitch + M2_Y_NM["BL"] / 1000.0
         _label(array, f"BLN[{r}]", (row_width - 0.018, bln_y), M2)
@@ -288,12 +305,14 @@ def half_geometry(
     """Key x/y coordinates (um) of a 1:1:1 half-array."""
     fx0, fy0, fx1, fy1 = _box(cells.cells[EDGE_FILLER])
     cap_width = cells.width(CAP)
-    array_x = (fx1 - fx0) + cap_width
+    cap_tap_width = cells.width(TAP_CAP) if wordlines > TWO_TAP_WORDLINES else 0.0
+    array_x = (fx1 - fx0) + cap_tap_width + cap_width
     cell_w = cells.width(BITCELL)
     cell_h = cells.height(BITCELL)
     return {
         "filler_width": fx1 - fx0,
         "filler_height": fy1 - fy0,
+        "cap_tap_width": cap_tap_width,
         "cap_width": cap_width,
         "array_x": array_x,
         "dummy_x": array_x + wordlines * cell_w,
@@ -332,6 +351,16 @@ def build_end_row(
 
     # Left edge filler (y in [-END_ROW_HEIGHT, 0]).
     row.add(gdstk.Reference(c[EDGE_FILLER], origin=(0.0, dy)))
+
+    # Optional outer cap-tap end-row dummy for wide (> 256 WL) half-arrays.
+    if wordlines > TWO_TAP_WORDLINES:
+        row.add(
+            gdstk.Reference(
+                c[TAP_DUMMY],
+                origin=(g["filler_width"], 0.0),
+                x_reflection=True,
+            )
+        )
 
     # Cap corner (mirrored in both x and y => 180-deg rotation at (array_x, 0)).
     row.add(
@@ -389,7 +418,7 @@ def build_end_row(
     rect(row, (0.0, dy - END_ROW_MARGIN, g["width"], dy), SRAMDRC)
     rect(
         row,
-        (array_x - w, dy - END_ROW_MARGIN, array_x + (wordlines + 1) * w, dy),
+        (g["filler_width"], dy - END_ROW_MARGIN, array_x + (wordlines + 1) * w, dy),
         GCUT,
     )
     rect(row, (0.0, dy, g["width"], 0.0), BOUNDARY)

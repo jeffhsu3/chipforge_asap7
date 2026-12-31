@@ -115,7 +115,8 @@ def _driver_xs(spec: MacroSpec) -> dict[str, float]:
 def _strip_ends(spec: MacroSpec) -> dict[str, tuple[float, float]]:
     """Each strip's ``(outer, inner)`` end, of word slot 0 and of the last, um
     from the control end's left."""
-    outer = (STRIP_OVERHANG_NM + 2 * BITCELL_NM - SUPPLY_MARGIN_NM) / 1000
+    half_end = getattr(spec, "half_end_nm", 2 * BITCELL_NM)
+    outer = (STRIP_OVERHANG_NM + half_end - SUPPLY_MARGIN_NM) / 1000
     inner = outer + spec.wordlines * BITCELL_NM / 1000
     width = (spec.control_width_nm - SUPPLY_MARGIN_NM) / 1000
     return {"L": (outer, inner), "R": (width - outer, width - inner)}
@@ -144,7 +145,14 @@ def spine_wires(spec: MacroSpec, net: str) -> SpineWires:
     height = band_height_um(spec)
     xs, driver = _spine_xs(spec, net), _driver_xs(spec)[net]
     trunk = max(abs(x - driver) for x in xs)
-    return SpineWires(trunk, up * height, down * height, spec.sae_m5_tracks if net == "SAE" else len(xs))
+    tracks = (
+        spec.sae_m5_tracks
+        if net == "SAE"
+        else getattr(spec, "wrena_m5_tracks", 1)
+        if net in ("wrena", "wrenan")
+        else len(xs)
+    )
+    return SpineWires(trunk, up * height, down * height, tracks)
 
 
 @dataclass(frozen=True)

@@ -4,17 +4,21 @@ Places left and right 216 nm 4:1 bitline precharge/mux groups (each with an
 integrated 2-CPP N-well tap on its outer NWELL edge) around a shared 648 nm
 ``(162, 162)`` DRC-clean logic row-pair::
 
-    ←─ left array                                                       right array ─→
-    │mrg│tap│ L mux(4x216) │gap│ WriteDrv │ SenseAmp │ OutLatch▼ │tap│gap│ R mux │tap│mrg│
-    │108│108│     540      │162│   648    │   702    │    756    │108│162│  540  │108│108│
+    ←─ left array                                                               right array ─→
+    │mrg│tap│ L mux(4x216) │gap│DinLatch│WriteDrv│SenseAmp│OutLatch▼│tap│gap│ R mux │tap│mrg│
+    │108│108│     540      │162│  432   │  648   │  702   │   756   │108│162│  540  │108│108│
 
-Total footprint: ``4050 x 864 nm`` (``3.499 um^2``, 6.3% smaller than the
-compact 270 nm split spine's ``3.732 um^2``) with:
+Total footprint: ``4482 x 864 nm`` (``3.872 um^2`` with the 432 nm pitch-matched
+8T static TG DIN latch; ``4050 x 864 nm`` with ``din_latch=None``) with:
 
 * ``grid_offset = 0.0`` (every fin on ASAP7's canonical ``13.5 + 27*k`` nm
   grid -> zero ``FIN.S.1``).
 * ``height = 864 nm = 18 * 48 nm`` exact M4 pitch -> every stacked column
-  shares the same ``m4_grid = (0, 24)`` M4 phase (zero ``M4.AUX.*``).
+  shares the same ``m4_grid = (0, phase)`` M4 phase (zero ``M4.AUX.*``).
+* ``DinLatch`` width ``432 nm = lcm(24, 36, 48, 54, 108)`` -> preserves every
+  M3/M4/M5/CPP/bitcell pitch phase when inserted left of ``WriteDriver``; its
+  output ``Q`` bridges to ``WriteDriver.D`` on an internal M4 ``DL`` track
+  aligned with ``QA`` (``> 1 um`` clear of ``QA``).
 * Logic row-pair at ``logic_y = 54 nm`` (rails at ``54, 378, 702 nm``),
   >= 54 nm clear of every leaf rail (``0, 216, 432, 648, 864 nm``), tied into
   BOTH left and right supply straps so ``VDD`` and ``VSS`` form single
@@ -58,6 +62,7 @@ from .bitline_mux_216 import (
     build_mux_nwell_tap_216,
     build_sideways_mux_216_group,
 )
+from .din_latch import DinLatchSpec, build_din_latch
 
 __all__ = [
     "LOGIC_BAND_HEIGHT",
@@ -74,6 +79,10 @@ _GAP = 162  # 3 CPP supply gap
 _STRAP_OFFSETS = (36, 108)  # from gap's mux-facing edge: VSS near mux, VDD near logic
 _RAIL_OVERHANG = 5
 _PAD_HALF_X = 15
+
+
+def _default_dl() -> DinLatchSpec:
+    return DinLatchSpec(band_height=LOGIC_BAND_HEIGHT)
 
 
 def _default_sa() -> SenseAmpRowSpec:
@@ -111,6 +120,7 @@ class SplitIoColumn216Spec:
     selects: int = 4
     entry_margin: int = 108
     nwell_tap: bool = True
+    din_latch: DinLatchSpec | None = field(default_factory=_default_dl)
     sense_amp: SenseAmpRowSpec = field(default_factory=_default_sa)
     write_driver: WriteDriverSpec = field(default_factory=_default_wd)
     output_latch: OutputLatchSpec = field(default_factory=_default_ol)
@@ -129,7 +139,10 @@ class SplitIoColumn216Spec:
             raise ValueError(f"SplitIoColumn216Spec currently supports 4:1 mux, got {self.selects}")
         if self.entry_margin < 54 or self.entry_margin % GATE_PITCH:
             raise ValueError(f"entry_margin must be a multiple of 54 nm >= 54, got {self.entry_margin}")
-        rows = {(c.band_height, c.vt) for c in (self.sense_amp, self.write_driver, self.output_latch)}
+        logic_cells: list[Any] = [self.sense_amp, self.write_driver, self.output_latch]
+        if self.din_latch is not None:
+            logic_cells.append(self.din_latch)
+        rows = {(c.band_height, c.vt) for c in logic_cells}
         if len(rows) != 1 or self.sense_amp.height != 648:
             raise ValueError(
                 f"logic cells must share a 648 nm (162, 162) row-pair; got {sorted(rows)}"
@@ -179,6 +192,10 @@ class SplitIoColumn216Spec:
         return self.logic_y + self.write_driver.height
 
     @property
+    def din_latch_width(self) -> int:
+        return self.din_latch.width if self.din_latch is not None else 0
+
+    @property
     def logic_tap_width(self) -> int:
         return 2 * GATE_PITCH if self.tap else 0
 
@@ -186,6 +203,7 @@ class SplitIoColumn216Spec:
     def right_gap_x(self) -> int:
         return (
             self.logic_x
+            + self.din_latch_width
             + self.write_driver.width
             + self.sense_amp.width
             + self.output_latch.width
@@ -203,13 +221,17 @@ class SplitIoColumn216Spec:
     @property
     def placements(self) -> dict[str, tuple[int, int]]:
         x, y = self.logic_x, self.logic_y
+        dl = self.din_latch_width
         wd, sa, ol = self.write_driver.width, self.sense_amp.width, self.output_latch.width
-        return {
-            "write_driver": (x, y),
-            "sense_amp": (x + wd, y),
-            "output_latch": (x + wd + sa, y),  # placed mirrored in y (bottom-left)
-            "tap": (x + wd + sa + ol, y),
+        out: dict[str, tuple[int, int]] = {
+            "write_driver": (x + dl, y),
+            "sense_amp": (x + dl + wd, y),
+            "output_latch": (x + dl + wd + sa, y),  # placed mirrored in y (bottom-left)
+            "tap": (x + dl + wd + sa + ol, y),
         }
+        if self.din_latch is not None:
+            out["din_latch"] = (x, y)
+        return out
 
     @property
     def left_straps(self) -> dict[str, int]:
@@ -280,6 +302,11 @@ class SplitIoColumn216Spec:
             "QA": (y_qa, [sa_x + sa["QA"], ol_x + ol["QA"]]),
             "QAN": (y_qan, [sa_x + sa["QAN"], ol_x + ol["QAN"]]),
         }
+        if self.din_latch is not None:
+            dl_x = place["din_latch"][0]
+            # Bridge DinLatch.Q -> WriteDriver.D on y_qa (> 1 um left of QA,
+            # >= 312 nm staggered from DinLatch.DIN on y_qa - M4_PITCH).
+            routes["DL"] = (y_qa, [dl_x + self.din_latch.track_x["Q"], wd_x + wd["D"]])
         if self.tie_oe:
             y_oeb = y_sa - 2 * M4_PITCH  # [33, 80]
             y_oe = y_sa - M4_PITCH  # [81, 128]
@@ -300,8 +327,13 @@ class SplitIoColumn216Spec:
     def cell_name(self) -> str:
         sa, wd, ol = self.sense_amp, self.write_driver, self.output_latch
         gx, gy = (f"{v:g}".replace(".", "p") for v in self.m4_grid)
+        dl_tag = (
+            f"_dl{self.din_latch.n_fins}n{self.din_latch.p_fins}p"
+            if self.din_latch is not None
+            else "_nodl"
+        )
         return (
-            f"iocol216_x{self.selects}_sa{sa.n_fingers}t{sa.tail_fingers}"
+            f"iocol216_x{self.selects}{dl_tag}_sa{sa.n_fingers}t{sa.tail_fingers}"
             f"_wd{wd.keeper_fins}_ol{ol.fingers}"
             f"{'_1ph' if self.one_sense_phase else ''}"
             f"{'_oe' if not self.tie_oe else ''}"
@@ -340,7 +372,11 @@ class SplitIoColumn216Spec:
             pins["SAE"] = (m, (ox + px, oy + py))
         else:
             take(self.sense_amp, "sense_amp", ("SAE", "SAPRECHN"))
-        take(self.write_driver, "write_driver", ("D", "WRENA", "WRENAN"))
+        if self.din_latch is not None:
+            take(self.din_latch, "din_latch", ("DIN", "DLCK", "DLCKB"))
+            take(self.write_driver, "write_driver", ("WRENA", "WRENAN"))
+        else:
+            take(self.write_driver, "write_driver", ("D", "WRENA", "WRENAN"))
         ol_pins = ("Q",) if self.tie_oe else ("OE", "OEB", "Q")
         take(self.output_latch, "output_latch", ol_pins, mirrored=True)
         for net, sx in self.left_straps.items():
@@ -351,11 +387,17 @@ class SplitIoColumn216Spec:
 
 
 def spine_pins(spec: SplitIoColumn216Spec) -> tuple[str, ...]:
-    """External pins of the 216 nm split spine (matching `io_column_pins` minus tied OE/OEB)."""
+    """External pins of the 216 nm split spine."""
     raw = io_column_pins(spec)  # type: ignore[arg-type]
-    if spec.tie_oe:
-        return tuple(p for p in raw if p not in ("OE", "OEB"))
-    return raw
+    out: list[str] = []
+    for p in raw:
+        if spec.tie_oe and p in ("OE", "OEB"):
+            continue
+        if spec.din_latch is not None and p == "D":
+            out.extend(("DIN", "DLCK", "DLCKB"))
+        else:
+            out.append(p)
+    return tuple(out)
 
 
 def spine_netlist(spec: SplitIoColumn216Spec, name: str | None = None) -> str:
@@ -363,13 +405,29 @@ def spine_netlist(spec: SplitIoColumn216Spec, name: str | None = None) -> str:
     title = name or spec.cell_name
     n_band, p_band = spec.leaves.bands
     tie_map = {"OE": "VDD", "OEB": "VSS"} if spec.tie_oe else {}
+    has_dl = spec.din_latch is not None
     lines = [
-        "* ASAP7 216 nm two-sided column IO spine (2-fin mux + 648 nm write/sense/latch)",
+        "* ASAP7 216 nm two-sided column IO spine (2-fin mux + 648 nm latch/write/sense/output)",
         f".SUBCKT {title} {' '.join(spine_pins(spec))}",
     ]
-    for device, d, g, s, flavor, fins, _ in _block_devices(spec):  # type: ignore[arg-type]
+    if spec.din_latch is not None:
+        dl_shared = {"DIN", "DLCK", "DLCKB", "VDD", "VSS"}
+        for device, d, g, s, flavor, fins in spec.din_latch.devices:
+            band = n_band if flavor == "n" else p_band
+            bulk = "VSS" if flavor == "n" else "VDD"
+            nets = [
+                "DL" if net == "Q" else (net if net in dl_shared else f"dl_{net}")
+                for net in (d, g, s)
+            ]
+            lines.append(
+                f"Mdl_{device[1:]} {nets[0]} {nets[1]} {nets[2]} {bulk} {band.spec.model} "
+                f"nfin={fins} l={band.spec.gate_length}n nf=1 m=1"
+            )
+    for device, d, g, s, flavor, fins, tag in _block_devices(spec):  # type: ignore[arg-type]
         band = n_band if flavor == "n" else p_band
         bulk = "VSS" if flavor == "n" else "VDD"
+        if has_dl and tag == "wd":
+            d, g, s = ("DL" if net == "D" else net for net in (d, g, s))
         d, g, s = (tie_map.get(net, net) for net in (d, g, s))
         lines.append(
             f"{device} {d} {g} {s} {bulk} {band.spec.model} "
@@ -479,6 +537,12 @@ def build_split_io_column_216(
 
     # ── Shared 648 nm (162, 162) logic row-pair at y = 54 nm ──────────────────
     place = spec.placements
+    if spec.din_latch is not None:
+        dl_cell = reuse(
+            spec.din_latch.cell_name,
+            lambda: build_din_latch(spec.din_latch, lib=lib, draw_pin_labels=False),
+        )
+        cell.add(gdspy.CellReference(dl_cell, origin=place["din_latch"]))
     wd_cell = reuse(
         spec.write_driver.cell_name,
         lambda: build_write_driver(spec.write_driver, lib=lib, draw_pin_labels=False),
@@ -536,10 +600,21 @@ def build_split_io_column_216(
         if net in ("QA", "QAN"):
             for x in xs:
                 m3_column(cell, x, top - CAP, y + V3_M3_CAP)
+        elif net == "DL":
+            # WriteDriver.D stops at logic_y + 617 = 671 nm; DinLatch.Q reaches logic_top = 702 nm.
+            for x in xs:
+                m3_column(cell, x, top - 45, y + V3_M3_CAP)
         elif net == "OEB" and y - V3_M3_CAP < spec.logic_y:
             # Ensure V3 on OEB's M3 stub has full V3_M3_CAP below its centre.
             m3_column(cell, xs[0], y - V3_M3_CAP, spec.logic_y + CAP)
         m4_spans[net] = m4_track(cell, y, xs, x_grid=x_grid)
+
+    if spec.din_latch is not None:
+        # Extend DinLatch.DIN M3 upward above logic_top so the stack's DIN<i> M4
+        # drop on y_din = y_qa - M4_PITCH (up to 729 nm across phases) keeps full V3_M3_CAP.
+        y_din_max = spec.routes["QA"][0] - M4_PITCH
+        din_x = place["din_latch"][0] + spec.din_latch.track_x["DIN"]
+        m3_column(cell, din_x, top - CAP, y_din_max + V3_M3_CAP)
 
     # Ensure SAN extends >= 2 * M4_X_GRID (48 nm) past SA on both ends (M4.S.4).
     y_san = spec.routes["SAN"][0]

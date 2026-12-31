@@ -2,7 +2,7 @@
 
 Mirrors the netlist reduction and distributed-RC modeling of
 :mod:`chipforge_asap7.sram6t.characterize` for ``sram6t_hd_<words>x<bits>``
-(up through ``2048x128`` = 32 KiB / 262,144 bits):
+(up through ``4096x128`` = 64 KiB / 524,288 bits):
 
 - full periphery (`sram6t_hd.periphery.macro_devices`) with parallel fingers folded
 - reduced ``Xreplica`` keeping ``replica_cells`` native ``sram_cell_6t_111_rep``
@@ -15,8 +15,9 @@ Mirrors the netlist reduction and distributed-RC modeling of
   ``io6t_hd_spine_block``
 - distributed M2 bitline RC, M3 wordline RC (1-fin pass-gate loads on omitted
   columns, 0.864 um column pitch), M3 ``PRECHN``+strap / ``YSEL`` / ``YSELN``
-  (2-fin mux/precharge loads), M5 ``SAE``/``wrena``/``wrenan``/``DL``/``DOUT``
-  risers, and centre-band wires (`sram6t.band_wires`)
+  (2-fin mux/precharge loads), M4 right-edge ``DIN`` trunks to each column's
+  pitch-matched ``DinLatch``, M5 ``SAE``/``wrena``/``wrenan``/``DLCK``/``DLCKB``/
+  ``DOUT`` risers, and compacted HD centre-band wires (`sram6t_hd.band_wires`)
 - dual-ammeter supplies (``V_vdd_periph`` and ``V_vdd_col``) for exact full-word
   read/write dynamic energy scaling: ``E_total = E_periph + (bits / 2) * E_2cols``
 """
@@ -30,23 +31,24 @@ from functools import cache
 from pathlib import Path
 from typing import Any, Literal
 
-from ..devices.rom_latch import RomAddressLatchRowSpec
 from ..devices.rom_timing import RomCorner
 from ..devices.rom_wire import OHM_PER_UM
 from ..sram1r1w.macro_bench import _crossings, _node, _osdi_netlist
-from ..sram6t.band_wires import band_height_um, spine_wires
 from ..sram6t.characterize import (
+    _GATE_DEV_RE,
     _LATCH_CLOCK_DEV_RE,
     _LATCH_DEV_RE,
     _SLICE_DEV_RE,
+    CAP_M2_FF_PER_UM,
     CAP_M3_FF_PER_UM,
     CAP_M4_FF_PER_UM,
     CAP_M5_FF_PER_UM,
     LADDER_SEGMENTS,
+    LONG_GATE_FINGERS,
+    RAIL_SEGMENTS,
     TRUNK_JOG_UM,
     ReducedCycleResult,
     ReducedMacroNetlist,
-    _BandWires,
     _distribute_int,
     _emit_gate_load,
     _emit_pi_ladder,
@@ -59,12 +61,21 @@ from ..sram6t.characterize import (
     _resolve_wire_model,
     _rom_corner,
     _run_transient,
-    _spine_nets,
     default_active_slots,
     resolve_osdi,
     stack_segments,
 )
 from ..sram6t.macro_bench import Cycle, _drop_shorted, initial_bit
+from ..sram6t.periphery import BITCELL_NM, GATE_PITCH_NM, STRIP_OVERHANG_NM
+from .band_wires import (
+    b_wires,
+    band_height_um,
+    replica_trunk_um,
+    sae_link_um,
+    spine_wires,
+    tapped_gate_ohm,
+    track_ohm,
+)
 from .cells import (
     BITCELL,
     BITCELL_NETLIST,
@@ -79,14 +90,17 @@ from .column import MUX, io_spec
 from .column_bench import SLOT_UM, SPINE_ENTRY_UM, bitline_ff
 from .periphery import (
     COLUMN_UM,
+    DLCK_FINS_PER_BIT,
     PRECHN_FINS_PER_BIT,
     SAE_FINS_PER_BIT,
     SELECT_FINS_PER_BIT,
     SIDES,
     MacroSpec,
+    b_driver_rows,
     m3_line_ff_per_um,
     macro_devices,
     prechn_chain_idle,
+    split_replica_row,
     wordline_net,
     wordline_ohm_per_um,
 )
@@ -102,6 +116,153 @@ __all__ = [
 ]
 
 _WRENA_FINS_PER_BIT = 12
+
+
+def _hd_spine_nets() -> list[str]:
+    """The HD macro's shared nets routed onto the 864 nm column IO spine."""
+    return [
+        "SAE",
+        "wrena",
+        "wrenan",
+        "DLCK",
+        "DLCKB",
+        "PRECHN",
+        *(f"{n}[{r}]" for n in ("YSEL", "YSELN", "YSEL_R", "YSELN_R") for r in range(MUX)),
+    ]
+
+
+class _HdBandWires:
+    """Compacted HD centre-band ``B`` rails, ``RB``, ``SAE`` link, and long
+    gates (using :mod:`chipforge_asap7.sram6t_hd.band_wires`)."""
+
+    def __init__(self, spec: MacroSpec) -> None:
+        self.spec = spec
+        self.halves = [h for h, bits in spec.halves.items() if bits]
+        self.b = [b_wires(spec, j) for j in range(4)]
+        self.stage = len(spec.b_fingers) - 3
+        self.fingers = {("C", g.out): g.fingers for g in spec.controller.gates}
+        for tag, row in (("W", spec.mode), ("N", spec.literals), ("S", spec.select)):
+            self.fingers |= {(tag, g.out): g.fingers for g in row.gates}
+        for r in range(spec.prechn_rows):
+            self.fingers |= {
+                (f"P{r}", g.out): g.fingers
+                for g in spec.driver_row.gates
+                if g.out.startswith("SAE")
+            }
+        rows = [(0, spec.replica)] if not spec.b_split else split_replica_row(spec)  # type: ignore[arg-type]
+        for k, (_, row) in enumerate(rows):
+            self.fingers |= {(f"R{k or ''}", g.out): g.fingers for g in row.gates}
+        for cells in b_driver_rows(spec):  # type: ignore[arg-type]
+            for side, (_, row, _) in zip(SIDES, cells, strict=True):
+                self.fingers |= {
+                    (f"D{h}{side}", g.out): g.fingers for h in spec.halves for g in row.gates
+                }
+        self.long: dict[str, tuple[str, int]] = {}
+
+    def rail_node(self, half: str, side: str, slot: int) -> str:
+        """The node of ``B[slot % 4]``'s rail by which `slot`'s slice hangs."""
+        j = slot % 4
+        at, riser = (slot + 0.5) * SLOT_UM, self.b[j].outer[side]
+        way, k = ("o", riser) if at < riser else ("i", self.b[j].inner[side])
+        tap = round(abs(at - riser) / k * RAIL_SEGMENTS) if k > 0 else 0
+        root = f"b_{j}_f{half}{side}".lower()
+        return f"{root}_{way}{tap}" if tap else root
+
+    def node(self, device: str, terminal: str, net: str) -> str:
+        """`net`'s node at a `device`'s ``gate`` or its drain and source."""
+        m = _GATE_DEV_RE.match(device)
+        if m is None:
+            return net
+        row, out, finger = m[1], m[2], int(m[3])
+        unit = row[1:].lower() if self.spec.b_split and re.fullmatch("D[UL][LR]", row) else ""
+        if terminal != "gate":
+            return f"{net}_o{unit}" if unit and re.fullmatch(r"b_\d", net) else net
+        if unit and net.startswith("b_"):
+            net = f"{net}_i{unit}"
+        elif self.spec.b_split and row.startswith("R"):
+            if net == "rb":
+                if out == "RPWN":
+                    return "rb_end"
+                tap = min(finger * RAIL_SEGMENTS // self.fingers[row, out], RAIL_SEGMENTS - 1)
+                return f"rb_x0_{RAIL_SEGMENTS - 1 - tap}" if out == "RBX0" else f"rb_x1_{tap}"
+            if out != "RWLR" and net == f"rb_t{self.stage}":
+                net = f"{net}_w"
+        elif row == "R" and net == "rb":
+            net = "rb_w"
+        elif row.startswith("P") and net == _node(self.spec.sae_link or ""):
+            net = f"{net}_w"
+        fingers = self.fingers.get((row, out), 0)
+        if fingers < LONG_GATE_FINGERS:
+            return net
+        gate = f"{net}_g{_node(out)}"
+        self.long[gate] = (net, fingers)
+        return gate
+
+    def lines(self) -> list[str]:
+        """Emit all compacted HD centre-band wires."""
+        spec, out = self.spec, []
+        for gate, (net, fingers) in self.long.items():
+            out.append(f"R_{gate} {net} {gate} {tapped_gate_ohm(fingers) / 2:.4f}")
+            out.append(
+                f"C_{gate} {gate} vss {CAP_M2_FF_PER_UM * fingers * GATE_PITCH_NM / 1000:.5f}f"
+            )
+        for j, w in enumerate(self.b):
+            b = f"b_{j}"
+            source = f"{b}_t{self.stage}" if spec.b_split else b
+            out += _emit_wire(f"{b}_hd", source, f"{b}_hd", m4=w.head)
+            for side, um in zip("lr", w.sides, strict=True):
+                if not spec.b_split:
+                    out += _emit_wire(f"{b}_s{side}", f"{b}_hd", f"{b}_o{side}", m4=um)
+                    continue
+                for h, link in zip("ul", w.links, strict=True):
+                    if h.upper() not in self.halves:
+                        continue
+                    if side == "l":
+                        out += _emit_wire(f"{b}_k{h}", f"{b}_hd", f"{b}_k{h}", m5=link)
+                    out += _emit_wire(f"{b}_i{h}{side}", f"{b}_k{h}", f"{source}_i{h}{side}", m4=um)
+                if len(self.halves) == 2:
+                    out += _emit_wire(f"{b}_v{side}", f"{b}_ou{side}", f"{b}_ol{side}", m5=w.between)
+            for h, feed in zip("ul", w.feeds, strict=True):
+                if h.upper() not in self.halves:
+                    continue
+                if spec.b_split:
+                    out += _emit_wire(f"{b}_x{h}", f"{b}_o{h}l", f"{b}_o{h}r", m4=w.across)
+                for side in "lr":
+                    drive, root = f"{b}_o{h if spec.b_split else ''}{side}", f"{b}_f{h}{side}"
+                    out += _emit_wire(root, drive, root, m5=feed)
+                    for way, um in (("o", w.outer[side.upper()]), ("i", w.inner[side.upper()])):
+                        prev = root
+                        for k in range(1, RAIL_SEGMENTS + 1) if um > 0 else ():
+                            out += _emit_wire(
+                                f"{root}_{way}{k}", prev, f"{root}_{way}{k}", m4=um / RAIL_SEGMENTS
+                            )
+                            prev = f"{root}_{way}{k}"
+        if spec.sae_link:
+            net = _node(spec.sae_link)
+            trunk, riser = sae_link_um(spec)
+            out += _emit_wire(f"{net}_w", net, f"{net}_w", m4=trunk, m5=riser, tracks=2)
+        trunk = replica_trunk_um(spec)
+        if not spec.b_split:
+            return out + _emit_wire("rb_w", "rb", "rb_w", m4=trunk)
+        out += _emit_wire("rb_t_w", f"rb_t{self.stage}", f"rb_t{self.stage}_w", m4=trunk)
+        _, pre = spec.b_unit
+        for load, skip in (("x0", 0.0), ("x1", track_ohm(pre + 2))):
+            fingers = next(n for (_, g), n in self.fingers.items() if g == f"RB{load.upper()}")
+            step, prev = tapped_gate_ohm(fingers) / RAIL_SEGMENTS, "rb"
+            for k in range(RAIL_SEGMENTS):
+                out.append(
+                    f"R_rb_{load}_{k} {prev} rb_{load}_{k} {skip + step * (1 if k else 0.5):.4f}"
+                )
+                out.append(
+                    f"C_rb_{load}_{k} rb_{load}_{k} vss "
+                    f"{CAP_M2_FF_PER_UM * fingers * GATE_PITCH_NM / 1000 / RAIL_SEGMENTS:.5f}f"
+                )
+                prev, skip = f"rb_{load}_{k}", 0.0
+        out.append(
+            f"R_rb_end rb_x0_{RAIL_SEGMENTS - 1} rb_end "
+            f"{tapped_gate_ohm(fingers) / RAIL_SEGMENTS / 2:.4f}"
+        )
+        return out
 
 
 @cache
@@ -150,7 +311,9 @@ def _reduced_hd_column_subckt(
         *(f"{net}_r_{r}" for net in ("ysel", "yseln") for r in range(MUX)),
         "prechn_r",
         "sae",
-        "d",
+        "din",
+        "dlck",
+        "dlckb",
         "wrena",
         "wrenan",
         "q",
@@ -261,7 +424,9 @@ def _reduced_hd_column_subckt(
         ),
         "prechn_r",
         "sae",
-        "d",
+        "din",
+        "dlck",
+        "dlckb",
         "wrena",
         "wrenan",
         "q",
@@ -437,6 +602,8 @@ def _reduced_hd_replica_subckt(
         "vss",
         "vss",
         "vdd",
+        "vss",
+        "vdd",
         "rpq",
         "vdd",
         "vss",
@@ -453,8 +620,16 @@ def reduced_macro_netlist(
     active_slots: Sequence[int] | None = None,
     wire_rc: bool = True,
     wire_model: Literal["rc", "bench", "none"] | None = None,
+    supply_loop_ohm: float = 0.0,
+    wing_decap_rc: Sequence[tuple[float, float]] = (),
 ) -> ReducedMacroNetlist:
-    """Build a topology-preserving reduced BSIM-CMG 107 netlist for an HD ``MacroSpec``."""
+    """Build a topology-preserving reduced BSIM-CMG 107 netlist for an HD ``MacroSpec``.
+
+    When ``supply_loop_ohm > 0``, central ``control_end`` logic rides on internal
+    rails ``vdd_ctrl`` / ``vss_ctrl`` connected to external ``vdd_p`` / ``vss``
+    through ``supply_loop_ohm / 2`` on each rail, shunted by any ``wing_decap_rc``
+    ``(cap_ff, series_ohm)`` branches (representing extracted wing MOSCAP decap).
+    """
     wm = _resolve_wire_model(wire_rc, wire_model)
     slots = (
         default_active_slots(spec)
@@ -482,25 +657,9 @@ def reduced_macro_netlist(
         far_bottom, far_top = False, True
         omitted_u = h_u - 2
         omitted_l = h_l
-    watched_set = {bit_near, bit_far}
-
-    din_re = re.compile(r"^DIN<(\d+)>$")
-    kept_din_chunk_slots: set[tuple[int, int]] = set()
     latch_rows = spec.latch_rows
-    omitted_din_by_tap: Counter[tuple[int, str]] = Counter()
-    for c_idx, chunk in enumerate(spec.access_latches):
-        for k_idx, (d_net, _q_net) in enumerate(chunk):
-            m = din_re.match(d_net)
-            if m is not None:
-                b = int(m[1])
-                if b in watched_set:
-                    kept_din_chunk_slots.add((c_idx, k_idx))
-                else:
-                    tap = _latch_tap(latch_rows[c_idx], k_idx) if wm == "rc" else ""
-                    omitted_din_by_tap[c_idx, tap] += 1
-
     row_wiring = (spec.prechn_row_wiring or {}) if wm == "rc" else {}
-    band = _BandWires(spec) if wm == "rc" else None
+    band = _HdBandWires(spec) if wm == "rc" else None
     row_wires = {net.lower(): f"{net.lower()}_{tag}" for net, (tag, _, _) in row_wiring.items()}
 
     all_periph = macro_devices(spec)
@@ -522,21 +681,19 @@ def reduced_macro_netlist(
                 continue
 
         lm = _LATCH_DEV_RE.match(d.name)
-        supply_net = "vdd_p"
+        is_ctrl_dev = sm is None
+        supply_net = "vdd_ctrl" if (supply_loop_ohm > 0.0 and is_ctrl_dev) else "vdd_p"
+        gnd_net = "vss_ctrl" if (supply_loop_ohm > 0.0 and is_ctrl_dev) else "vss"
         if lm is not None:
             c_idx, k_idx = int(lm[1]), int(lm[3])
-            d_pin = spec.access_latches[c_idx][k_idx][0]
-            dm = din_re.match(d_pin)
-            if dm is not None:
-                if (c_idx, k_idx) not in kept_din_chunk_slots:
-                    continue
-                supply_net = "vdd_c"
 
-        def _map_rail(n: str, vdd_target: str = supply_net) -> str:
+        def _map_rail(
+            n: str, vdd_target: str = supply_net, gnd_target: str = gnd_net
+        ) -> str:
             if n == "VDD":
                 return vdd_target
             if n == "VSS":
-                return "vss"
+                return gnd_target
             return _node(n)
 
         dn, gn, sn, bn = (
@@ -635,22 +792,6 @@ def reduced_macro_netlist(
             length=f"{length}n",
         )
 
-    latch_spec = RomAddressLatchRowSpec(latches=1)
-    for (c_idx, tap), n_om in sorted(omitted_din_by_tap.items()):
-        for clock in ("ck", "ckp"):
-            for flavor, fins, bias in (("p", latch_spec.p_fins, "hi"), ("n", latch_spec.n_fins, "lo")):
-                n_top_trans += _emit_gate_load(
-                    top_body,
-                    models,
-                    f"din_{clock}{c_idx}{tap}_{flavor}",
-                    f"a{c_idx}_{clock}{tap}",
-                    f"{flavor}mos_rvt",
-                    n_om * fins,
-                    bias=bias,
-                    vdd_node="vdd_p",
-                    gnd_node="vss",
-                )
-
     if wm == "rc":
         for c_idx, row in enumerate(latch_rows):
             for clock in ("ck", "ckp"):
@@ -664,16 +805,18 @@ def reduced_macro_netlist(
     near_wl: dict[tuple[str, int], str] = {}
     far_wl: dict[tuple[str, int], str] = {}
     near_sae, far_sae = "sae", "sae"
+    near_dlck, far_dlck = "dlck", "dlck"
+    near_dlckb, far_dlckb = "dlckb", "dlckb"
     near_wrena, far_wrena = "wrena", "wrena"
     near_wrenan, far_wrenan = "wrenan", "wrenan"
-    near_dl, far_dl = f"dl_{bit_near}", f"dl_{bit_far}"
+    near_din, far_din = f"din_{bit_near}", f"din_{bit_far}"
     near_q, far_q = f"dout_{bit_near}", f"dout_{bit_far}"
     rblr_rep_net = "rblr"
 
     omitted_total = omitted_u + omitted_l
     ctrl_w_um = spec.control_width_nm / 1000.0
-    ctrl_h_um = 5.0 + 0.14 * spec.bits + 0.025 * spec.wordlines
-    total_latches = 2 + spec.address_bits + spec.bits
+    ctrl_h_um = band_height_um(spec)
+    total_latches = 2 + spec.address_bits
 
     # Wordlines: 1-fin pass gates (2 fins/cell * 4 rows = 8 fins/col vs 16 in 1:2:2).
     wl_fins_per_col = MUX * 2
@@ -767,7 +910,7 @@ def reduced_macro_netlist(
                 f"C_feed_{net} {net} vss {tracks * band_height_um(spec) * CAP_M5_FF_PER_UM:.4f}f"
             )
             return f"{net}_fu", f"{net}_fl"
-        at = {_node(n): n for n in _spine_nets()}[net]
+        at = {_node(n): n for n in _hd_spine_nets()}[net]
         w = spine_wires(spec, at)
         top_body.extend(_emit_wire(f"trunk_{net}", net, f"{net}_t", m4=w.trunk_um + TRUNK_JOG_UM))
         for half, um in (("u", w.up_um), ("l", w.down_um)):
@@ -784,8 +927,15 @@ def reduced_macro_netlist(
             ("sae", 6, 12),
             ("wrena", _WRENA_FINS_PER_BIT, 0),
             ("wrenan", 6, 6),
+            ("dlck", 2, 2),
+            ("dlckb", 2, 2),
         ):
-            n_tracks = spec.sae_m5_tracks if net == "sae" else 1
+            if net == "sae":
+                n_tracks = spec.sae_m5_tracks
+            elif net in ("wrena", "wrenan"):
+                n_tracks = spec.wrena_m5_tracks
+            else:
+                n_tracks = spec.dlck_m5_tracks
             r_m5_eff = OHM_PER_UM["M5"] / n_tracks
             foot_u, foot_l = _feet(net)
             c_m5_eff = CAP_M5_FF_PER_UM * n_tracks
@@ -801,10 +951,18 @@ def reduced_macro_netlist(
                 near_wrena = u_taps[0] if spec.bits >= 3 else u_taps[seg_u]
                 if far_half == "U":
                     far_wrena = u_taps[seg_u]
-            else:
+            elif net == "wrenan":
                 near_wrenan = u_taps[0] if spec.bits >= 3 else u_taps[seg_u]
                 if far_half == "U":
                     far_wrenan = u_taps[seg_u]
+            elif net == "dlck":
+                near_dlck = u_taps[0] if spec.bits >= 3 else u_taps[seg_u]
+                if far_half == "U":
+                    far_dlck = u_taps[seg_u]
+            else:
+                near_dlckb = u_taps[0] if spec.bits >= 3 else u_taps[seg_u]
+                if far_half == "U":
+                    far_dlckb = u_taps[seg_u]
 
             if omitted_u > 0:
                 shares = _distribute_int(omitted_u, seg_u - 1)
@@ -830,8 +988,12 @@ def reduced_macro_netlist(
                     far_sae = l_taps[seg_l]
                 elif net == "wrena":
                     far_wrena = l_taps[seg_l]
-                else:
+                elif net == "wrenan":
                     far_wrenan = l_taps[seg_l]
+                elif net == "dlck":
+                    far_dlck = l_taps[seg_l]
+                else:
+                    far_dlckb = l_taps[seg_l]
             if omitted_l > 0:
                 shares = _distribute_int(omitted_l, seg_l)
                 for idx, cols_here in enumerate(shares, start=1):
@@ -847,16 +1009,27 @@ def reduced_macro_netlist(
                                 "pmos_rvt", cols_here * p_fins_col, bias="hi", vdd_node="vdd_p", gnd_node="vss",
                             )
 
-        dl_near_um = 0.5 * COLUMN_UM
-        dl_far_um = max(0.5, h_u - 1) * COLUMN_UM if far_half == "U" else 0.5 * COLUMN_UM
-        rc_dln, t_dln = _emit_pi_ladder(
-            "dl_near", near_dl, OHM_PER_UM["M5"] * dl_near_um, CAP_M5_FF_PER_UM * dl_near_um, gnd="vss"
+        io = io_spec()
+        half_w_nm = spec.half_end_nm + (spec.wordlines + 2) * BITCELL_NM
+        din_m4_um = (
+            half_w_nm + io.width - io.pin_positions["DIN"][1][0] + STRIP_OVERHANG_NM
+        ) / 1000.0
+        rc_dinn, t_dinn = _emit_pi_ladder(
+            "din_near",
+            near_din,
+            OHM_PER_UM["M4"] * din_m4_um,
+            CAP_M4_FF_PER_UM * din_m4_um,
+            gnd="vss",
         )
-        rc_dlf, t_dlf = _emit_pi_ladder(
-            "dl_far", far_dl, OHM_PER_UM["M5"] * dl_far_um, CAP_M5_FF_PER_UM * dl_far_um, gnd="vss"
+        rc_dinf, t_dinf = _emit_pi_ladder(
+            "din_far",
+            far_din,
+            OHM_PER_UM["M4"] * din_m4_um,
+            CAP_M4_FF_PER_UM * din_m4_um,
+            gnd="vss",
         )
-        top_body.extend(rc_dln + rc_dlf)
-        near_dl, far_dl = t_dln[LADDER_SEGMENTS], t_dlf[LADDER_SEGMENTS]
+        top_body.extend(rc_dinn + rc_dinf)
+        near_din, far_din = t_dinn[LADDER_SEGMENTS], t_dinf[LADDER_SEGMENTS]
 
         dout_near_um = 1.0 * COLUMN_UM
         dout_far_um = h_u * COLUMN_UM
@@ -922,14 +1095,11 @@ def reduced_macro_netlist(
         c_ceb_wire = (0.35 * ctrl_w_um + 0.5) * CAP_M4_FF_PER_UM
         c_web_wire = (0.45 * ctrl_w_um + 0.5) * CAP_M4_FF_PER_UM
         c_addr_wire = (0.55 * ctrl_w_um + 0.8) * CAP_M4_FF_PER_UM
-        c_din_wire = (0.45 * ctrl_w_um + 0.15 * ctrl_h_um) * CAP_M4_FF_PER_UM
         top_body.append(f"C_pin_clk clk vss {c_clk_wire:.4f}f")
         top_body.append(f"C_pin_ceb ceb vss {c_ceb_wire:.4f}f")
         top_body.append(f"C_pin_web web vss {c_web_wire:.4f}f")
         for k in range(spec.address_bits):
             top_body.append(f"C_pin_addr_{k} addr_{k} vss {c_addr_wire:.4f}f")
-        for b in (bit_near, bit_far):
-            top_body.append(f"C_pin_din_{b} din_{b} vss {c_din_wire:.4f}f")
     else:
         if omitted_total > 0:
             n_top_trans += _emit_gate_load(
@@ -952,6 +1122,15 @@ def reduced_macro_netlist(
                 top_body, models, "wrenan_p", "wrenan", "pmos_rvt", omitted_total * 6,
                 bias="hi", vdd_node="vdd_p", gnd_node="vss",
             )
+            for net in ("dlck", "dlckb"):
+                n_top_trans += _emit_gate_load(
+                    top_body, models, f"{net}_n", net, "nmos_rvt", omitted_total * 2,
+                    bias="lo", vdd_node="vdd_p", gnd_node="vss",
+                )
+                n_top_trans += _emit_gate_load(
+                    top_body, models, f"{net}_p", net, "pmos_rvt", omitted_total * 2,
+                    bias="hi", vdd_node="vdd_p", gnd_node="vss",
+                )
             n_top_trans += _emit_gate_load(
                 top_body, models, "prechn_col", "prechn", "pmos_rvt", omitted_total * PRECHN_FINS_PER_BIT,
                 bias="hi", vdd_node="vdd_p", gnd_node="vss",
@@ -973,7 +1152,9 @@ def reduced_macro_netlist(
         wl_map: Mapping[tuple[str, int], str],
         line: Mapping[str, str],
         sae_n: str,
-        d_n: str,
+        din_n: str,
+        dlck_n: str,
+        dlckb_n: str,
         wrena_n: str,
         wrenan_n: str,
         q_n: str,
@@ -989,7 +1170,9 @@ def reduced_macro_netlist(
             *(at(f"{net}_r_{r}") for net in ("ysel", "yseln") for r in range(MUX)),
             at("prechn"),
             sae_n,
-            d_n,
+            din_n,
+            dlck_n,
+            dlckb_n,
             wrena_n,
             wrenan_n,
             q_n,
@@ -999,14 +1182,25 @@ def reduced_macro_netlist(
         return " ".join(conns)
 
     top_body.append(
-        f"Xbit0 {_col_conn(near_wl, near_line, near_sae, near_dl, near_wrena, near_wrenan, near_q)} "
+        f"Xbit0 {_col_conn(near_wl, near_line, near_sae, near_din, near_dlck, near_dlckb, near_wrena, near_wrenan, near_q)} "
         f"{col_near_name}"
     )
     top_body.append(
-        f"Xbit_far {_col_conn(far_wl, far_line, far_sae, far_dl, far_wrena, far_wrenan, far_q)} "
+        f"Xbit_far {_col_conn(far_wl, far_line, far_sae, far_din, far_dlck, far_dlckb, far_wrena, far_wrenan, far_q)} "
         f"{col_far_name}"
     )
     top_body.append(f"Xreplica rwlr prechn {rblr_rep_net} rpq vdd_p vss {rep_subckt_name}")
+
+    if supply_loop_ohm > 0.0:
+        r_rail = supply_loop_ohm / 2.0
+        top_body.append(f"R_pdn_vdd vdd_p vdd_ctrl {r_rail:.4f}")
+        top_body.append(f"R_pdn_vss vss vss_ctrl {r_rail:.4f}")
+        for idx_w, (c_ff, r_esr) in enumerate(wing_decap_rc):
+            if c_ff <= 0.0:
+                continue
+            r_eff = max(float(r_esr), 1e-3)
+            top_body.append(f"R_wing_decap_{idx_w} vdd_ctrl wing_cap_{idx_w} {r_eff:.4f}")
+            top_body.append(f"C_wing_decap_{idx_w} wing_cap_{idx_w} vss_ctrl {c_ff:.4f}f")
 
     top_subckt = (
         f".SUBCKT {subckt_name} {' '.join(top_pins)}\n"
@@ -1033,6 +1227,8 @@ def reduced_macro_netlist(
         **{f"xm.a{c_idx}_ck": 1 for c_idx in range(len(spec.access_latches))},
         **{f"xm.a{c_idx}_ckp": 0 for c_idx in range(len(spec.access_latches))},
         "xm.lck": 0,
+        "xm.dlck": 0,
+        "xm.dlckb": 1,
         "xm.prechn": 0,
         "xm.wlen": 0,
         "xm.sample": 0,
@@ -1046,6 +1242,12 @@ def reduced_macro_netlist(
         "xm.rblr": 1,
         "xm.xreplica.xspine.ol_y2": 0,
     }
+    if supply_loop_ohm > 0.0:
+        idle_nodes["xm.vdd_ctrl"] = 1
+        idle_nodes["xm.vss_ctrl"] = 0
+        for idx_w, (c_ff, _r_esr) in enumerate(wing_decap_rc):
+            if c_ff > 0.0:
+                idle_nodes[f"xm.wing_cap_{idx_w}"] = 1
 
     full_count = _full_hd_macro_device_count(spec)
     reduced_count = n_top_trans + n_col_near + n_col_far + n_rep_trans
@@ -1059,6 +1261,10 @@ def reduced_macro_netlist(
         "wire_model": wm,
         "sae_fins_per_bit": SAE_FINS_PER_BIT,
         "sae_m5_tracks": spec.sae_m5_tracks,
+        "dlck_fins_per_bit": DLCK_FINS_PER_BIT,
+        "dlck_m5_tracks": spec.dlck_m5_tracks,
+        "supply_loop_ohm": float(supply_loop_ohm),
+        "wing_decap_ff": round(sum(c for c, _ in wing_decap_rc), 2),
     }
     return ReducedMacroNetlist(
         spec=spec,
@@ -1096,13 +1302,36 @@ def run_reduced_cycles(
     max_step_ps: float = 2.0,
     subtract_quiet_leakage: bool = True,
     measure_sense: bool = True,
+    supply_rc: bool = False,
+    supply_loop_ohm: float = 0.0,
+    wing_decap_rc: Sequence[tuple[float, float]] = (),
     timeout_s: float = 900.0,
 ) -> ReducedCycleResult:
-    """Simulate a clocked sequence on the reduced 6T 1:1:1 HD macro netlist."""
+    """Simulate a clocked sequence on the reduced 6T 1:1:1 HD macro netlist.
+
+    Set ``supply_rc=True`` to extract the actual drawn central-logic PDN loop
+    resistance and wing MOSCAP decap RC from :func:`chipforge_asap7.sram6t_hd.pdn.solve_band_pdn`
+    (or pass explicit ``supply_loop_ohm`` and ``wing_decap_rc``).
+    """
     if isinstance(corner, str):
         _, c_obj = _rom_corner(corner)
     else:
         c_obj = corner
+
+    if supply_rc and supply_loop_ohm <= 0.0:
+        from ..verification.stack import WIRE_CORNER
+        from .cells import build_cell_library
+        from .centre import build_centre_band
+        from .pdn import solve_band_pdn
+
+        cap_c = {"typical": "tt", "fast": "ff", "slow": "ss"}.get(c_obj.name, "tt")
+        pdn = solve_band_pdn(
+            build_centre_band(spec, build_cell_library()),
+            wire_corner=WIRE_CORNER,
+            cap_corner=cap_c,
+        )
+        supply_loop_ohm = pdn.central_loop_ohm
+        wing_decap_rc = tuple((w.cap_pf * 1000.0, w.series_ohm) for w in pdn.wings)
 
     needed_slots = set(default_active_slots(spec) if active_slots is None else active_slots)
     for cyc in cycles:
@@ -1110,7 +1339,12 @@ def run_reduced_cycles(
             if addr is not None:
                 needed_slots.add(int(spec.location(addr)["wordline"]))
     red = reduced_macro_netlist(
-        spec, active_slots=sorted(needed_slots), wire_rc=wire_rc, wire_model=wire_model
+        spec,
+        active_slots=sorted(needed_slots),
+        wire_rc=wire_rc,
+        wire_model=wire_model,
+        supply_loop_ohm=supply_loop_ohm,
+        wing_decap_rc=wing_decap_rc,
     )
 
     period_ps = period * 1000.0
@@ -1173,6 +1407,9 @@ def run_reduced_cycles(
             sense_pairs[addr] = pair
             watch.extend(node for node in pair if node not in watch)
 
+    if supply_loop_ohm > 0.0:
+        watch.extend(("xm.vdd_ctrl", "xm.vss_ctrl"))
+
     stop_ps = (len(cycles) + 1.5) * period_ps
     sim = _run_transient(
         red,
@@ -1214,9 +1451,17 @@ def run_reduced_cycles(
             edge - 20.0, t_win_end - 20.0, subtract_quiet=subtract_quiet_leakage,
         )
         e_tot = e_p + (spec.bits / 2.0) * e_2c
-        cycle_energies.append(
-            {"cycle": float(n), "e_periph_pj": e_p, "e_2cols_pj": e_2c, "e_total_pj": e_tot}
-        )
+        cyc_entry: dict[str, float] = {
+            "cycle": float(n),
+            "e_periph_pj": e_p,
+            "e_2cols_pj": e_2c,
+            "e_total_pj": e_tot,
+        }
+        if supply_loop_ohm > 0.0:
+            mask = (sim.time_ps >= edge - 20.0) & (sim.time_ps <= t_win_end - 20.0)
+            v_eff = sim.traces["xm.vdd_ctrl"][mask] - sim.traces["xm.vss_ctrl"][mask]
+            cyc_entry["peak_droop_mv"] = round(float(1000.0 * (c_obj.vdd - v_eff.min())), 2)
+        cycle_energies.append(cyc_entry)
 
         if cyc.read is not None:
             read_es.append(e_tot)

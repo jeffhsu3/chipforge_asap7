@@ -28,7 +28,9 @@ from chipforge_asap7.sram6t_hd import (
     REPLICA_CELL,
     REPLICA_CELL_NETLIST,
     TAP,
+    TAP_CAP,
     TAP_DUMMY,
+    TWO_TAP_WORDLINES,
     array_netlist,
     build_array,
     build_bitcell_tile_array,
@@ -133,6 +135,28 @@ def test_half_geometry_and_exposed_pins(cells):
     assert {f"BL[{r}]" for r in range(4)} <= labels
     assert {f"BLN[{r}]" for r in range(4)} <= labels
     assert {"VDD", "VSS"} <= labels
+
+
+def test_half_512_wordlines_uses_outer_cap_tap(cells):
+    assert TWO_TAP_WORDLINES == 256
+    g256 = half_geometry(cells, 256, 4)
+    g512 = half_geometry(cells, 512, 4)
+    assert g256["cap_tap_width"] == pytest.approx(0.0)
+    assert g512["cap_tap_width"] == pytest.approx(0.108)
+    assert g512["array_x"] == pytest.approx(0.324)
+    assert g512["width"] == pytest.approx(0.108 * (3 + 512 + 2))
+    half512 = build_half(cells, 512, 4, bottom=True, top=True, wordline_m3=54)
+    x0, y0, x1, y1 = edge_boundary(half512)
+    assert (x0, x1) == pytest.approx((0.0, g512["width"]))
+    assert y0 == pytest.approx(-(END_ROW_HEIGHT + END_ROW_MARGIN))
+    assert y1 == pytest.approx(g512["height"] + END_ROW_HEIGHT + END_ROW_MARGIN)
+    deps = {c.name for c in half512.dependencies(True)}
+    assert TAP_CAP in deps and TAP_DUMMY in deps
+    cdl = half_netlist(512, 4, bottom=True, top=True, wordline_m3=54)
+    masters = [line.split()[-1] for line in cdl.splitlines() if line.startswith("X")]
+    assert masters.count(BITCELL) == 512 * 4
+    assert masters.count(CAP) == 4 and masters.count(DUMMY) == 4
+    assert masters.count("end_row_6t_111_x512") == 2
 
 
 def test_netlists_instantiate_every_bitcell_cap_dummy_and_end_row():
@@ -272,6 +296,7 @@ def test_every_leaf_and_assembled_array_is_gdscheck_drc_clean(
     half4 = build_half(cells, 4, 4, bottom=True, top=True)
     half4_wl54 = build_half(cells, 4, 4, bottom=True, top=True, wordline_m3=54)
     half256 = build_half(cells, 256, 4, bottom=True, top=True, wordline_m3=54)
+    half512 = build_half(cells, 512, 4, bottom=True, top=True, wordline_m3=54)
 
     gds = tmp_path / "sram6t_hd.gds"
     cells.library.write_gds(str(gds))
@@ -281,6 +306,7 @@ def test_every_leaf_and_assembled_array_is_gdscheck_drc_clean(
         DUMMY,
         CAP,
         TAP,
+        TAP_CAP,
         EDGE_FILLER,
         DUMMY_VERTICAL,
         DUMMY_CORNER,
@@ -295,6 +321,7 @@ def test_every_leaf_and_assembled_array_is_gdscheck_drc_clean(
         half4.name,
         half4_wl54.name,
         half256.name,
+        half512.name,
     ):
         findings = run_drc(gds, tmp_path / "drc" / cname, cell_name=cname, binary=require_gdscheck)
         assert not findings, f"{cname}: {dict(drc_counts(findings))}"

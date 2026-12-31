@@ -1,7 +1,8 @@
 """Full split 6T 1:1:1 HD SRAM macro layout: centre band + upper/lower 864 nm stacks.
 
 Mirrors :mod:`chipforge_asap7.sram6t.macro`, assembling ``sram6t_hd_<words>x<bits>``
-with M4 input pins on the right edge, M5 ``DOUT<i>`` pins at the top/bottom
+with right-edge M4 control/address pins on the centre band, right-edge M4 ``DIN<i>``
+pins on each 864 nm stack column, far-edge M5 ``DOUT<i>`` pins at the top/bottom
 stack edges, four full-height M5 ``VDD``/``VSS`` straps, and hierarchical CDL.
 """
 
@@ -77,7 +78,7 @@ def build_macro(spec: MacroSpec, cells: CellLibrary | None = None) -> Macro:
     for h, st in stacks.items():
         y, flip = placement[h]
         for lb in st.cell.labels:
-            if lb.text.startswith("DOUT<") or lb.text in ("VDD", "VSS"):
+            if lb.text.startswith(("DOUT<", "DIN<")) or lb.text in ("VDD", "VSS"):
                 lx, ly = lb.origin
                 cell.add(
                     gdstk.Label(

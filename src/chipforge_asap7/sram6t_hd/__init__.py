@@ -1,7 +1,8 @@
 """ASAP7 6T 1:1:1 high-density (HD) SRAM macro compiler.
 
 Compiles DRC-clean, LVS-clean ``sram6t_hd_<words>x<bits>`` single-port 1RW SRAM
-macros (``32..2048`` words x ``2..128`` bits) from a native 108 x 216 nm 1:1:1
+macros (``32..4096`` words x ``2..128`` bits, up to 64 KiB / 524,288 bits) from
+a native 108 x 216 nm 1:1:1
 bitcell (0.023328 um^2/bit, -20.0% bitcell area vs 1:2:2), a pitch-matched
 4,050 x 864 nm two-sided column IO spine, self-timed replica column, centre
 control/decode band, and full flow views (GDS, CDL, LEF 5.8, Verilog, 2D NLDM
@@ -11,6 +12,7 @@ Liberty, and ``manifest.json``).
 from .array import (
     END_ROW_HEIGHT,
     END_ROW_MARGIN,
+    TWO_TAP_WORDLINES,
     WORDLINE_M3_NM,
     array_netlist,
     build_array,
@@ -51,6 +53,7 @@ from .cells import (
     REPLICA_CELL,
     REPLICA_CELL_NETLIST,
     TAP,
+    TAP_CAP,
     TAP_DUMMY,
     CellLibrary,
     build_cell_library,
@@ -65,15 +68,20 @@ from .column import (
     io_spec,
     prechn_strap_boxes,
 )
+from .din_latch import DIN_LATCH_PINS, DinLatchSpec, build_din_latch
 from .macro import Macro, build_macro, macro_layout_pins
 from .macro_bench import Cycle, MacroResult, default_cycles, run_macro_bench
+from .pdn import BandPdnReport, WingRcResult, solve_band_pdn
 from .periphery import (
     COLUMN_UM,
+    DLCK_FANOUT,
+    DLCK_FINS_PER_BIT,
     PRECHN_FINS_PER_BIT,
     SELECT_FINS_PER_BIT,
     WORDLINE_FF_PER_CELL,
     WORDLINE_GATE_FF_PER_CELL,
     MacroSpec,
+    hd_mode_row,
     macro_cdl,
     macro_devices,
     macro_pins,
@@ -124,6 +132,9 @@ __all__ = [
     "CELL_WIDTH_NM",
     "COLUMN_UM",
     "CORNERS",
+    "DIN_LATCH_PINS",
+    "DLCK_FANOUT",
+    "DLCK_FINS_PER_BIT",
     "DUMMY",
     "DUMMY_CAP_CORNER",
     "DUMMY_CORNER",
@@ -145,15 +156,19 @@ __all__ = [
     "ROW_216",
     "SELECT_FINS_PER_BIT",
     "TAP",
+    "TAP_CAP",
     "TAP_DUMMY",
+    "TWO_TAP_WORDLINES",
     "WORDLINE_FF_PER_CELL",
     "WORDLINE_GATE_FF_PER_CELL",
     "WORDLINE_M3_NM",
+    "BandPdnReport",
     "CellLibrary",
     "CentreBand",
     "ColumnSpec",
     "CornerTiming",
     "Cycle",
+    "DinLatchSpec",
     "Macro",
     "MacroResult",
     "MacroSpec",
@@ -162,12 +177,14 @@ __all__ = [
     "SidewaysMux216Spec",
     "SplitIoColumn216Spec",
     "Stack",
+    "WingRcResult",
     "array_netlist",
     "build_array",
     "build_bitcell_tile_array",
     "build_cell_library",
     "build_centre_band",
     "build_column",
+    "build_din_latch",
     "build_end_row",
     "build_half",
     "build_macro",
@@ -188,6 +205,7 @@ __all__ = [
     "flow_name",
     "half_geometry",
     "half_netlist",
+    "hd_mode_row",
     "io_spec",
     "macro_cdl",
     "macro_devices",
@@ -205,6 +223,7 @@ __all__ = [
     "run_macro_bench",
     "run_reduced_cycles",
     "sideways_mux_216_group_pins",
+    "solve_band_pdn",
     "spine_netlist",
     "spine_pins",
     "stack_pins",

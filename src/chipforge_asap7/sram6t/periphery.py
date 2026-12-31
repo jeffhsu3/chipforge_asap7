@@ -623,10 +623,10 @@ class MacroSpec:
     @property
     def b_rows(self) -> int:
         """Rows of driver units by each half's strips: one where a side's four
-        units stand side by side over its strip, else two of two lines each."""
+        units stand side by side within tap reach over its strip, else two."""
         if not self.b_split:
             return 0
-        room = (self.control_width_nm // 2 - LATCH_TAP_NM) // GATE_PITCH_NM - 2
+        room = (min(self.control_width_nm // 2, ROW_TAP_REACH_NM) - LATCH_TAP_NM) // GATE_PITCH_NM - 2
         return 1 if 4 * _b_unit_columns(self) <= room else 2
 
     @property
