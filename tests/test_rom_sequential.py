@@ -28,6 +28,7 @@ import gdspy
 import pytest
 
 from chipforge_asap7.chipforge_backend.nor_rom import (
+    nor_plan_geometry,
     nor_rom_lunit_name,
     nor_rom_spec,
     plan_nor_rom,
@@ -45,7 +46,12 @@ from chipforge_asap7.devices.rom_decoder import (
 )
 from chipforge_asap7.devices.rom_lane import M5_PITCH, build_rom_lane
 from chipforge_asap7.devices.rom_netlist import rom_macro_cdl, rom_macro_ports
-from chipforge_asap7.devices.rom_package import sites_from_words, write_rom_package
+from chipforge_asap7.devices.rom_package import (
+    sites_from_words,
+    spec_from_record,
+    spec_record,
+    write_rom_package,
+)
 from chipforge_asap7.devices.rom_shift import SHIFT_STAGE_CPP, build_rom_shift_row
 from chipforge_asap7.devices.rom_views import estimate_timing, rom_macro_verilog
 from chipforge_asap7.layout.layers import LAYERS
@@ -190,6 +196,15 @@ def test_nor_rom_backend_sequential_helpers():
     s = nor_rom_spec(256, 32, column_mux=2, banks=2, sequential=True)
     assert s.sequential and s.chip_enable and s.flow_through
     assert s.predecoder_driver_fingers >= 4
+
+    guarded = nor_rom_spec(
+        256, 32, column_mux=2, banks=2, sequential=True, ce_paced=True,
+        bitcell_vt="sram", far_replica=True, ready_delay=24, hold_eval=True,
+        taper_sample=True, compact_latch=True, control_inset_cpp=0,
+    )
+    geometry, options = nor_plan_geometry(guarded)
+    assert geometry["array.bitcell.vt"] == "sram" and geometry["periph-vt"] == "rvt"
+    assert nor_rom_spec(256, 32, **options).macro_name == guarded.macro_name
 
     name = nor_rom_lunit_name(1024, 32, column_mux=2, banks=2, sequential=True)
     assert "_ce_seq" in name
@@ -401,6 +416,10 @@ def test_sequential_macros_place_the_controller_inset_by_default():
     assert "_inset" in spec.macro_name and "_inset" not in side.macro_name
     addressed = nor_rom_spec(64, 32, column_mux=2)
     assert addressed.inset_cpp is None
+    for placed in (spec, side, addressed):
+        replay = spec_from_record(json.loads(json.dumps(spec_record(placed))))
+        assert replay.macro_name == placed.macro_name
+        assert replay.half_xs == placed.half_xs
     with pytest.raises(ValueError, match="nonnegative integer or auto"):
         nor_rom_spec(64, 32, column_mux=2, sequential=True, control_inset_cpp=-1)
 
@@ -760,15 +779,29 @@ def test_sequential_macro_lvs_negative_control(tmp_path):
 # ── Extracted GDS switch-level vs iverilog macro.v ────────────────────────────
 
 
-@pytest.mark.parametrize(("words", "bits", "mux"), [(16, 4, 1), (32, 4, 2)])
-def test_extracted_switch_level_matches_verilog_full_walk(tmp_path, words, bits, mux):
+@pytest.mark.parametrize(
+    ("words", "bits", "mux", "vt"),
+    [
+        (16, 4, 1, "rvt"),
+        (32, 4, 2, "rvt"),
+        pytest.param(48, 4, 1, "sram", marks=pytest.mark.slow),
+        pytest.param(96, 4, 2, "sram", marks=pytest.mark.slow),
+    ],
+)
+def test_extracted_switch_level_matches_verilog_full_walk(tmp_path, words, bits, mux, vt):
     """Extract transistors from GDS and match iverilog bit-for-bit across:
     full walk + carries + half-crossing + wrap-around + CE=0 stall + REWIND."""
     if not _has_tool("iverilog") or not _has_tool("vvp"):
         pytest.skip("iverilog/vvp not installed")
 
+    guarded = vt == "sram"
     spec = RomDecoderSpec(
-        RomArraySpec(words, bits, RomBitcellSpec(fins=2), strap_every=8),
+        RomArraySpec(words, bits, RomBitcellSpec(fins=1 if guarded else 2, vt=vt), strap_every=8),
+        far_replica=guarded,
+        ready_delay=12 if guarded else 0,
+        taper_sample=guarded,
+        hold_eval=guarded and mux > 1,
+        compact_latch=guarded and mux > 1,
         mux=mux,
         banks=1,
         sequential=True,

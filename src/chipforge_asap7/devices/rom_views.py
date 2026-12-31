@@ -48,6 +48,7 @@ from .rom_netlist import (
     _shift_rings,
     rom_macro_ports,
 )
+from .rom_sequential_sizing import WALK_CLOCK_PS, measured_walks
 from .rom_wire import FITTED_OHM_PER_UM, clock_track_rc, wire_rc
 from .sizing import LogicalEffortModel
 
@@ -91,6 +92,15 @@ _CORNER_PVT: dict[str, tuple[float, float, float, float]] = {
 }
 #: Analytical TT (0.70V, 25C) BSIM-CMG RVT off-leakage per fin, in uW/fin.
 _ARRAY_LEAK_UW_PER_FIN = 17.75e-6
+# ASAP7 BSIM-CMG 107 at 50% independent programming. Two adjacent
+# off cells sharing one ISO average one connected cell. Currents in
+# pA from measure_leakage's bc_10, bc_01 and bc_11 (bc_00 draws zero).
+# Approximate ends and replicas by the same mean for analytical views.
+_SRAM_LEAK_UW_PER_FIN = {
+    "typical": 0.70e-6 * (9.42050 + 12.12824 + 21.00303) / 4,
+    "fast": 0.77e-6 * (14.98475 + 19.91112 + 34.89127) / 4,
+    "slow": 0.63e-6 * (71.14530 + 72.68744 + 105.88206) / 4,
+}
 _PERIPH_LEAK_UW_PER_FIN = 8.5e-6
 #: Effective transistor drive scaling relative to RVT (ASAP7 BSIM-CMG 107).
 #: Lower Vt raises I_on (reducing peripheral stage delay) while wire RC and
@@ -106,7 +116,7 @@ _VT_LEAK_SCALE: dict[str, float] = {
     "rvt": 1.0,
     "lvt": 5.8,
     "slvt": 55.0,
-    "sram": 0.5,
+    "sram": _SRAM_LEAK_UW_PER_FIN["typical"] / _ARRAY_LEAK_UW_PER_FIN,
 }
 #: Conservative bitline-discharge scale when ``skew_sense=True`` raises the
 #: sense NAND2 trip point (keyed by ``spec.effective_periph_vt``).
@@ -293,6 +303,8 @@ _PACED_WALKS: dict[tuple[str, str], tuple[tuple[str, float, float, float], ...]]
 
 def _paced_walks(spec: RomDecoderSpec) -> tuple[tuple[str, float, float, float], ...]:
     """The general fit has no coarse ring. Match layout and wire corner exactly."""
+    if spec.far_replica:
+        return measured_walks(spec, FITTED_CORNER)
     if not (spec.ce_paced and spec.sequential and spec.sample_m3 == 36):
         return ()
     walks = _PACED_WALKS.get((spec.macro_name, FITTED_CORNER), ())
@@ -865,6 +877,10 @@ class RomTimingEstimate:
     #: Dense carry and rewind walks for this exact layout and wire corner.
     #: Each row is (PVT, CLK to Q, ordinary interval, carry interval) in ps.
     walks: tuple[tuple[str, float, float, float], ...] = ()
+    # For a paced walk the input clock can be faster than its CE spacing.
+    walk_clock_ps: float | None = None
+    # Mean connected nmos_sram fins in the precharged array, including replica.
+    sram_array_fins: float = 0.0
 
     def at(self, corner: str) -> RomTimingEstimate:
         """The delays and power at `corner`; a capacitance doesn't scale."""
@@ -886,7 +902,9 @@ class RomTimingEstimate:
                     "extrapolated",
                     "read_scales",
                     "walks",
+                    "walk_clock_ps",
                     "carry_period",
+                    "sram_array_fins",
                 )
                 or f.name.endswith("_cap")
             ):
@@ -894,7 +912,11 @@ class RomTimingEstimate:
             elif f.name.endswith(("_pj", "_fj")):
                 values[f.name] = val * energy_scale
             elif f.name == "leakage_uw":
-                values[f.name] = val * leakage_scale
+                array = self.sram_array_fins
+                peripheral = val - array * _SRAM_LEAK_UW_PER_FIN["typical"]
+                values[f.name] = (
+                    peripheral * leakage_scale + array * _SRAM_LEAK_UW_PER_FIN[corner]
+                )
             elif f.name in CALIBRATED_DELAYS:
                 values[f.name] = val * limit_scale[CALIBRATED_DELAYS[f.name]]
             else:
@@ -906,7 +928,7 @@ class RomTimingEstimate:
                     # REWIND asserts PTR_RSTN for the high phase only. A
                     # shorter pulse can leave the coarse ring on word K
                     # even with several CE-low clocks before the next read.
-                    min_high=MEASURED_MARGIN * ordinary / 2,
+                    min_high=MEASURED_MARGIN * (self.walk_clock_ps or ordinary) / 2,
                     normal_min_period=MEASURED_MARGIN * ordinary,
                     min_period=MEASURED_MARGIN * carry,
                 )
@@ -1164,8 +1186,16 @@ def estimate_timing(
         decode = stage("FE<0>", 2.0 * row_um) + stage("DW0_N") + stage("WL<0>", wl_cap_um) + wl_rc
     else:
         decode = 2 * stage("DW0_N") + stage("WL<0>", wl_cap_um) + wl_rc
+    # The replica's delay cells qualify the sampling gate. They are not on
+    # the direct precharge path or in the DONE pulse-width timer.
+    ready_delay = 0.0
+    if spec.ready_delay:
+        for gate in spec.control_row.gates:
+            if gate.out.startswith("RD"):
+                ready_delay += timer(gate.out, "C_" + gate.out, gate.delay or 1)
     capture = (
         stage("READY", ready_um)
+        + ready_delay
         + stage("C_SN")
         + stage("SAMPLE", sample_load_um)
         + sample_col_rc
@@ -1473,6 +1503,7 @@ def estimate_timing(
         }
     result = RomTimingEstimate(
         walks=walks,
+        walk_clock_ps=WALK_CLOCK_PS if walks and spec.far_replica else None,
         clk_q=q_margin * clk_q,
         slew=q_margin * slew,
         setup=max(MARGIN * setup, MIN_CONSTRAINT_PS),
@@ -1492,6 +1523,7 @@ def estimate_timing(
         idle_clk_energy_pj=idle_clk_energy_pj,
         q_toggle_energy_fj=q_toggle_energy_fj,
         leakage_uw=leakage_uw,
+        sram_array_fins=prog_array_fins if spec.array.bitcell.vt == "sram" else 0.0,
         power_source="estimated",
         ce_cap=ce_cap,
         ce_setup=ce_setup,
@@ -1783,7 +1815,8 @@ def liberty_timing(
     # Characterization's phase search reads data without a rewind.
     for name, _, ordinary, _ in _paced_walks(spec):
         if name == corner:
-            high = max(high, MEASURED_MARGIN * ordinary / 2)
+            clock = WALK_CLOCK_PS if spec.far_replica else ordinary
+            high = max(high, MEASURED_MARGIN * clock / 2)
     return LibertyTiming(
         corner,
         MEASURED_MARGIN * max(measured.clk_q_rise[load], measured.clk_q_fall[load]),
@@ -2062,6 +2095,11 @@ def rom_macro_liberty(
             ce_cap = meas_cap if meas_cap is not None else est_ce_cap
             ce_setup = _guarded(meas_setup) if meas_setup is not None else est_ce_setup
             ce_hold = _guarded(meas_hold) if meas_hold is not None else est_ce_hold
+        # The gate-delay estimate alone misses the joint CE/REWIND
+        # aperture. Keep the tested window after corner scaling.
+        if spec.hold_eval:
+            ce_setup = max(ce_setup, 100.0)
+            ce_hold = max(ce_hold, 100.0)
         ce_pin = (
             "    pin(CE) {\n      direction : input;\n"
             f"      capacitance : {ce_cap:.3f};\n"
@@ -2080,6 +2118,9 @@ def rom_macro_liberty(
         rw_setup = t.rewind_setup if t.rewind_setup is not None else rw_fallback.rewind_setup
         rw_hold = t.rewind_hold if t.rewind_hold is not None else rw_fallback.rewind_hold
         assert rw_cap is not None and rw_setup is not None and rw_hold is not None
+        if spec.hold_eval:
+            rw_setup = max(rw_setup, 100.0)
+            rw_hold = max(rw_hold, 100.0)
         rewind_pin = (
             "    pin(REWIND) {\n      direction : input;\n"
             f"      capacitance : {rw_cap:.3f};\n"

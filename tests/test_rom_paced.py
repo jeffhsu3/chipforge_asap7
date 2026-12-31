@@ -626,18 +626,42 @@ def test_the_cli_plans_a_target_with_carry_spacing(capsys):
 
 
 def test_the_cli_checks_carry_pacing_at_each_corner(tmp_path, capsys, monkeypatch):
+    import chipforge_asap7.devices.rom_self_timed as st
     import chipforge_asap7.devices.rom_timing as rt
     from chipforge_asap7.devices.rom_decoder import main
+    from chipforge_asap7.verification.stack import WIRE_CORNER
 
     calls = []
 
-    def fake(spec, corner, osdi, out, *, period, every, carry_every, capture):
-        calls.append((corner.name, period, every, carry_every, capture, out))
-        errors = ("read 8: late",) if corner.name == "slow" and period < 500 else ()
-        delays = (900.0,) * 10
-        return rt.CarryPacing(period, every, carry_every, 10, 10, errors, delays)
+    def fake(spec, osdi, out, *, period, every, carry_every, capture, corners, jobs):
+        calls.append((tuple(corners), period, every, carry_every, capture, out))
 
-    monkeypatch.setattr(rt, "check_carry_pacing", fake)
+        def walk(name):
+            errors = ("read 8: late",) if name == "slow" and period < 500 else ()
+            return rt.CarryPacing(
+                period, every, carry_every, 10, 10, errors, (900.0,) * 10
+            ).report()
+
+        # The CLI must combine a carry miss with an independent weak-cell
+        # failure, even when the latter belongs to a different wire group.
+        groups = [
+            {
+                "wire_corner": WIRE_CORNER,
+                "carry": {c: walk(c) for c in corners},
+                "cases": [],
+            }
+        ]
+        if WIRE_CORNER != "maximum":
+            groups.append(
+                {"wire_corner": "maximum", "carry": {"fast": walk("fast")}, "cases": []}
+            )
+        errors = ["late data"] if period < 1000 else []
+        groups[-1]["cases"].append(
+            {"corner": "fast", "sigma": 6, "passed": not errors, "errors": errors}
+        )
+        return {"groups": groups, "passed": not errors}
+
+    monkeypatch.setattr(st, "check_self_timed", fake)
     monkeypatch.setattr(rt, "default_osdi", lambda build: Path("x.osdi"))
     report = tmp_path / "carry.json"
     args = [
@@ -651,12 +675,18 @@ def test_the_cli_checks_carry_pacing_at_each_corner(tmp_path, capsys, monkeypatc
     assert written["macro"] == replace(_seq(), edge_pins=True).macro_name
     assert all(c["passed"] for c in written["corners"].values())
     assert written["corners"]["slow"]["late_after_carry_ps"] == 0.0
-    assert sorted(c[:5] for c in calls) == [
-        ("fast", 2000.0, 2, 4, None),
-        ("slow", 2000.0, 2, 4, None),
-    ]
-    assert calls[0][5].parent == report.with_suffix(".work")
+    assert calls == [(("slow", "fast"), 2000.0, 2, 4, 2, report.with_suffix(".work"))]
     assert "✓" in capsys.readouterr().out
+
+    fast = "fast" if WIRE_CORNER == "maximum" else "fast_maximum"
+    with pytest.raises(SystemExit):
+        main([*args, "--clock-period-ps", "800", "--capture-cycles", "1"])
+    written = json.loads(report.read_text())
+    assert calls[-1][4] == 1
+    assert not written["passed"] and written["corners"]["slow"]["passed"]
+    assert not written["corners"][fast]["passed"]
+    assert written["corners"][fast]["errors"] == ["6 sigma: late data"]
+    assert written["corners"][fast]["wire_corner"] == "maximum"
 
     with pytest.raises(SystemExit, match="corners failed: slow"):
         main([*args, "--clock-period-ps", "400"])

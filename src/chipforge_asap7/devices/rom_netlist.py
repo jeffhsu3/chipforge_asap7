@@ -30,7 +30,8 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
-from typing import Any
+from io import StringIO
+from typing import Any, TextIO
 
 from ..layout.grid import FIN_WIDTH, GATE_WIDTH
 from .inverter import InverterSpec
@@ -45,6 +46,7 @@ __all__ = [
     "rom_macro_halves",
     "rom_macro_pins",
     "rom_macro_ports",
+    "write_rom_macro_cdl",
 ]
 
 
@@ -92,6 +94,7 @@ def _array(
     bitline: str,
     first_word: int,
     tag: str,
+    columns: Iterable[int] | None = None,
 ) -> list[Transistor]:
     """One half's bit transistors and ISO transistors.
 
@@ -109,7 +112,7 @@ def _array(
         return f"{tag}F_W{word}_B{bit}"
 
     out = []
-    for bit in range(spec.bits):
+    for bit in range(spec.bits) if columns is None else columns:
         for word in range(spec.words):
             out.append(
                 Transistor(
@@ -477,7 +480,13 @@ def rom_macro_devices(
     out: list[Transistor] = []
     for array, sites, bitline, first_word, tag, _ in rom_macro_halves(spec, programmed):
         out += _array(array, sites, bitline, first_word, tag)
-    out += _decoder(spec)
+    # Only peripheral devices touch A and Q, the ports that require renaming.
+    out.extend(_periphery(spec))
+    return tuple(out)
+
+
+def _periphery(spec: RomDecoderSpec) -> tuple[Transistor, ...]:
+    out = list(_decoder(spec))
     if spec.sense:
         out += _lane(spec)
     if spec.latch:
@@ -590,17 +599,32 @@ def rom_macro_cdl(
 
     `name` is the subcircuit's, normally the `build_rom` cell's.
     """
-    devices = rom_macro_devices(spec, programmed)
-    fins = sum(d.fins for d in devices)
-    return "\n".join(
-        [
-            f"* ASAP7 NOR ROM macro {name}: {len(devices)} transistors, {fins} fins",
-            f".subckt {name} {' '.join(rom_macro_ports(spec))}",
-            *(d.cdl() for d in devices),
-            f".ends {name}",
-            "",
-        ]
-    )
+    with StringIO() as buf:
+        write_rom_macro_cdl(spec, programmed, name=name, file=buf)
+        return buf.getvalue()
+
+
+def write_rom_macro_cdl(
+    spec: RomDecoderSpec, programmed: Iterable[tuple[int, int]], *, name: str, file: TextIO
+) -> int:
+    """Stream the exact flat CDL one column at a time, even for multi-Mbit banks."""
+    halves = rom_macro_halves(spec, programmed)
+    periphery = _periphery(spec)
+    count = len(periphery)
+    fins = sum(d.fins for d in periphery)
+    for array, *_ in halves:
+        cells = array.bits * (array.words + array.tiles)
+        count += cells
+        fins += cells * array.bitcell.fins
+    file.write(f"* ASAP7 NOR ROM macro {name}: {count} transistors, {fins} fins\n")
+    file.write(f".subckt {name} {' '.join(rom_macro_ports(spec))}\n")
+    for array, sites, bitline, first, tag, _ in halves:
+        for bit in range(array.bits):
+            column = _array(array, sites, bitline, first, tag, (bit,))
+            file.writelines(d.cdl() + "\n" for d in column)
+    file.writelines(d.cdl() + "\n" for d in periphery)
+    file.write(f".ends {name}\n")
+    return count
 
 
 def _natural(name: str) -> tuple:
