@@ -324,6 +324,24 @@ pin and behavioural contract as `chipforge_asap7.sram6t` (`CLK`, `CEB`, `WEB`,
 | **`sram6t_hd_4096x128`** (compacted) | `slow` (0.63 V, 125 °C, typ wires) | Pass | **1056.31 ps** | 552.14 ps | 255.5 mV | 166.11 ps | **3.64418 pJ** | **3.81736 pJ** |
 | **`sram6t_hd_4096x128`** (compacted) | `fast` (0.77 V, −40 °C, **max wires**, 188 Ω/µm M2) | Pass | **741.61 ps** | 253.28 ps | 353.4 mV | 66.56 ps | **9.08685 pJ** | **9.60850 pJ** |
 
+  - Non-ideal central-logic PDN + wing MOSCAP decap SPICE on `cephla` (`sram6t_hd_4096x128`, `wire_model="rc"`, `ngspice-45+` KLU + `BSIMCMG107.osdi`, extracted via `solve_band_pdn`, idle-referenced energies):
+
+| Variant / Corner (`sram6t_hd_4096x128`, 2.0 ns unless noted) | PDN Loop | Wing Decap | Pass | `CLK → DOUT` (Δ vs Ideal) | Write Margin | Far `\|ΔBL\|` | Far `SAE` | Peak / Avg Droop | `E_rd` / `E_wr` |
+|---|---:|---:|:---:|---:|---:|---:|---:|---:|---:|
+| **TT ideal** (`0.70 V, 25 °C`, typ wires) | `0 Ω` | `0 pF` | Pass | `750.28 ps` (—) | `418.41 ps` | `304.1 mV` | `115.5 ps` | `0 / 0 mV` | `5.37 / 5.46 pJ` |
+| **TT pre-fix H1** (no decap) | `635 Ω` | `0 pF` | **Fail** | `1700.87 ps` (`+950.6 ps`) | `796.92 ps` | `639.8 mV` | `226.3 ps` | **`360.8 / 243.6 mV`** | `2.68 / 3.93 pJ` |
+| **TT pre-fix H1 + slow H2 decap** | `635 Ω` | `5.80 pF` (old) | Pass | `1528.65 ps` (`+778.4 ps`) | `684.73 ps` | `580.8 mV` | `188.2 ps` | **`297.0 / 188.3 mV`** | `4.27 / 4.00 pJ` |
+| **TT post-fix H1 only (`_nodecap`)** | `66.9 Ω` | `0 pF` | Pass | `847.46 ps` (`+97.2 ps`) | `459.21 ps` | `350.5 mV` | `124.5 ps` | `166.6 / 54.7 mV` | `5.32 / 5.37 pJ` |
+| **TT post-fix H1 + H2 (`decap=True`)** | **`48.8 Ω`** | **`5.80 pF`** | **Pass** | **`818.12 ps` (`+67.8 ps`)** | **`461.20 ps`** | `341.5 mV` | `124.6 ps` | **`93.9 / 44.0 mV`** | `5.38 / 5.39 pJ` |
+| **TT `1.2 ns` (`833 MHz`) `_nodecap`** | `66.9 Ω` | `0 pF` | Pass | `833.39 ps` | `421.96 ps` | `395.4 mV` | `126.6 ps` | `178.9 / 76.1 mV` | `5.15 / 4.38 pJ` |
+| **TT `1.2 ns` (`833 MHz`) `decap=True`** | **`48.8 Ω`** | **`5.80 pF`** | **Pass** | **`821.86 ps`** | **`438.34 ps`** | `372.9 mV` | `127.5 ps` | **`116.3 / 60.9 mV`** | `5.19 / 4.63 pJ` |
+| **FF post-fix H1 + H2** (`0.77 V, −40 °C`, typ) | **`48.8 Ω`** | **`7.38 pF`** | **Pass** | **`636.77 ps` (`+59.1 ps`)** | **`388.94 ps`** | `412.6 mV` | `91.3 ps` | **`125.2 / 59.3 mV`** | `7.62 / 7.53 pJ` |
+| **SS post-fix H1 + H2** (`0.63 V, 125 °C`, typ) | **`48.8 Ω`** | **`4.77 pF`** | **Pass** | **`1131.49 ps` (`+76.8 ps`)** | **`582.53 ps`** | `280.6 mV` | `175.0 ps` | **`81.7 / 35.6 mV`** | `3.81 / 3.84 pJ` |
+| **SS max wires + H1 + H2** (`188 Ω/µm` M2) | `115.3 Ω` | `4.77 pF` | **Pass** | **`1378.20 ps` (`+179.8 ps`)** | **`667.30 ps`** | `341.3 mV` | `191.7 ps` | `130.4 / 78.6 mV` | `4.05 / 3.77 pJ` |
+| **FF max wires + H1 + H2** (`188 Ω/µm` M2) | `115.3 Ω` | `7.38 pF` | **Fail (write)** | `896.59 ps` (`+155.0 ps`) | — | `494.5 mV` | `85.6 ps` | `185.9 / 120.5 mV` | `8.42 / 8.77 pJ` |
+
+  Stiffening the inner-strap PDN + wing decap cuts TT peak transient droop `3.84×` vs. pre-fix (`360.8 → 93.9 mV`, and `−43.6%` vs. `166.6 mV` without decap) and keeps all three typical-wire corners well inside the analytical Liberty `CLK → DOUT` bounds (`+14.8%` to `+16.9%` headroom: FF `636.8 vs 743.8 ps`, TT `818.1 vs 939.1 ps`, SS `1131.5 vs 1322.2 ps`). Under the extreme `maximum`-wire corner (`2.36×` higher sheet resistance, `10.4 kΩ` 512-WL bitline + `115.3 Ω` central loop), SS passes cleanly (`667.3 ps` write margin), while FF (`−40 °C`) hits a far-slot write limit (`185.9 mV` central droop lowers `YSEL`/`WRENA` overdrive against an ideal `0.77 V` bitcell supply; closing that corner requires either wider M4/M5 or M6 top-level PDN strapping to pull max-wire loop R below ~`70 Ω`).
+
 - **Flow collateral, OpenROAD & OpenSTA:** `write_views` emits `.gds`, `.cdl`,
   `.lef` (OpenROAD `read_lef` clean with 0 warnings / 273 MTERMS on `4096x128`,
   including right-edge M4 stack `DIN[0..127]` pins), `.v`,
