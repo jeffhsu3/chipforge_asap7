@@ -142,6 +142,7 @@ def _cached_row_spec(
     skew_sense: bool = False,
     taper_sample: bool = False,
     compact_latch: bool = False,
+    evaluation_keeper: bool = False,
 ) -> RomSenseRowSpec:
     return RomSenseRowSpec(
         leaves=leaves,
@@ -157,6 +158,7 @@ def _cached_row_spec(
         skew_sense=skew_sense,
         taper_sample=taper_sample,
         compact_latch=compact_latch,
+        evaluation_keeper=evaluation_keeper,
     )
 
 
@@ -202,6 +204,7 @@ class RomLaneSpec:
     far_replica: bool = False
     taper_sample: bool = False
     compact_latch: bool = False
+    evaluation_keeper: bool = False
 
     def __post_init__(self) -> None:
         if self.far_replica and not self.replica:
@@ -257,6 +260,7 @@ class RomLaneSpec:
             self.skew_sense,
             self.taper_sample,
             self.compact_latch,
+            self.evaluation_keeper,
         )
 
     @cached_property
@@ -1115,6 +1119,7 @@ class RomLaneSpec:
             f"_x{self.x_right}_{self.n_fins}n{self.p_fins}p"
             f"_h{self.band_height[0]}x{self.band_height[1]}{vt_tag}"
             f"{'' if self.q_labels else '_nq'}{bank_tag}"
+            f"{'_weak' if self.evaluation_keeper else ''}"
         )
 
     def device_vt(self, device: str, flavor: str) -> str:

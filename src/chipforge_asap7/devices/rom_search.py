@@ -33,7 +33,7 @@ from .rom_decoder import (
     RomDecoderSpec,
 )
 from .rom_predecoder import Placement, network
-from .rom_sequential_sizing import size_candidate, size_sample_window
+from .rom_sequential_sizing import isolated_layout, size_candidate, size_sample_window
 from .rom_sizing import RomDecoderSizing, _wire_lengths, size_rom_decoder
 from .rom_views import (
     LibertyTiming,
@@ -145,6 +145,15 @@ def _macro_dimensions(spec: RomDecoderSpec) -> tuple[int, int]:
     if spec.control:
         x_hi = max(x_hi, spec.control_x + spec.control_row.width)
 
+    if spec.edge_pins and spec.bitline_isolation:
+        # On the isolated mux-one master the rightmost VSS escape
+        # extends 6 nm beyond the decoder after M4 track rounding.
+        from .rom_pins import M5_WIDTH, _pad, _tracks
+
+        tracks = _tracks(x_lo + M5_WIDTH, x_hi - M5_WIDTH)
+        for x in spec.strap_xs["VSS"]:
+            lo, hi = _pad(x, min(tracks, key=lambda cx: abs(cx - x)))
+            x_lo, x_hi = min(x_lo, lo), max(x_hi, hi)
     width_nm = x_hi - x_lo
     if spec.edge_pins:
         n_pins = (
@@ -820,7 +829,7 @@ def sequential_options(spec: RomDecoderSpec) -> dict[str, Any]:
     # selected pulse width even when the original replica is used.
     if spec.far_replica or type(spec.done_delay) is int:
         options["done_delay"] = int(spec.done_delay)
-    for key in ("taper_sample", "hold_eval", "compact_latch"):
+    for key in ("taper_sample", "hold_eval", "compact_latch", "bitline_isolation"):
         if getattr(spec, key):
             options[key] = True
     return options
@@ -884,6 +893,53 @@ def _shape_scaled(spec: RomDecoderSpec) -> dict[str, Any]:
         ),
         "shift_delay": None if auto_sd else spec.shift_delay,
     }
+
+
+def _isolate_streaming_bank(
+    spec: RomDecoderSpec, carry_period: int | None, choices: dict[str, tuple[int, ...]]
+) -> RomDecoderSpec:
+    """Choose the physical isolation recipe before screening the clock.
+
+    Explicitly different mux schedules and custom layout experiments are
+    separate banks. Never retry the same recipe without guards on a miss.
+    Raw spec construction and replay of existing packages bypass sizing.
+    """
+    layout = isolated_layout(spec)
+    if spec.bitline_isolation or layout is None:
+        return spec
+    muxed = layout.mux == 2
+    if (
+        carry_period not in (None, spec.interleave * layout.mux)
+        or layout.mux not in choices["muxes"]
+        or 2 not in choices["banks"]
+        or 1 not in choices["fins"]
+        or spec.m5_mesh
+        or spec.control_inset_cpp not in (None, "auto", 54)
+        or spec.control_rows not in (None, 3)
+        or spec.precharge_fingers not in ((None, 1) if muxed else (None,))
+        or (spec.far_replica and spec.ready_delay != layout.ready)
+        or (type(spec.done_delay) is int and spec.done_delay != layout.done)
+        or spec.array.wordline_m3 != 18
+        or spec.sample_m3 != 18
+    ):
+        return spec
+    return replace(
+        spec,
+        banks=2,
+        mux=layout.mux,
+        control_inset_cpp=54,
+        control_rows=3,
+        precharge_fingers=1 if muxed else None,
+        skew_sense=True,
+        far_replica=True,
+        ready_delay=layout.ready,
+        done_delay=layout.done,
+        taper_sample=True,
+        hold_eval=muxed,
+        compact_latch=muxed,
+        bitline_isolation=True,
+        **_shape_scaled(spec),
+    )
 
 
 def _trial(
@@ -1035,6 +1091,7 @@ def plan_rom_target(
             isinstance(v, bool) or not isinstance(v, int) or v < 1 for v in values
         ):
             raise ValueError(f"{name} must contain positive integers")
+    spec = _isolate_streaming_bank(spec, carry_period, choices)
     vt = spec.effective_periph_vt
     upgrades = PERIPHERY_UPGRADES[
         PERIPHERY_UPGRADES.index(("rvt" if vt == "sram" else vt, spec.skew_sense)) :
@@ -1042,6 +1099,20 @@ def plan_rom_target(
     candidates: list[RomCandidate] = []
     rejected: list[RomRejectedShape] = []
     notes: list[str] = []
+
+    if spec.bitline_isolation:
+        # Only screen the implemented geometry. The default search starts
+        # with SLVT, which is not a valid periphery for the isolation cell.
+        upgrades = ((vt, spec.skew_sense),)
+        for key, value in (("banks", spec.banks), ("muxes", spec.mux), ("fins", 1)):
+            if value not in choices[key]:
+                raise ValueError(
+                    f"Selected bitline isolation requires {key} to include {value}"
+                )
+            choices[key] = (value,)
+        notes.append(
+            "SRAMVT bitline isolation uses estimated timing pending qualification"
+        )
 
     def reject(f: int, b: int, m: int, reason: str) -> None:
         rejected.append(
@@ -1129,6 +1200,10 @@ def plan_rom_target(
         return None
 
     sp = spec.selective_precharge if selective_precharge is None else selective_precharge
+    if spec.bitline_isolation and sp:
+        # Both fixed layouts are outside the selective precharge envelope.
+        sp = False
+        notes.append("bitline isolation uses global precharge")
     best = search(sp)
     if best is None and sp:
         best = search(False)
@@ -1150,7 +1225,7 @@ def plan_rom_target(
                 # Never fall back to an unguarded replica on a missed target.
                 notes.append("the guarded sequential ROM missed the timing target")
                 best = None
-    if best is not None and packing_evaluations > 0:
+    if best is not None and packing_evaluations > 0 and not spec.bitline_isolation:
         packed = optimize_rom_packing(
             best.spec, evaluations=packing_evaluations, seed=seed
         ).selected

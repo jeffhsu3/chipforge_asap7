@@ -292,6 +292,7 @@ def nor_rom_lunit_name(
     taper_sample: bool = False,
     hold_eval: bool = False,
     compact_latch: bool = False,
+    bitline_isolation: bool = False,
 ) -> str:
     """The name of the L-Unit macro hardened on a NOR ROM bank.
 
@@ -378,6 +379,8 @@ def nor_rom_lunit_name(
         name += "_held"
     if compact_latch:
         name += "_li2"
+    if bitline_isolation:
+        name += "_shield_shifted" + ("_weak_pre36" if column_mux == 1 else "")
     if output_reg:
         name += "_oreg"
     return name + (f"_x{lanes}" if lanes > 1 else "")
@@ -415,6 +418,7 @@ def nor_rom_spec(
     taper_sample: bool = False,
     hold_eval: bool = False,
     compact_latch: bool = False,
+    bitline_isolation: bool = False,
 ) -> RomDecoderSpec:
     """Build the edge-pinned `RomDecoderSpec` for one bank slice.
 
@@ -501,6 +505,7 @@ def nor_rom_spec(
         control_rows=control_rows,
         seq_drive_fingers=seq_drive_fingers,
         far_replica=far_replica,
+        bitline_isolation=bitline_isolation,
         ready_delay=ready_delay,
         **({"done_delay": done_delay} if done_delay is not None else {}),
         taper_sample=taper_sample,

@@ -105,6 +105,54 @@ def test_guarded_paced_layout_replays_the_measured_walk():
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize(
+    "words,bits,mux,digest",
+    [
+        (
+            1536,
+            532,
+            1,
+            "15ba416c18408e8d1ac11c593a7b76a62ffa350436ec2e3fbf3e3c21b412140f",
+        ),
+        (
+            3840,
+            276,
+            2,
+            "8cfc13753e31b0c42296b78a9eefc6c32101898265938911bff051e1f4e0636d",
+        ),
+    ],
+)
+def test_isolated_bank_matches_verified_geometry(words, bits, mux, digest, monkeypatch):
+    """Replay the planner and compare every fixed shape to the DRC/LVS layout."""
+    gdspy = pytest.importorskip("gdspy")
+    from chipforge_asap7.devices.rom_decoder import build_rom
+    from chipforge_asap7.devices.rom_package import frozen_geometry_sha256
+    from chipforge_asap7.devices.rom_search import plan_rom_target, rom_metrics
+
+    base = _paced_bank(
+        RomArraySpec(words, bits, RomBitcellSpec(fins=1, vt="sram"), strap_every=64),
+        control_inset_cpp=54,
+    )
+    plan = plan_rom_target(
+        base,
+        target_period_ps=10_000,
+        max_clk_q_ps=19_920,
+        read_interval_cycles=8 if mux == 1 else 2,
+        carry_spacing_cycles=8 if mux == 1 else 3,
+        carry_period=8 * mux,
+    )
+    assert plan.best is not None, plan.rejected
+    spec = spec_from_record(json.loads(json.dumps(spec_record(plan.best.spec))))
+    lib = gdspy.GdsLibrary(unit=1e-9, precision=1e-10)
+    monkeypatch.setattr(gdspy, "current_library", lib)
+    top = build_rom(spec, name=spec.macro_name, lib=lib)
+    assert frozen_geometry_sha256(spec, top) == digest
+    (x0, y0), (x1, y1) = top.get_bounding_box()
+    metrics = rom_metrics(spec)
+    assert (metrics.width_nm, metrics.height_nm) == pytest.approx((x1 - x0, y1 - y0))
+
+
+@pytest.mark.slow
 def test_sramvt_package_requires_closed_loop_fast_maximum(tmp_path):
     """A TT-only request must exercise a weak bit against the real replica at FF."""
     from chipforge_asap7.devices import rom_signoff

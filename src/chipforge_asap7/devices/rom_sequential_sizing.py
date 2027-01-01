@@ -1,4 +1,4 @@
-"""Sizing and measured timing bounds for two paced 532-bit NOR layouts.
+"""Sizing for fixed SRAMVT layouts and measured bounds for paced RVT ROMs.
 
 The sample opening and pulse width have different controls. Old manifests
 retain their original bitline mapping, drivers and sample opening.
@@ -11,6 +11,36 @@ from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     from .rom_decoder import RomDecoderSpec
+
+
+class IsolatedLayout(NamedTuple):
+    mux: int
+    ready: int
+    done: int
+
+
+# Physical words after packing and padding. The weak mux-one keeper competes
+# too strongly with a dense, weak programmed bit on the longer mux-two bank.
+ISOLATED_LAYOUTS = {
+    (1536, 532): IsolatedLayout(1, 1416, 49),
+    (3840, 276): IsolatedLayout(2, 1488, 3),
+}
+
+
+def isolated_layout(spec: RomDecoderSpec) -> IsolatedLayout | None:
+    """The two paced, dual-bank isolation layouts, before choosing a mux."""
+    array = spec.array
+    if (
+        spec.sequential
+        and spec.ce_paced
+        and array.bitcell.vt == "sram"
+        and array.bitcell.fins == 1
+        and array.strap_every == 64
+        and spec.periph_vt == "rvt"
+        and not spec.selective_precharge
+    ):
+        return ISOLATED_LAYOUTS.get((array.words, array.bits))
+    return None
 
 
 class _Layout(NamedTuple):

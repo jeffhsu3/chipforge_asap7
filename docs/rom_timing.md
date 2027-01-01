@@ -530,6 +530,56 @@ widen the array again. See [Wide mux-1 banks](#wide-mux-1-banks): its
 `done_delay` is at least `auto_done_delay`'s, and the search gives it two banks
 where one bank's `PRECHN` would be too slow.
 
+## Bitline isolation on paced SRAMVT banks
+
+On the following physical depths the clock planner selects a fixed
+two-bank layout with an inset of 54 CPP, RVT periphery, one-fin SRAMVT
+cells, interleave eight, global precharge and straps every 64 rows.
+The dimensions include the power pin escapes.
+
+| Words × bits | Mux | READY / DONE | Physical size (µm) | Area (µm²) |
+| --- | ---: | ---: | --- | ---: |
+| 1,536 × 532 | 1 | 1,416 / 49 | 160.440 × 43.330 | 6,951.87 |
+| 3,840 × 276 | 2 | 1,488 / 3 | 190.566 × 45.085 | 8,591.67 |
+
+Use `plan_nor_rom` with `sequential=True`, `ce_paced=True`,
+`bitcell_vt="sram"`, `fins=1` and `strap_every=64`. Allow two capture
+cycles at 10 ns. The two plans carry every 8 and 16 reads respectively.
+An incompatible clock target never retries the same layout without its
+guards. A different carry schedule, explicit controller placement or
+custom wire widths can select a different family. Check the returned
+spec before using these dimensions. Raw specs default to the previous
+geometry for package replay. Preserve the resolved controls including
+`bitline_isolation=True` (`--bitline-isolation`) on the new masters.
+
+Every guard is a grounded M2 line occupying one extra fin pitch. The
+first group places one between the far replica and data bit zero. The
+remaining groups protect alternating gaps between data lines. The
+programming grid follows these gaps. Fixed V1 ground ties and replica
+contacts remain in the blank layout. Regenerate the LEF, route the new
+pin positions and use the corresponding programming grid.
+
+Mux one has a two-device evaluation keeper on each NAND input, including
+the replica. The line-side pMOS senses the line itself and the other
+pMOS senses D. Both are one-fin RVT. Mux two omits this stack because
+feedback opposed the weakest programmed ones in an interior read. It
+retains the compact latch and held evaluation. This feedback differs
+from the SAMPLEB keeper on two-phase ROMs.
+
+The longer mux-one PRECHN trunk uses 36 nm M3 between row taps with
+18 nm landings. With the dense SAMPLE wire coupon as a capacitance
+proxy, the fitted trunk RC falls from 200.10 to 136.05 ps, below the
+190 ps check. The maximum-wire estimate is 182.22 ps. Mux two retains
+its 18 ns slow-corner minimum READY recovery interval on ordinary and
+carry reads.
+
+**Qualification is pending.** The programmed layouts passed both DRC
+decks and hierarchical connectivity LVS. Timing and power in generated
+views remain estimates. The new spacing changes mutual capacitance.
+Check extracted weak zeros and ones at the replica and interior, SAMPLE
+pulse widths at FF with maximum wires, and READY recovery before using
+these banks for timing closure.
+
 ## Sequential self-timing
 
 `far_replica=True` moves the replica to the outermost wordline tap.

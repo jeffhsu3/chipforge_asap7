@@ -331,10 +331,13 @@ def _wordline_delta(wide_um: float) -> tuple[float, float]:
     )
 
 
-def _sample_rc(rc: tuple[float, float], wide_um: float) -> tuple[float, float]:
+def _lane_m3_rc(
+    rc: tuple[float, float], wide_um: float, r_delta: float = rom_m3.R_DELTA
+) -> tuple[float, float]:
+    """SAMPLE and PRECHN use the same dense 54 nm pitch M3 coupon."""
     r, c = rc
     return (
-        r + wide_um * rom_m3.R_DELTA,
+        r + wide_um * r_delta,
         c + wide_um * STACK_CAP_FF_PER_UM["M3_dense"] * (rom_m3.SAMPLE_CAP_RATIO - 1),
     )
 
@@ -357,7 +360,7 @@ def _stack_rc(
 
 
 def _prechn_trunk_rc(
-    spec: RomDecoderSpec, ohm_per_um: Mapping[str, float] = OHM_PER_UM
+    spec: RomDecoderSpec, *, fitted: bool = False
 ) -> tuple[float, float]:
     """The ``PRECHN`` a controller drives to the sense lane, without selective
     precharge."""
@@ -374,12 +377,14 @@ def _prechn_trunk_rc(
     if spec.inset_cpp is not None:
         # From the lane column's top rail to the channel and the mirrored pin.
         segments.append(("M3", (spec.control_terminal_y - lane.height) / 1000))
-    return _stack_rc(
+    rc = _stack_rc(
         segments,
         extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3) + 90.0,
         extra_ff=extra_ff,
-        ohm_per_um=ohm_per_um,
+        ohm_per_um=FITTED_OHM_PER_UM if fitted else OHM_PER_UM,
     )
+    delta = rom_m3.FITTED_R_DELTA if fitted else rom_m3.R_DELTA
+    return _lane_m3_rc(rc, rom_m3.prechn_um(spec, lane), delta)
 
 
 def _coarse_riser_via_ohms(spec: RomDecoderSpec) -> float:
@@ -515,7 +520,9 @@ def _bridge_rc(spec: RomDecoderSpec) -> dict[str, tuple[float, float, float, flo
         t_extra_ff = 1.10 if net.startswith("YSEL<") else 0.60
         t_r, t_c = _stack_rc((("M3_dense", top_lane_um),), extra_ff=t_extra_ff)
         if net == "SAMPLE" and getattr(spec, "sample_m3", 18) != 18:
-            t_r, t_c = _sample_rc((t_r, t_c), rom_m3.sample_um(spec, top_lane))
+            t_r, t_c = _lane_m3_rc((t_r, t_c), rom_m3.sample_um(spec, top_lane))
+        if net == "PRECHN" and spec.evaluation_keeper:
+            t_r, t_c = _lane_m3_rc((t_r, t_c), rom_m3.prechn_um(spec, top_lane))
         out[net] = (br_r, br_c, max(t_r, 50.0), max(t_c, 0.15))
     return out
 
@@ -536,7 +543,7 @@ def mux1_precharge_rc(spec: RomDecoderSpec) -> float | None:
     controller drives it."""
     if spec.mux != 1 or not spec.control:
         return None
-    ohms, ff = _prechn_trunk_rc(spec, FITTED_OHM_PER_UM)
+    ohms, ff = _prechn_trunk_rc(spec, fitted=True)
     return ohms * ff / 1000
 
 
@@ -807,7 +814,7 @@ def wire_estimates(spec: RomDecoderSpec) -> dict[str, tuple[float, float]]:
             extra_ohms=2 * (_R_V0 + _R_V1 + _R_V2 + _R_V3) + 120.0,
             extra_ff=0.30,
         )
-        ctrl_nets["SAMPLE"] = _sample_rc(
+        ctrl_nets["SAMPLE"] = _lane_m3_rc(
             ctrl_nets["SAMPLE"], rom_m3.sample_um(spec, lane)
         )
     if spec.mux > 1:
@@ -4023,6 +4030,13 @@ def circuit_digest(spec: RomDecoderSpec) -> str:
         for d in rom_macro_devices(spec, read_sites(spec))
     )
     digest = hashlib.sha256(repr(devices).encode())
+    if spec.bitline_isolation:
+        # The passive guards change pitches and coupling without adding FETs.
+        digest.update(
+            b"shield_shifted_weak_pre36"
+            if spec.evaluation_keeper
+            else b"shield_shifted"
+        )
     if (spec.array.wordline_m3, spec.sample_m3) != (18, 18):
         digest.update(f"wl{spec.array.wordline_m3}_smp{spec.sample_m3}".encode())
     if spec.sequential and (

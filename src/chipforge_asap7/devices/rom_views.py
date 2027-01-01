@@ -1128,6 +1128,11 @@ def estimate_timing(
     # CLK falls: REQ rises, PRECHN rises, the latches' clock closes.
     if spec.sequential:
         prechn_um = sample_um if spec.selective_precharge else across_um
+        if spec.evaluation_keeper:
+            wide = rom_m3.prechn_um(spec, lane) + rom_m3.prechn_um(
+                spec, spec.top_sense_lane
+            )
+            prechn_um += wide * (rom_m3.SAMPLE_CAP_RATIO - 1)
         closing = request + stage("C_EN") + stage("PRECHN", prechn_um)
         hold = closing
         line = 0.0
@@ -1356,7 +1361,7 @@ def estimate_timing(
         trunk_prech_cap_fF = load("PRECHN", prechn_um) + load("PRECH_SELN", across_um)
     else:
         row_prech_cap_fF = load("S_PRECHNB_R0", row_um) + load("S_PRECHNL_R0", row_um)
-        trunk_prech_cap_fF = load("PRECHN", across_um)
+        trunk_prech_cap_fF = load("PRECHN", prechn_um)
     row_cap_fF = (
         load("S_SAMPLEB_R0", row_um)
         + load("S_SAMPLEL_R0", row_um)
@@ -1773,17 +1778,23 @@ def liberty_timing(
         raise ValueError(f"corner must be one of {tuple(CORNERS)}, got {corner!r}")
     if measured is None:
         t = (estimate or estimate_timing(spec)).at(corner)
+        period, normal = t.min_period, t.normal_min_period
+        if spec.bitline_isolation and spec.mux == 2 and corner == "slow":
+            # Preserve the 3840x276 controller's READY rearm floor for
+            # ordinary reads as well as carries. Isolation is unqualified.
+            period = max(period, 18_000.0)
+            normal = max(normal or period, 18_000.0)
         return LibertyTiming(
             corner,
             t.clk_q,
-            t.min_period,
+            period,
             t.min_low,
             t.min_high,
             "estimated",
             t.calibration,
             t.extrapolated,
             spec.ce_paced,
-            normal_read_interval=t.normal_min_period,
+            normal_read_interval=normal,
             carry_period=t.carry_period,
         )
     load = LIBERTY_LOADS_FF.index(OUTPUT_LOAD_FF)

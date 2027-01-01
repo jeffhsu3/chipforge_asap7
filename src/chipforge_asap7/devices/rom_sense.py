@@ -109,6 +109,7 @@ from .rowcell import (
     m2_track,
     m3_column,
     sd_contact,
+    square,
     stack_to_m3,
     supply_contact,
     via_y,
@@ -200,6 +201,8 @@ class RomSenseRowSpec:
         taper_sample: limit the sample latch pass and feedback devices to
             two fins. This reduces charge sharing with the previous value.
         compact_latch: limit both sample latch inverters to two fins.
+        evaluation_keeper: place a separate one-fin feedback stack on each
+            mux-one sense input, active during evaluation even before SAMPLE.
         register: follow each sample latch with a register latch, so that
             ``Q`` changes only as ``SAMPLE`` falls.  Needs ``sample``.
         keeper: hold each bitline up once a read has been sampled, while its
@@ -221,8 +224,19 @@ class RomSenseRowSpec:
     skew_sense: bool = False
     taper_sample: bool = False
     compact_latch: bool = False
+    evaluation_keeper: bool = False
 
     def __post_init__(self) -> None:
+        if self.evaluation_keeper and (
+            self.mux != 1
+            or self.keeper
+            or not self.sample
+            or self.register
+            or self.vt != "rvt"
+        ):
+            raise ValueError(
+                "Evaluation keepers require a mux-one, sample-only RVT leaf"
+            )
         if not isinstance(self.taper_sample, bool) or (
             self.taper_sample and (not self.sample or self.register)
         ):
@@ -362,13 +376,14 @@ class RomSenseRowSpec:
             f"{'k' if self.keeper else ''}{mux_tag}{sp_tag}{sk_tag}_x{self.leaves}"
             f"_{self.n_fins}n{self.p_fins}p"
             f"_h{self.band_height[0]}x{self.band_height[1]}{vt_tag}"
+            f"{'_weak' if self.evaluation_keeper else ''}"
         )
 
     # ── Columns ───────────────────────────────────────────────────────────────
     @property
     def stack_depth(self) -> int:
         """pFETs in each keeper, 0 without one."""
-        return KEEPER_STACK if self.keeper else 0
+        return KEEPER_STACK if self.keeper or self.evaluation_keeper else 0
 
     @property
     def mux_block_columns(self) -> int:
@@ -382,9 +397,10 @@ class RomSenseRowSpec:
 
     @property
     def mux_keeper_side_columns(self) -> int:
-        """Columns per side for a post-mux 1-fin 2-stack keeper island + gap
-        (0 unless ``mux > 1`` and ``keeper=True``)."""
-        return self.stack_depth + 2 if (self.mux > 1 and self.keeper) else 0
+        """Columns for a separate one-fin keeper island and its diffusion gap."""
+        if self.evaluation_keeper or (self.mux > 1 and self.keeper):
+            return self.stack_depth + 2
+        return 0
 
     @property
     def lead(self) -> int:
@@ -429,7 +445,7 @@ class RomSenseRowSpec:
         the right.  For ``mux > 1``, each post-mux 1-fin keeper sits on its own
         3-column p island with a 1-column diffusion gap on each side.
         """
-        if self.mux > 1:
+        if self.mux > 1 or self.evaluation_keeper:
             return LEAF_COLUMNS + 2 * (
                 self.mux_side_columns + self.mux_keeper_side_columns
             )
@@ -438,7 +454,7 @@ class RomSenseRowSpec:
     @property
     def leaf_offset(self) -> int:
         """Columns from a slice's start to its leaf's c0."""
-        if self.mux > 1:
+        if self.mux > 1 or self.evaluation_keeper:
             return self.mux_side_columns + self.mux_keeper_side_columns
         return self.stack_depth - 1 if self.keeper else 0
 
@@ -884,13 +900,16 @@ class RomSenseRowSpec:
                 ("SAMPLEB", "SAMPLEL"), inv_n, inv_p, tg_n=tg_n, tg_p=tg_p,
             )  # fmt: skip
         s = self.stack_depth
-        k_fins = 1 if self.mux > 1 else p
+        k_fins = 1 if self.mux > 1 or self.evaluation_keeper else p
         for side, line in (("L", bll), ("R", blr)):
-            # From the line out to VDD, a stack's inner nodes K<side><i><k>;
-            # the device on VDD is the one SAMPLEB enables.
+            # Walk from the line to VDD. The evaluation stack limits current
+            # with a diode-connected pFET and turns off as D rises. The
+            # ordinary two-phase keeper is enabled only on SAMPLEB.
             nodes = [line, *(f"K{side}{i}{k}" for i in range(s - 1)), "VDD"]
             for i in range(s):
                 gate = "SAMPLEB" if i == s - 1 else d
+                if self.evaluation_keeper:
+                    gate = d if i == s - 1 else line
                 name = f"MK{side}{'ABCDEFGH'[i]}{k}"
                 devices.append((name, nodes[i], gate, nodes[i + 1], "p", k_fins))
         return tuple(devices)
@@ -1247,6 +1266,9 @@ def build_rom_sense_row(
         for pin, (metal, origin) in spec.pin_positions.items():
             label(cell, pin, metal, origin)
     box(cell, "BOUNDARY", 0, 0, width, height)
+    if spec.evaluation_keeper:
+        for k in range(spec.leaves):
+            _draw_evaluation_keepers(cell, spec, k)
     return cell
 
 
@@ -1279,6 +1301,32 @@ def _sub_island(
             x + half_sd,
             max(hi, y_v + HALF),
         )
+
+
+def _draw_evaluation_keepers(cell: Any, spec: RomSenseRowSpec, k: int) -> None:
+    """Two one-fin pFETs on each input. Q's M2 track is free inside the NAND."""
+    p = spec.bands["p"]
+    seam = spec.stack.seam_y(0)
+    lv = spec.levels
+    for outer, dx in ((0, -GATE_PITCH), (4, GATE_PITCH)):
+        line = spec.leaf_x(k, outer)
+        drain, mid, supply = (line + i * dx for i in (2, 3, 4))
+        _sub_island(cell, p, [drain, mid, supply], 1, contacted=[drain, supply])
+        supply_contact(cell, p, supply)
+        sd_contact(cell, p, drain)
+        landing(cell, p, drain)
+        bl_gate = drain + dx // 2
+        d_gate = mid + dx // 2
+        for x, y in ((bl_gate, lv["Q"]), (d_gate, lv["D"])):
+            gate_contact(cell, seam, [x], x, _reach(y, seam))
+            square(cell, "V1", x, y)
+        a, b = sorted((bl_gate, line))
+        m2_track(cell, lv["Q"], a - PAD, b + PAD)
+        square(cell, "V2", line, lv["Q"])
+        m3_column(cell, drain, lv["Q"] - CAP, lv["p"] + PAD, vias=[lv["Q"]])
+        # The ordinary D track already runs rightwards to the latch.
+        if dx < 0:
+            m2_track(cell, lv["D"], d_gate - PAD, spec.leaf_x(k, 2))
 
 
 def _draw_keepers(cell: Any, spec: RomSenseRowSpec, k: int) -> None:

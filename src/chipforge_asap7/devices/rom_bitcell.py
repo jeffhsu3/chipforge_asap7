@@ -44,7 +44,8 @@ places it so.
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from functools import cached_property
 from typing import Any, Literal
 
 from ..layout.grid import FIN_PITCH, FIN_WIDTH, GATE_PITCH, GATE_WIDTH
@@ -480,6 +481,91 @@ class RomArraySpec:
         return tile * self.bitcell.width + x, self.row_y(bit) + y
 
 
+@dataclass(frozen=True, kw_only=True)
+class GuardedRomArray(RomArraySpec):
+    """Physical SRAMVT subarray with grounded M2 between alternating pairs.
+
+    Start with the replica-to-data gap in the bottom array. Other strap
+    groups start with an unshielded pair. A strap already separates groups.
+    All coordinates, including program V1s, come from this same row map.
+    """
+
+    replica_first: bool
+
+    @classmethod
+    def from_array(cls, array: RomArraySpec, *, replica_first: bool) -> GuardedRomArray:
+        return cls(
+            **{f.name: getattr(array, f.name) for f in fields(RomArraySpec)},
+            replica_first=replica_first,
+        )
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if (
+            self.bitcell.fins != 1
+            or self.bitcell.vt != "sram"
+            or self.strap_every != 64
+            or self.height > TAP_MAX_REACH
+        ):
+            raise ValueError(
+                "Bitline guards require a single-tap 1-fin SRAMVT array with strap_every=64"
+            )
+
+    @property
+    def cell_name(self) -> str:
+        return f"{super().cell_name}_shield_shifted"
+
+    @cached_property
+    def guard_rows(self) -> tuple[int, ...]:
+        """Rows immediately above a guard, in local array coordinates."""
+        return tuple(
+            i
+            for i in range(1, self.bits)
+            if i % self.strap_every
+            and i % 2 == int(self.replica_first and i < self.strap_every)
+        )
+
+    @cached_property
+    def _offsets(self) -> tuple[int, ...]:
+        guards = set(self.guard_rows)
+        offsets = [0]
+        for i in range(1, self.bits):
+            offsets.append(offsets[-1] + FIN_PITCH * (i in guards))
+        return tuple(offsets)
+
+    @property
+    def tap_y(self) -> int:
+        return super().tap_y + self._offsets[-1]
+
+    @property
+    def strap_ys(self) -> list[int]:
+        return [
+            y + self._offsets[g * self.strap_every]
+            for g, y in enumerate(super().strap_ys)
+        ]
+
+    def row_y(self, bit: int) -> int:
+        # The base uses the shifted strap. Add only the in-group gaps.
+        y = super().row_y(bit)
+        return y + self._offsets[bit] - self._offsets[bit - bit % self.strap_every]
+
+
+def _build_bitline_guard(core: RomBitcellSpec, lib: Any) -> Any:
+    """One empty fin pitch. Tie M2 to each M1 source stripe with a fixed V1."""
+    cell = _new_cell("rom_sram_bl_guard", lib)
+    w = core.width
+    for layer in ("NSELECT", VT_LAYERS[core.vt]):
+        box(cell, layer, 0, 0, w, FIN_PITCH)
+    box(cell, "FIN", 0, ACTIVE_ENC, w, ACTIVE_ENC + FIN_WIDTH)
+    for x in core.gate_xs.values():
+        box(cell, "GATE", x - HALF_GATE, 0, x + HALF_GATE, FIN_PITCH)
+    x = core.sd_xs["S"]
+    box(cell, "M1", x - HALF, 0, x + HALF, FIN_PITCH)
+    box(cell, "M2", 0, -HALF, w, HALF)
+    _square(cell, "V1", x, 0)
+    return cell
+
+
 def build_rom_strap(
     spec: RomBitcellSpec, *, name: str | None = None, lib: Any = None
 ) -> Any:
@@ -674,14 +760,18 @@ def build_rom_array(
                 gdspy.CellArray(mid_tap, spec.tiles, 1, (bitcell.width, 0), (0, y_mid))
             )
     cell.add(gdspy.CellArray(tap, spec.tiles, 1, (bitcell.width, 0), (0, spec.tap_y)))
-    for first in range(0, spec.bits, spec.strap_every):
-        rows = min(spec.strap_every, spec.bits - first)
-        cell.add(
-            gdspy.CellArray(
-                tile, spec.tiles, rows, (bitcell.width, bitcell.height),
-                (0, spec.row_y(first)),
-            )
-        )  # fmt: skip
+    guards = set(spec.guard_rows) if isinstance(spec, GuardedRomArray) else set()
+    if guards:
+        guard = _cell(
+            lib, "rom_sram_bl_guard", lambda: _build_bitline_guard(bitcell, lib)
+        )
+    pitch = (bitcell.width, bitcell.height)
+    cuts = sorted(guards | set(range(0, spec.bits, spec.strap_every)) | {spec.bits})
+    for first, end in zip(cuts, cuts[1:]):
+        y = spec.row_y(first)
+        if first in guards:
+            cell.add(gdspy.CellArray(guard, spec.tiles, 1, pitch, (0, y - FIN_PITCH)))
+        cell.add(gdspy.CellArray(tile, spec.tiles, end - first, pitch, (0, y)))
 
     act_lo, act_hi = bitcell.active_span
     for bit in range(spec.bits):

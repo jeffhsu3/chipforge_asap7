@@ -107,6 +107,7 @@ from .rom_bitcell import (
     ROM_TILE_WORDS,
     STRAP_VSS_Y,
     STRAP_WL_XS,
+    GuardedRomArray,
     RomArraySpec,
     build_rom_array,
     wide_spans,
@@ -124,7 +125,7 @@ from .rom_latch import RomAddressLatchRowSpec, build_rom_address_latch_row
 from .rom_predecoder import Gate, Placement, network, validate_placement
 from .rom_predecoder import place as place_gates
 from .rom_sense import VALID_MUX
-from .rom_sequential_sizing import driver_layout
+from .rom_sequential_sizing import driver_layout, isolated_layout
 from .rom_shift import (
     RETURN_COLUMNS,
     SHIFT_BAND_HEIGHT,
@@ -534,6 +535,9 @@ class RomDecoderSpec:
             the next read's arrives (`chipforge_asap7.devices.rom_control`).
             Turns on control, and with it the whole read path; the register
             and keepers have no part in it.
+        bitline_isolation: use shifted M2 ground guards on the two supported
+            SRAMVT streaming banks. The mux-one bank also uses a weak
+            two-device evaluation keeper on each sense input.
         far_replica: place the always-programmed replica at the outermost
             bottom wordline tap. Data bit zero moves one bitline in.
         ready_delay: even inverter units in the replica path before the
@@ -662,6 +666,7 @@ class RomDecoderSpec:
     mux: int = 1
     banks: int = 1
     far_replica: bool = field(default=False, kw_only=True)
+    bitline_isolation: bool = field(default=False, kw_only=True)
     ready_delay: int = field(default=0, kw_only=True)
     hold_eval: bool = field(default=False, kw_only=True)
     taper_sample: bool = field(default=False, kw_only=True)
@@ -685,9 +690,19 @@ class RomDecoderSpec:
         """M3 between SAMPLE's row taps, with 18 nm wire at each V2."""
         if self.sample_m3 == 18:
             return ()
-        ck = lane.row_spec(1).levels["CK"]
+        return self._wide_lane_spans(lane, "CK")
+
+    def wide_prechn_spans(self, lane: RomLaneSpec) -> tuple[tuple[int, int], ...]:
+        """Widen the unbuffered trunk to 36 nm between the isolated leaf rows."""
+        if not self.evaluation_keeper:
+            return ()
+        return self._wide_lane_spans(lane, "PRECHN")
+
+    @staticmethod
+    def _wide_lane_spans(lane: RomLaneSpec, level: str) -> tuple[tuple[int, int], ...]:
+        track = lane.row_spec(1).levels[level]
         taps = (
-            int(lane.to_absolute(r, ck))
+            int(lane.to_absolute(r, track))
             for r in range(lane.rows)
             if lane.row_leaves(r)
         )
@@ -704,6 +719,18 @@ class RomDecoderSpec:
         # sequential logic. Resolve this here for CLI and Python callers alike.
         if self.sequential and self.array.bitcell.vt == "sram" and self.periph_vt is None:
             object.__setattr__(self, "periph_vt", "rvt")
+        if not isinstance(self.bitline_isolation, bool):
+            raise TypeError("bitline_isolation must be a boolean")
+        if self.bitline_isolation and (
+            not self.far_replica
+            or self.banks != 2
+            or (layout := isolated_layout(self)) is None
+            or self.mux != layout.mux
+        ):
+            raise ValueError(
+                "bitline_isolation requires a dual-bank paced SRAMVT ROM with a far replica "
+                "(1536x532 mux 1 or 3840x276 mux 2, RVT periphery, one fin, strap_every=64)"
+            )
         if not isinstance(self.far_replica, bool) or (
             self.far_replica and not self.sequential
         ):
@@ -999,6 +1026,16 @@ class RomDecoderSpec:
         if self.driver_fingers is None or isinstance(self.driver_fingers, _AutoCount):
             default_df = self._default_driver_fingers()
             object.__setattr__(self, "driver_fingers", _AutoCount(default_df))
+            # A mux-one search seed for 3840 words gets the deep-array
+            # driver. Its isolated mux-two layout has only 1920 wordlines.
+            # Recompute only automatic sizing, preserving explicit fins
+            # and the resolved integer counts from historical manifests.
+            if (
+                self.bitline_isolation
+                and self.driver_fins
+                and isinstance(self.driver_fins[0], _AutoCount)
+            ):
+                object.__setattr__(self, "driver_fins", None)
             # For ultra-deep tall macros (e.g. wl_words >= 2048 at k=8) where
             # periodic in-slot well taps require filler_cpp >= 4 so fingers stay
             # at 2, double WL driver fins vertically inside the already-paid
@@ -1017,7 +1054,7 @@ class RomDecoderSpec:
                 and self.bot_phys_data_bits >= 640
             )
             if self.driver_fins is None and self.rows == ((3, 3),) and (deep or wide_pair):
-                object.__setattr__(self, "driver_fins", (6, 6))
+                object.__setattr__(self, "driver_fins", (_AutoCount(6), _AutoCount(6)))
         if self.nand.stack.rails != self.inverter.stack.rails:
             raise ValueError(
                 f"rows {self.rows} give the NAND and the driver different rails"
@@ -2190,6 +2227,11 @@ class RomDecoderSpec:
         return lo + column * self.pre_slot_width
 
     # ── Halves and the lane ───────────────────────────────────────────────────
+    @property
+    def evaluation_keeper(self) -> bool:
+        """The deeper mux-two path needs the full weak-cell discharge current."""
+        return self.bitline_isolation and self.mux == 1
+
     @cached_property
     def half(self) -> RomArraySpec:
         """The array on each side of the lane, or without it the whole array."""
@@ -2211,6 +2253,8 @@ class RomDecoderSpec:
             if self.control or self.mux > 1 or self.banks == 2
             else self.array
         )
+        if self.bitline_isolation:
+            cells = GuardedRomArray.from_array(cells, replica_first=True)
         if not self.lane or not self.sense:
             return cells
         every = cells.strap_every
@@ -2231,6 +2275,8 @@ class RomDecoderSpec:
         if self.banks != 2:
             raise ValueError("only a dual-bank ROM (banks=2) has a top array")
         cells = replace(self.array, words=self.wl_words, bits=self.top_phys_data_bits)
+        if self.bitline_isolation:
+            cells = GuardedRomArray.from_array(cells, replica_first=False)
         if not self.sense:
             return cells
         every = cells.strap_every
@@ -4086,6 +4132,7 @@ class RomDecoderSpec:
             sample=self.sample,
             register=self.register,
             keeper=self.keeper,
+            evaluation_keeper=self.evaluation_keeper,
             replica=self.control,
             far_replica=self.far_replica,
             q_labels=not self.edge_pins,
@@ -4111,6 +4158,7 @@ class RomDecoderSpec:
             sample=self.sample,
             register=self.register,
             keeper=self.keeper,
+            evaluation_keeper=self.evaluation_keeper,
             replica=False,
             q_labels=not self.edge_pins,
             mux=self.mux,
@@ -4368,6 +4416,7 @@ class RomDecoderSpec:
             fold_tag = f"_lr{self.effective_latch_rows}"
         return (
             f"rom_decoder_{self.array.cell_name.removeprefix('rom_array_')}"
+            f"{'_shield_shifted' if self.bitline_isolation else ''}"
             f"{'' if self.mux == 1 else f'_m{self.mux}'}"
             f"{'' if self.banks == 1 else f'_b{self.banks}'}"
             f"_k{self.interleave}_a{self.pa_bits}{'' if self.predecode else '_np'}"
@@ -4381,6 +4430,7 @@ class RomDecoderSpec:
             f"{'_ce' if self.chip_enable else ''}{'_cp' if self.ce_paced else ''}"
             f"{seq_tag}{'_pins' if self.edge_pins else ''}"
             f"{mesh_tag}{periph_vt_tag}{skew_tag}{tag}"
+            f"{'_weak_pre36' if self.evaluation_keeper else ''}"
         )
 
 
@@ -5052,6 +5102,11 @@ def build_rom(
         _draw_address_latches(spec, cell, lib)
     if spec.sequential:
         _draw_seq_shift_and_control(spec, cell, lib)
+        if spec.evaluation_keeper:
+            for bank_lane in (spec.sense_lane, spec.top_sense_lane):
+                x = bank_lane.prechn_x
+                for lo, hi in spec.wide_prechn_spans(bank_lane):
+                    box(cell, "M3", x - 18, lo, x + 18, hi)
         if spec.sample_m3 != 18:
             half_width = spec.sample_m3 // 2
             lanes = [spec.sense_lane]

@@ -31,6 +31,10 @@ def sample_um(spec: RomDecoderSpec, lane: RomLaneSpec) -> float:
     return sum(hi - lo for lo, hi in spec.wide_sample_spans(lane)) / 1000
 
 
+def prechn_um(spec: RomDecoderSpec, lane: RomLaneSpec) -> float:
+    return sum(hi - lo for lo, hi in spec.wide_prechn_spans(lane)) / 1000
+
+
 def ack_um(spec: RomDecoderSpec) -> float:
     if spec.sample_m3 == 18:
         return 0.0
